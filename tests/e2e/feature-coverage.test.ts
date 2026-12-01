@@ -25,6 +25,9 @@ import { GET as getAuthMe } from "@/app/api/auth/me/route";
 // Feature 2 imports
 import { db, dbReady } from "@/lib/db";
 import { seedIfNeeded } from "@/lib/seed";
+import { CURATED_SKILLS_CATALOG } from "@/lib/skills/catalog";
+import { CURATED_PLUGINS_CATALOG } from "@/lib/plugins/catalog";
+import { parseSkillMarkdown } from "@/lib/skills/loader";
 
 // Feature 3 imports
 import { LocalSandboxRunner } from "@/lib/sandbox/local-runner";
@@ -236,23 +239,51 @@ describe("Feature Coverage E2E Suite", () => {
       }
     });
 
-    it("2.5: built-in skills and plugins exist in db.plugin with valid manifests", async () => {
+    it("2.5: real skill/plugin catalogs, SKILL.md parsing, and db.plugin CRUD work without fake builtin seeding", async () => {
       await seedIfNeeded();
 
-      const skills = await db.plugin.findMany({
+      const legacyBuiltins = await db.plugin.findMany({
         where: { source: "builtin" },
       });
+      expect(legacyBuiltins).toHaveLength(0);
 
-      expect(skills.length).toBeGreaterThanOrEqual(6);
-      const skillNames = skills.map((s) => s.name);
-      expect(skillNames).toContain("web-search");
-      expect(skillNames).toContain("code-formatter");
-      expect(skillNames).toContain("git-helper");
+      expect(CURATED_SKILLS_CATALOG.length).toBeGreaterThanOrEqual(5);
+      expect(CURATED_PLUGINS_CATALOG.length).toBeGreaterThanOrEqual(5);
 
-      for (const skill of skills) {
-        const manifest = JSON.parse(skill.manifest);
-        expect(manifest).toBeTypeOf("object");
-        expect(skill.enabled).toBe(true);
+      const sampleSkill = CURATED_SKILLS_CATALOG[0];
+      const parsedSkill = parseSkillMarkdown(sampleSkill.skillMarkdown, sampleSkill.name);
+      expect(parsedSkill.name).toBe(sampleSkill.name);
+      expect(parsedSkill.description).toBe(sampleSkill.description);
+      expect(parsedSkill.instructions.length).toBeGreaterThan(20);
+
+      const desktopUser = await db.user.findUnique({ where: { email: DESKTOP_EMAIL } });
+      expect(desktopUser).not.toBeNull();
+
+      const uniqueName = `e2e-skill-${Date.now()}`;
+      const created = await db.plugin.create({
+        data: {
+          userId: desktopUser!.id,
+          name: uniqueName,
+          type: "skill",
+          source: "store",
+          description: parsedSkill.description,
+          enabled: true,
+          manifest: JSON.stringify({
+            version: parsedSkill.version,
+            instructions: parsedSkill.instructions,
+            allowedTools: parsedSkill.allowedTools,
+          }),
+        },
+      });
+
+      try {
+        const fetched = await db.plugin.findUnique({ where: { id: created.id } });
+        expect(fetched).not.toBeNull();
+        expect(fetched?.enabled).toBe(true);
+        const manifest = JSON.parse(fetched!.manifest);
+        expect(manifest.instructions).toBe(parsedSkill.instructions);
+      } finally {
+        await db.plugin.delete({ where: { id: created.id } });
       }
     });
 

@@ -167,26 +167,16 @@ export function applyLanguageDocumentDir(lang: SupportedLanguage): void {
 }
 
 // Built-in skill and agent localization helpers
-function normalizeSkillKeyPart(name: string): string {
-  return name.toLowerCase().replace(/[\s-]+/g, "_");
+export function getSkillDisplayName(skillName: string): string {
+  return skillName;
 }
 
-export function getSkillDisplayName(skillName: string, tFn: (k: string) => string): string {
-  const key = `skill_name_${normalizeSkillKeyPart(skillName)}`;
-  const translated = tFn(key);
-  return translated !== key ? translated : skillName;
+export function getSkillDescription(_skillName: string, fallbackDesc: string | undefined): string {
+  return fallbackDesc && fallbackDesc.trim().length > 0 ? fallbackDesc : "";
 }
 
-export function getSkillDescription(skillName: string, fallbackDesc: string | undefined, tFn: (k: string) => string): string {
-  const key = `skill_desc_${normalizeSkillKeyPart(skillName)}`;
-  const translated = tFn(key);
-  return translated !== key ? translated : (fallbackDesc || "");
-}
-
-export function getSkillToolDescription(toolName: string, fallbackDesc: string | undefined, tFn: (k: string) => string): string {
-  const key = `tool_desc_${toolName}`;
-  const translated = tFn(key);
-  return translated !== key ? translated : (fallbackDesc || "");
+export function getSkillToolDescription(_toolName: string, fallbackDesc: string | undefined): string {
+  return fallbackDesc && fallbackDesc.trim().length > 0 ? fallbackDesc : "";
 }
 
 export function getPresetDisplayName(presetName: string, tFn: (k: string) => string): string {

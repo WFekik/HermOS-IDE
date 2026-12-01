@@ -2,11 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { BUILTIN_TOOLS } from '../../src/lib/ai/tools';
 
 describe('MCP & OpenAI Directory Tool Declarations Integrity (M8ven Compliance)', () => {
-  it('declares exactly 40 built-in tools', () => {
-    expect(BUILTIN_TOOLS.length).toBe(40);
+  it('declares all 53 built-in tools', () => {
+    expect(BUILTIN_TOOLS.length).toBe(53);
   });
 
-  it('guarantees all 40 tools have explicit boolean hints required by OpenAI and M8ven', () => {
+  it('guarantees all 53 tools have explicit boolean hints required by OpenAI and M8ven', () => {
     for (const tool of BUILTIN_TOOLS) {
       expect(
         typeof tool.readOnlyHint,
@@ -28,7 +28,26 @@ describe('MCP & OpenAI Directory Tool Declarations Integrity (M8ven Compliance)'
   });
 
   it('marks pure read-only inspection tools with readOnlyHint: true', () => {
-    const readOnlyTools = ['read_file', 'list_directory', 'grep', 'glob', 'todo_read', 'read_doc'];
+    const readOnlyTools = [
+      'read_file',
+      'list_directory',
+      'grep',
+      'glob',
+      'todo_read',
+      'office_inspect',
+      'read_doc',
+      'load_skill',
+      'lsp_diagnostics',
+      'lsp_definition',
+      'lsp_references',
+      'lsp_symbols',
+      'git_status',
+      'git_diff',
+      'git_log',
+      'browser_wait',
+      'browser_console',
+      'browser_errors',
+    ];
     for (const name of readOnlyTools) {
       const tool = BUILTIN_TOOLS.find((t) => t.name === name);
       expect(tool, `Tool ${name} should exist`).toBeDefined();

@@ -4,6 +4,9 @@ import {
   LANGUAGES,
   DEFAULT_LANGUAGE,
   getDictionary,
+  getSkillDisplayName,
+  getSkillDescription,
+  getSkillToolDescription,
   t,
   isRtlLanguage,
   applyLanguageDocumentDir,
@@ -392,6 +395,87 @@ describe("i18n system", () => {
           expect(rendered.length).toBeGreaterThan(0);
         }
       }
+    });
+  });
+
+  describe("skills & ecosystem metadata preservation", () => {
+    const REMOVED_STALE_ECOSYSTEM_KEYS = [
+      "mcp_desc_fetch",
+      "mcp_desc_filesystem",
+      "mcp_desc_github",
+      "mcp_desc_memory",
+      "mcp_desc_postgres",
+      "mcp_desc_slack",
+      "mcp_desc_sqlite",
+      "no_mcp_servers_yet",
+      "popular_mcp_servers",
+      "skill_desc_code_formatter",
+      "skill_desc_doc_summarizer",
+      "skill_desc_git_helper",
+      "skill_desc_security_scanner",
+      "skill_desc_test_generator",
+      "skill_desc_web_search",
+      "skill_name_code_formatter",
+      "skill_name_doc_summarizer",
+      "skill_name_git_helper",
+      "skill_name_security_scanner",
+      "skill_name_test_generator",
+      "skill_name_web_search",
+      "tool_desc_read_file",
+      "tool_desc_run_command",
+      "tool_desc_web_search",
+      "tool_desc_write_file",
+    ];
+
+    it("keeps removed hardcoded builtin skill and popular MCP keys out of locales", async () => {
+      const enMod = await import("./i18n/locales/en");
+      const dict = (enMod.default ?? enMod.en ?? enMod) as Record<string, string>;
+      for (const k of REMOVED_STALE_ECOSYSTEM_KEYS) {
+        expect(dict[k], `stale ecosystem key ${k} must stay removed`).toBeUndefined();
+      }
+    });
+
+    it("honors real DB/disk skill names and descriptions without hardcoded overrides", () => {
+      expect(getSkillDisplayName("web-search")).toBe("web-search");
+      expect(getSkillDisplayName("Code Formatter")).toBe("Code Formatter");
+      expect(getSkillDescription("web-search", "Live SKILL.md search instructions")).toBe(
+        "Live SKILL.md search instructions",
+      );
+      expect(getSkillDescription("web-search", undefined)).toBe("");
+      expect(getSkillToolDescription("read_file", "Live MCP tool description")).toBe(
+        "Live MCP tool description",
+      );
+      expect(getSkillToolDescription("read_file", undefined)).toBe("");
+    });
+
+    it("includes new Copilot, permission, and IDE UI keys across all 9 locales", () => {
+      const NEW_KEYS = [
+        "provider_desc_github-copilot",
+        "summary",
+        "auto_title",
+        "auto_title_failed",
+        "perm_label_browser_use",
+        "perm_desc_browser_use",
+        "perm_label_todo_write",
+        "perm_desc_todo_write",
+        "badge_local",
+        "offline_mode_banner",
+        "offline_using_cached_models",
+        "offline_models_hint",
+        "local_server_unreachable",
+        "local_key_not_needed",
+      ];
+      for (const code of expectedLanguages) {
+        const dict = getDictionary(code);
+        for (const k of NEW_KEYS) {
+          expect(dict[k], `${k} missing in ${code}`).toBeTruthy();
+        }
+        expect(dict.office).not.toMatch(/studio|estúdio|estudio|студия|スタジオ|استوديو|工作室/i);
+        expect(dict.browse_the_web_desc).not.toMatch(/accessibility tree|barrierefreiheitsstruktur|شجرة إمكانية وصول/i);
+        expect(dict.preset_desc_office_agent).toMatch(/docx/i);
+        expect(dict.preset_desc_office_agent).toMatch(/pptx/i);
+      }
+      expect(t("office", "en")).toBe("Office");
     });
   });
 });

@@ -103,7 +103,8 @@ import {
 } from "@/lib/ai/subagent-session";
 import { useAppStore } from "@/stores/app-store";
 import { toUserDTO } from "@/lib/session";
-import { inferToolsForServer, callMcpClientTool, MCP_TOOL_PRESETS } from "@/lib/mcp/manager";
+import { isMcpServerConnected, callMcpClientTool } from "@/lib/mcp/manager";
+import { CURATED_MCP_FALLBACK } from "@/lib/mcp/catalog";
 import { buildDiscoveryBlock } from "@/lib/ai/discovery";
 import { GET as downloadPlatformGet } from "@/app/api/download/[platform]/route";
 
@@ -721,21 +722,21 @@ export { UserService, type SessionMeta };
   // 10. MCP Tool Registration + Capability Discovery + Tool Execution
   // =========================================================================
   describe("10. MCP Tool Registration + Capability Discovery + Tool Execution", () => {
-    it("infers MCP tool presets, synthesizes discovery instructions, and enforces connection guards", async () => {
-      // 1. Tool preset inference for filesystem
-      const fsTools = inferToolsForServer("my-filesystem-server");
-      expect(fsTools.length).toBe(2);
-      expect(fsTools.map((t) => t.name)).toEqual(["read_file", "write_file"]);
+    it("verifies live MCP connection state, curated registry catalog, discovery block, and connection guards", async () => {
+      // 1. Live connection pool & curated MCP fallback entries
+      expect(isMcpServerConnected("unconnected-server-id")).toBe(false);
+      const fsEntry = CURATED_MCP_FALLBACK.find((entry) => entry.name === "filesystem");
+      expect(fsEntry).toBeDefined();
+      expect(fsEntry?.transport).toBe("stdio");
+      expect(fsEntry?.command).toBe("npx");
+      expect(fsEntry?.args).toContain("@modelcontextprotocol/server-filesystem");
 
-      // Unmatched server name returns empty preset list
-      expect(inferToolsForServer("random-server")).toEqual([]);
-
-      // 2. Discovery block generation for system prompt
+      // 2. Discovery block generation for system prompt from connected DB servers & active plugins
       const discoveryBlock = await buildDiscoveryBlock(testUserId);
       expect(discoveryBlock).toContain("## Connected MCP Servers");
       expect(discoveryBlock).toContain("git-tools");
       expect(discoveryBlock).toContain("git_status");
-      expect(discoveryBlock).toContain("## Active Plugins & Skills");
+      expect(discoveryBlock).toContain("## Active Plugins");
       expect(discoveryBlock).toContain("code-quality");
       expect(discoveryBlock).toContain("run_linter");
       expect(discoveryBlock).toContain("install_mcp_server");
