@@ -199,15 +199,41 @@ describe("Validation Schemas — all schemas", () => {
       expect(r.success).toBe(true);
     });
 
-    it("should reject streamable-http transport (not supported yet)", () => {
+    it("should accept streamable-http transport with URL", () => {
       const r = createMcpServerSchema.safeParse({
         name: "http-server",
         transport: "streamable-http",
         url: "https://example.com/mcp",
       });
-      expect(r.success).toBe(false);
-      if (!r.success) {
-        expect(r.error.issues[0]?.message).toMatch(/not supported yet/);
+      expect(r.success).toBe(true);
+    });
+
+    it("should require command for stdio and url for sse/streamable-http", () => {
+      const missingCmd = createMcpServerSchema.safeParse({
+        name: "stdio-missing-cmd",
+        transport: "stdio",
+      });
+      expect(missingCmd.success).toBe(false);
+      if (!missingCmd.success) {
+        expect(missingCmd.error.issues[0]?.path).toEqual(["command"]);
+      }
+
+      const missingSseUrl = createMcpServerSchema.safeParse({
+        name: "sse-missing-url",
+        transport: "sse",
+      });
+      expect(missingSseUrl.success).toBe(false);
+      if (!missingSseUrl.success) {
+        expect(missingSseUrl.error.issues[0]?.path).toEqual(["url"]);
+      }
+
+      const missingHttpUrl = createMcpServerSchema.safeParse({
+        name: "http-missing-url",
+        transport: "streamable-http",
+      });
+      expect(missingHttpUrl.success).toBe(false);
+      if (!missingHttpUrl.success) {
+        expect(missingHttpUrl.error.issues[0]?.path).toEqual(["url"]);
       }
     });
 
@@ -312,7 +338,7 @@ describe("Validation Schemas — all schemas", () => {
 
   describe("enum schemas", () => {
     it("should validate provider IDs", () => {
-      const valid = ["puter", "openrouter", "openai", "anthropic", "groq", "mistral", "together", "gemini", "custom"];
+      const valid = ["puter", "openrouter", "openai", "anthropic", "groq", "mistral", "together", "gemini", "github-copilot", "custom"];
       for (const id of valid) {
         expect(providerIdSchema.safeParse(id).success).toBe(true);
       }
@@ -356,12 +382,7 @@ describe("Validation Schemas — all schemas", () => {
     it("should validate MCP transports", () => {
       expect(mcpTransportSchema.safeParse("stdio").success).toBe(true);
       expect(mcpTransportSchema.safeParse("sse").success).toBe(true);
-      // Advertised by the schema/DB but unimplemented by the MCP manager —
-      // rejected early with an explicit "not supported yet" message.
-      expect(mcpTransportSchema.safeParse("streamable-http").success).toBe(false);
-      expect(
-        mcpTransportSchema.safeParse("streamable-http").error?.issues[0]?.message,
-      ).toMatch(/not supported yet/);
+      expect(mcpTransportSchema.safeParse("streamable-http").success).toBe(true);
       expect(mcpTransportSchema.safeParse("invalid").success).toBe(false);
     });
 

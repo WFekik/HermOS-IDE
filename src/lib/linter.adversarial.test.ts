@@ -148,5 +148,17 @@ describe("linter.ts — adversarial tests", () => {
       // Multiple diagnostics per line possible (console + semi), but capped
       expect(result.length).toBeLessThanOrEqual(100);
     });
+
+    it("does not false-positive on arrow noop `() => {}` or multiline template literals", () => {
+      const code = [
+        "const noop = () => {};",
+        "const sql = `SELECT *",
+        "  FROM users",
+        "  WHERE active = 1`;",
+      ].join("\n");
+      const result = lintContent(code, "typescript");
+      expect(result.filter((d) => d.rule === "no-empty-block")).toHaveLength(0);
+      expect(result.filter((d) => d.rule === "semi")).toHaveLength(0);
+    });
   });
 });

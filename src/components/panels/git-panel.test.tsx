@@ -4,19 +4,31 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import { GitPanel } from "./git-panel";
 import { useAppStore } from "@/stores/app-store";
-import { apiGet } from "@/lib/api-client";
+import { apiGet, apiPost } from "@/lib/api-client";
 
 vi.mock("@/lib/api-client", () => ({
   apiGet: vi.fn(),
   apiPost: vi.fn(),
   apiDelete: vi.fn(),
   ApiRequestError: class ApiRequestError extends Error {
-    status = 500;
+    status: number;
+    constructor(message: string, _code?: string, status = 500) {
+      super(message);
+      this.status = status;
+    }
+  },
+}));
+
+vi.mock("sonner", () => ({
+  toast: {
+    success: vi.fn(),
+    error: vi.fn(),
   },
 }));
 
 vi.mock("@/hooks/use-translation", () => ({
   useTranslation: () => ({
+    language: "en",
     t: (key: string, params?: Record<string, unknown>) => {
       if (params?.count !== undefined) return `${key}:${params.count}`;
       return key;
@@ -28,9 +40,29 @@ vi.mock("@/components/ide/git-diff-view", () => ({
   GitDiffView: ({ diff }: { diff: string }) => <div data-testid="git-diff-view">{diff}</div>,
 }));
 
+function mockDefaultApiGet(diffOverride?: (url: string) => unknown) {
+  vi.mocked(apiGet).mockImplementation(async (url: string) => {
+    if (url.startsWith("/api/git/log")) {
+      return { isRepo: true, log: [] };
+    }
+    if (url.startsWith("/api/git/branches")) {
+      return { isRepo: true, branches: [] };
+    }
+    if (url.startsWith("/api/git/worktree")) {
+      return { isRepo: true, worktrees: [] };
+    }
+    if (diffOverride) {
+      return diffOverride(url);
+    }
+    return { isRepo: true, diff: { files: [] } };
+  });
+}
+
 describe("GitPanel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(apiPost).mockResolvedValue({ ok: true });
+    mockDefaultApiGet();
     useAppStore.setState({
       gitStatus: {
         branch: "main",
@@ -51,6 +83,7 @@ describe("GitPanel", () => {
       gitStatusLoading: false,
       gitStatusError: null,
       rightPanelTab: "git",
+      refreshGitStatus: vi.fn().mockResolvedValue(undefined),
     });
   });
 
@@ -59,7 +92,7 @@ describe("GitPanel", () => {
   });
 
   it("opens diff dialog for a specific file when clicking a modified file row instead of switching tabs", async () => {
-    vi.mocked(apiGet).mockResolvedValue({
+    mockDefaultApiGet(() => ({
       isRepo: true,
       diff: {
         files: [
@@ -69,30 +102,26 @@ describe("GitPanel", () => {
           },
         ],
       },
-    });
+    }));
 
     render(<GitPanel />);
 
-    const fileButton = screen.getByRole("button", { name: /src\/app\/api\/_lib\/helpers\.ts/i });
+    const fileButton = screen.getByRole("button", { name: /^src\/app\/api\/_lib\/helpers\.ts/i });
     fireEvent.click(fileButton);
 
-    // Verify it called /api/git/diff with the path
     await waitFor(() => {
       expect(apiGet).toHaveBeenCalledWith(
         expect.stringContaining("/api/git/diff?path=src%2Fapp%2Fapi%2F_lib%2Fhelpers.ts"),
       );
     });
 
-    // Panel tab must NOT be switched to "files"
     expect(useAppStore.getState().rightPanelTab).toBe("git");
-
-    // Diff view must render the file's patch
     expect(await screen.findByTestId("git-diff-view")).toBeDefined();
     expect(screen.getByText(/diff --git a\/src\/app\/api\/_lib\/helpers\.ts/)).toBeDefined();
   });
 
   it("opens full diff when 'View diff' button is clicked", async () => {
-    vi.mocked(apiGet).mockResolvedValue({
+    mockDefaultApiGet(() => ({
       isRepo: true,
       diff: {
         files: [
@@ -100,7 +129,7 @@ describe("GitPanel", () => {
           { path: "file2.ts", patch: "diff2" },
         ],
       },
-    });
+    }));
 
     render(<GitPanel />);
 
@@ -116,7 +145,7 @@ describe("GitPanel", () => {
   });
 
   it("allows switching back to full diff from single file diff view", async () => {
-    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+    mockDefaultApiGet((url) => {
       if (url.includes("path=")) {
         return {
           isRepo: true,
@@ -131,12 +160,11 @@ describe("GitPanel", () => {
 
     render(<GitPanel />);
 
-    const fileButton = screen.getByRole("button", { name: /src\/app\/api\/_lib\/helpers\.ts/i });
+    const fileButton = screen.getByRole("button", { name: /^src\/app\/api\/_lib\/helpers\.ts/i });
     fireEvent.click(fileButton);
 
     expect(await screen.findByText("patch-single")).toBeDefined();
 
-    // Click "view_full_diff" inside dialog header
     const viewFullBtn = screen.getByText(/view_full_diff/i);
     fireEvent.click(viewFullBtn);
 
@@ -144,5 +172,78 @@ describe("GitPanel", () => {
       expect(apiGet).toHaveBeenCalledWith("/api/git/diff");
     });
     expect(await screen.findByText("patch-all")).toBeDefined();
+  });
+
+  it("stages and unstages individual files and commits staged changes", async () => {
+    useAppStore.setState({
+      gitStatus: {
+        branch: "main",
+        ahead: 0,
+        behind: 0,
+        isRepo: true,
+        clean: false,
+        staged: [{ path: "staged.ts", status: "M" }],
+        modified: [{ path: "src/app/api/_lib/helpers.ts", status: "M" }],
+        untracked: [],
+        commits: [],
+        branches: [],
+        worktrees: [],
+      } as any,
+    });
+
+    render(<GitPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Stage src/app/api/_lib/helpers.ts" }));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith("/api/git/stage", {
+        paths: ["src/app/api/_lib/helpers.ts"],
+      });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Unstage staged.ts" }));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith("/api/git/unstage", {
+        paths: ["staged.ts"],
+      });
+    });
+
+    const msgInput = screen.getByPlaceholderText(/commit message/i);
+    fireEvent.change(msgInput, { target: { value: "feat: wire git controls" } });
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith("/api/git/commit", {
+        message: "feat: wire git controls",
+        amend: false,
+      });
+    });
+  });
+
+  it("confirms discard before calling /api/git/discard", async () => {
+    render(<GitPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard src/app/api/_lib/helpers.ts" }));
+    expect(await screen.findByText("Discard changes?")).toBeDefined();
+    expect(apiPost).not.toHaveBeenCalledWith("/api/git/discard", expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith("/api/git/discard", {
+        paths: ["src/app/api/_lib/helpers.ts"],
+      });
+    });
+  });
+
+  it("surfaces git metadata fetch errors instead of swallowing them", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/git/log")) {
+        throw new Error("git log unavailable");
+      }
+      return { isRepo: true, branches: [], worktrees: [] };
+    });
+
+    render(<GitPanel />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("git log unavailable");
   });
 });

@@ -12,16 +12,20 @@ import {
   ChevronDown,
   ChevronRight,
   Plus,
+  Minus,
   Trash2,
   FilePen,
   FilePlus,
   FileMinus,
   ArrowRightLeft,
+  ArrowUp,
+  ArrowDown,
   Copy,
   ExternalLink,
   GitGraph,
   ListTree,
   FileCode,
+  Undo2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -43,6 +47,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -53,6 +67,7 @@ import { apiGet, apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
+import { tOr } from "@/lib/i18n";
 import type {
   GitBranch as GitBranchInfo,
   GitCommit,
@@ -60,58 +75,148 @@ import type {
   GitWorktree,
 } from "@/stores/app-store";
 
-/* ------------------------------------------------------------------ *
- * git-panel.tsx — Git tab in the right panel.
- *
- * Shows the per-workspace git status (branch, ahead/behind, staged /
- * modified / untracked file lists), a "View diff" button that opens
- * a Dialog rendering the full unified diff via <GitDiffView>, recent
- * commits, branches, and worktrees. When the active workspace isn't
- * a git repo, shows a "not a git repo" empty state with a copy-
- * pasteable `git init` command.
- *
- * The store owns the gitStatus state (single source of truth). The
- * panel refreshes on mount + every 30s (light poll) + on manual
- * refresh button click. Errors are surfaced via toasts; the panel
- * itself shows graceful empty / loading / unavailable states instead
- * of crashing when the backend endpoint isn't ready yet.
- * ------------------------------------------------------------------ */
-
-const POLL_INTERVAL_MS = 30_000;
 const COMMIT_PREVIEW_COUNT = 8;
 const COMMIT_EXPANDED_COUNT = 20;
 
 export function GitPanel() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
+  const langKey = language ?? "en";
+
   const gitStatus = useAppStore((s) => s.gitStatus);
   const loading = useAppStore((s) => s.gitStatusLoading);
   const error = useAppStore((s) => s.gitStatusError);
   const refreshGitStatus = useAppStore((s) => s.refreshGitStatus);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
-  const activeWorkspace = useAppStore((s) => s.activeWorkspace);
+  const activeWorkspaceId = useAppStore((s) => s.activeWorkspace?.id ?? null);
+  const activeWorkspaceRoot = useAppStore(
+    (s) => s.activeWorkspace?.rootDir ?? null,
+  );
 
   const [diffOpen, setDiffOpen] = React.useState(false);
   const [diffLoading, setDiffLoading] = React.useState(false);
   const [diffText, setDiffText] = React.useState("");
-  const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(null);
+  const [selectedDiffFile, setSelectedDiffFile] = React.useState<string | null>(
+    null,
+  );
   const [worktreeDialogOpen, setWorktreeDialogOpen] = React.useState(false);
   const [showAllCommits, setShowAllCommits] = React.useState(false);
 
-  // Initial load + 30s poll, skipped while the tab is hidden. We always
-  // poll while the panel is mounted and visible — the store dedupes
-  // concurrent requests and the top-bar poller also writes to the same
-  // field, so duplicate renders are cheap.
+  const [fetchedCommits, setFetchedCommits] = React.useState<GitCommit[]>([]);
+  const [fetchedBranches, setFetchedBranches] = React.useState<GitBranchInfo[]>(
+    [],
+  );
+  const [fetchedWorktrees, setFetchedWorktrees] = React.useState<GitWorktree[]>(
+    [],
+  );
+  const [metadataBusy, setMetadataBusy] = React.useState(false);
+  const [metadataError, setMetadataError] = React.useState<string | null>(null);
+
+  const [commitMessage, setCommitMessage] = React.useState("");
+  const [amendCommit, setAmendCommit] = React.useState(false);
+  const [actionBusy, setActionBusy] = React.useState(false);
+
+  const [newBranchOpen, setNewBranchOpen] = React.useState(false);
+  const [newBranchName, setNewBranchName] = React.useState("");
+  const [discardTarget, setDiscardTarget] = React.useState<string | null>(null);
+
+  const isRepo = !!gitStatus?.isRepo;
+
+  const fetchGitMetadata = React.useCallback(async () => {
+    if (!isRepo) {
+      setFetchedCommits([]);
+      setFetchedBranches([]);
+      setFetchedWorktrees([]);
+      setMetadataError(null);
+      return;
+    }
+    setMetadataBusy(true);
+    setMetadataError(null);
+    try {
+      const [logRes, brRes, wtRes] = await Promise.allSettled([
+        apiGet<{ isRepo: boolean; log?: GitCommit[] }>(
+          `/api/git/log?limit=${COMMIT_EXPANDED_COUNT}`,
+        ),
+        apiGet<{ isRepo: boolean; branches?: GitBranchInfo[] }>(
+          "/api/git/branches",
+        ),
+        apiGet<{
+          isRepo: boolean;
+          worktrees?: Array<{
+            path: string;
+            branch: string;
+            head?: string;
+            bare?: boolean;
+            isMain?: boolean;
+          }>;
+        }>("/api/git/worktree"),
+      ]);
+
+      const errs: string[] = [];
+      const collectErr = (reason: unknown) => {
+        if (
+          reason instanceof ApiRequestError &&
+          (reason.status === 404 || reason.status === 405)
+        ) {
+          return;
+        }
+        errs.push(reason instanceof Error ? reason.message : t("git_panel_error"));
+      };
+
+      if (logRes.status === "fulfilled") {
+        if (logRes.value?.log) setFetchedCommits(logRes.value.log);
+      } else {
+        collectErr(logRes.reason);
+      }
+
+      if (brRes.status === "fulfilled") {
+        if (brRes.value?.branches) setFetchedBranches(brRes.value.branches);
+      } else {
+        collectErr(brRes.reason);
+      }
+
+      if (wtRes.status === "fulfilled") {
+        if (wtRes.value?.worktrees) {
+          const norm = (p: string) =>
+            p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+          const rootNorm = activeWorkspaceRoot ? norm(activeWorkspaceRoot) : "";
+          setFetchedWorktrees(
+            wtRes.value.worktrees.map((w, idx) => ({
+              ...w,
+              isMain:
+                w.isMain ??
+                (rootNorm ? norm(w.path) === rootNorm : idx === 0),
+            })),
+          );
+        }
+      } else {
+        collectErr(wtRes.reason);
+      }
+
+      if (errs.length > 0) {
+        setMetadataError(errs[0]);
+      }
+    } finally {
+      setMetadataBusy(false);
+    }
+  }, [isRepo, activeWorkspaceRoot, t]);
+
+  // Initial load on mount / workspace switch (top-bar owns the 30s poller)
   React.useEffect(() => {
     void refreshGitStatus();
-    const id = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      void refreshGitStatus();
-    }, POLL_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, [refreshGitStatus]);
+  }, [refreshGitStatus, activeWorkspaceId]);
+
+  React.useEffect(() => {
+    void fetchGitMetadata();
+  }, [fetchGitMetadata, activeWorkspaceId]);
 
   const handleRefresh = () => {
     void refreshGitStatus();
+    void fetchGitMetadata();
+  };
+
+  const refreshAfterMutation = async () => {
+    await refreshGitStatus();
+    await fetchGitMetadata();
   };
 
   const handleViewDiff = async (filePath?: string, isStaged?: boolean) => {
@@ -125,7 +230,7 @@ export function GitPanel() {
       const res = await apiGet<{
         isRepo: boolean;
         diff: { files: Array<{ path: string; patch: string }> };
-      }>(url).catch(() => null);
+      }>(url);
       if (res?.diff?.files?.length) {
         setDiffText(res.diff.files.map((f) => f.patch).join("\n"));
       } else {
@@ -133,21 +238,126 @@ export function GitPanel() {
       }
     } catch (e) {
       setDiffText("");
-      if (e instanceof ApiRequestError && !(e.status === 404 || e.status === 405)) {
-        toast.error(e.message);
+      if (
+        e instanceof ApiRequestError &&
+        (e.status === 404 || e.status === 405)
+      ) {
+        return;
       }
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
     } finally {
       setDiffLoading(false);
     }
   };
 
+  const handleStage = async (paths?: string[]) => {
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/stage", paths ? { paths } : {});
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleUnstage = async (paths?: string[]) => {
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/unstage", paths ? { paths } : {});
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDiscard = async (filePath: string) => {
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/discard", { paths: [filePath] });
+      toast.success(tOr("git_discarded", "Discarded changes", langKey));
+      setDiscardTarget(null);
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCommit = async () => {
+    const msg = commitMessage.trim();
+    if (!msg) return;
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/commit", { message: msg, amend: amendCommit });
+      setCommitMessage("");
+      setAmendCommit(false);
+      toast.success(tOr("git_committed", "Changes committed", langKey));
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePull = async () => {
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/pull", {});
+      toast.success(tOr("git_pulled", "Pulled latest changes", langKey));
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePush = async () => {
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/push", {});
+      toast.success(tOr("git_pushed", "Pushed commits", langKey));
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("git_panel_error"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleCheckout = async (branch: string) => {
+    setActionBusy(true);
     try {
       await apiPost("/api/git/checkout", { branch });
       toast.success(t("checked_out_branch", { branch }));
-      void refreshGitStatus();
+      await refreshAfterMutation();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("branch_failed"));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCreateBranch = async () => {
+    const branch = newBranchName.trim();
+    if (!branch) return;
+    setActionBusy(true);
+    try {
+      await apiPost("/api/git/branches", { branch, checkout: true });
+      setNewBranchName("");
+      setNewBranchOpen(false);
+      toast.success(t("checked_out_branch", { branch }));
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("branch_failed"));
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -155,9 +365,12 @@ export function GitPanel() {
     try {
       await apiPost("/api/git/worktree", { branch, path });
       toast.success(t("worktree_added", { path }));
-      void refreshGitStatus();
+      await refreshAfterMutation();
     } catch (e) {
-      if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
+      if (
+        e instanceof ApiRequestError &&
+        (e.status === 404 || e.status === 405)
+      ) {
         toast.error(t("worktree_not_available"));
       } else {
         toast.error(e instanceof Error ? e.message : t("failed_add_worktree"));
@@ -167,18 +380,19 @@ export function GitPanel() {
 
   const handleRemoveWorktree = async (path: string) => {
     try {
-      // DELETE /api/git/worktree?path=<path> — the backend exposes removal
-      // via the DELETE verb with a `path` query parameter (force=1 optional).
-      await apiDelete(
-        `/api/git/worktree?path=${encodeURIComponent(path)}`,
-      );
+      await apiDelete(`/api/git/worktree?path=${encodeURIComponent(path)}`);
       toast.success(t("worktree_removed"));
-      void refreshGitStatus();
+      await refreshAfterMutation();
     } catch (e) {
-      if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
+      if (
+        e instanceof ApiRequestError &&
+        (e.status === 404 || e.status === 405)
+      ) {
         toast.error(t("worktree_not_available"));
       } else {
-        toast.error(e instanceof Error ? e.message : t("failed_remove_worktree"));
+        toast.error(
+          e instanceof Error ? e.message : t("failed_remove_worktree"),
+        );
       }
     }
   };
@@ -194,13 +408,17 @@ export function GitPanel() {
     setRightPanelTab("files");
   };
 
-  const isRepo = !!gitStatus?.isRepo;
   const staged = gitStatus?.staged ?? [];
   const modified = gitStatus?.modified ?? [];
   const untracked = gitStatus?.untracked ?? [];
-  const commits = gitStatus?.commits ?? [];
-  const branches = gitStatus?.branches ?? [];
-  const worktrees = gitStatus?.worktrees ?? [];
+  const commits =
+    fetchedCommits.length > 0 ? fetchedCommits : (gitStatus?.commits ?? []);
+  const branches =
+    fetchedBranches.length > 0 ? fetchedBranches : (gitStatus?.branches ?? []);
+  const worktrees =
+    fetchedWorktrees.length > 0
+      ? fetchedWorktrees
+      : (gitStatus?.worktrees ?? []);
   const totalChanges = staged.length + modified.length + untracked.length;
   const visibleCommits = showAllCommits
     ? commits.slice(0, COMMIT_EXPANDED_COUNT)
@@ -210,19 +428,57 @@ export function GitPanel() {
     <div className="flex h-full flex-col bg-card">
       {/* Header */}
       <div className="flex items-center justify-between border-b px-3 py-2">
-        <div className="flex items-center gap-2">
-          <GitBranch className="size-4 text-brand" />
+        <div className="flex items-center gap-2 min-w-0">
+          <GitBranch className="size-4 shrink-0 text-brand" />
           <span className="text-sm font-medium">{t("git")}</span>
           {isRepo && (
             <Badge
               variant="outline"
-              className="h-4 px-1 text-[9px] font-mono text-brand border-brand/40 bg-brand/5"
+              className="h-4 px-1 text-[9px] font-mono text-brand border-brand/40 bg-brand/5 truncate max-w-[110px]"
             >
               {gitStatus?.branch || "HEAD"}
             </Badge>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
+          {isRepo && (
+            <>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="size-7 p-0"
+                    onClick={() => void handlePull()}
+                    disabled={actionBusy}
+                    aria-label={tOr("git_pull", "Pull", langKey)}
+                  >
+                    <ArrowDown className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {tOr("git_pull", "Pull", langKey)}
+                </TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="size-7 p-0"
+                    onClick={() => void handlePush()}
+                    disabled={actionBusy}
+                    aria-label={tOr("git_push", "Push", langKey)}
+                  >
+                    <ArrowUp className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {tOr("git_push", "Push", langKey)}
+                </TooltipContent>
+              </Tooltip>
+            </>
+          )}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -231,10 +487,13 @@ export function GitPanel() {
                 className="size-7 p-0"
                 onClick={handleRefresh}
                 aria-label={t("refresh_git_status")}
-                disabled={loading}
+                disabled={loading || metadataBusy}
               >
                 <RefreshCw
-                  className={cn("size-3.5", loading && "animate-spin")}
+                  className={cn(
+                    "size-3.5",
+                    (loading || metadataBusy) && "animate-spin",
+                  )}
                 />
               </Button>
             </TooltipTrigger>
@@ -255,13 +514,14 @@ export function GitPanel() {
       </div>
 
       <ScrollArea className="flex-1 min-h-0">
-        {/* Loading state — only when there's no cached status yet. */}
         {loading && !gitStatus ? (
           <GitSkeleton />
         ) : error && !gitStatus ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
             <AlertTriangle className="size-5 text-amber-500" />
-            <p className="text-xs text-amber-600 dark:text-amber-400">{error}</p>
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              {error}
+            </p>
             <Button
               size="sm"
               variant="outline"
@@ -276,7 +536,15 @@ export function GitPanel() {
           <NotARepoState />
         ) : (
           <div className="p-2 space-y-3">
-            {/* Status summary */}
+            {metadataError && (
+              <div
+                role="alert"
+                className="flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-400"
+              >
+                <AlertTriangle className="size-3.5 shrink-0" />
+                <span className="truncate">{metadataError}</span>
+              </div>
+            )}
             <StatusSummary
               branch={gitStatus?.branch ?? ""}
               ahead={gitStatus?.ahead ?? 0}
@@ -285,7 +553,56 @@ export function GitPanel() {
               clean={totalChanges === 0}
             />
 
-            {/* File lists */}
+            {/* Commit Composer */}
+            <div className="rounded-md border bg-background/60 p-2 space-y-1.5">
+              <Input
+                value={commitMessage}
+                onChange={(e) => setCommitMessage(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleCommit();
+                  }
+                }}
+                placeholder={tOr(
+                  "git_commit_placeholder",
+                  "Commit message (Ctrl+Enter)…",
+                  langKey,
+                )}
+                className="h-7 text-xs"
+                disabled={actionBusy}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={amendCommit}
+                    onChange={(e) => setAmendCommit(e.target.checked)}
+                    className="size-3 rounded border-border"
+                  />
+                  <span>{tOr("git_amend", "Amend", langKey)}</span>
+                </label>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-6 px-2.5 text-[11px] bg-brand text-brand-foreground hover:bg-brand/90"
+                  disabled={
+                    actionBusy ||
+                    !commitMessage.trim() ||
+                    (!amendCommit && staged.length === 0)
+                  }
+                  onClick={() => void handleCommit()}
+                >
+                  {actionBusy ? (
+                    <Loader2 className="size-3 animate-spin" />
+                  ) : (
+                    tOr("git_commit_btn", "Commit", langKey)
+                  )}
+                </Button>
+              </div>
+            </div>
+
+            {/* Staged */}
             <FileListSection
               title={t("git_staged")}
               files={staged}
@@ -293,8 +610,20 @@ export function GitPanel() {
               emptyHint={t("git_no_staged")}
               onFileClick={(p) => handleFileClick(p, true)}
               onOpenInTree={handleOpenInTree}
+              onHeaderAction={
+                staged.length > 0 ? () => void handleUnstage() : undefined
+              }
+              headerActionLabel={tOr("git_unstage_all", "Unstage all", langKey)}
+              headerActionIcon="minus"
+              rowAction={{
+                label: tOr("git_unstage", "Unstage", langKey),
+                icon: "minus",
+                onTrigger: (p) => void handleUnstage([p]),
+              }}
               defaultOpen
             />
+
+            {/* Modified */}
             <FileListSection
               title={t("git_modified")}
               files={modified}
@@ -302,8 +631,23 @@ export function GitPanel() {
               emptyHint={t("git_no_modified")}
               onFileClick={(p) => handleFileClick(p, false)}
               onOpenInTree={handleOpenInTree}
+              onHeaderAction={
+                modified.length > 0
+                  ? () => void handleStage(modified.map((f) => f.path))
+                  : undefined
+              }
+              headerActionLabel={tOr("git_stage_all", "Stage all", langKey)}
+              headerActionIcon="plus"
+              rowAction={{
+                label: tOr("git_stage", "Stage", langKey),
+                icon: "plus",
+                onTrigger: (p) => void handleStage([p]),
+              }}
+              onDiscard={(p) => setDiscardTarget(p)}
               defaultOpen
             />
+
+            {/* Untracked */}
             <FileListSection
               title={t("git_untracked")}
               files={untracked}
@@ -311,6 +655,19 @@ export function GitPanel() {
               emptyHint={t("git_no_untracked")}
               onFileClick={(p) => handleFileClick(p, false)}
               onOpenInTree={handleOpenInTree}
+              onHeaderAction={
+                untracked.length > 0
+                  ? () => void handleStage(untracked.map((f) => f.path))
+                  : undefined
+              }
+              headerActionLabel={tOr("git_stage_all", "Stage all", langKey)}
+              headerActionIcon="plus"
+              rowAction={{
+                label: tOr("git_stage", "Stage", langKey),
+                icon: "plus",
+                onTrigger: (p) => void handleStage([p]),
+              }}
+              onDiscard={(p) => setDiscardTarget(p)}
               defaultOpen={untracked.length > 0}
             />
 
@@ -338,8 +695,52 @@ export function GitPanel() {
             )}
 
             {/* Branches */}
-            {branches.length > 0 && (
-              <Section title={t("git_branches")} icon={GitBranch}>
+            <Section
+              title={t("git_branches")}
+              icon={GitBranch}
+              rightSlot={
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="size-5"
+                  onClick={() => setNewBranchOpen((v) => !v)}
+                  title={tOr("git_new_branch", "New branch", langKey)}
+                  aria-label={tOr("git_new_branch", "New branch", langKey)}
+                >
+                  <Plus className="size-3" />
+                </Button>
+              }
+            >
+              {newBranchOpen && (
+                <div className="flex items-center gap-1.5 px-1 pb-1">
+                  <Input
+                    value={newBranchName}
+                    onChange={(e) => setNewBranchName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleCreateBranch();
+                      else if (e.key === "Escape") setNewBranchOpen(false);
+                    }}
+                    placeholder="feature/name"
+                    className="h-6 text-xs font-mono"
+                    autoFocus
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={!newBranchName.trim() || actionBusy}
+                    onClick={() => void handleCreateBranch()}
+                  >
+                    {tOr("create", "Create", langKey)}
+                  </Button>
+                </div>
+              )}
+              {branches.length === 0 ? (
+                <div className="px-2 py-1 text-[11px] text-muted-foreground/70">
+                  {tOr("git_no_branches", "No local branches found", langKey)}
+                </div>
+              ) : (
                 <ul className="space-y-0.5">
                   {branches.map((b) => (
                     <BranchRow
@@ -349,12 +750,12 @@ export function GitPanel() {
                     />
                   ))}
                 </ul>
-              </Section>
-            )}
+              )}
+            </Section>
 
-            {/* Worktrees */}
-            {worktrees.length > 0 && (
-              <Section title={t("git_worktrees")} icon={ListTree}>
+            {/* Worktrees — always accessible when repo */}
+            <Section title={t("git_worktrees")} icon={ListTree}>
+              {worktrees.length > 0 && (
                 <ul className="space-y-0.5">
                   {worktrees.map((w) => (
                     <WorktreeRow
@@ -364,17 +765,17 @@ export function GitPanel() {
                     />
                   ))}
                 </ul>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="mt-1 h-7 w-full justify-center gap-1 text-[11px]"
-                  onClick={() => setWorktreeDialogOpen(true)}
-                >
-                  <Plus className="size-3" />
-                  {t("add_worktree")}
-                </Button>
-              </Section>
-            )}
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-1 h-7 w-full justify-center gap-1 text-[11px]"
+                onClick={() => setWorktreeDialogOpen(true)}
+              >
+                <Plus className="size-3" />
+                {t("add_worktree")}
+              </Button>
+            </Section>
           </div>
         )}
       </ScrollArea>
@@ -439,6 +840,47 @@ export function GitPanel() {
         </DialogContent>
       </Dialog>
 
+      {/* Discard changes confirmation */}
+      <AlertDialog
+        open={discardTarget !== null}
+        onOpenChange={(o) => !o && !actionBusy && setDiscardTarget(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {tOr("git_discard_confirm_title", "Discard changes?", langKey)}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              <span className="block font-mono text-foreground/90 break-all">
+                {discardTarget}
+              </span>
+              <span className="mt-2 block">
+                {tOr(
+                  "git_discard_confirm_desc",
+                  "This reverts uncommitted changes on disk and cannot be undone.",
+                  langKey,
+                )}
+              </span>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={actionBusy}>
+              {t("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={actionBusy}
+              onClick={(e) => {
+                e.preventDefault();
+                if (discardTarget) void handleDiscard(discardTarget);
+              }}
+            >
+              {tOr("git_discard", "Discard", langKey)}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       {/* Add worktree dialog */}
       <WorktreeDialog
         open={worktreeDialogOpen}
@@ -451,8 +893,6 @@ export function GitPanel() {
     </div>
   );
 }
-
-/* ------------------------------ Summary ------------------------------ */
 
 function StatusSummary({
   branch,
@@ -508,16 +948,12 @@ function StatusSummary({
       ) : (
         <div className="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400">
           <AlertTriangle className="size-3" />
-          <span>
-            {t("changes_to_review", { count: totalChanges })}
-          </span>
+          <span>{t("changes_to_review", { count: totalChanges })}</span>
         </div>
       )}
     </div>
   );
 }
-
-/* ------------------------------ File list ------------------------------ */
 
 function FileListSection({
   title,
@@ -526,6 +962,11 @@ function FileListSection({
   emptyHint,
   onFileClick,
   onOpenInTree,
+  onHeaderAction,
+  headerActionLabel,
+  headerActionIcon,
+  rowAction,
+  onDiscard,
   defaultOpen,
 }: {
   title: string;
@@ -534,32 +975,60 @@ function FileListSection({
   emptyHint: string;
   onFileClick: (path: string) => void;
   onOpenInTree?: (path: string) => void;
+  onHeaderAction?: () => void;
+  headerActionLabel?: string;
+  headerActionIcon?: "plus" | "minus";
+  rowAction?: {
+    label: string;
+    icon: "plus" | "minus";
+    onTrigger: (path: string) => void;
+  };
+  onDiscard?: (path: string) => void;
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = React.useState(defaultOpen ?? true);
 
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          className="flex w-full items-center gap-1.5 rounded-md px-1 py-1 text-start text-[11px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-accent/40 transition-colors"
-          aria-label={`${open ? "Collapse" : "Expand"} ${title} section`}
-        >
-          {open ? (
-            <ChevronDown className="size-3" />
-          ) : (
-            <ChevronRight className="size-3" />
-          )}
-          <span>{title}</span>
-          <Badge
-            variant="secondary"
-            className="ms-1 h-4 min-w-4 px-1 text-[9px] font-mono tabular-nums"
+      <div className="flex items-center gap-1">
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="flex flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-start text-[11px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-accent/40 transition-colors"
+            aria-label={`${open ? "Collapse" : "Expand"} ${title} section`}
           >
-            {files.length}
-          </Badge>
-        </button>
-      </CollapsibleTrigger>
+            {open ? (
+              <ChevronDown className="size-3" />
+            ) : (
+              <ChevronRight className="size-3" />
+            )}
+            <span>{title}</span>
+            <Badge
+              variant="secondary"
+              className="ms-1 h-4 min-w-4 px-1 text-[9px] font-mono tabular-nums"
+            >
+              {files.length}
+            </Badge>
+          </button>
+        </CollapsibleTrigger>
+        {onHeaderAction && headerActionLabel && (
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="size-5 shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={onHeaderAction}
+            title={headerActionLabel}
+            aria-label={headerActionLabel}
+          >
+            {headerActionIcon === "minus" ? (
+              <Minus className="size-3" />
+            ) : (
+              <Plus className="size-3" />
+            )}
+          </Button>
+        )}
+      </div>
       <CollapsibleContent>
         {files.length === 0 ? (
           <div className="px-2 py-1.5 text-[11px] text-muted-foreground/70">
@@ -573,7 +1042,19 @@ function FileListSection({
                 file={f}
                 dotColor={dotColor}
                 onClick={() => onFileClick(f.path)}
-                onOpenInTree={onOpenInTree ? () => onOpenInTree(f.path) : undefined}
+                onOpenInTree={
+                  onOpenInTree ? () => onOpenInTree(f.path) : undefined
+                }
+                rowAction={
+                  rowAction
+                    ? {
+                        label: rowAction.label,
+                        icon: rowAction.icon,
+                        onTrigger: () => rowAction.onTrigger(f.path),
+                      }
+                    : undefined
+                }
+                onDiscard={onDiscard ? () => onDiscard(f.path) : undefined}
               />
             ))}
           </ul>
@@ -588,11 +1069,19 @@ function FileRow({
   dotColor,
   onClick,
   onOpenInTree,
+  rowAction,
+  onDiscard,
 }: {
   file: GitFileChange;
   dotColor: string;
   onClick: () => void;
   onOpenInTree?: () => void;
+  rowAction?: {
+    label: string;
+    icon: "plus" | "minus";
+    onTrigger: () => void;
+  };
+  onDiscard?: () => void;
 }) {
   const StatusIcon =
     file.status === "A"
@@ -635,24 +1124,56 @@ function FileRow({
           {file.status === "?" ? "U" : file.status}
         </span>
       </button>
-      {onOpenInTree && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenInTree();
-          }}
-          className="opacity-0 group-hover:opacity-100 p-1 me-1 text-muted-foreground hover:text-foreground transition-opacity"
-          title="Open file in editor"
-        >
-          <FileCode className="size-3" />
-        </button>
-      )}
+      <div className="flex items-center opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity me-1">
+        {rowAction && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              rowAction.onTrigger();
+            }}
+            className="p-1 text-muted-foreground hover:text-foreground"
+            title={rowAction.label}
+            aria-label={`${rowAction.label} ${file.path}`}
+          >
+            {rowAction.icon === "minus" ? (
+              <Minus className="size-3" />
+            ) : (
+              <Plus className="size-3" />
+            )}
+          </button>
+        )}
+        {onDiscard && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDiscard();
+            }}
+            className="p-1 text-muted-foreground hover:text-destructive"
+            title="Discard changes"
+            aria-label={`Discard ${file.path}`}
+          >
+            <Undo2 className="size-3" />
+          </button>
+        )}
+        {onOpenInTree && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenInTree();
+            }}
+            className="p-1 text-muted-foreground hover:text-foreground"
+            title="Open file in editor"
+          >
+            <FileCode className="size-3" />
+          </button>
+        )}
+      </div>
     </li>
   );
 }
-
-/* ------------------------------ Commit ------------------------------ */
 
 function CommitRow({ commit }: { commit: GitCommit }) {
   const dateLabel = React.useMemo(() => {
@@ -688,8 +1209,6 @@ function CommitRow({ commit }: { commit: GitCommit }) {
     </li>
   );
 }
-
-/* ------------------------------ Branch ------------------------------ */
 
 function BranchRow({
   branch,
@@ -734,15 +1253,15 @@ function BranchRow({
           <Check className="size-3 text-brand" />
         ) : (
           (branch.ahead ?? 0) > 0 && (
-            <span className="text-[9px] font-mono text-brand">↑{branch.ahead}</span>
+            <span className="text-[9px] font-mono text-brand">
+              ↑{branch.ahead}
+            </span>
           )
         )}
       </button>
     </li>
   );
 }
-
-/* ------------------------------ Worktree ------------------------------ */
 
 function WorktreeRow({
   worktree,
@@ -792,29 +1311,30 @@ function WorktreeRow({
   );
 }
 
-/* ------------------------------ Section ------------------------------ */
-
 function Section({
   title,
   icon: Icon,
+  rightSlot,
   children,
 }: {
   title: string;
   icon: React.ElementType;
+  rightSlot?: React.ReactNode;
   children: React.ReactNode;
 }) {
   return (
     <div className="space-y-1">
-      <div className="flex items-center gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-        <Icon className="size-3" />
-        {title}
+      <div className="flex items-center justify-between gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+        <div className="flex items-center gap-1.5">
+          <Icon className="size-3" />
+          {title}
+        </div>
+        {rightSlot}
       </div>
       {children}
     </div>
   );
 }
-
-/* ------------------------------ Not a repo ------------------------------ */
 
 function NotARepoState() {
   const { t } = useTranslation();
@@ -874,8 +1394,6 @@ function NotARepoState() {
   );
 }
 
-/* ------------------------------ Worktree dialog ------------------------------ */
-
 function WorktreeDialog({
   open,
   onOpenChange,
@@ -891,7 +1409,7 @@ function WorktreeDialog({
   const [submitting, setSubmitting] = React.useState(false);
 
   React.useEffect(() => {
-    if (open) {
+    if (!open) {
       setBranch("");
       setPath("");
     }
@@ -914,9 +1432,7 @@ function WorktreeDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{t("add_worktree")}</DialogTitle>
-          <DialogDescription>
-            {t("add_worktree_desc")}
-          </DialogDescription>
+          <DialogDescription>{t("add_worktree_desc")}</DialogDescription>
         </DialogHeader>
         <div className="grid gap-3">
           <div className="grid gap-1.5">
@@ -943,7 +1459,7 @@ function WorktreeDialog({
               id="wt-path"
               value={path}
               onChange={(e) => setPath(e.target.value)}
-              placeholder="../my-project-feature"
+              placeholder=".worktrees/feature-name"
               className="h-8 text-xs font-mono"
               onKeyDown={(e) => {
                 if (e.key === "Enter") void submit();
@@ -979,8 +1495,6 @@ function WorktreeDialog({
     </Dialog>
   );
 }
-
-/* ------------------------------ Skeleton ------------------------------ */
 
 function GitSkeleton() {
   return (

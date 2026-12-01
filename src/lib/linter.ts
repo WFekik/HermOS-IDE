@@ -1,9 +1,11 @@
-/**
- * Lightweight regex-based JS/TS linter (caps: 100 diagnostics/file, 1MB input).
- * Catches common pitfalls (`console.log`, `debugger`, `var`, loose equality, empty blocks) with low false-positive rate.
- */
-
+import ts from "typescript";
 import type { SymbolLanguage } from "@/lib/symbols";
+
+/**
+ * AST-backed JS/TS linter (caps: 100 diagnostics/file, 1MB input).
+ * Uses TypeScript's parser so comments, regex literals, and multi-line template literals
+ * never trigger false positives.
+ */
 
 export interface Diagnostic {
   /** 1-based line number. */
@@ -19,215 +21,60 @@ export interface Diagnostic {
 const MAX_CONTENT_BYTES = 1_000_000;
 const MAX_DIAGNOSTICS = 100;
 
-const IDENT = "[A-Za-z_$][A-Za-z0-9_$]*";
-
-/** Compute 1-based line + column of a character index in `content`. */
-function lineColOf(content: string, index: number): { line: number; column: number } {
-  let line = 1;
-  let lineStart = 0;
-  for (let i = 0; i < index && i < content.length; i++) {
-    if (content.charCodeAt(i) === 10) {
-      line++;
-      lineStart = i + 1;
-    }
-  }
-  return { line, column: index - lineStart + 1 };
-}
-
-interface Range {
-  start: number;
-  end: number;
-}
-
-/** Computes comment ranges (single-line and block outside string literals) to suppress lint matches inside comments. */
-function computeCommentRanges(content: string): Range[] {
-  const ranges: Range[] = [];
-  let i = 0;
-  let inBlockComment = false;
-  let blockStart = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-
-  while (i < content.length) {
-    const ch = content[i];
-    const next = content[i + 1];
-
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        i += 2;
-        ranges.push({ start: blockStart, end: i });
-        inBlockComment = false;
-        continue;
-      }
-      i++;
-      continue;
-    }
-
-    if (inSingle) {
-      if (ch === "\\") {
-        i += 2;
-        continue;
-      }
-      if (ch === "'") inSingle = false;
-      i++;
-      continue;
-    }
-
-    if (inDouble) {
-      if (ch === "\\") {
-        i += 2;
-        continue;
-      }
-      if (ch === '"') inDouble = false;
-      i++;
-      continue;
-    }
-
-    if (inTemplate) {
-      if (ch === "\\") {
-        i += 2;
-        continue;
-      }
-      if (ch === "`") inTemplate = false;
-      // Template interpolation expressions are unparsed; produces rare false negatives at worst.
-      i++;
-      continue;
-    }
-
-    // Not in any string or comment.
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      blockStart = i;
-      i += 2;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      let end = i;
-      while (end < content.length && content.charCodeAt(end) !== 10) end++;
-      ranges.push({ start: i, end });
-      i = end;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      i++;
-      continue;
-    }
-    if (ch === "`") {
-      inTemplate = true;
-      i++;
-      continue;
-    }
-    i++;
-  }
-
-  if (inBlockComment) {
-    ranges.push({ start: blockStart, end: content.length });
-  }
-
-  return ranges;
-}
-
-/** Check whether `index` falls inside any of the comment ranges. */
-function isInComment(index: number, ranges: Range[]): boolean {
-  for (const r of ranges) {
-    if (index >= r.start && index < r.end) return true;
-  }
-  return false;
-}
-
-/** Quick check whether a line (string) starts with a comment marker. */
-function isLineCommentLine(text: string): boolean {
-  const trimmed = text.trimStart();
-  return (
-    trimmed.startsWith("//") ||
-    trimmed.startsWith("/*") ||
-    trimmed.startsWith("*")
-  );
-}
-
-/** Counts unescaped backticks to detect multi-line template literals. */
-function unescapedBacktickCount(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\\" && i + 1 < text.length) {
-      i++; // skip escaped char
-      continue;
-    }
-    if (text[i] === "`") count++;
-  }
-  return count;
-}
-
-interface MatchInfo {
-  index: number;
-  full: string;
-  groups: string[];
-}
-
-function* matchAll(pattern: RegExp, content: string): Generator<MatchInfo> {
-  if (!pattern.global) throw new Error("matchAll requires a global regex");
-  let m: RegExpExecArray | null;
-  pattern.lastIndex = 0;
-  while ((m = pattern.exec(content)) !== null) {
-    yield { index: m.index, full: m[0], groups: m.slice(1) };
-    if (m.index === pattern.lastIndex) pattern.lastIndex++;
+function scriptKindFor(language: SymbolLanguage): ts.ScriptKind {
+  switch (language) {
+    case "tsx":
+      return ts.ScriptKind.TSX;
+    case "jsx":
+      return ts.ScriptKind.JSX;
+    case "javascript":
+      return ts.ScriptKind.JS;
+    case "typescript":
+    default:
+      return ts.ScriptKind.TS;
   }
 }
 
-/** Finds index of inline `//` comment start outside strings and regex literals; returns -1 if none. */
-function findInlineLineCommentStart(line: string): number {
-  let inSingle = false;
-  let inDouble = false;
-  let inTemplate = false;
-  // Set of preceding chars that make a `//` "look like" a comment start.
-  const okPrev = new Set([
-    " ", "\t", "(", ")", "{", "}", "[", "]", ";", ",", "=", "<", ">",
-    "!", "&", "|", "?", ":", "+", "-", "*", "/", "%", "~", "^",
-  ]);
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === "\\" && (inSingle || inDouble || inTemplate)) {
-      i++; // skip escaped char
-      continue;
-    }
-    if (!inTemplate && ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (!inTemplate && ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (ch === "`" && !inSingle && !inDouble) {
-      inTemplate = !inTemplate;
-      continue;
-    }
-    if (!inSingle && !inDouble && !inTemplate && ch === "/" && line[i + 1] === "/") {
-      const prev = i > 0 ? line[i - 1] : "";
-      if (i === 0 || okPrev.has(prev)) {
-        return i;
-      }
-      // Otherwise likely inside a regex literal — keep scanning.
-    }
-  }
-  return -1;
+function lineColOf(sf: ts.SourceFile, pos: number): { line: number; column: number } {
+  const safe = Math.max(0, Math.min(sf.text.length, pos));
+  const lc = sf.getLineAndCharacterOfPosition(safe);
+  return { line: lc.line + 1, column: lc.character + 1 };
 }
 
-/** Lints JS/TS source code with lightweight rules, returning diagnostics capped at 100 entries. */
+function isCommentedEmptyBlock(content: string, block: ts.Block): boolean {
+  const openPos = block.getStart();
+  const closePos = block.getEnd();
+  const inner = content.slice(openPos + 1, Math.max(openPos + 1, closePos - 1));
+  return /\/\/|\/\*/.test(inner);
+}
+
+/**
+ * Lints JS/TS/JSX/TSX source code using TypeScript's AST, returning diagnostics capped at 100 entries.
+ */
 export function lintContent(
   content: string,
-  _language: SymbolLanguage,
+  language: SymbolLanguage,
 ): Diagnostic[] {
   if (typeof content !== "string") return [];
   if (content.length === 0) return [];
   if (content.length > MAX_CONTENT_BYTES) return [];
+
+  const ext =
+    language === "tsx"
+      ? "tsx"
+      : language === "jsx"
+        ? "jsx"
+        : language === "javascript"
+          ? "js"
+          : "ts";
+
+  const sf = ts.createSourceFile(
+    `lint.${ext}`,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindFor(language),
+  );
 
   const diags: Diagnostic[] = [];
   const push = (d: Diagnostic): boolean => {
@@ -236,270 +83,169 @@ export function lintContent(
     return true;
   };
 
-  const commentRanges = computeCommentRanges(content);
-  const lines = content.split("\n");
+  const visit = (node: ts.Node): void => {
+    if (diags.length >= MAX_DIAGNOSTICS) return;
 
-  // Rule: no-console — `console.X(` calls (warning).
-  // Column points at the start of `console`.
-  const consoleRe = new RegExp(
-    String.raw`\bconsole\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`,
-    "g",
-  );
-  for (const m of matchAll(consoleRe, content)) {
-    if (isInComment(m.index, commentRanges)) continue;
-    const { line, column } = lineColOf(content, m.index);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    const method = m.groups[0] || "log";
-    if (!push({
-      line,
-      column,
-      severity: "warning",
-      message: `Unexpected console statement: console.${method}(`,
-      rule: "no-console",
-    })) return sortAndReturn(diags);
-  }
-
-  // Rule: no-debugger — `debugger` statements (error).
-  // Column points at the start of `debugger`.
-  const debuggerRe = /\bdebugger\b/g;
-  for (const m of matchAll(debuggerRe, content)) {
-    if (isInComment(m.index, commentRanges)) continue;
-    const { line, column } = lineColOf(content, m.index);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    if (!push({
-      line,
-      column,
-      severity: "error",
-      message: "Unexpected 'debugger' statement.",
-      rule: "no-debugger",
-    })) return sortAndReturn(diags);
-  }
-
-  // Rule: no-unused-var — flags all `var` declarations in favor of let/const.
-  const varRe = /\bvar\s+(?=[A-Za-z_$])/g;
-  for (const m of matchAll(varRe, content)) {
-    if (isInComment(m.index, commentRanges)) continue;
-    const { line, column } = lineColOf(content, m.index);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    if (!push({
-      line,
-      column,
-      severity: "warning",
-      message: "Avoid 'var' — prefer 'let' or 'const'.",
-      rule: "no-unused-var",
-    })) return sortAndReturn(diags);
-  }
-
-  // Rule: eqeqeq — loose equality `==` / `!=` (warning).
-  // Excludes `===`, `!==`, `<=`, `>=`, `=>` via lookbehind/lookahead.
-  // Column points at the operator.
-  const looseEqRe = /(?<![=!<>])==(?!=)/g;
-  for (const m of matchAll(looseEqRe, content)) {
-    if (isInComment(m.index, commentRanges)) continue;
-    const { line, column } = lineColOf(content, m.index);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    if (!push({
-      line,
-      column,
-      severity: "warning",
-      message: "Use '===' instead of '==' for strict equality.",
-      rule: "eqeqeq",
-    })) return sortAndReturn(diags);
-  }
-  const looseNeqRe = /(?<!!)!=(?!=)/g;
-  for (const m of matchAll(looseNeqRe, content)) {
-    if (isInComment(m.index, commentRanges)) continue;
-    const { line, column } = lineColOf(content, m.index);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    if (!push({
-      line,
-      column,
-      severity: "warning",
-      message: "Use '!==' instead of '!=' for strict inequality.",
-      rule: "eqeqeq",
-    })) return sortAndReturn(diags);
-  }
-
-  // Rule: no-empty-block — flags empty blocks following control-flow keywords or closing parens.
-  const emptyBlockRe = new RegExp(
-    String.raw`(?:\)|\belse\b|\bdo\b|\btry\b|\bfinally\b)\s*(\{\s*\})`,
-    "g",
-  );
-  for (const m of matchAll(emptyBlockRe, content)) {
-    const braceOffset = m.full.indexOf(m.groups[0]);
-    const absIndex = m.index + braceOffset;
-    if (isInComment(absIndex, commentRanges)) continue;
-    const { line, column } = lineColOf(content, absIndex);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    if (!push({
-      line,
-      column,
-      severity: "warning",
-      message: "Empty block — missing implementation?",
-      rule: "no-empty-block",
-    })) return sortAndReturn(diags);
-  }
-
-  // Also catch `class Foo {}` / `class Foo extends Bar {}` empty bodies.
-  const emptyClassRe = new RegExp(
-    String.raw`\bclass\s+(${IDENT})(?:\s+extends\s+${IDENT})?\s*(\{\s*\})`,
-    "g",
-  );
-  for (const m of matchAll(emptyClassRe, content)) {
-    const braceOffset = m.full.indexOf(m.groups[1]);
-    const absIndex = m.index + braceOffset;
-    if (isInComment(absIndex, commentRanges)) continue;
-    const { line, column } = lineColOf(content, absIndex);
-    const lineText = lines[line - 1] ?? "";
-    if (isLineCommentLine(lineText)) continue;
-    if (!push({
-      line,
-      column,
-      severity: "warning",
-      message: `Empty class body for '${m.groups[0]}'.`,
-      rule: "no-empty-block",
-    })) return sortAndReturn(diags);
-  }
-
-  // Rule: semi — checks for missing semicolon at end of non-continuation statements.
-  const safeLastChar = new Set([
-    ";", "}", ",", ":", "(", "[", "{", "=", ".",
-    "+", "-", "*", "/", "&", "|", "<", ">", "?",
-    "!", "~", "^", "%", ")", "]",
-    "'", '"', "`", "\\",
-  ]);
-  const continuationStartChars = new Set([
-    ".", "+", "-", "*", "/", "&", "|", "<", ">", "?",
-    "!", "~", "^", "%", "=", ":", "}", ")", "]",
-  ]);
-  // Chars indicating the next line is an expression continuation.
-  const prevLineContinuationEndChars = new Set([
-    "+", "-", "*", "/", "&", "|", "<", ">", "?",
-    "!", "~", "^", "%", "=", ":", ".",
-    "(", "[", "{", ",",
-  ]);
-
-  let prevLineLastChar: string | null = null;
-  for (let i = 0; i < lines.length; i++) {
-    const lineNum = i + 1;
-    let line = lines[i];
-
-    // Skip line if first non-whitespace char falls within a comment range.
-    const firstNonWsIdx = leadingWhitespaceLength(line);
-    if (firstNonWsIdx < line.length) {
-      let absOffset = 0;
-      for (let k = 0; k < i; k++) absOffset += lines[k].length + 1; // +1 for \n
-      absOffset += firstNonWsIdx;
-      if (isInComment(absOffset, commentRanges)) {
-        prevLineLastChar = null;
-        continue;
+    // Rule: no-console
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === "console"
+    ) {
+      const pos = lineColOf(sf, node.expression.getStart(sf));
+      const method = node.expression.name.text;
+      if (
+        !push({
+          line: pos.line,
+          column: pos.column,
+          severity: "warning",
+          message: `Unexpected console statement: console.${method}(`,
+          rule: "no-console",
+        })
+      ) {
+        return;
       }
     }
 
-    const slashSlashIdx = findInlineLineCommentStart(line);
-    if (slashSlashIdx !== -1) {
-      line = line.slice(0, slashSlashIdx);
+    // Rule: no-debugger
+    if (node.kind === ts.SyntaxKind.DebuggerStatement) {
+      const pos = lineColOf(sf, node.getStart(sf));
+      if (
+        !push({
+          line: pos.line,
+          column: pos.column,
+          severity: "error",
+          message: "Unexpected 'debugger' statement.",
+          rule: "no-debugger",
+        })
+      ) {
+        return;
+      }
     }
-    // Trim trailing whitespace (including \r for CRLF).
-    let end = line.length;
-    while (
-      end > 0 &&
-      (line[end - 1] === " " ||
-        line[end - 1] === "\t" ||
-        line[end - 1] === "\r")
+
+    // Rule: no-unused-var (legacy `var` declarations)
+    if (
+      ts.isVariableDeclarationList(node) &&
+      (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) === 0
     ) {
-      end--;
-    }
-    if (end === 0) {
-      // Empty line reset for continuation tracking.
-      prevLineLastChar = null;
-      continue;
-    }
-
-    const trimmed = line.slice(0, end);
-    const firstNonWs = trimmed.trimStart();
-    if (firstNonWs.startsWith("//")) {
-      prevLineLastChar = null;
-      continue;
-    }
-    if (firstNonWs.startsWith("/*")) {
-      prevLineLastChar = null;
-      continue;
-    }
-    if (firstNonWs.startsWith("*")) {
-      prevLineLastChar = null;
-      continue;
+      const pos = lineColOf(sf, node.getStart(sf));
+      if (
+        !push({
+          line: pos.line,
+          column: pos.column,
+          severity: "warning",
+          message: "Avoid 'var' — prefer 'let' or 'const'.",
+          rule: "no-unused-var",
+        })
+      ) {
+        return;
+      }
     }
 
-    const lastChar = trimmed[end - 1];
-
-    // Check if current line continues previous line's expression.
-    const thisLineContinues =
-      prevLineLastChar !== null &&
-      prevLineContinuationEndChars.has(prevLineLastChar);
-
-    if (safeLastChar.has(lastChar)) {
-      prevLineLastChar = lastChar;
-      continue;
+    // Rule: eqeqeq (`==` / `!=`)
+    if (
+      ts.isBinaryExpression(node) &&
+      (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+        node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+    ) {
+      const pos = lineColOf(sf, node.operatorToken.getStart(sf));
+      const isEq = node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken;
+      if (
+        !push({
+          line: pos.line,
+          column: pos.column,
+          severity: "warning",
+          message: isEq
+            ? "Use '===' instead of '==' for strict equality."
+            : "Use '!==' instead of '!=' for strict inequality.",
+          rule: "eqeqeq",
+        })
+      ) {
+        return;
+      }
     }
 
-    // Skip lines inside template literals.
-    if (unescapedBacktickCount(trimmed) % 2 !== 0) {
-      prevLineLastChar = lastChar;
-      continue;
+    // Rule: no-empty-block — catch empty control-flow blocks (NOT intentional `() => {}` or commented catch blocks)
+    if (ts.isBlock(node) && node.statements.length === 0) {
+      const p = node.parent;
+      const isFunctionBody =
+        ts.isArrowFunction(p) ||
+        ts.isFunctionExpression(p) ||
+        ts.isFunctionDeclaration(p) ||
+        ts.isMethodDeclaration(p) ||
+        ts.isConstructorDeclaration(p) ||
+        ts.isGetAccessorDeclaration(p) ||
+        ts.isSetAccessorDeclaration(p);
+
+      if (!isFunctionBody && !isCommentedEmptyBlock(content, node)) {
+        const pos = lineColOf(sf, node.getStart(sf));
+        if (
+          !push({
+            line: pos.line,
+            column: pos.column,
+            severity: "warning",
+            message: "Empty block — missing implementation?",
+            rule: "no-empty-block",
+          })
+        ) {
+          return;
+        }
+      }
     }
 
-    // Skip lines starting with continuation operators.
-    const firstChar = firstNonWs[0];
-    if (continuationStartChars.has(firstChar)) {
-      prevLineLastChar = lastChar;
-      continue;
+    // Empty class body (`class Foo {}`)
+    if (ts.isClassDeclaration(node) && node.members.length === 0) {
+      const openBraceIdx = content.indexOf("{", node.getStart(sf));
+      const pos = lineColOf(sf, openBraceIdx !== -1 ? openBraceIdx : node.getStart(sf));
+      const name = node.name?.text ?? "anonymous";
+      if (
+        !push({
+          line: pos.line,
+          column: pos.column,
+          severity: "warning",
+          message: `Empty class body for '${name}'.`,
+          rule: "no-empty-block",
+        })
+      ) {
+        return;
+      }
     }
 
-    // Skip lines that end with `=>` (arrow function continuation).
-    if (trimmed.endsWith("=>")) {
-      prevLineLastChar = lastChar;
-      continue;
+    // Rule: semi — check AST statements that require/expect trailing `;`
+    if (
+      ts.isExpressionStatement(node) ||
+      ts.isVariableStatement(node) ||
+      ts.isReturnStatement(node) ||
+      ts.isBreakStatement(node) ||
+      ts.isContinueStatement(node) ||
+      ts.isThrowStatement(node) ||
+      ts.isImportDeclaration(node) ||
+      (ts.isExportDeclaration(node) && !node.exportClause)
+    ) {
+      // Skip `for (let x = 0; ...)` variable declaration lists (not VariableStatement) and verify end char.
+      const endPos = node.getEnd();
+      if (endPos > 0 && content[endPos - 1] !== ";") {
+        const pos = lineColOf(sf, endPos);
+        if (
+          !push({
+            line: pos.line,
+            column: pos.column,
+            severity: "warning",
+            message: "Missing semicolon at end of statement.",
+            rule: "semi",
+          })
+        ) {
+          return;
+        }
+      }
     }
 
-    // Skip lines that are a continuation of the previous line's expression.
-    if (thisLineContinues) {
-      prevLineLastChar = lastChar;
-      continue;
-    }
+    ts.forEachChild(node, visit);
+  };
 
-    // Point column past last non-whitespace char for semicolon insertion.
-    const column = end + 1;
-    if (!push({
-      line: lineNum,
-      column,
-      severity: "warning",
-      message: "Missing semicolon at end of line.",
-      rule: "semi",
-    })) return sortAndReturn(diags);
-    prevLineLastChar = lastChar;
-  }
+  visit(sf);
 
-  return sortAndReturn(diags);
-}
-
-/** Count leading whitespace (spaces + tabs) of a line. */
-function leadingWhitespaceLength(line: string): number {
-  let n = 0;
-  while (n < line.length && (line[n] === " " || line[n] === "\t")) n++;
-  return n;
-}
-
-function sortAndReturn(diags: Diagnostic[]): Diagnostic[] {
-  diags.sort((a, b) => {
-    if (a.line !== b.line) return a.line - b.line;
-    return a.column - b.column;
-  });
+  diags.sort((a, b) => a.line - b.line || a.column - b.column);
   return diags;
 }

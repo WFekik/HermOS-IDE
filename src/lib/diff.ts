@@ -16,6 +16,7 @@ export interface DiffLine {
 }
 
 const MAX_LCS_LINES = 50_000;
+const MAX_LCS_CELLS = 4_000_000; // ~16 MB Uint32Array cap for divergent files
 const MAX_UNIFIED_CHARS = 50_000;
 
 /** Split text into lines, preserving a trailing empty line if the text ended with \n. */
@@ -95,9 +96,12 @@ function lcsDiff(a: string[], b: string[]): DiffLine[] {
   }
 
   // dp[i'][j'] = LCS length of a[lo+i'..hiA) and b[lo+j'..hiB).
-  // Use a flat Uint32Array of size (rows)*(cols) for speed.
+  // Use a flat Uint32Array when within memory budget, otherwise fall back safely.
   const rows = hiA - lo + 1;
   const cols = hiB - lo + 1;
+  if (rows * cols > MAX_LCS_CELLS) {
+    return naiveDiff(a, b);
+  }
   const dp = new Uint32Array(rows * cols);
   // Base case dp[hiA][*] = 0 and dp[*][hiB] = 0 — already zero-initialised.
   for (let i = hiA - 1; i >= lo; i--) {

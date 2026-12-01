@@ -1,7 +1,8 @@
 import path from "path";
 import fs from "fs/promises";
 import { existsSync, realpathSync, statSync, mkdirSync, readdirSync, unlinkSync } from "fs";
-import { spawn, execSync } from "child_process";
+import { createHash, randomUUID } from "crypto";
+import { spawn, execFile } from "child_process";
 import { db } from "@/lib/db";
 import type { TerminalResponse } from "@/lib/types";
 import { WORKSPACES_ROOT, AGENT_TEMP_ROOT, safeUserId, ensureHermosTempDir } from "@/lib/paths";
@@ -659,8 +660,9 @@ export async function switchWorkspace(
       data: { workspaceName: target.name },
     }),
   ]);
-  // Active pointer changed — cached resolveWs results may point at the old root.
+  // Active pointer changed — cached resolveWs & realpath results may point at the old root.
   invalidateResolvedWsCache(userId);
+  clearRealBaseCache();
   return {
     id: target.id,
     name: target.name,
@@ -750,6 +752,7 @@ export const HEAVY_TREE_DIRS = new Set([
   ".svn",
   ".hg",
   ".checkpoints",
+  ".worktrees",
   ".next",
   ".next-build",
   "dist",
@@ -783,6 +786,16 @@ export const HEAVY_TREE_DIRS = new Set([
   "temp",
 ]);
 
+// Generic names like `build/`, `out/`, `env/`, `tmp/`, `temp/` are often legitimate source
+// folders inside `src/build` or `packages/app/env`, so treat them as heavy only at depth 0.
+const ROOT_ONLY_HEAVY_DIRS = new Set(["build", "out", "env", "tmp", "temp"]);
+
+function isHeavyTreeDir(name: string, parentRel: string): boolean {
+  if (!HEAVY_TREE_DIRS.has(name)) return false;
+  if (ROOT_ONLY_HEAVY_DIRS.has(name) && parentRel !== "") return false;
+  return true;
+}
+
 async function readTreeRec(
   base: string,
   abs: string,
@@ -815,7 +828,7 @@ async function readTreeRec(
   }
 
   for (const d of pendingDirs) {
-    const isHeavy = HEAVY_TREE_DIRS.has(d.name);
+    const isHeavy = isHeavyTreeDir(d.name, rel);
     // Recurse into directory only if within depth limit and not already inside a heavy directory.
     // Heavy directories list immediate children but do not deep-recurse grandchildren.
     const shouldRecurse = depth < maxDepth && !insideHeavy && state.count < MAX_TREE_NODES;
@@ -868,7 +881,16 @@ export async function readFileWs(
   rel: string,
   maxBytes = 10_000_000,
   rootDir?: string,
-): Promise<{ path: string; content: string; size: number; isBinary?: boolean; isImage?: boolean; mimeType?: string }> {
+): Promise<{
+  path: string;
+  content: string;
+  size: number;
+  isBinary?: boolean;
+  isImage?: boolean;
+  mimeType?: string;
+  hash?: string;
+  mtimeMs?: number;
+}> {
   const abs = safePath(userId, wsName, rel, rootDir);
   if (!abs) throw new Error("Invalid path.");
   // Preserve ENOENT semantics for callers that distinguish "absent" (create)
@@ -898,6 +920,7 @@ export async function readFileWs(
     ".svg": "image/svg+xml",
     ".bmp": "image/bmp",
     ".ico": "image/x-icon",
+    ".avif": "image/avif",
   };
   if (ext in imageMimes) {
     // Never inline the bytes here: results flow into persisted tool-call JSON
@@ -921,7 +944,8 @@ export async function readFileWs(
     };
   }
   const content = buf.toString("utf8");
-  return { path: rel, content, size: stat.size, isBinary: false };
+  const hash = createHash("sha256").update(buf).digest("hex");
+  return { path: rel, content, size: stat.size, isBinary: false, hash, mtimeMs: stat.mtimeMs };
 }
 
 /**
@@ -942,6 +966,9 @@ export async function readFileRangeWs(
   startLine: number;
   endLine: number;
   size: number;
+  truncated: boolean;
+  hash?: string;
+  mtimeMs?: number;
 }> {
   const abs = safePath(userId, wsName, rel, rootDir);
   if (!abs) throw new Error("Invalid path.");
@@ -969,8 +996,11 @@ export async function readFileRangeWs(
       startLine: s,
       endLine: e ?? s,
       size: stat.size,
+      truncated: false,
+      mtimeMs: stat.mtimeMs,
     };
   }
+  const hash = createHash("sha256").update(buf).digest("hex");
   const content = buf.toString("utf8");
 
   // Split into lines, dropping the trailing empty string produced by a
@@ -993,6 +1023,7 @@ export async function readFileRangeWs(
   if (e > totalLines) e = totalLines;
 
   const slice = s <= e ? lines.slice(s - 1, e).join("\n") : "";
+  const truncated = s > 1 || e < totalLines;
 
   return {
     path: rel,
@@ -1001,8 +1032,10 @@ export async function readFileRangeWs(
     startLine: s,
     endLine: e,
     size: stat.size,
+    truncated,
+    hash,
+    mtimeMs: stat.mtimeMs,
   };
-
 }
 
 /**
@@ -1168,6 +1201,21 @@ async function atomicWriteFile(abs: string, content: string): Promise<void> {
   }
 }
 
+export class FileConflictError extends Error {
+  path: string;
+  diskHash: string;
+  diskMtimeMs: number;
+  diskContent: string;
+  constructor(filePath: string, diskHash: string, diskMtimeMs: number, diskContent: string) {
+    super(`File "${filePath}" has been modified on disk since it was loaded.`);
+    this.name = "FileConflictError";
+    this.path = filePath;
+    this.diskHash = diskHash;
+    this.diskMtimeMs = diskMtimeMs;
+    this.diskContent = diskContent;
+  }
+}
+
 /** Single source of truth for file write size. Zod schemas + autosave must stay in sync. */
 export const MAX_FILE_BYTES = 1_000_000;
 
@@ -1177,7 +1225,8 @@ export async function writeFileWs(
   rel: string,
   content: string,
   rootDir?: string,
-): Promise<{ path: string; bytes: number }> {
+  opts?: { expectedHash?: string; expectedMtimeMs?: number },
+): Promise<{ path: string; bytes: number; hash: string; mtimeMs: number }> {
   const abs = safePath(userId, wsName, rel, rootDir);
   if (!abs) throw new Error("Invalid path.");
   // Defense-in-depth: never persist the binary placeholder text over a real
@@ -1188,24 +1237,54 @@ export async function writeFileWs(
   }
   const bytes = Buffer.byteLength(content, "utf8");
   if (bytes > MAX_FILE_BYTES) throw new Error("Content too large.");
+
+  if (opts?.expectedHash !== undefined || opts?.expectedMtimeMs !== undefined) {
+    const existingStat = await fs.stat(abs).catch(() => null);
+    if (existingStat && existingStat.isFile()) {
+      const existingBuf = await fs.readFile(abs);
+      const diskHash = createHash("sha256").update(existingBuf).digest("hex");
+      const hashMismatch = opts.expectedHash !== undefined && diskHash !== opts.expectedHash;
+      const mtimeMismatch =
+        opts.expectedMtimeMs !== undefined &&
+        Math.abs(existingStat.mtimeMs - opts.expectedMtimeMs) > 5 &&
+        (opts.expectedHash === undefined || diskHash !== opts.expectedHash);
+      if (hashMismatch || mtimeMismatch) {
+        throw new FileConflictError(
+          rel,
+          diskHash,
+          existingStat.mtimeMs,
+          existingBuf.toString("utf8"),
+        );
+      }
+    }
+  }
+
   await ensureDir(path.dirname(abs));
   await atomicWriteFile(abs, content);
-  return { path: rel, bytes };
+  const newStat = await fs.stat(abs).catch(() => null);
+  const hash = createHash("sha256").update(content, "utf8").digest("hex");
+  return { path: rel, bytes, hash, mtimeMs: newStat?.mtimeMs ?? Date.now() };
+}
+
+function normalizeHorizontalWs(line: string): string {
+  return line.trim().replace(/[ \t]+/g, " ");
 }
 
 /**
- * Applies a find/replace operation with exact substring and whitespace-normalized fallback matching.
- * Returns updated content and occurrence count.
+ * Applies a find/replace operation with exact substring and line-trimmed horizontal-whitespace
+ * fallback matching (never stripping word-separating spaces across identifiers).
+ * Returns updated content, applied occurrence count, and total candidate matches found.
  */
 export function applyEditToContent(
   content: string,
   find: string,
   replace: string,
   replaceAll = false,
-): { content: string; occurrences: number } {
+): { content: string; occurrences: number; totalMatches?: number } {
   let occurrences = 0;
 
   if (content.includes(find)) {
+    const totalMatches = find === "" ? 1 : content.split(find).length - 1;
     const updated = replaceAll
       ? content.split(find).reduce((acc: string, part: string, i: number) => {
           if (i === 0) return part;
@@ -1216,55 +1295,72 @@ export function applyEditToContent(
           occurrences = 1;
           return replace;
         });
-    return { content: updated, occurrences };
+    return { content: updated, occurrences, totalMatches };
   }
 
-  // Fallback: whitespace-insensitive match mapping stripped span to original indices.
-  const findStripped = find.replace(/\s+/g, "");
-  if (!findStripped) throw new Error("Text to find is empty.");
-  // Build a stripped copy of the file and a map from stripped index →
-  // original index.
-  const strippedChars: string[] = [];
-  const origIndex: number[] = [];
-  for (let i = 0; i < content.length; i++) {
-    if (/\s/.test(content[i])) continue;
-    strippedChars.push(content[i]);
-    origIndex.push(i);
-  }
-  const fileStripped = strippedChars.join("");
-  const strippedStart = replaceAll ? 0 : fileStripped.indexOf(findStripped);
-  if (strippedStart === -1) {
-    // Not found via exact or whitespace-insensitive match.
-    return { content, occurrences: 0 };
+  // Fallback: line-trimmed, horizontal-whitespace-normalized block matching.
+  // Never strips spaces completely (`return a` will never match `return alpha`),
+  // and preserves line boundaries cleanly.
+  if (!find.trim()) {
+    return { content, occurrences: 0, totalMatches: 0 };
   }
 
-  let updated: string;
-  if (replaceAll) {
-    let cursor = 0;
-    let out = "";
-    let lastOrigEnd = 0;
-    let idx = fileStripped.indexOf(findStripped, cursor);
-    while (idx !== -1) {
-      const oStart = origIndex[idx];
-      const oEnd = origIndex[idx + findStripped.length - 1] + 1;
-      out += content.slice(lastOrigEnd, oStart) + replace;
-      lastOrigEnd = oEnd;
-      occurrences++;
-      cursor = idx + findStripped.length;
-      idx = fileStripped.indexOf(findStripped, cursor);
+  const normFind = find.replace(/\r\n/g, "\n");
+  const findLinesRaw = normFind.split("\n");
+  const findLinesNorm = findLinesRaw.map(normalizeHorizontalWs);
+
+  // Build line offsets in `content` preserving exact spans.
+  const lineRanges: Array<{ start: number; end: number; norm: string }> = [];
+  let lineStart = 0;
+  for (let i = 0; i <= content.length; i++) {
+    if (i === content.length || content[i] === "\n") {
+      const rawEnd = i > lineStart && content[i - 1] === "\r" ? i - 1 : i;
+      lineRanges.push({
+        start: lineStart,
+        end: rawEnd,
+        norm: normalizeHorizontalWs(content.slice(lineStart, rawEnd)),
+      });
+      lineStart = i + 1;
     }
-    out += content.slice(lastOrigEnd);
-    updated = out;
-  } else {
-    const oStart = origIndex[strippedStart];
-    const oEnd = origIndex[strippedStart + findStripped.length - 1] + 1;
-    updated = content.slice(0, oStart) + replace + content.slice(oEnd);
-    occurrences = 1;
   }
-  return { content: updated, occurrences };
+
+  const n = findLinesNorm.length;
+  const spanMatches: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i <= lineRanges.length - n; i++) {
+    let matched = true;
+    for (let k = 0; k < n; k++) {
+      if (lineRanges[i + k].norm !== findLinesNorm[k]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      spanMatches.push({
+        start: lineRanges[i].start,
+        end: lineRanges[i + n - 1].end,
+      });
+      i += n - 1;
+    }
+  }
+
+  if (spanMatches.length === 0) {
+    return { content, occurrences: 0, totalMatches: 0 };
+  }
+
+  const toApply = replaceAll ? spanMatches : [spanMatches[0]];
+  let out = "";
+  let cursor = 0;
+  for (const span of toApply) {
+    out += content.slice(cursor, span.start) + replace;
+    cursor = span.end;
+    occurrences++;
+  }
+  out += content.slice(cursor);
+
+  return { content: out, occurrences, totalMatches: spanMatches.length };
 }
 
-/** In-place edit: replace first occurrence of `find` with `replace` in a file. */
+/** In-place edit: replace occurrence(s) of `find` with `replace` in a file. */
 export async function editFileWs(
   userId: string,
   wsName: string,
@@ -1277,7 +1373,7 @@ export async function editFileWs(
   const abs = safePath(userId, wsName, rel, rootDir);
   if (!abs) throw new Error("Invalid path.");
   const original = await fs.readFile(/* turbopackIgnore: true */ abs, "utf8");
-  const { content: updated, occurrences } = applyEditToContent(
+  const { content: updated, occurrences, totalMatches } = applyEditToContent(
     original,
     find,
     replace,
@@ -1285,6 +1381,11 @@ export async function editFileWs(
   );
   if (occurrences === 0) {
     throw new Error("Text to find not present in file.");
+  }
+  if (!replaceAll && (totalMatches ?? occurrences) > 1) {
+    throw new Error(
+      `Found ${totalMatches ?? occurrences} occurrences of the target text in ${rel}. Provide more surrounding context to uniquely identify the edit, or pass replaceAll=true.`,
+    );
   }
   await atomicWriteFile(abs, updated);
   return { path: rel, occurrences };
@@ -1344,6 +1445,12 @@ export async function multiEditWs(
     if (r.occurrences === 0) {
       throw new MultiEditError(
         `Edit #${i + 1} of ${edits.length}: text to find not present in file (after previous edits were applied).`,
+        i,
+      );
+    }
+    if (!e.replaceAll && (r.totalMatches ?? r.occurrences) > 1) {
+      throw new MultiEditError(
+        `Edit #${i + 1} of ${edits.length}: found ${r.totalMatches ?? r.occurrences} occurrences; provide more context or set replaceAll=true.`,
         i,
       );
     }
@@ -1505,8 +1612,25 @@ export interface ExecResult extends TerminalResponse {
 // Keyed by "userId:conversationId" so the agent can check/stop its own
 // commands and the frontend can offer a stop button.
 
+export interface BackgroundCommandStatusItem {
+  commandId: string;
+  execId: string;
+  conversationId: string;
+  command: string;
+  startedAt: number;
+  elapsedMs: number;
+  status: "running" | "completed" | "failed" | "stopped";
+  exitCode?: number | null;
+  completedAt?: number;
+  stdoutTail?: string;
+  stderrTail?: string;
+}
+
 interface RunningCommand {
   process: ReturnType<typeof spawn>;
+  userId: string;
+  conversationId: string;
+  commandId: string;
   startTime: number;
   command: string;
   stdout: string;
@@ -1514,10 +1638,140 @@ interface RunningCommand {
   execId?: string;
 }
 
-const runningCommands = new Map<string, RunningCommand>();
-const activeConversationCommands = new Map<string, string>();
+interface GlobalCmdRegistry {
+  serverBootId: string;
+  runningCommands: Map<string, RunningCommand>;
+  activeConversationCommands: Map<string, string>;
+  stoppedCommandExecs: Set<string>;
+  completedCommands: Map<string, CompletedCommand>;
+  commandWaiters: Map<string, Array<(c: CompletedCommand) => void>>;
+  backgroundCommandListeners: Set<BackgroundCommandListener>;
+  recentCompletedCommands: Map<string, BackgroundCommandStatusItem[]>;
+}
+
+const MAX_RECENT_COMPLETED_PER_USER = 20;
+
+const gCmd = globalThis as unknown as { __hermosCmdRegistry?: GlobalCmdRegistry };
+const cmdRegistry: GlobalCmdRegistry = (gCmd.__hermosCmdRegistry ??= {
+  serverBootId: randomUUID(),
+  runningCommands: new Map<string, RunningCommand>(),
+  activeConversationCommands: new Map<string, string>(),
+  stoppedCommandExecs: new Set<string>(),
+  completedCommands: new Map<string, CompletedCommand>(),
+  commandWaiters: new Map<string, Array<(c: CompletedCommand) => void>>(),
+  backgroundCommandListeners: new Set<BackgroundCommandListener>(),
+  recentCompletedCommands: new Map<string, BackgroundCommandStatusItem[]>(),
+});
+
+export const SERVER_BOOT_ID = cmdRegistry.serverBootId;
+
+const runningCommands = cmdRegistry.runningCommands;
+const activeConversationCommands = cmdRegistry.activeConversationCommands;
 /** execIds killed via stopRunningCommand — their close must not re-inject a completion. */
-const stoppedCommandExecs = new Set<string>();
+const stoppedCommandExecs = cmdRegistry.stoppedCommandExecs;
+const completedCommands = cmdRegistry.completedCommands;
+const commandWaiters = cmdRegistry.commandWaiters;
+const backgroundCommandListeners = cmdRegistry.backgroundCommandListeners;
+const recentCompletedCommands = cmdRegistry.recentCompletedCommands;
+
+function tailOutput(text: string, maxChars = 1200): string | undefined {
+  if (!text) return undefined;
+  return text.length > maxChars ? text.slice(-maxChars) : text;
+}
+
+function isProcessHandleAlive(proc: ReturnType<typeof spawn> | undefined | null): boolean {
+  if (!proc) return false;
+  const p = proc as { exitCode?: number | null; signalCode?: string | null; killed?: boolean };
+  return (p.exitCode ?? null) === null && (p.signalCode ?? null) === null && !p.killed;
+}
+
+function recordRecentCommand(userId: string, item: BackgroundCommandStatusItem): void {
+  const list = recentCompletedCommands.get(userId) ?? [];
+  const filtered = list.filter((x) => x.commandId !== item.commandId);
+  filtered.unshift(item);
+  if (filtered.length > MAX_RECENT_COMPLETED_PER_USER) {
+    filtered.length = MAX_RECENT_COMPLETED_PER_USER;
+  }
+  recentCompletedCommands.set(userId, filtered);
+}
+
+function findRunningEntry(
+  userId: string,
+  conversationId: string,
+  commandIdOrExecId?: string,
+): { key: string; entry: RunningCommand } | null {
+  const convKey = `${userId}:${conversationId}`;
+  if (commandIdOrExecId) {
+    const trimmed = commandIdOrExecId.trim();
+    const direct = runningCommands.get(trimmed);
+    if (direct && direct.userId === userId && (!conversationId || direct.conversationId === conversationId)) {
+      return { key: trimmed, entry: direct };
+    }
+    const execKey = `${convKey}:${trimmed}`;
+    const byExec = runningCommands.get(execKey);
+    if (byExec) {
+      return { key: execKey, entry: byExec };
+    }
+    for (const [k, v] of runningCommands) {
+      if (v.userId !== userId) continue;
+      if (conversationId && v.conversationId !== conversationId) continue;
+      if (v.commandId === trimmed || v.execId === trimmed) {
+        return { key: k, entry: v };
+      }
+    }
+    return null;
+  }
+  const key = commandKey(userId, conversationId);
+  const entry = runningCommands.get(key);
+  return entry ? { key, entry } : null;
+}
+
+function reapDeadEntry(entry: RunningCommand): void {
+  unregisterCommand(entry.userId, entry.conversationId, entry.execId);
+  const p = entry.process as { exitCode?: number | null; killed?: boolean };
+  const exitCode = p.exitCode ?? null;
+  const status: BackgroundCommandStatusItem["status"] =
+    stoppedCommandExecs.has(entry.execId ?? "") || p.killed
+      ? "stopped"
+      : exitCode === 0
+        ? "completed"
+        : "failed";
+  const completedAt = Date.now();
+  const existing = recentCompletedCommands.get(entry.userId)?.find((x) => x.commandId === entry.commandId);
+  if (!existing) {
+    recordRecentCommand(entry.userId, {
+      commandId: entry.commandId,
+      execId: entry.execId ?? entry.commandId,
+      conversationId: entry.conversationId,
+      command: entry.command,
+      startedAt: entry.startTime,
+      elapsedMs: Math.max(0, completedAt - entry.startTime),
+      status,
+      exitCode,
+      completedAt,
+      stdoutTail: tailOutput(entry.stdout),
+      stderrTail: tailOutput(entry.stderr),
+    });
+  }
+}
+
+/**
+ * Checks whether a registered background command process is still alive.
+ * Automatically reaps exited/killed entries into `recentCompletedCommands`.
+ */
+export function isBackgroundCommandAlive(
+  userId: string,
+  conversationId: string,
+  commandIdOrExecId?: string,
+): boolean {
+  const found = findRunningEntry(userId, conversationId, commandIdOrExecId);
+  if (!found) return false;
+  if (isProcessHandleAlive(found.entry.process)) {
+    return true;
+  }
+  reapDeadEntry(found.entry);
+  return false;
+}
 
 function commandKey(userId: string, conversationId: string): string {
   const convKey = `${userId}:${conversationId}`;
@@ -1547,11 +1801,21 @@ function registerCommand(
   execId?: string,
 ): void {
   const convKey = `${userId}:${conversationId}`;
-  const key = execId ? `${userId}:${conversationId}:${execId}` : convKey;
+  const key = execId ? `${convKey}:${execId}` : convKey;
   if (execId) {
     activeConversationCommands.set(convKey, execId);
   }
-  const entry: RunningCommand = { process: proc, startTime: Date.now(), command, stdout: "", stderr: "", execId };
+  const entry: RunningCommand = {
+    process: proc,
+    userId,
+    conversationId,
+    commandId: key,
+    startTime: Date.now(),
+    command,
+    stdout: "",
+    stderr: "",
+    execId,
+  };
   runningCommands.set(key, entry);
   runningCommands.set(convKey, entry);
 }
@@ -1572,7 +1836,7 @@ function unregisterCommand(userId: string, conversationId: string, execId?: stri
   }
 }
 
-/** Get the running command state (or null if none or finished). */
+/** Get the running command state (or null if none, finished, or exited). */
 export function getRunningCommand(
   userId: string,
   conversationId: string,
@@ -1580,6 +1844,9 @@ export function getRunningCommand(
   const key = commandKey(userId, conversationId);
   const entry = runningCommands.get(key);
   if (!entry) return null;
+  if (!isBackgroundCommandAlive(userId, conversationId, entry.execId)) {
+    return null;
+  }
   return {
     command: entry.command,
     elapsed: Date.now() - entry.startTime,
@@ -1603,23 +1870,12 @@ export type BackgroundCommandListener = (
   completed: CompletedCommand,
 ) => void;
 
-const backgroundCommandListeners = new Set<BackgroundCommandListener>();
-
 export function onBackgroundCommandCompleted(listener: BackgroundCommandListener): () => void {
   backgroundCommandListeners.add(listener);
   return () => {
     backgroundCommandListeners.delete(listener);
   };
 }
-
-/**
- * Completed background commands keyed by ID and conversation alias.
- * Delivers results directly to blocking waiters or background completion pollers.
- */
-const completedCommands = new Map<string, CompletedCommand>();
-
-/** Resolves completion waiters when a command finishes so blocking callers don't poll. */
-const commandWaiters = new Map<string, Array<(c: CompletedCommand) => void>>();
 
 function resolveCommandWaiters(
   userId: string,
@@ -1998,8 +2254,8 @@ export function resolveCommandSafety(
           : kind === "expansion"
             ? `cd target contains unverifiable shell expansion characters: "${target}" (segment: "${segment}")`
             : `bare cd without a target would leave the workspace root (segment: "${segment}")`,
-    isOutsideWorkspace: kind === "escape" || kind === "bare",
     refusalKind: kind,
+    isOutsideWorkspace: true,
   });
 
   const refuseNestedShell = (segment: string): CommandSafetyResult => ({
@@ -2114,25 +2370,38 @@ export function resolveCommandSafety(
         const spawnerIdx = rawTokens.findIndex((t) => NESTED_SHELL_SPAWNERS.has(t.text.toLowerCase()));
         if (spawnerIdx >= 0 && spawnerIdx < flagIdx) {
           const spawner = rawTokens[spawnerIdx].text.toLowerCase();
-          // PowerShell/WSL inline verbs (Set-Location, whole distro
-          // shells) are outside the cd grammar — blanket-refuse.
-          if (PS_SPAWNERS.has(spawner) || WSL_SPAWNERS.has(spawner)) {
+          // Extract and validate inner command for inline shell execution flags.
+          const flag = nestedShellInline(rawTokens[flagIdx].text)!;
+          if (WSL_SPAWNERS.has(spawner)) {
             return refuseNestedShell(segment);
           }
-          // Recursively validate inner commands executed via POSIX/cmd inline execution flags.
-          const flag = nestedShellInline(rawTokens[flagIdx].text)!;
-          if (flag.value.includes("\\")) return refuseNestedShell(segment);
-          const restRaw = segment.slice(rawTokens[flagIdx].end).trim();
-          // Backslash-escaped quotes would survive the quote strip as
-          // stray backslashes and change the path — refuse (conservative).
-          const innerRaw = (flag.value + (flag.value && restRaw ? " " : "") + restRaw).trim();
-          if (hasEscapedQuotes(innerRaw)) return refuseNestedShell(segment);
-          const inner = innerRaw.replace(/["']/g, "").trim();
-          if (!inner) return refuseNestedShell(segment);
-          // The inner shell shares this invocation's trusted roots (the
-          // agent temp dir stays reachable from `bash -c "cd <temp>; ..."`).
-          if (!resolveCommandSafety(inner, chainCwd, extraRoots).ok) {
-            return refuseNestedShell(segment);
+          if (PS_SPAWNERS.has(spawner)) {
+            const restRaw = segment.slice(rawTokens[flagIdx].end).trim();
+            const innerRaw = (flag.value + (flag.value && restRaw ? " " : "") + restRaw).trim();
+            const inner = innerRaw.replace(/["']/g, "").trim();
+            if (
+              !inner ||
+              hasEscapedQuotes(innerRaw) ||
+              /\b(?:set-location|sl|push-location|pop-location|cd|chdir|pushd|iex|invoke-expression)\b/i.test(inner) ||
+              !resolveCommandSafety(inner, chainCwd, extraRoots).ok
+            ) {
+              return refuseNestedShell(segment);
+            }
+          } else {
+            // Recursively validate inner commands executed via POSIX/cmd inline execution flags.
+            if (flag.value.includes("\\")) return refuseNestedShell(segment);
+            const restRaw = segment.slice(rawTokens[flagIdx].end).trim();
+            // Backslash-escaped quotes would survive the quote strip as
+            // stray backslashes and change the path — refuse (conservative).
+            const innerRaw = (flag.value + (flag.value && restRaw ? " " : "") + restRaw).trim();
+            if (hasEscapedQuotes(innerRaw)) return refuseNestedShell(segment);
+            const inner = innerRaw.replace(/["']/g, "").trim();
+            if (!inner) return refuseNestedShell(segment);
+            // The inner shell shares this invocation's trusted roots (the
+            // agent temp dir stays reachable from `bash -c "cd <temp>; ..."`).
+            if (!resolveCommandSafety(inner, chainCwd, extraRoots).ok) {
+              return refuseNestedShell(segment);
+            }
           }
         }
       }
@@ -2300,6 +2569,119 @@ function psWrappedCommand(command: string): string {
   return PS_RUN_PREFIX + stripped + "\n" + PS_RUN_SUFFIX;
 }
 
+function findExeOnPath(names: string[]): string | null {
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function killWinProcessTree(child: ReturnType<typeof spawn>): void {
+  if (!child || child.killed || child.exitCode !== null) return;
+  const fallback = () => {
+    try {
+      if (!child.killed && child.exitCode === null) {
+        child.kill("SIGKILL");
+      }
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  if (child.pid) {
+    try {
+      const killer = spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", fallback);
+      killer.on("close", (code) => {
+        if (code !== 0) fallback();
+      });
+      killer.unref?.();
+      return;
+    } catch {
+      /* fall through to direct kill */
+    }
+  }
+  fallback();
+}
+
+function spawnWorkspaceShell(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  requestedShell?: string,
+): ReturnType<typeof spawn> {
+  const isWin = process.platform === "win32";
+  const shellPref = (requestedShell ?? "").toLowerCase();
+
+  if (isWin) {
+    if (shellPref === "cmd") {
+      return spawn("cmd.exe", ["/d", "/s", "/c", command], {
+        cwd,
+        env,
+        windowsHide: true,
+      });
+    }
+    if (shellPref === "bash") {
+      const bashExe =
+        findExeOnPath(["bash.exe"]) ??
+        [
+          "C:\\Program Files\\Git\\bin\\bash.exe",
+          "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+        ].find((p) => existsSync(p)) ??
+        "bash";
+      return spawn(bashExe, ["-lc", command], {
+        cwd,
+        env,
+        windowsHide: true,
+      });
+    }
+    if (shellPref === "pwsh") {
+      const pwshExe = findExeOnPath(["pwsh.exe"]) ?? "powershell.exe";
+      return spawn(
+        pwshExe,
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(command)],
+        { cwd, env, windowsHide: true },
+      );
+    }
+    return spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(command)],
+      { cwd, env, windowsHide: true },
+    );
+  }
+
+  if (shellPref === "pwsh") {
+    return spawn("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command], {
+      cwd,
+      env,
+      windowsHide: true,
+    });
+  }
+  const posixShell =
+    shellPref === "zsh" && existsSync("/bin/zsh")
+      ? "/bin/zsh"
+      : shellPref === "bash" && existsSync("/bin/bash")
+        ? "/bin/bash"
+        : "/bin/sh";
+  return spawn(command, [], {
+    cwd,
+    env,
+    shell: posixShell,
+    windowsHide: true,
+  });
+}
+
 /** Start a background command non-blocking; poll or wait for output via `waitForCommandCompletion`. */
 export function startBackgroundCommand(
   userId: string,
@@ -2310,6 +2692,7 @@ export function startBackgroundCommand(
     onProgress?: (text: string) => void;
     rootDir?: string;
     userAllowedOutsideWorkspace?: boolean;
+    shell?: string;
   },
 ): { ok: boolean; commandId: string; error?: string } {
   const disabled = commandsDisabledMessage();
@@ -2360,44 +2743,58 @@ export function startBackgroundCommand(
   if (/^help\s*$/.test(command)) {
     const execId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const helpCommandId = `${userId}:${conversationId}:${execId}`;
+    const now = Date.now();
+    const helpOut = truncateOut(HELP_TEXT);
     const completed: CompletedCommand = {
       command: rawCommand,
-      stdout: truncateOut(HELP_TEXT),
+      stdout: helpOut,
       stderr: "",
       exitCode: 0,
-      completedAt: Date.now(),
+      completedAt: now,
       execId,
     };
     completedCommands.set(helpCommandId, completed);
     completedCommands.set(`${userId}:${conversationId}`, completed);
+    recordRecentCommand(userId, {
+      commandId: helpCommandId,
+      execId,
+      conversationId,
+      command: rawCommand,
+      startedAt: now,
+      elapsedMs: 0,
+      status: "completed",
+      exitCode: 0,
+      completedAt: now,
+      stdoutTail: tailOutput(helpOut),
+    });
     resolveCommandWaiters(userId, conversationId, completed, execId);
     return { ok: true, commandId: helpCommandId };
   }
 
   const execId = `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const commandId = `${userId}:${conversationId}:${execId}`;
-  const isWin = process.platform === "win32";
+  const startedAt = Date.now();
 
-  const child = isWin
-    ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(command)], {
-        cwd,
-        env: buildEnv(isWin, cwd, tempDir, truncDir),
-        windowsHide: true,
-      })
-    : spawn(command, [], {
-        cwd,
-        env: buildEnv(isWin, cwd, tempDir, truncDir),
-        shell: "/bin/sh",
-        windowsHide: true,
-      });
+  const child = spawnWorkspaceShell(
+    command,
+    cwd,
+    buildEnv(process.platform === "win32", cwd, tempDir, truncDir),
+    opts?.shell,
+  );
 
   let stdout = "";
   let stderr = "";
+  let settled = false;
+  let exitFallbackTimer: NodeJS.Timeout | null = null;
+
+  registerCommand(userId, conversationId, child, rawCommand, execId);
+  const regEntry = runningCommands.get(commandId);
 
   child.stdout?.on("data", (chunk: Buffer) => {
     const text = decodeBuffer(chunk);
     const wasCapped = stdout.length >= MAX_COMMAND_OUTPUT;
     stdout = appendCapped(stdout, text);
+    if (regEntry) regEntry.stdout = stdout;
     if (!wasCapped) opts?.onProgress?.(text);
   });
 
@@ -2405,71 +2802,80 @@ export function startBackgroundCommand(
     const text = decodeBuffer(chunk);
     const wasCapped = stderr.length >= MAX_COMMAND_OUTPUT;
     stderr = appendCapped(stderr, text);
+    if (regEntry) regEntry.stderr = stderr;
     if (!wasCapped) opts?.onProgress?.(text);
   });
 
-  registerCommand(userId, conversationId, child, rawCommand, execId);
+  const settleCompletion = (exitCode: number | null, errMessage?: string): void => {
+    if (settled) return;
+    settled = true;
+    if (exitFallbackTimer) {
+      clearTimeout(exitFallbackTimer);
+      exitFallbackTimer = null;
+    }
 
-  const cleanup = () => {
+    const wasStopped = stoppedCommandExecs.delete(execId);
+    const ownsAlias = activeConversationCommands.get(`${userId}:${conversationId}`) === execId;
     unregisterCommand(userId, conversationId, execId);
+
+    const finalStderr = errMessage ?? stderr;
+    const completedAt = Date.now();
+    const completed: CompletedCommand = {
+      command: rawCommand,
+      stdout,
+      stderr: finalStderr,
+      exitCode,
+      completedAt,
+      execId,
+    };
+
+    recordRecentCommand(userId, {
+      commandId,
+      execId,
+      conversationId,
+      command: rawCommand,
+      startedAt,
+      elapsedMs: Math.max(0, completedAt - startedAt),
+      status: wasStopped ? "stopped" : exitCode === 0 ? "completed" : "failed",
+      exitCode,
+      completedAt,
+      stdoutTail: tailOutput(stdout),
+      stderrTail: tailOutput(finalStderr),
+    });
+
+    if (!wasStopped) {
+      completedCommands.set(commandId, completed);
+      if (ownsAlias) {
+        completedCommands.set(`${userId}:${conversationId}`, completed);
+      }
+      for (const listener of backgroundCommandListeners) {
+        try {
+          listener(userId, conversationId, completed);
+        } catch (err) {
+          console.error("Error in background command listener:", err);
+        }
+      }
+    }
+    resolveCommandWaiters(userId, conversationId, completed, execId);
+    evictCompletedCommands();
   };
 
   child.on("close", (exitCode) => {
-    const wasStopped = stoppedCommandExecs.delete(execId);
-    const ownsAlias = activeConversationCommands.get(`${userId}:${conversationId}`) === execId;
-    cleanup();
-    const completed: CompletedCommand = {
-      command: rawCommand,
-      stdout,
-      stderr,
-      exitCode,
-      completedAt: Date.now(),
-      execId,
-    };
-    if (!wasStopped) {
-      completedCommands.set(commandId, completed);
-      if (ownsAlias) {
-        completedCommands.set(`${userId}:${conversationId}`, completed);
-      }
-      for (const listener of backgroundCommandListeners) {
-        try {
-          listener(userId, conversationId, completed);
-        } catch (err) {
-          console.error("Error in background command listener:", err);
-        }
-      }
-    }
-    resolveCommandWaiters(userId, conversationId, completed, execId);
-    evictCompletedCommands();
+    settleCompletion(exitCode);
+  });
+
+  child.on("exit", (exitCode) => {
+    if (settled || exitFallbackTimer) return;
+    // Settle promptly if child exits while an inherited grandchild keeps stdio pipes open.
+    exitFallbackTimer = setTimeout(() => {
+      exitFallbackTimer = null;
+      settleCompletion(exitCode);
+    }, 300);
+    exitFallbackTimer.unref?.();
   });
 
   child.on("error", (err) => {
-    const wasStopped = stoppedCommandExecs.delete(execId);
-    const ownsAlias = activeConversationCommands.get(`${userId}:${conversationId}`) === execId;
-    cleanup();
-    const completed: CompletedCommand = {
-      command: rawCommand,
-      stdout,
-      stderr: err.message,
-      exitCode: null,
-      completedAt: Date.now(),
-      execId,
-    };
-    if (!wasStopped) {
-      completedCommands.set(commandId, completed);
-      if (ownsAlias) {
-        completedCommands.set(`${userId}:${conversationId}`, completed);
-      }
-      for (const listener of backgroundCommandListeners) {
-        try {
-          listener(userId, conversationId, completed);
-        } catch (err) {
-          console.error("Error in background command listener:", err);
-        }
-      }
-    }
-    resolveCommandWaiters(userId, conversationId, completed, execId);
-    evictCompletedCommands();
+    settleCompletion(null, err.message);
   });
 
   return { ok: true, commandId };
@@ -2535,16 +2941,13 @@ export function acknowledgeCompletedCommand(
   }
 }
 
-/** Kill active or newest running command for a conversation. */
-export function stopRunningCommand(userId: string, conversationId: string): boolean {
-  const convKey = `${userId}:${conversationId}`;
-  const key = commandKey(userId, conversationId);
-  const entry = runningCommands.get(key);
-  if (!entry) return false;
+function stopRunningEntry(entry: RunningCommand): {
+  stopped: boolean;
+  item: BackgroundCommandStatusItem;
+} {
+  const convKey = `${entry.userId}:${entry.conversationId}`;
   if (entry.execId) {
     stoppedCommandExecs.add(entry.execId);
-    // A stopped process that never emits 'close' would leak its execId
-    // forever — cap the set FIFO so memory stays bounded regardless.
     if (stoppedCommandExecs.size > 256) {
       const oldest = stoppedCommandExecs.values().next().value;
       if (oldest !== undefined) stoppedCommandExecs.delete(oldest);
@@ -2553,19 +2956,10 @@ export function stopRunningCommand(userId: string, conversationId: string): bool
   try {
     const isWin = process.platform === "win32";
     const child = entry.process;
-    // PID-reuse safety: don't taskkill a PID that no longer belongs to this
-    // child. If the handle already shows exited/killed, the OS may have
-    // recycled the numeric PID to an unrelated process.
-    if (child.killed || child.exitCode !== null) {
-      // Already dead — nothing to kill; avoids PID-reuse race.
-    } else if (isWin && child.pid) {
-      try {
-        execSync(`taskkill /F /T /PID ${child.pid}`, { stdio: "ignore" });
-      } catch {
-        try {
-          child.kill();
-        } catch {}
-      }
+    if (!isProcessHandleAlive(child)) {
+      // Already exited — avoid PID-reuse race on numeric PIDs.
+    } else if (isWin) {
+      killWinProcessTree(child);
     } else {
       try {
         child.kill("SIGKILL");
@@ -2574,18 +2968,135 @@ export function stopRunningCommand(userId: string, conversationId: string): bool
   } catch {
     /* process already exited or killed */
   }
-  if (entry.execId) {
-    runningCommands.delete(`${convKey}:${entry.execId}`);
-  }
-  // Remove the conversation alias only when it still points at this entry —
-  // a newer command may have taken it over.
+  unregisterCommand(entry.userId, entry.conversationId, entry.execId);
   if (runningCommands.get(convKey) === entry) {
     runningCommands.delete(convKey);
   }
   if (entry.execId && activeConversationCommands.get(convKey) === entry.execId) {
     activeConversationCommands.delete(convKey);
   }
-  return true;
+
+  const completedAt = Date.now();
+  const item: BackgroundCommandStatusItem = {
+    commandId: entry.commandId,
+    execId: entry.execId ?? entry.commandId,
+    conversationId: entry.conversationId,
+    command: entry.command,
+    startedAt: entry.startTime,
+    elapsedMs: Math.max(0, completedAt - entry.startTime),
+    status: "stopped",
+    exitCode: entry.process?.exitCode ?? null,
+    completedAt,
+    stdoutTail: tailOutput(entry.stdout),
+    stderrTail: tailOutput(entry.stderr),
+  };
+  recordRecentCommand(entry.userId, item);
+  return { stopped: true, item };
+}
+
+/** Kill active, newest, or explicitly targeted running command and return detail. */
+export function stopBackgroundCommandDetailed(
+  userId: string,
+  conversationId: string,
+  commandIdOrExecId?: string,
+): { stopped: boolean; item?: BackgroundCommandStatusItem } {
+  const found = findRunningEntry(userId, conversationId, commandIdOrExecId);
+  if (!found) return { stopped: false };
+  return stopRunningEntry(found.entry);
+}
+
+/** Kill all active background commands for `userId` (optionally scoped to `conversationId`). */
+export function stopAllUserBackgroundCommands(
+  userId: string,
+  conversationId?: string,
+): { stoppedCount: number; items: BackgroundCommandStatusItem[] } {
+  const seen = new Set<RunningCommand>();
+  const targets: RunningCommand[] = [];
+  for (const entry of runningCommands.values()) {
+    if (entry.userId !== userId) continue;
+    if (conversationId && entry.conversationId !== conversationId) continue;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    targets.push(entry);
+  }
+  const items: BackgroundCommandStatusItem[] = [];
+  for (const entry of targets) {
+    items.push(stopRunningEntry(entry).item);
+  }
+  return { stoppedCount: items.length, items };
+}
+
+/** List live background commands (reaping any dead processes) and recent completed/stopped items. */
+export function listUserBackgroundCommands(
+  userId: string,
+  conversationId?: string,
+): {
+  running: BackgroundCommandStatusItem[];
+  recentCompleted: BackgroundCommandStatusItem[];
+  serverBootId: string;
+} {
+  const seen = new Set<RunningCommand>();
+  const candidates: RunningCommand[] = [];
+  for (const entry of runningCommands.values()) {
+    if (entry.userId !== userId) continue;
+    if (conversationId && entry.conversationId !== conversationId) continue;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    candidates.push(entry);
+  }
+
+  const now = Date.now();
+  const running: BackgroundCommandStatusItem[] = [];
+  for (const entry of candidates) {
+    if (!isBackgroundCommandAlive(entry.userId, entry.conversationId, entry.execId)) {
+      continue;
+    }
+    running.push({
+      commandId: entry.commandId,
+      execId: entry.execId ?? entry.commandId,
+      conversationId: entry.conversationId,
+      command: entry.command,
+      startedAt: entry.startTime,
+      elapsedMs: Math.max(0, now - entry.startTime),
+      status: "running",
+      stdoutTail: tailOutput(entry.stdout),
+      stderrTail: tailOutput(entry.stderr),
+    });
+  }
+  running.sort((a, b) => b.startedAt - a.startedAt);
+
+  const recentAll = recentCompletedCommands.get(userId) ?? [];
+  const recentCompleted = (
+    conversationId ? recentAll.filter((r) => r.conversationId === conversationId) : recentAll
+  ).map((r) => ({ ...r }));
+
+  return {
+    running,
+    recentCompleted,
+    serverBootId: SERVER_BOOT_ID,
+  };
+}
+
+/** Clear `recentCompletedCommands` history for `userId` (optionally scoped to `conversationId`). */
+export function clearUserRecentBackgroundCommands(userId: string, conversationId?: string): void {
+  if (!conversationId) {
+    recentCompletedCommands.delete(userId);
+    return;
+  }
+  const prev = recentCompletedCommands.get(userId);
+  if (!prev) return;
+  const remaining = prev.filter((item) => item.conversationId !== conversationId);
+  if (remaining.length === 0) recentCompletedCommands.delete(userId);
+  else recentCompletedCommands.set(userId, remaining);
+}
+
+/** Kill active, newest, or explicitly targeted running command for a conversation. */
+export function stopRunningCommand(
+  userId: string,
+  conversationId: string,
+  commandIdOrExecId?: string,
+): boolean {
+  return stopBackgroundCommandDetailed(userId, conversationId, commandIdOrExecId).stopped;
 }
 
 /** Clear completed command output for a conversation. */
@@ -2775,19 +3286,51 @@ export async function runCommandWs(
     let stderr = "";
     const env = buildEnv(isWin, cwd, tempDir, truncDir);
 
-    // If an AbortSignal was provided, wire it up to kill the child.
-    // PID-reuse-safe: verify handle liveness, but keep taskkill /F /T as
-    // primary on Windows to ensure the full process tree is reaped.
+    let child: ReturnType<typeof spawn>;
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
+    let abortSettleTimer: NodeJS.Timeout | null = null;
+
+    const finish = (result: ExecResult) => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) clearTimeout(killTimer);
+      if (abortSettleTimer) clearTimeout(abortSettleTimer);
+      if (opts?.conversationId) unregisterCommand(userId, opts.conversationId);
+      if (opts?.signal && cleanupAbort) opts.signal.removeEventListener("abort", cleanupAbort);
+      resolve(result);
+    };
+
     const cleanupAbort = opts?.signal
       ? () => {
+          aborted = true;
           try {
-            if (!child || child.killed || child.exitCode !== null) return;
-            if (isWin && child.pid) {
-              try { execSync(`taskkill /F /T /PID ${child.pid}`, { stdio: "ignore" }); } catch { try { child.kill(); } catch {} }
-            } else {
-              try { child.kill("SIGKILL"); } catch {}
+            if (child && !child.killed && child.exitCode === null) {
+              if (isWin) {
+                killWinProcessTree(child);
+              } else {
+                try { child.kill("SIGKILL"); } catch {}
+              }
             }
           } catch { /* already dead */ }
+          // If an orphaned descendant keeps stdout/stderr open on Windows, don't hang past exit/grace window.
+          abortSettleTimer = setTimeout(() => {
+            try { child?.stdout?.destroy(); } catch {}
+            try { child?.stderr?.destroy(); } catch {}
+            finish({
+              ok: false,
+              blocked: false,
+              reason: "Command aborted.",
+              stdout: truncateOut(stdout),
+              stderr: truncateOut(stderr),
+              exitCode: 124,
+              command: rawCommand,
+              cwd,
+            });
+          }, 300);
+          abortSettleTimer.unref?.();
         }
       : undefined;
     if (opts?.signal && cleanupAbort) {
@@ -2800,54 +3343,8 @@ export async function runCommandWs(
       opts.signal.addEventListener("abort", cleanupAbort, { once: true });
     }
 
-    let child: ReturnType<typeof spawn>;
-    let timedOut = false;
     try {
-      const requestedShell = (opts?.shell ?? "").toLowerCase();
-      if (isWin) {
-        if (requestedShell === "cmd") {
-          child = spawn("cmd.exe", ["/d", "/s", "/c", command], {
-            cwd,
-            env,
-            windowsHide: true,
-          });
-        } else {
-          // NOTE: on Windows every non-cmd request (bash/zsh/pwsh included)
-          // runs via powershell.exe (Windows PowerShell 5.1), which may not
-          // be installed where PowerShell 7 (pwsh) is expected and differs
-          // in edge-case syntax. The requested shell is recorded in the
-          // audit log; POSIX honors pwsh/bash/zsh individually. Upgrading
-          // this branch to prefer pwsh.exe when present is a follow-up
-          // (needs an availability probe + fallback path).
-          child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(command)], {
-            cwd,
-            env,
-            windowsHide: true,
-          });
-        }
-      } else if (requestedShell === "pwsh") {
-        child = spawn("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command], {
-          cwd,
-          env,
-          windowsHide: true,
-        });
-      } else {
-        // POSIX: honor bash/zsh when explicitly requested, else OS default /bin/sh.
-        // Falls back to /bin/sh if the requested shell binary is missing (spawn
-        // error is caught below and reported as exit 127).
-        const posixShell =
-          requestedShell === "zsh" && existsSync("/bin/zsh")
-            ? "/bin/zsh"
-            : requestedShell === "bash" && existsSync("/bin/bash")
-              ? "/bin/bash"
-              : "/bin/sh";
-        child = spawn(command, [], {
-          cwd,
-          env,
-          shell: posixShell,
-          windowsHide: true,
-        });
-      }
+      child = spawnWorkspaceShell(command, cwd, env, opts?.shell);
     } catch (e) {
       if (opts?.signal && cleanupAbort) opts.signal.removeEventListener("abort", cleanupAbort);
       resolve({
@@ -2867,13 +3364,13 @@ export async function runCommandWs(
     // hung process (e.g. `sleep 3600`) must not pin the promise forever. The
     // resolve gets exitCode 124 below via the timedOut flag.
     const timeoutMs = Number(process.env.CMD_TIMEOUT_MS) || 30 * 60 * 1000;
-    const killTimer = setTimeout(() => {
+    killTimer = setTimeout(() => {
       timedOut = true;
       try {
         if (child.killed || child.exitCode !== null) {
           // Already dead — avoid PID-reuse race where taskkill could hit recycled PID.
-        } else if (isWin && child.pid) {
-          try { execSync(`taskkill /F /T /PID ${child.pid}`, { stdio: "ignore" }); } catch { try { child.kill(); } catch {} }
+        } else if (isWin) {
+          killWinProcessTree(child);
         } else {
           try { child.kill("SIGKILL"); } catch {}
         }
@@ -2921,10 +3418,7 @@ export async function runCommandWs(
     }
 
     child.on("error", (err) => {
-      clearTimeout(killTimer);
-      if (opts?.conversationId) unregisterCommand(userId, opts.conversationId);
-      if (opts?.signal && cleanupAbort) opts.signal.removeEventListener("abort", cleanupAbort);
-      resolve({
+      finish({
         ok: false,
         blocked: false,
         reason: err.message,
@@ -2936,11 +3430,21 @@ export async function runCommandWs(
       });
     });
     child.on("close", (code) => {
-      clearTimeout(killTimer);
-      if (opts?.conversationId) unregisterCommand(userId, opts.conversationId);
-      if (opts?.signal && cleanupAbort) opts.signal.removeEventListener("abort", cleanupAbort);
+      if (aborted) {
+        finish({
+          ok: false,
+          blocked: false,
+          reason: "Command aborted.",
+          stdout: truncateOut(stdout),
+          stderr: truncateOut(stderr),
+          exitCode: 124,
+          command: rawCommand,
+          cwd,
+        });
+        return;
+      }
       if (timedOut) {
-        resolve({
+        finish({
           ok: false,
           blocked: false,
           reason: `Command timed out after ${timeoutMs} ms.`,
@@ -2952,7 +3456,7 @@ export async function runCommandWs(
         });
         return;
       }
-      resolve({
+      finish({
         ok: code === 0,
         blocked: false,
         stdout: truncateOut(stdout),
@@ -3060,16 +3564,111 @@ function matchLine(
   return built ? { ...built, rawIdx: origIdx } : null;
 }
 
+export type GrepTruncationReason = "max_results" | "timeout" | "max_bytes" | "max_dirs";
+
+export interface GrepSearchResult {
+  matches: GrepMatch[];
+  truncated: boolean;
+  reason?: GrepTruncationReason;
+}
+
+async function tryRipgrepSearch(
+  searchRootAbs: string,
+  query: string,
+  maxResults: number,
+  opts: {
+    filePattern?: string;
+    patternRe: RegExp | null;
+    toWsRel: (rel: string) => string;
+  },
+): Promise<GrepSearchResult | null> {
+  const rgExe = findExeOnPath([process.platform === "win32" ? "rg.exe" : "rg"]);
+  if (!rgExe) return null;
+
+  const args = [
+    "--json",
+    "--no-ignore",
+    "--hidden",
+    "--ignore-case",
+    "--max-filesize",
+    String(MAX_FILE_BYTES),
+    "--max-count",
+    String(maxResults),
+  ];
+  for (const dir of HEAVY_TREE_DIRS) {
+    if (ROOT_ONLY_HEAVY_DIRS.has(dir)) {
+      args.push("-g", `!/${dir}/**`);
+    } else {
+      args.push("-g", `!**/${dir}/**`);
+    }
+  }
+  if (opts.filePattern) {
+    args.push("-g", opts.filePattern);
+  }
+  if (!opts.patternRe) {
+    args.push("-F");
+  }
+  args.push("-e", opts.patternRe ? opts.patternRe.source : query, ".");
+
+  return new Promise((resolve) => {
+    execFile(
+      rgExe,
+      args,
+      { cwd: searchRootAbs, timeout: 6000, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
+      (err, stdout) => {
+        if (err && (err as NodeJS.ErrnoException & { code?: number }).code !== 1) {
+          resolve(null);
+          return;
+        }
+        const matches: GrepMatch[] = [];
+        let truncated = false;
+        let reason: GrepTruncationReason | undefined;
+        const queryLower = query.toLowerCase();
+
+        for (const rawLine of stdout.split("\n")) {
+          if (!rawLine) continue;
+          let parsed: { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
+          try {
+            parsed = JSON.parse(rawLine);
+          } catch {
+            continue;
+          }
+          if (parsed.type !== "match" || !parsed.data?.path?.text || !parsed.data?.lines?.text) continue;
+          const relPosix = parsed.data.path.text.replace(/^\.[\\/]/, "").replace(/\\/g, "/");
+          if (BINARY_EXTS.has(fileExtension(relPosix))) continue;
+          const lineText = parsed.data.lines.text.replace(/\r?\n$/, "");
+          const built = matchLine(lineText, opts.patternRe, opts.patternRe ? null : queryLower);
+          if (!built) continue;
+          if (matches.length >= maxResults) {
+            truncated = true;
+            reason = "max_results";
+            break;
+          }
+          matches.push({
+            path: opts.toWsRel(relPosix),
+            line: parsed.data.line_number ?? 1,
+            column: built.rawIdx + 1,
+            preview: built.preview,
+            matchStart: built.matchStart,
+            matchEnd: built.matchEnd,
+          });
+        }
+        resolve({ matches, truncated, reason });
+      },
+    );
+  });
+}
+
 /**
- * Searches file contents across workspace for text or regex patterns (in-process grep).
- * Respects file size limits, excludes binary/ignored directories, and returns up to `maxResults` matches.
+ * Searches file contents across workspace for text or regex patterns via ripgrep (when installed)
+ * or bounded BFS fallback, tracking truncation and skipping binary files (extension + NUL bytes).
  */
-export async function grepWorkspace(
+export async function grepWorkspaceDetailed(
   userId: string,
   wsName: string,
   query: string,
   opts?: { maxResults?: number; filePattern?: string; subPath?: string; rootDir?: string; regex?: RegExp },
-): Promise<GrepMatch[]> {
+): Promise<GrepSearchResult> {
   const q = (query || "").trim();
   if (q.length < 1 || q.length > 200) {
     throw new Error("Query must be 1–200 characters.");
@@ -3077,10 +3676,8 @@ export async function grepWorkspace(
   const maxResults = Math.max(1, Math.min(200, opts?.maxResults ?? 100));
   const patternRe = opts?.regex ?? null;
 
-  // Resolve an optional sub-path to scope the search to (still confined to
-  // the workspace root via safePath). Empty / "." means search the whole ws.
   let searchRootAbs: string;
-  let subPathRel: string; // sub-path relative to the workspace root, no leading/trailing slash
+  let subPathRel: string;
   if (opts?.subPath && opts.subPath.trim() && opts.subPath.trim() !== ".") {
     const resolved = safePath(userId, wsName, opts.subPath, opts.rootDir);
     if (!resolved) throw new Error("Invalid search path.");
@@ -3096,7 +3693,9 @@ export async function grepWorkspace(
     searchRootAbs = resolvedRoot;
     subPathRel = "";
   }
-  if (!existsSync(/* turbopackIgnore: true */ searchRootAbs)) return [];
+  if (!existsSync(/* turbopackIgnore: true */ searchRootAbs)) {
+    return { matches: [], truncated: false };
+  }
 
   let globRe: RegExp | null = null;
   if (opts?.filePattern && opts.filePattern.trim()) {
@@ -3104,37 +3703,31 @@ export async function grepWorkspace(
   }
 
   const queryLower = q.toLowerCase();
-  const matches: GrepMatch[] = [];
-  const deadline = Date.now() + 8000;
-  let totalBytes = 0;
-  const MAX_TOTAL_BYTES = 20_000_000;
-  let visitedDirs = 0;
-  const MAX_VISITED_DIRS = 5000;
-
-  // Prepend the sub-path prefix (if any) so the returned `path` is always
-  // relative to the workspace root, as the GrepMatch contract requires.
   const toWsRel = (rel: string): string =>
     subPathRel ? (rel ? `${subPathRel}/${rel}` : subPathRel) : rel;
 
-  // Single-file target: `subPath` may point at a file — search it alone.
   const rootStat = await fs.stat(/* turbopackIgnore: true */ searchRootAbs).catch(() => null);
   if (rootStat?.isFile()) {
-    if (rootStat.size > MAX_FILE_BYTES) return [];
-    if (globRe && !globRe.test(path.basename(searchRootAbs))) return [];
-    // Same binary guard as the directory branch: a binary file read as
-    // UTF-8 produces replacement chars that a regex like `.*` can match.
-    if (BINARY_EXTS.has(fileExtension(path.basename(searchRootAbs)))) return [];
-    let content: string;
+    if (rootStat.size > MAX_FILE_BYTES) return { matches: [], truncated: false };
+    if (globRe && !globRe.test(path.basename(searchRootAbs))) return { matches: [], truncated: false };
+    if (BINARY_EXTS.has(fileExtension(path.basename(searchRootAbs)))) return { matches: [], truncated: false };
+    let buf: Buffer;
     try {
-      content = await fs.readFile(/* turbopackIgnore: true */ searchRootAbs, "utf8");
+      buf = await fs.readFile(/* turbopackIgnore: true */ searchRootAbs);
     } catch {
-      return []; // not valid UTF-8 or vanished — no matches
+      return { matches: [], truncated: false };
     }
+    if (buf.subarray(0, 8192).includes(0)) return { matches: [], truncated: false };
+    const content = buf.toString("utf8");
     const lines = content.split("\n");
-    for (let i = 0; i < lines.length && matches.length < maxResults; i++) {
+    const singleMatches: GrepMatch[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (singleMatches.length >= maxResults) {
+        return { matches: singleMatches, truncated: true, reason: "max_results" };
+      }
       const built = matchLine(lines[i], patternRe, patternRe ? null : queryLower);
       if (!built) continue;
-      matches.push({
+      singleMatches.push({
         path: subPathRel || path.basename(searchRootAbs),
         line: i + 1,
         column: built.rawIdx + 1,
@@ -3143,28 +3736,64 @@ export async function grepWorkspace(
         matchEnd: built.matchEnd,
       });
     }
-    return matches;
+    return { matches: singleMatches, truncated: false };
   }
 
-  // Breadth-first traversal keeps memory bounded and produces results roughly
-  // in directory order, which is friendlier for incremental rendering.
-  // Index pointer instead of shift() — shift() is O(n) per dir.
+  const rgResult = await tryRipgrepSearch(searchRootAbs, q, maxResults, {
+    filePattern: opts?.filePattern?.trim(),
+    patternRe,
+    toWsRel,
+  });
+  if (rgResult) return rgResult;
+
+  const matches: GrepMatch[] = [];
+  let truncated = false;
+  let reason: GrepTruncationReason | undefined;
+  const deadline = Date.now() + 8000;
+  let totalBytes = 0;
+  const MAX_TOTAL_BYTES = 20_000_000;
+  let visitedDirs = 0;
+  const MAX_VISITED_DIRS = 5000;
+
   const stack: Array<{ abs: string; rel: string }> = [{ abs: searchRootAbs, rel: "" }];
   let stackIdx = 0;
-  while (stackIdx < stack.length && matches.length < maxResults) {
-    if (Date.now() > deadline || totalBytes > MAX_TOTAL_BYTES || visitedDirs > MAX_VISITED_DIRS) break;
+  while (stackIdx < stack.length) {
+    if (matches.length >= maxResults) {
+      truncated = true;
+      reason = "max_results";
+      break;
+    }
+    if (Date.now() > deadline) {
+      truncated = true;
+      reason = "timeout";
+      break;
+    }
+    if (totalBytes > MAX_TOTAL_BYTES) {
+      truncated = true;
+      reason = "max_bytes";
+      break;
+    }
+    if (visitedDirs > MAX_VISITED_DIRS) {
+      truncated = true;
+      reason = "max_dirs";
+      break;
+    }
     const { abs, rel } = stack[stackIdx++]!;
     visitedDirs++;
     let entries: import("fs").Dirent[];
     try {
       entries = await fs.readdir(abs, { withFileTypes: true });
     } catch {
-      continue; // permission error or vanished — skip silently
+      continue;
     }
     for (const entry of entries) {
-      if (matches.length >= maxResults) break;
+      if (matches.length >= maxResults) {
+        truncated = true;
+        reason = "max_results";
+        break;
+      }
       if (entry.isDirectory()) {
-        if (HEAVY_TREE_DIRS.has(entry.name)) continue;
+        if (isHeavyTreeDir(entry.name, rel)) continue;
         stack.push({
           abs: path.join(abs, entry.name),
           rel: rel ? `${rel}/${entry.name}` : entry.name,
@@ -3176,7 +3805,6 @@ export async function grepWorkspace(
       const ext = fileExtension(entry.name);
       if (BINARY_EXTS.has(ext)) continue;
 
-      // Stat once to enforce the size cap before reading.
       let stat;
       try {
         stat = await fs.stat(path.join(abs, entry.name));
@@ -3184,23 +3812,30 @@ export async function grepWorkspace(
         continue;
       }
       if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
-      if (totalBytes + stat.size > MAX_TOTAL_BYTES) break;
+      if (totalBytes + stat.size > MAX_TOTAL_BYTES) {
+        truncated = true;
+        reason = "max_bytes";
+        break;
+      }
       totalBytes += stat.size;
 
-      let content: string;
+      let buf: Buffer;
       try {
-        content = await fs.readFile(path.join(abs, entry.name), "utf8");
+        buf = await fs.readFile(path.join(abs, entry.name));
       } catch {
-        continue; // not valid UTF-8 or vanished — skip
+        continue;
       }
+      if (buf.subarray(0, 8192).includes(0)) continue;
+      const content = buf.toString("utf8");
       const fileRel = toWsRel(rel ? `${rel}/${entry.name}` : entry.name);
 
-      // Split into lines without keeping the trailing newline. We use a
-      // simple split on \n; we don't normalize \r\n but the trim in
-      // buildPreview handles stray \r.
       const lines = content.split("\n");
       for (let i = 0; i < lines.length; i++) {
-        if (matches.length >= maxResults) break;
+        if (matches.length >= maxResults) {
+          truncated = true;
+          reason = "max_results";
+          break;
+        }
         const built = matchLine(lines[i], patternRe, patternRe ? null : queryLower);
         if (!built) continue;
         matches.push({
@@ -3215,7 +3850,17 @@ export async function grepWorkspace(
     }
   }
 
-  return matches;
+  return { matches, truncated, reason };
+}
+
+export async function grepWorkspace(
+  userId: string,
+  wsName: string,
+  query: string,
+  opts?: { maxResults?: number; filePattern?: string; subPath?: string; rootDir?: string; regex?: RegExp },
+): Promise<GrepMatch[]> {
+  const result = await grepWorkspaceDetailed(userId, wsName, query, opts);
+  return result.matches;
 }
 
 const HELP_TEXT = [

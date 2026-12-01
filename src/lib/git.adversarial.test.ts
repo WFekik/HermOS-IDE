@@ -140,4 +140,148 @@ describe("git.ts — adversarial tests (public API only)", () => {
       expect(r.ok).toBe(false);
     });
   });
+
+  describe("real git repo lifecycle: stage, unstage, commit, UTF-8 paths, renames, discard", () => {
+    it("stages, commits, decodes UTF-8 paths, detects renames, and discards safely", async () => {
+      const { execFileSync } = await import("child_process");
+      const fs = await import("fs/promises");
+      const os = await import("os");
+      const path = await import("path");
+      const {
+        gitStage,
+        gitUnstage,
+        gitCommit,
+        gitStatus,
+        gitCreateBranch,
+        gitDiscard,
+        gitDiff,
+      } = await import("./git");
+
+      const repo = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-git-e2e-"));
+      try {
+        execFileSync("git", ["init"], { cwd: repo });
+        execFileSync("git", ["config", "user.email", "test@hermos.local"], { cwd: repo });
+        execFileSync("git", ["config", "user.name", "HermOS Test"], { cwd: repo });
+
+        await fs.writeFile(path.join(repo, "café.txt"), "hello\n", "utf8");
+        expect((await gitStage(repo, ["café.txt"])).ok).toBe(true);
+
+        const stagedStatus = await gitStatus(repo);
+        expect(stagedStatus.staged.some((s) => s.path === "café.txt")).toBe(true);
+
+        const commitRes = await gitCommit(repo, "Initial commit");
+        expect(commitRes.ok).toBe(true);
+        expect(commitRes.hash).toBeTruthy();
+
+        // Untracked diff works cross-platform
+        await fs.writeFile(path.join(repo, "newfile.txt"), "line1\nline2\n", "utf8");
+        const untrackedDiff = await gitDiff(repo, { path: "newfile.txt" });
+        expect(untrackedDiff.files).toHaveLength(1);
+        expect(untrackedDiff.files[0].additions).toBe(2);
+
+        // Discard untracked removes only that file
+        expect((await gitDiscard(repo, ["newfile.txt"])).ok).toBe(true);
+        const cleanAfterDiscard = await gitStatus(repo);
+        expect(cleanAfterDiscard.untracked).toHaveLength(0);
+
+        // Stage + unstage + branch create
+        await fs.writeFile(path.join(repo, "café.txt"), "hello world\n", "utf8");
+        expect((await gitStage(repo)).ok).toBe(true);
+        expect((await gitUnstage(repo, ["café.txt"])).ok).toBe(true);
+        const afterUnstage = await gitStatus(repo);
+        expect(afterUnstage.staged).toHaveLength(0);
+        expect(afterUnstage.modified.some((m) => m.path === "café.txt")).toBe(true);
+
+        const branchRes = await gitCreateBranch(repo, "feature/test-branch", { checkout: true });
+        expect(branchRes.ok).toBe(true);
+        expect((await gitStatus(repo)).branch).toBe("feature/test-branch");
+
+        // Discard untracked directory and files inside untracked directory (porcelain=v2 emits `dir/`)
+        await fs.mkdir(path.join(repo, "untracked-dir", "nested"), { recursive: true });
+        await fs.writeFile(path.join(repo, "untracked-dir", "nested", "temp.txt"), "tmp", "utf8");
+        expect((await gitStatus(repo)).untracked.some((u) => u.path === "untracked-dir/")).toBe(true);
+        expect((await gitDiscard(repo, ["untracked-dir"])).ok).toBe(true);
+        expect((await gitStatus(repo)).untracked.some((u) => u.path.startsWith("untracked-dir"))).toBe(false);
+
+        // Symlink escaping repo via parent junction (or simulated realpath escape on restricted Windows) is not leaked by gitDiff
+        const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-git-outside-"));
+        const fsDefault = (await import("fs")).default;
+        const { vi } = await import("vitest");
+        const secretPath = path.join(outsideDir, "secret.txt");
+        await fs.writeFile(secretPath, "TOP SECRET\n", "utf8");
+        const linkedTarget = path.join(repo, "linked-out", "secret.txt");
+        let realpathSpy: ReturnType<typeof vi.spyOn> | null = null;
+        try {
+          try {
+            await fs.symlink(
+              outsideDir,
+              path.join(repo, "linked-out"),
+              process.platform === "win32" ? "junction" : "dir",
+            );
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EPERM") {
+              await fs.mkdir(path.join(repo, "linked-out"), { recursive: true });
+              await fs.writeFile(linkedTarget, "TOP SECRET\n", "utf8");
+              const origRealpath = fsDefault.promises.realpath.bind(fsDefault.promises);
+              realpathSpy = vi.spyOn(fsDefault.promises, "realpath").mockImplementation(async (p) => {
+                if (path.resolve(String(p)) === path.resolve(linkedTarget)) {
+                  return secretPath;
+                }
+                return origRealpath(p);
+              });
+            } else {
+              throw err;
+            }
+          }
+          const diffLeak = await gitDiff(repo, { path: "linked-out/secret.txt" });
+          expect(diffLeak.files).toEqual([]);
+        } finally {
+          realpathSpy?.mockRestore();
+          await fs.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+        }
+      } finally {
+        await fs.rm(repo, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+
+    it("parses unmerged (u) entries in porcelain=v2 status without corrupting the path", async () => {
+      const { execFileSync } = await import("child_process");
+      const fs = await import("fs/promises");
+      const os = await import("os");
+      const path = await import("path");
+      const { gitStatus } = await import("./git");
+
+      const repo = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-git-merge-"));
+      try {
+        execFileSync("git", ["init"], { cwd: repo });
+        execFileSync("git", ["config", "user.email", "test@hermos.local"], { cwd: repo });
+        execFileSync("git", ["config", "user.name", "HermOS Test"], { cwd: repo });
+
+        await fs.writeFile(path.join(repo, "conflict.txt"), "base\n", "utf8");
+        execFileSync("git", ["add", "conflict.txt"], { cwd: repo });
+        execFileSync("git", ["commit", "-m", "base"], { cwd: repo });
+        const baseBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+        execFileSync("git", ["checkout", "-b", "side"], { cwd: repo });
+        await fs.writeFile(path.join(repo, "conflict.txt"), "side\n", "utf8");
+        execFileSync("git", ["commit", "-am", "side"], { cwd: repo });
+
+        execFileSync("git", ["checkout", baseBranch], { cwd: repo });
+        await fs.writeFile(path.join(repo, "conflict.txt"), "main\n", "utf8");
+        execFileSync("git", ["commit", "-am", "main"], { cwd: repo });
+
+        try {
+          execFileSync("git", ["merge", "side"], { cwd: repo });
+        } catch {
+          // expected merge conflict
+        }
+
+        const status = await gitStatus(repo);
+        expect(status.staged.some((s) => s.path === "conflict.txt" && s.status === "U")).toBe(true);
+        expect(status.modified.some((m) => m.path === "conflict.txt" && m.status === "U")).toBe(true);
+      } finally {
+        await fs.rm(repo, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+  });
 });

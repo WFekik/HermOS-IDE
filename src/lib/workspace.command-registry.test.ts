@@ -10,10 +10,15 @@ import fs from "fs/promises";
 import {
   startBackgroundCommand,
   stopRunningCommand,
+  stopAllUserBackgroundCommands,
   getRunningCommand,
   getCompletedCommand,
   acknowledgeCompletedCommand,
   clearCompletedCommand,
+  clearUserRecentBackgroundCommands,
+  isBackgroundCommandAlive,
+  listUserBackgroundCommands,
+  SERVER_BOOT_ID,
 } from "./workspace";
 
 const isWin = process.platform === "win32";
@@ -204,4 +209,48 @@ it.skipIf(!isWin)("command_stop does not re-inject a completion for the stopped 
 },
   30_000,
 );
+
+it("reaps exited background commands cleanly, settles on exit fallback, and caps recent ring at 20", async () => {
+  const uid = "u-ring";
+  clearUserRecentBackgroundCommands(uid);
+
+  const initial = listUserBackgroundCommands(uid);
+  expect(typeof initial.serverBootId).toBe("string");
+  expect(initial.serverBootId).toBe(SERVER_BOOT_ID);
+
+  // Run a fast-exiting command and verify it moves out of `running` into `recentCompleted`.
+  const fast = startBackgroundCommand(uid, "c-fast", "ws-reg", 'node -e "console.log(123)"', {
+    rootDir: base,
+  });
+  expect(fast.ok).toBe(true);
+  await waitFor(() => {
+    const state = listUserBackgroundCommands(uid);
+    return state.running.length === 0 && state.recentCompleted.length >= 1;
+  });
+
+  const afterFast = listUserBackgroundCommands(uid);
+  expect(afterFast.recentCompleted[0].status).toBe("completed");
+  expect(afterFast.recentCompleted[0].exitCode).toBe(0);
+  expect(isBackgroundCommandAlive(uid, "c-fast", fast.commandId)).toBe(false);
+
+  // Cap recent ring at 20 using built-in synchronous `help` pseudo-commands.
+  clearUserRecentBackgroundCommands(uid);
+  for (let i = 0; i < 25; i++) {
+    const h = startBackgroundCommand(uid, `c-help-${i}`, "ws-reg", "help", { rootDir: base });
+    expect(h.ok).toBe(true);
+  }
+  const ring = listUserBackgroundCommands(uid);
+  expect(ring.recentCompleted.length).toBe(20);
+
+  // Spawned long command is alive, visible in listUserBackgroundCommands, and stoppable.
+  const long = startBackgroundCommand(uid, "c-long", "ws-reg", LONG_RUNNER, { rootDir: base });
+  expect(long.ok).toBe(true);
+  expect(isBackgroundCommandAlive(uid, "c-long", long.commandId)).toBe(true);
+  expect(listUserBackgroundCommands(uid).running.some((r) => r.commandId === long.commandId)).toBe(true);
+
+  const stoppedAll = stopAllUserBackgroundCommands(uid);
+  expect(stoppedAll.stoppedCount).toBe(1);
+  expect(isBackgroundCommandAlive(uid, "c-long", long.commandId)).toBe(false);
+  expect(listUserBackgroundCommands(uid).running).toHaveLength(0);
+}, 30_000);
 });

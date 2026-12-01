@@ -63,7 +63,9 @@ import {
   fetchTree,
   fetchFile,
   fetchFileRange,
+  fetchFullFile,
   putFile,
+  autosaveFile,
   createFile,
   deleteFile,
   renamePath,
@@ -72,6 +74,9 @@ import {
   joinPath,
   baseName,
   type FileNode,
+  type WorkspaceFile,
+  type SaveFileOptions,
+  type WriteResponse,
 } from "@/components/workspace/types";
 import { useAppStore } from "@/stores/app-store";
 import { useIsDesktop } from "@/hooks/use-is-desktop";
@@ -86,11 +91,23 @@ import { useTranslation } from "@/hooks/use-translation";
 // Uses the global QueryClient from <Providers> so cache persists across tab
 // switches instead of refetching the entire tree on every mount.
 
-export function WorkspacePanel() {
-  return <WorkspacePanelInner />;
+export interface WorkspacePanelProps {
+  /**
+   * When `null`: dedicated Explorer view (`Files` dock tab) — full-height file tree only.
+   * When a non-empty string: dedicated Single-File Editor view (`file:` dock tab) — full-height editor only.
+   * When `undefined`: standalone split view with inline CommandBar.
+   */
+  dockFilePath?: string | null;
 }
 
-function WorkspacePanelInner() {
+export function WorkspacePanel({ dockFilePath }: WorkspacePanelProps = {}) {
+  return <WorkspacePanelInner dockFilePath={dockFilePath} />;
+}
+
+function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
+  const isExplorerDock = dockFilePath === null;
+  const isSingleFileDock =
+    typeof dockFilePath === "string" && dockFilePath.length > 0;
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const isDesktop = useIsDesktop();
@@ -98,9 +115,10 @@ function WorkspacePanelInner() {
   const openFiles = useAppStore((s) => s.openFiles);
   const activeFileTab = useAppStore((s) => s.activeFileTab);
   const openFileTab = useAppStore((s) => s.openFileTab);
+  const openFileDockTab = useAppStore((s) => s.openFileDockTab);
   const closeFileTab = useAppStore((s) => s.closeFileTab);
+  const closeDockTab = useAppStore((s) => s.closeDockTab);
   const setActiveFileTab = useAppStore((s) => s.setActiveFileTab);
-  const closeAllFileTabs = useAppStore((s) => s.closeAllFileTabs);
 
   const splitEditorOpen = useAppStore((s) => s.splitEditorOpen);
   const splitEditorFile = useAppStore((s) => s.splitEditorFile);
@@ -126,7 +144,7 @@ function WorkspacePanelInner() {
   const treeQuery = useQuery({
     queryKey: workspaceKeys.tree,
     queryFn: fetchTree,
-    enabled: !!workspaceQuery.data,
+    enabled: !!workspaceQuery.data && (!isSingleFileDock || splitEditorOpen),
   });
 
   const listQuery = useQuery({
@@ -235,6 +253,8 @@ function WorkspacePanelInner() {
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         void queryClient.invalidateQueries({ queryKey: workspaceKeys.tree });
+        void queryClient.invalidateQueries({ queryKey: workspaceKeys.lspDiagnostics() });
+        void queryClient.invalidateQueries({ queryKey: ["workspace", "symbols"] });
         void refreshGitStatus();
       }, 500);
     };
@@ -249,40 +269,63 @@ function WorkspacePanelInner() {
     };
   }, [hasWs, queryClient, refreshGitStatus]);
 
-  // Listen for `hermos:open-file` events from the command palette and the
-  // find-in-files overlay. Opening a file adds it to the tab bar and
-  // focuses it. When the split editor is open AND the right side is
-  // active, route the file to the right side instead of the left.
-  // Honors optional line/column (search → navigate contract) by forwarding
-  // to the editor's `hermos:scroll-to-line` listener after the tab mounts.
+  const [pendingOpenJump, setPendingOpenJump] = React.useState<{
+    path: string;
+    line: number;
+    column?: number;
+    side: EditorSide;
+    seq: number;
+  } | null>(null);
+
   React.useEffect(() => {
     const handler = (e: Event) => {
-      const detail = (e as CustomEvent<{ path: string; side?: "left" | "right"; line?: number; column?: number }>).detail;
+      const detail = (
+        e as CustomEvent<{
+          path: string;
+          side?: "left" | "right";
+          line?: number;
+          column?: number;
+        }>
+      ).detail;
       if (!detail?.path) return;
       const s = useAppStore.getState();
-      if (
+      const targetRight =
         s.splitEditorOpen &&
-        (detail.side === "right" || (detail.side === undefined && s.splitEditorActive === "right"))
-      ) {
+        (detail.side === "right" ||
+          (detail.side === undefined && s.splitEditorActive === "right"));
+      const targetSide: EditorSide = targetRight ? "right" : "left";
+
+      if (targetRight) {
         s.setSplitEditorFile(detail.path);
       } else {
-        openFileTab(detail.path);
+        openFileDockTab(detail.path);
       }
-      if (typeof detail.line === "number" && Number.isFinite(detail.line) && detail.line >= 1) {
+      if (
+        typeof detail.line === "number" &&
+        Number.isFinite(detail.line) &&
+        detail.line >= 1
+      ) {
         const line = Math.floor(detail.line);
-        // Let the tab mount + content load before scrolling.
-        setTimeout(() => {
-          window.dispatchEvent(
-            new CustomEvent("hermos:scroll-to-line", { detail: { line } }),
-          );
-        }, 350);
+        const column =
+          typeof detail.column === "number" &&
+          Number.isFinite(detail.column) &&
+          detail.column >= 1
+            ? Math.floor(detail.column)
+            : undefined;
+        setPendingOpenJump({
+          path: detail.path,
+          line,
+          column,
+          side: targetSide,
+          seq: Date.now(),
+        });
       }
     };
     window.addEventListener("hermos:open-file", handler as EventListener);
     return () => {
       window.removeEventListener("hermos:open-file", handler as EventListener);
     };
-  }, [openFileTab]);
+  }, [openFileDockTab]);
 
   // Listen for `hermos:open-folder` events from the breadcrumb bar —
   // expand the clicked directory in the file tree and switch to the
@@ -354,14 +397,53 @@ function WorkspacePanelInner() {
   });
 
   const saveMut = useMutation({
-    mutationFn: ({ path, content }: { path: string; content: string }) =>
-      putFile(path, content),
-    onSuccess: (_data, vars) => {
+    mutationFn: ({
+      path,
+      content,
+      opts,
+    }: {
+      path: string;
+      content: string;
+      opts?: SaveFileOptions;
+    }) => putFile(path, content, opts),
+    onSuccess: (data, vars) => {
       toast.success(t("file_saved"));
+      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.file(vars.path), (prev) =>
+        prev
+          ? {
+              ...prev,
+              content: vars.content,
+              hash: data?.hash ?? prev.hash,
+              mtimeMs: data?.mtimeMs ?? prev.mtimeMs,
+              size: data?.bytes ?? prev.size,
+            }
+          : prev,
+      );
+      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.fileFull(vars.path), (prev) =>
+        prev
+          ? {
+              ...prev,
+              content: vars.content,
+              hash: data?.hash ?? prev.hash,
+              mtimeMs: data?.mtimeMs ?? prev.mtimeMs,
+              size: data?.bytes ?? prev.size,
+            }
+          : prev,
+      );
       void queryClient.invalidateQueries({
         queryKey: workspaceKeys.file(vars.path),
       });
+      void queryClient.invalidateQueries({
+        queryKey: workspaceKeys.fileFull(vars.path),
+      });
       void queryClient.invalidateQueries({ queryKey: workspaceKeys.tree });
+      void queryClient.invalidateQueries({
+        queryKey: workspaceKeys.lspDiagnostics(vars.path),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: workspaceKeys.lspDiagnostics(),
+      });
+      void queryClient.invalidateQueries({ queryKey: ["workspace", "symbols"] });
     },
     onError: (e) => {
       toast.error(e instanceof Error ? e.message : t("save_failed"));
@@ -391,7 +473,7 @@ function WorkspacePanelInner() {
           return next;
         });
       }
-      if (vars.type === "file") openFileTab(vars.path);
+      if (vars.type === "file") openFileDockTab(vars.path);
       void queryClient.invalidateQueries({ queryKey: workspaceKeys.tree });
     },
     onError: (e) => {
@@ -409,7 +491,19 @@ function WorkspacePanelInner() {
       const state = useAppStore.getState();
       const prefix = `${path}/`;
       for (const open of [...state.openFiles]) {
-        if (open === path || open.startsWith(prefix)) closeFileTab(open);
+        if (open === path || open.startsWith(prefix)) {
+          closeDockTab(`file:${open}`);
+          closeFileTab(open);
+        }
+      }
+      for (const dt of [...state.openDockTabs]) {
+        if (
+          (dt.kind === "file" || dt.kind === "media") &&
+          dt.filePath &&
+          (dt.filePath === path || dt.filePath.startsWith(prefix))
+        ) {
+          closeDockTab(dt.id);
+        }
       }
       if (state.splitEditorFile === path || state.splitEditorFile?.startsWith(prefix)) {
         state.setSplitEditorFile(null);
@@ -426,14 +520,24 @@ function WorkspacePanelInner() {
       renamePath(from, to, { overwrite }),
     onSuccess: (_data, vars) => {
       toast.success(t("renamed"));
-      // If the renamed file was open as a tab, swap the path in the tab
-      // bar. The simplest correct behaviour is to close the old tab and
-      // open the new one (preserving order is non-trivial with the
-      // store-backed list, so we just append).
+      // If the renamed file was open as a tab, swap the path cleanly.
       const state = useAppStore.getState();
-      if (state.openFiles.includes(vars.from)) {
+      const wasOpen =
+        state.openFiles.includes(vars.from) ||
+        state.openDockTabs.some(
+          (dt) => (dt.kind === "file" || dt.kind === "media") && dt.filePath === vars.from,
+        );
+      if (wasOpen) {
+        closeDockTab(`file:${vars.from}`);
+        closeDockTab(`media:file:${vars.from}`);
         closeFileTab(vars.from);
-        openFileTab(vars.to);
+        openFileDockTab(vars.to);
+      }
+      const prefix = `${vars.from}/`;
+      if (state.splitEditorFile === vars.from) {
+        state.setSplitEditorFile(vars.to);
+      } else if (state.splitEditorFile?.startsWith(prefix)) {
+        state.setSplitEditorFile(`${vars.to}${state.splitEditorFile.slice(vars.from.length)}`);
       }
       void queryClient.invalidateQueries({ queryKey: workspaceKeys.tree });
       void queryClient.invalidateQueries({
@@ -468,14 +572,11 @@ function WorkspacePanelInner() {
   };
 
   const handleSelectFile = (path: string) => {
-    // When the split editor is open AND the right side is active, route
-    // the file to the right pane instead of the left. This mirrors
-    // VS Code's "click opens in the focused editor group" behaviour.
-    if (splitEditorOpen && splitEditorActive === "right") {
+    if (!isExplorerDock && splitEditorOpen && splitEditorActive === "right") {
       setSplitEditorFile(path);
       return;
     }
-    openFileTab(path);
+    openFileDockTab(path);
   };
 
   // Clicking a tab in the file-tab bar:
@@ -506,8 +607,12 @@ function WorkspacePanelInner() {
     }
   };
 
-  const handleSave = async (path: string, content: string) => {
-    await saveMut.mutateAsync({ path, content });
+  const handleSave = async (
+    path: string,
+    content: string,
+    opts?: SaveFileOptions,
+  ): Promise<WriteResponse> => {
+    return saveMut.mutateAsync({ path, content, opts });
   };
 
   const handleDelete = async (path: string) => {
@@ -548,67 +653,122 @@ function WorkspacePanelInner() {
   // Render
   return (
     <div className="flex h-full min-w-0 flex-col bg-card">
-      <div className="flex h-9 shrink-0 items-center justify-between border-b px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Folder className="size-3.5 shrink-0 text-brand" />
-          <span
-            className="truncate text-xs font-medium min-w-0"
-            title={wsName ?? undefined}
-          >
-            {wsName ?? t("no_folder_open")}
-          </span>
-          {treeQuery.data && (
-            <Badge
-              variant="outline"
-              className="ms-0.5 h-4 px-1 text-[10px] font-mono text-muted-foreground shrink-0"
+      {!isSingleFileDock && (
+        <div className="flex h-9 shrink-0 items-center justify-between border-b px-3">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Folder className="size-3.5 shrink-0 text-brand" />
+            <span
+              className="truncate text-xs font-medium min-w-0"
+              title={wsName ?? undefined}
             >
-              {t("files_count", { count: countNodes(treeData) })}
-            </Badge>
-          )}
-          {treeQuery.isFetching && !treeQuery.isLoading && (
-            <Loader2 className="size-3 animate-spin text-muted-foreground shrink-0" />
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-0.5 ms-1">
-          <HeaderIconButton
-            label={t("new_file")}
-            onClick={() => handleHeaderNew("file")}
-            disabled={!hasWs}
-          >
-            <FilePlus className="size-3.5" />
-          </HeaderIconButton>
-          <HeaderIconButton
-            label={t("new_folder")}
-            onClick={() => handleHeaderNew("dir")}
-            disabled={!hasWs}
-          >
-            <FolderPlus className="size-3.5" />
-          </HeaderIconButton>
-          <HeaderIconButton
-            label={t("refresh")}
-            onClick={refreshAll}
-            disabled={!hasWs}
-          >
-            <RefreshCw
-              className={cnIcon(treeQuery.isFetching || workspaceQuery.isFetching)}
-            />
-          </HeaderIconButton>
-          <HeaderIconButton
-            label={treeCollapsed ? t("show_file_tree") : t("hide_file_tree")}
-            onClick={() => setTreeCollapsed((v) => !v)}
-            disabled={!hasWs}
-          >
-            {treeCollapsed ? (
-              <PanelLeftOpen className="size-3.5" />
-            ) : (
-              <PanelLeftClose className="size-3.5" />
+              {wsName ?? t("no_folder_open")}
+            </span>
+            {treeQuery.data && (
+              <Badge
+                variant="outline"
+                className="ms-0.5 h-4 px-1 text-[10px] font-mono text-muted-foreground shrink-0"
+              >
+                {t("files_count", { count: countNodes(treeData) })}
+              </Badge>
             )}
-          </HeaderIconButton>
+            {treeQuery.isFetching && !treeQuery.isLoading && (
+              <Loader2 className="size-3 animate-spin text-muted-foreground shrink-0" />
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5 ms-1">
+            <HeaderIconButton
+              label={t("new_file")}
+              onClick={() => handleHeaderNew("file")}
+              disabled={!hasWs}
+            >
+              <FilePlus className="size-3.5" />
+            </HeaderIconButton>
+            <HeaderIconButton
+              label={t("new_folder")}
+              onClick={() => handleHeaderNew("dir")}
+              disabled={!hasWs}
+            >
+              <FolderPlus className="size-3.5" />
+            </HeaderIconButton>
+            <HeaderIconButton
+              label={t("refresh")}
+              onClick={refreshAll}
+              disabled={!hasWs}
+            >
+              <RefreshCw
+                className={cnIcon(treeQuery.isFetching || workspaceQuery.isFetching)}
+              />
+            </HeaderIconButton>
+            {!isExplorerDock && (
+              <HeaderIconButton
+                label={treeCollapsed ? t("show_file_tree") : t("hide_file_tree")}
+                onClick={() => setTreeCollapsed((v) => !v)}
+                disabled={!hasWs}
+              >
+                {treeCollapsed ? (
+                  <PanelLeftOpen className="size-3.5" />
+                ) : (
+                  <PanelLeftClose className="size-3.5" />
+                )}
+              </HeaderIconButton>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {!hasWs && !workspaceQuery.isLoading ? (
         <NoWorkspace onOpen={handleOpenNativeFolder} />
+      ) : isSingleFileDock ? (
+        <div className="min-h-0 flex-1">
+          {splitEditorOpen ? (
+            <SplitEditorContainer
+              leftPath={dockFilePath}
+              rightPath={splitEditorFile}
+              splitEditorActive={splitEditorActive}
+              onSave={handleSave}
+              onPickRightFile={(p) => setSplitEditorFile(p)}
+              onCloseSplit={() => setSplitEditorOpen(false)}
+              onActivateLeft={() => setSplitEditorActive("left")}
+              onActivateRight={() => setSplitEditorActive("right")}
+              treeData={treeData}
+              pendingJump={pendingOpenJump}
+              onClearPendingJump={() => setPendingOpenJump(null)}
+            />
+          ) : (
+            <FileEditorContainer
+              path={dockFilePath}
+              onSave={handleSave}
+              side="left"
+              isActive
+              onFocusSide={() => setSplitEditorActive("left")}
+              pendingJump={pendingOpenJump}
+              onClearPendingJump={() => setPendingOpenJump(null)}
+            />
+          )}
+        </div>
+      ) : isExplorerDock ? (
+        <div className="min-h-0 flex-1">
+          <FileTree
+            tree={treeData}
+            selectedPath={activeFileTab}
+            expanded={expanded}
+            onToggleExpand={toggleExpand}
+            onSelectFile={handleSelectFile}
+            onRename={handleRename}
+            onDelete={handleDelete}
+            onCreateIn={handleCreateIn}
+            gitStatus={gitStatus}
+            loading={treeQuery.isLoading}
+            error={
+              treeQuery.error instanceof ApiRequestError
+                ? treeQuery.error
+                : treeQuery.error
+                ? toError(treeQuery.error)
+                : null
+            }
+            onRetry={() => void treeQuery.refetch()}
+          />
+        </div>
       ) : (
         <div className="min-h-0 flex-1">
           <ResizablePanelGroup direction="horizontal" autoSaveId="hermos-ws-split">
@@ -671,6 +831,8 @@ function WorkspacePanelInner() {
                       onActivateLeft={() => setSplitEditorActive("left")}
                       onActivateRight={() => setSplitEditorActive("right")}
                       treeData={treeData}
+                      pendingJump={pendingOpenJump}
+                      onClearPendingJump={() => setPendingOpenJump(null)}
                     />
                   ) : (
                     <FileEditorContainer
@@ -679,6 +841,8 @@ function WorkspacePanelInner() {
                       side="left"
                       isActive
                       onFocusSide={() => setSplitEditorActive("left")}
+                      pendingJump={pendingOpenJump}
+                      onClearPendingJump={() => setPendingOpenJump(null)}
                     />
                   )}
                 </div>
@@ -688,12 +852,14 @@ function WorkspacePanelInner() {
         </div>
       )}
 
-      <CommandBar
-        disabled={!hasWs}
-        disabledReason={t("open_folder_to_run_commands")}
-        cwdLabel={wsName ?? undefined}
-        onResult={onResult}
-      />
+      {!isExplorerDock && !isSingleFileDock && (
+        <CommandBar
+          disabled={!hasWs}
+          disabledReason={t("open_folder_to_run_commands")}
+          cwdLabel={wsName ?? undefined}
+          onResult={onResult}
+        />
+      )}
 
       <OpenFolderDialog
         open={openFolderOpen}
@@ -731,6 +897,14 @@ function WorkspacePanelInner() {
 // range state (for lazy-loading large files). Switches between the default
 // read (which the backend may truncate) and an explicit line-range read.
 
+interface PendingJumpTarget {
+  path: string;
+  line: number;
+  column?: number;
+  side: EditorSide;
+  seq: number;
+}
+
 function FileEditorContainer({
   path,
   onSave,
@@ -738,61 +912,90 @@ function FileEditorContainer({
   isActive = true,
   onFocusSide,
   onCloseSplit,
+  pendingJump,
+  onClearPendingJump,
 }: {
   path: string | null;
-  onSave: (path: string, content: string) => Promise<void>;
+  onSave: (
+    path: string,
+    content: string,
+    opts?: SaveFileOptions,
+  ) => Promise<WriteResponse | void>;
   side?: EditorSide;
   isActive?: boolean;
   onFocusSide?: () => void;
   onCloseSplit?: () => void;
+  pendingJump?: PendingJumpTarget | null;
+  onClearPendingJump?: () => void;
 }) {
   const queryClient = useQueryClient();
-  // Range state: null = default read (returns the full file). When set, the
-  // backend returns the explicit [start, end] range (capped at MAX_RANGE).
-  const [range, setRange] = React.useState<FileRange | null>(null);
+  const [readMode, setReadMode] = React.useState<
+    | { kind: "default" }
+    | { kind: "full" }
+    | { kind: "range"; start: number; end: number }
+  >({ kind: "default" });
 
-  // Reset range whenever the open file changes — each file starts at the
-  // default full-file read.
   React.useEffect(() => {
-    setRange(null);
+    setReadMode({ kind: "default" });
   }, [path]);
 
   const queryKey = React.useMemo(() => {
     if (!path) return ["workspace", "file", "__none__"] as const;
-    if (range) return workspaceKeys.fileRange(path, range.start, range.end);
+    if (readMode.kind === "full") return workspaceKeys.fileFull(path);
+    if (readMode.kind === "range") {
+      return workspaceKeys.fileRange(path, readMode.start, readMode.end);
+    }
     return workspaceKeys.file(path);
-  }, [path, range]);
+  }, [path, readMode]);
 
-  const fileQuery = useQuery({
+  const fileQuery = useQuery<WorkspaceFile>({
     queryKey,
     queryFn: () => {
       if (!path) throw new Error("No path");
-      if (range) return fetchFileRange(path, range.start, range.end);
+      if (readMode.kind === "full") {
+        const cachedDefault = queryClient.getQueryData<WorkspaceFile>(workspaceKeys.file(path));
+        return fetchFullFile(path, cachedDefault?.totalLines);
+      }
+      if (readMode.kind === "range") {
+        return fetchFileRange(path, readMode.start, readMode.end);
+      }
       return fetchFile(path);
     },
     enabled: !!path,
   });
 
-  const handleLoadFull = React.useCallback(() => {
-    // Load the whole file by requesting range [1, totalLines]. The backend
-    // caps `?start=&end=` reads at MAX_RANGE (1000) per request, so very
-    // large files will still be paged via go-to-line.
-    const total = fileQuery.data?.totalLines ?? 0;
-    if (total > 0) {
-      setRange({ start: 1, end: total });
-    } else {
-      // totalLines unknown yet — request a generous range and let the
-      // backend clamp it.
-      setRange({ start: 1, end: 100_000 });
+  React.useEffect(() => {
+    if (
+      !pendingJump ||
+      pendingJump.side !== side ||
+      pendingJump.path !== path ||
+      !fileQuery.data ||
+      fileQuery.data.path !== path ||
+      fileQuery.isLoading
+    ) {
+      return;
     }
-  }, [fileQuery.data?.totalLines]);
+    const { line, column } = pendingJump;
+    onClearPendingJump?.();
+    requestAnimationFrame(() => {
+      window.dispatchEvent(
+        new CustomEvent("hermos:scroll-to-line", {
+          detail: { line, column, side },
+        }),
+      );
+    });
+  }, [pendingJump, side, path, fileQuery.data, fileQuery.isLoading, onClearPendingJump]);
+
+  const handleLoadFull = React.useCallback(() => {
+    setReadMode({ kind: "full" });
+  }, []);
 
   const handleLoadRange = React.useCallback((start: number, end: number) => {
-    setRange({ start, end });
+    setReadMode({ kind: "range", start, end });
   }, []);
 
   const handleLoadDefault = React.useCallback(() => {
-    setRange(null);
+    setReadMode({ kind: "default" });
   }, []);
 
   const handleRetry = React.useCallback(() => {
@@ -801,13 +1004,38 @@ function FileEditorContainer({
 
   const handleExternalChange = React.useCallback(() => {
     if (path) {
-      // Invalidate the exact active query key (default `file(path)` or the
-      // active `fileRange(path, start, end)`). Previously this built a bogus
-      // `fileRange(path, 1, 0)` key when no range was active, so stale default
-      // reads survived external changes.
       void queryClient.invalidateQueries({ queryKey });
     }
   }, [path, queryClient, queryKey]);
+
+  const activeRange: FileRange | null =
+    readMode.kind === "range"
+      ? { start: readMode.start, end: readMode.end }
+      : null;
+
+  const handleAutosave = React.useCallback(
+    async (
+      targetPath: string,
+      content: string,
+      opts?: SaveFileOptions,
+    ): Promise<WriteResponse> => {
+      const res = await autosaveFile(targetPath, content, opts);
+      const patchCached = (prev: WorkspaceFile | undefined) =>
+        prev
+          ? {
+              ...prev,
+              content,
+              hash: res?.hash ?? prev.hash,
+              mtimeMs: res?.mtimeMs ?? prev.mtimeMs,
+              size: res?.bytes ?? prev.size,
+            }
+          : prev;
+      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.file(targetPath), patchCached);
+      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.fileFull(targetPath), patchCached);
+      return res;
+    },
+    [queryClient],
+  );
 
   return (
     <FileEditor
@@ -821,8 +1049,9 @@ function FileEditorContainer({
           ? toError(fileQuery.error)
           : null
       }
-      range={range}
+      range={activeRange}
       onSave={onSave}
+      onAutosave={handleAutosave}
       onRetry={handleRetry}
       onLoadFull={handleLoadFull}
       onLoadRange={handleLoadRange}
@@ -857,23 +1086,28 @@ function SplitEditorContainer({
   onActivateLeft,
   onActivateRight,
   treeData,
+  pendingJump,
+  onClearPendingJump,
 }: {
   leftPath: string | null;
   rightPath: string | null;
   splitEditorActive: "left" | "right";
-  onSave: (path: string, content: string) => Promise<void>;
+  onSave: (
+    path: string,
+    content: string,
+    opts?: SaveFileOptions,
+  ) => Promise<WriteResponse | void>;
   onPickRightFile: (path: string) => void;
   onCloseSplit: () => void;
   onActivateLeft: () => void;
   onActivateRight: () => void;
   treeData: FileNode[];
+  pendingJump?: PendingJumpTarget | null;
+  onClearPendingJump?: () => void;
 }) {
   const { t } = useTranslation();
   const [pickerOpen, setPickerOpen] = React.useState(false);
 
-  // If the right pane has no file, show the empty state with a "Pick file"
-  // button. The button opens a small file-picker dialog (filterable list
-  // of every file in the workspace tree).
   if (!rightPath) {
     return (
       <>
@@ -885,6 +1119,8 @@ function SplitEditorContainer({
               side="left"
               isActive={splitEditorActive === "left"}
               onFocusSide={onActivateLeft}
+              pendingJump={pendingJump}
+              onClearPendingJump={onClearPendingJump}
             />
           </ResizablePanel>
           <ResizableHandle withHandle />
@@ -945,6 +1181,8 @@ function SplitEditorContainer({
           side="left"
           isActive={splitEditorActive === "left"}
           onFocusSide={onActivateLeft}
+          pendingJump={pendingJump}
+          onClearPendingJump={onClearPendingJump}
         />
       </ResizablePanel>
       <ResizableHandle withHandle />
@@ -956,6 +1194,8 @@ function SplitEditorContainer({
           isActive={splitEditorActive === "right"}
           onFocusSide={onActivateRight}
           onCloseSplit={onCloseSplit}
+          pendingJump={pendingJump}
+          onClearPendingJump={onClearPendingJump}
         />
       </ResizablePanel>
     </ResizablePanelGroup>

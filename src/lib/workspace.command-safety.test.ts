@@ -949,3 +949,26 @@ describe("persistent default workspaces (WORKSPACES_ROOT, not os.tmpdir)", () =>
     expect(info.rootDir).not.toContain(path.join(os.tmpdir(), ".hermos"));
   });
 });
+
+describe("Wave 1 resolveCommandSafety permission-gated outside_workspace classification", () => {
+  it("classifies cd expansion/flag refusals with isOutsideWorkspace=true and allows safe powershell inline commands", () => {
+    const dir = fs.mkdtempSync ? "" : "";
+    void dir;
+    if (process.platform === "win32") {
+      const flagRes = resolveCommandSafety("sl -Path C:\\Windows", "C:\\Projects");
+      expect(flagRes.ok).toBe(false);
+      expect(flagRes.isOutsideWorkspace).toBe(true);
+
+      const expRes = resolveCommandSafety("cd %USERPROFILE% && dir", "C:\\Projects");
+      expect(expRes.ok).toBe(false);
+      expect(expRes.isOutsideWorkspace).toBe(true);
+    } else {
+      const expRes = resolveCommandSafety("cd $HOME && ls", "/tmp");
+      expect(expRes.ok).toBe(false);
+      expect(expRes.isOutsideWorkspace).toBe(true);
+    }
+
+    const safePs = resolveCommandSafety('powershell -Command "echo hi"', process.cwd());
+    expect(safePs.ok).toBe(true);
+  });
+});

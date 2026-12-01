@@ -2,8 +2,8 @@ import fs from "fs";
 import path from "path";
 
 /**
- * Recursive per-user filesystem watcher (`fs.watch`) forwarding debounced (100ms) change events to SSE listeners.
- * Filters out ignored directories (.git, node_modules) and handles cleanup on workspace close/error.
+ * Recursive per-user filesystem watcher (`fs.watch`) forwarding debounced (150ms)
+ * change events to SSE listeners and registered workspace hooks (e.g. LSP cache invalidation).
  */
 
 export type FileWatchEventKind = "change" | "delete" | "rename";
@@ -16,12 +16,13 @@ export interface FileWatchEvent {
 }
 
 type Listener = (event: FileWatchEvent) => void;
+type GlobalWatchHook = (workspaceRoot: string, event: FileWatchEvent) => void;
 
 interface WatcherEntry {
   /** Absolute workspace root this watcher is bound to. */
   rootDir: string;
-  /** The underlying Node fs.FSWatcher (null once closed). */
-  watcher: fs.FSWatcher | null;
+  /** Underlying recursive or fallback per-directory FSWatchers. */
+  watchers: fs.FSWatcher[];
   /** Active SSE listeners for this user. */
   listeners: Set<Listener>;
   /** Batch-debounced: accumulate changed paths, flush on single timer. */
@@ -30,18 +31,24 @@ interface WatcherEntry {
   flushTimer: NodeJS.Timeout | null;
 }
 
-// Per-user watcher registry. Active workspace watcher is replaced on workspace switch.
-const watchers = new Map<string, WatcherEntry>();
+const g = globalThis as unknown as {
+  __hermosWatchers?: Map<string, WatcherEntry>;
+  __hermosGlobalWatchHooks?: Set<GlobalWatchHook>;
+};
+
+const watchers = (g.__hermosWatchers ??= new Map<string, WatcherEntry>());
+const globalHooks = (g.__hermosGlobalWatchHooks ??= new Set<GlobalWatchHook>());
 
 const DEBOUNCE_MS = 150;
+const MAX_FALLBACK_DIR_WATCHERS = 400;
 
-// Directories ignored during file change events.
 export const SKIP_DIRS = new Set([
   "node_modules",
   ".git",
   ".svn",
   ".hg",
   ".checkpoints",
+  ".worktrees",
   ".next",
   ".next-build",
   "dist",
@@ -63,7 +70,6 @@ export const SKIP_DIRS = new Set([
   ".ruff_cache",
   ".venv",
   "venv",
-  "env",
   ".tox",
   ".nox",
   ".gradle",
@@ -75,13 +81,20 @@ export const SKIP_DIRS = new Set([
   "temp",
 ]);
 
+/** Registers a process-wide callback invoked whenever any workspace file changes. */
+export function addGlobalWatchHook(hook: GlobalWatchHook): () => void {
+  globalHooks.add(hook);
+  return () => {
+    globalHooks.delete(hook);
+  };
+}
+
 /** Converts absolute workspace path to posix relative path. Returns null if outside root. */
 export function toRel(rootDir: string, abs: string): string | null {
   let rel = path.relative(rootDir, abs);
   if (rel === "" || rel === ".") return ".";
-  // path.relative uses platform separators; normalize to posix for the wire.
   rel = rel.split(path.sep).join("/");
-  if (rel.startsWith("../") || rel === "..") return null; // escaped root
+  if (rel.startsWith("../") || rel === "..") return null;
   return rel;
 }
 
@@ -95,11 +108,9 @@ export function isSkipped(rel: string): boolean {
   return false;
 }
 
-/** Resolves event kind from raw fs.watch event, probing fs to disambiguate renames/deletions. */
 function resolveKind(abs: string, rawType: string): FileWatchEventKind {
   if (rawType === "change") return "change";
   try {
-    // Stat to distinguish create/rename from deletion.
     fs.statSync(abs);
     return "rename";
   } catch {
@@ -107,76 +118,173 @@ function resolveKind(abs: string, rawType: string): FileWatchEventKind {
   }
 }
 
-/** Creates and wires an fs.FSWatcher with debouncing, filtering, and error handling. */
-function createWatcher(userId: string, entry: WatcherEntry): fs.FSWatcher | null {
-  let watcher: fs.FSWatcher;
+function queueChangedPath(
+  entry: WatcherEntry,
+  rel: string,
+  eventType: string,
+): void {
+  const rawKind: FileWatchEventKind = eventType === "change" ? "change" : "rename";
+  entry.pendingPaths.set(rel, rawKind);
+
+  if (entry.flushTimer) clearTimeout(entry.flushTimer);
+  entry.flushTimer = setTimeout(() => {
+    entry.flushTimer = null;
+    const batch = new Map(entry.pendingPaths);
+    entry.pendingPaths.clear();
+    const now = Date.now();
+    for (const [p, rawK] of batch) {
+      const absPath = path.join(entry.rootDir, p);
+      const kind = resolveKind(absPath, rawK);
+      const ev: FileWatchEvent = { path: p, event: kind, timestamp: now };
+      notifyListeners(entry, ev);
+      for (const hook of globalHooks) {
+        try {
+          hook(entry.rootDir, ev);
+        } catch {
+          /* hook errors must not break file watcher */
+        }
+      }
+    }
+  }, DEBOUNCE_MS);
+}
+
+function attachSingleDirWatcher(
+  entry: WatcherEntry,
+  dir: string,
+  recursive: boolean,
+): fs.FSWatcher | null {
+  let w: fs.FSWatcher;
   try {
-    // Recursive watch descriptor across supported platforms.
-    watcher = fs.watch(entry.rootDir, { recursive: true });
-  } catch (err) {
-    // Notify listeners of root deletion on access or permission error.
-    const msg = err instanceof Error ? err.message : "watch failed";
-    console.error(`[file-watcher] could not watch ${entry.rootDir}:`, msg);
-    notifyListeners(entry, {
-      path: ".",
-      event: "delete",
-      timestamp: Date.now(),
-    });
+    w = fs.watch(dir, { recursive });
+  } catch {
     return null;
   }
 
-  watcher.on("change", (eventType, filename) => {
-    // filename can be Buffer (when the path contains non-UTF8 bytes) or string.
+  w.on("change", (eventType, filename) => {
     if (!filename) return;
     const name = typeof filename === "string" ? filename : filename.toString("utf8");
     if (!name) return;
-    // Atomic-write temps (`<file>.hermos-tmp-<pid>-<ts>-<rand>`, see
-    // atomicWriteFile) fire rename storms on every save — filter by the
-    // trailing temp suffix so a legitimate `my.hermos-tmp-notes.txt` still
-    // watches. The final rename to the real path still emits.
     if (/\.hermos-tmp-\d+-\d+-[a-z0-9]+$/.test(name)) return;
 
-    const abs = path.join(entry.rootDir, name);
+    const abs = path.join(dir, name);
     const rel = toRel(entry.rootDir, abs);
-    if (!rel) return; // outside root — ignore
-    if (isSkipped(rel)) return;
+    if (!rel || isSkipped(rel)) return;
 
-    // Accumulate changed paths and resolve kind on debounce flush.
-    const rawKind: FileWatchEventKind = eventType === "change" ? "change" : "rename";
-    entry.pendingPaths.set(rel, rawKind);
-
-    if (entry.flushTimer) clearTimeout(entry.flushTimer);
-    entry.flushTimer = setTimeout(() => {
-      entry.flushTimer = null;
-      const batch = new Map(entry.pendingPaths);
-      entry.pendingPaths.clear();
-      const now = Date.now();
-      for (const [p, rawK] of batch) {
-        const absPath = path.join(entry.rootDir, p);
-        const kind = resolveKind(absPath, rawK);
-        notifyListeners(entry, { path: p, event: kind, timestamp: now });
-      }
-    }, DEBOUNCE_MS);
+    queueChangedPath(entry, rel, eventType);
   });
 
-  watcher.on("error", (err) => {
-    // Handle watcher failure by resetting entry and notifying listeners.
+  w.on("error", (err) => {
     const msg = err instanceof Error ? err.message : "watcher error";
-    console.error(`[file-watcher] watcher error for ${entry.rootDir}:`, msg);
+    const code = (err as NodeJS.ErrnoException)?.code;
+    console.warn(`[file-watcher] watcher warning for ${dir} (${code ?? "ERR"}):`, msg);
     try {
-      watcher.close();
+      w.close();
     } catch {
       /* already closed */
     }
-    entry.watcher = null;
+    entry.watchers = entry.watchers.filter((item) => item !== w);
+
+    // Only emit workspace root deletion if the root directory genuinely no longer exists.
+    // Never emit `{ path: ".", event: "delete" }` on ENOSPC / EMFILE / transient handle resets.
+    if (!fs.existsSync(entry.rootDir)) {
+      notifyListeners(entry, {
+        path: ".",
+        event: "delete",
+        timestamp: Date.now(),
+      });
+    }
+  });
+
+  return w;
+}
+
+/**
+ * Fallback non-recursive directory tree watcher for platforms/filesystems where
+ * `{ recursive: true }` fails or hits inotify limits (skips SKIP_DIRS before watching).
+ */
+function createFilteredDirWatchers(entry: WatcherEntry): fs.FSWatcher[] {
+  const created: fs.FSWatcher[] = [];
+  const queue: string[] = [entry.rootDir];
+
+  while (queue.length > 0 && created.length < MAX_FALLBACK_DIR_WATCHERS) {
+    const dir = queue.shift()!;
+    const rel = toRel(entry.rootDir, dir);
+    if (rel && rel !== "." && isSkipped(rel)) continue;
+
+    const w = attachSingleDirWatcher(entry, dir, false);
+    if (w) created.push(w);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const d of entries) {
+      if (d.isDirectory() && !SKIP_DIRS.has(d.name)) {
+        queue.push(path.join(dir, d.name));
+      }
+    }
+  }
+  return created;
+}
+
+function createWatchers(entry: WatcherEntry): fs.FSWatcher[] {
+  if (!fs.existsSync(entry.rootDir)) {
     notifyListeners(entry, {
       path: ".",
       event: "delete",
       timestamp: Date.now(),
     });
-  });
+    return [];
+  }
 
-  return watcher;
+  try {
+    const recursiveWatcher = fs.watch(entry.rootDir, { recursive: true });
+    recursiveWatcher.on("change", (eventType, filename) => {
+      if (!filename) return;
+      const name = typeof filename === "string" ? filename : filename.toString("utf8");
+      if (!name) return;
+      if (/\.hermos-tmp-\d+-\d+-[a-z0-9]+$/.test(name)) return;
+
+      const abs = path.join(entry.rootDir, name);
+      const rel = toRel(entry.rootDir, abs);
+      if (!rel || isSkipped(rel)) return;
+      queueChangedPath(entry, rel, eventType);
+    });
+    recursiveWatcher.on("error", (err) => {
+      const msg = err instanceof Error ? err.message : "watcher error";
+      const code = (err as NodeJS.ErrnoException)?.code;
+      console.warn(`[file-watcher] watcher warning for ${entry.rootDir} (${code ?? "ERR"}):`, msg);
+      try {
+        recursiveWatcher.close();
+      } catch {
+        /* ignore */
+      }
+      entry.watchers = entry.watchers.filter((w) => w !== recursiveWatcher);
+      if (!fs.existsSync(entry.rootDir)) {
+        notifyListeners(entry, {
+          path: ".",
+          event: "delete",
+          timestamp: Date.now(),
+        });
+      }
+    });
+    return [recursiveWatcher];
+  } catch (err) {
+    // Fall back to filtered per-directory watchers when recursive watching is unsupported (e.g. older Linux kernels).
+    const msg = err instanceof Error ? err.message : "watch failed";
+    console.warn(`[file-watcher] recursive watch unavailable for ${entry.rootDir}, using filtered fallback:`, msg);
+    const fallback = createFilteredDirWatchers(entry);
+    if (fallback.length === 0 && !fs.existsSync(entry.rootDir)) {
+      notifyListeners(entry, {
+        path: ".",
+        event: "delete",
+        timestamp: Date.now(),
+      });
+    }
+    return fallback;
+  }
 }
 
 function notifyListeners(entry: WatcherEntry, event: FileWatchEvent): void {
@@ -184,7 +292,6 @@ function notifyListeners(entry: WatcherEntry, event: FileWatchEvent): void {
     try {
       listener(event);
     } catch (e) {
-      // A listener throwing must not break the others.
       console.error("[file-watcher] listener threw:", e);
     }
   }
@@ -201,7 +308,6 @@ export function subscribeToFileWatch(
 ): () => void {
   let entry = watchers.get(userId);
 
-  // Close existing watcher if workspace root changed.
   if (entry && entry.rootDir !== workspaceRoot) {
     closeWatcher(entry);
     watchers.delete(userId);
@@ -211,16 +317,15 @@ export function subscribeToFileWatch(
   if (!entry) {
     entry = {
       rootDir: workspaceRoot,
-      watcher: null,
+      watchers: [],
       listeners: new Set(),
       pendingPaths: new Map(),
       flushTimer: null,
     };
     watchers.set(userId, entry);
-    entry.watcher = createWatcher(userId, entry);
-  } else if (!entry.watcher) {
-    // Re-create closed watcher if listeners are still present.
-    entry.watcher = createWatcher(userId, entry);
+    entry.watchers = createWatchers(entry);
+  } else if (entry.watchers.length === 0) {
+    entry.watchers = createWatchers(entry);
   }
 
   entry.listeners.add(callback);
@@ -229,7 +334,6 @@ export function subscribeToFileWatch(
     const e = watchers.get(userId);
     if (!e) return;
     e.listeners.delete(callback);
-    // Stop watcher when last listener unsubscribes.
     if (e.listeners.size === 0) {
       stopFileWatch(userId);
     }
@@ -250,13 +354,13 @@ function closeWatcher(entry: WatcherEntry): void {
     entry.flushTimer = null;
   }
   entry.pendingPaths.clear();
-  if (entry.watcher) {
+  for (const w of entry.watchers) {
     try {
-      entry.watcher.close();
+      w.close();
     } catch {
       /* already closed */
     }
-    entry.watcher = null;
   }
+  entry.watchers = [];
   entry.listeners.clear();
 }

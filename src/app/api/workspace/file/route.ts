@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { readdirSync } from "fs";
 import path from "path";
 import { NextRequest, NextResponse } from "next/server";
@@ -16,6 +17,7 @@ import {
   isSubpathOrEqual,
   safePath,
   safePathFromRoot,
+  FileConflictError,
   MAX_FILE_BYTES,
 } from "@/lib/workspace";
 import { ARTIFACTS_DIR } from "@/lib/paths";
@@ -31,6 +33,8 @@ const pathSchema = z.string().trim().min(1).max(300).refine(noNulBytes, {
 const writeSchema = z.object({
   path: pathSchema,
   content: byteCappedContent(MAX_FILE_BYTES),
+  expectedHash: z.string().trim().min(1).max(128).optional(),
+  expectedMtimeMs: z.number().finite().nonnegative().optional(),
 }).refine((d) => noNulBytes(d.content), {
   message: "Content cannot contain NUL bytes",
   path: ["content"],
@@ -134,6 +138,7 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
       ".svg": "image/svg+xml",
       ".bmp": "image/bmp",
       ".ico": "image/x-icon",
+      ".avif": "image/avif",
       ".html": "text/html",
       ".htm": "text/html",
       ".xhtml": "application/xhtml+xml",
@@ -193,18 +198,14 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   const { statSync, existsSync, readFileSync } = await import("fs");
   const ws = await resolveWs(user.id);
 
-  // Directly read absolute artifact files existing on disk (within workspace or the current user's artifacts)
+  // Only short-circuit explicit absolute paths (e.g. direct artifact paths or
+  // absolute paths inside the workspace). Relative paths must check the workspace
+  // FIRST so conversation artifacts never shadow workspace files of the same name.
   const isAbsExisting = path.isAbsolute(rel) && existsSync(rel);
-  let artifactAbs = isAbsExisting
+  const artifactAbs = isAbsExisting
     ? (conversationArtifactDir ? safePathFromRoot(conversationArtifactDir, rel) : null) ??
       safePathFromRoot(artifactUserDir, rel)
     : null;
-  if (!artifactAbs && conversationArtifactDir) {
-    const directPath = path.join(conversationArtifactDir, path.basename(rel));
-    if (existsSync(directPath)) {
-      artifactAbs = safePathFromRoot(conversationArtifactDir, directPath);
-    }
-  }
   const workspaceAbs = isAbsExisting ? safePathFromRoot(ws.rootDir, rel) : null;
   const resolvedAbs = artifactAbs ?? workspaceAbs;
 
@@ -212,8 +213,26 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
     try {
       const stat = statSync(resolvedAbs);
       if (stat.isFile()) {
-        const content = readFileSync(resolvedAbs, "utf8");
-        return ok({ content, file: { path: rel, content, size: stat.size } });
+        if (workspaceAbs && stat.size > 500_000) {
+          const range = await readFileRangeWs(user.id, ws.name, rel, 1, 1000, ws.rootDir);
+          return ok({ content: range.content, file: range });
+        }
+        if (stat.size > MAX_FILE_BYTES) {
+          return apiError(`File too large to open as text (${stat.size} bytes, max ${MAX_FILE_BYTES}).`, 413);
+        }
+        const buf = readFileSync(resolvedAbs);
+        if (buf.subarray(0, 8192).includes(0)) {
+          return ok({
+            content: `(binary file: ${stat.size} bytes — cannot be displayed as text)`,
+            file: { path: rel, content: `(binary file: ${stat.size} bytes — cannot be displayed as text)`, size: stat.size, isBinary: true },
+          });
+        }
+        const content = buf.toString("utf8");
+        const hash = createHash("sha256").update(buf).digest("hex");
+        return ok({
+          content,
+          file: { path: rel, content, size: stat.size, isBinary: false, hash, mtimeMs: stat.mtimeMs },
+        });
       }
     } catch {
       /* fall through to workspace reading */
@@ -358,9 +377,21 @@ export const PUT = withErrorHandler(async (req: NextRequest) => {
 
   const ws = await resolveWs(user.id);
   try {
-    const res = await writeFileWs(user.id, ws.name, parsed.data.path, parsed.data.content, ws.rootDir);
+    const res = await writeFileWs(user.id, ws.name, parsed.data.path, parsed.data.content, ws.rootDir, {
+      expectedHash: parsed.data.expectedHash,
+      expectedMtimeMs: parsed.data.expectedMtimeMs,
+    });
     return ok({ file: res });
   } catch (e) {
+    if (e instanceof FileConflictError) {
+      return apiError(e.message, 409, {
+        code: "FILE_CONFLICT",
+        path: e.path,
+        diskHash: e.diskHash,
+        diskMtimeMs: e.diskMtimeMs,
+        diskContent: e.diskContent,
+      });
+    }
     // writeFileWs validates too (defense in depth behind the schema): map
     // its client errors to 400 so they never surface as 500s.
     const msg = e instanceof Error ? e.message : "Write failed.";

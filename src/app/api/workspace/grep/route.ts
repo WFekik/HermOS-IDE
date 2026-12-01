@@ -4,8 +4,8 @@ import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import {
   getActiveWorkspace,
   ensureDefaultWorkspace,
-  grepWorkspace,
-  type GrepMatch,
+  grepWorkspaceDetailed,
+  type GrepSearchResult,
 } from "@/lib/workspace";
 import {
   withErrorHandler,
@@ -129,9 +129,9 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   let ws = await getActiveWorkspace(user.id);
   if (!ws) ws = await ensureDefaultWorkspace(user.id);
 
-  let matches: GrepMatch[];
+  let search: GrepSearchResult;
   try {
-    matches = await grepWorkspace(user.id, ws.name, q, {
+    search = await grepWorkspaceDetailed(user.id, ws.name, q, {
       maxResults,
       filePattern: filePattern || undefined,
       subPath: subPath || undefined,
@@ -143,7 +143,9 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   }
 
   return ok({
-    matches,
+    matches: search.matches,
+    truncated: search.truncated,
+    reason: search.reason ?? null,
     query: q,
     workspace: { name: ws.name },
   });

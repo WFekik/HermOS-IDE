@@ -30,19 +30,17 @@ export interface ArtifactPanelProps {
   activeArtifactPath?: string;
 }
 
+function extractNodeText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return "";
+}
+
 function AlertBlockquote({ children }: { children: React.ReactNode }) {
-  const text = React.Children.toArray(children)
-    .map((c: any) => {
-      if (typeof c === "string") return c;
-      if (c?.props?.children) {
-        if (Array.isArray(c.props.children)) {
-          return c.props.children.map((child: any) => (typeof child === "string" ? child : "")).join("");
-        }
-        return String(c.props.children);
-      }
-      return "";
-    })
-    .join("");
+  const text = extractNodeText(children);
 
   const match = text.match(/^\[\!(NOTE|IMPORTANT|WARNING|CAUTION|TIP)\]/i);
   if (match) {
@@ -151,7 +149,7 @@ const artifactMarkdownComponents: Components = {
     } else if (src.startsWith("file://")) {
       const cleanPath = src.replace(/^file:\/\//i, "");
       resolvedSrc = `/api/workspace/file?path=${encodeURIComponent(cleanPath)}&raw=true`;
-    } else if (!src.startsWith("http://") && !src.startsWith("https://") && !src.startsWith("data:") && !src.startsWith("blob:")) {
+    } else if (!src.startsWith("http://") && !src.startsWith("https://") && !src.startsWith("data:image/") && !src.startsWith("blob:")) {
       resolvedSrc = `/api/workspace/file?path=${encodeURIComponent(src)}&raw=true`;
     }
 
@@ -190,17 +188,28 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
   const [loading, setLoading] = React.useState<boolean>(false);
   const [copied, setCopied] = React.useState<boolean>(false);
   const [refreshCount, setRefreshCount] = React.useState<number>(0);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const seenKeys = new Set<string>();
-  const displayTabs: string[] = [];
-  for (const p of storeArtifacts) {
-    if (!p) continue;
-    const key = p.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "").replace(/\\/g, "/").split("/").pop()?.toLowerCase() || p;
-    if (!seenKeys.has(key)) {
-      seenKeys.add(key);
-      displayTabs.push(p);
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const displayTabs = React.useMemo(() => {
+    const seenKeys = new Set<string>();
+    const tabs: string[] = [];
+    for (const p of storeArtifacts) {
+      if (!p) continue;
+      const key =
+        p.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "").replace(/\\/g, "/").split("/").pop()?.toLowerCase() || p;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        tabs.push(p);
+      }
     }
-  }
+    return tabs;
+  }, [storeArtifacts]);
 
   const activePath = React.useMemo(() => {
     if (!activeConversationId || displayTabs.length === 0) return "";
@@ -279,23 +288,35 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
     };
   }, [activePath, activeConversationId, refreshCount, t]);
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!content) return;
-    navigator.clipboard.writeText(content);
-    setCopied(true);
-    toast.success(t("artifact_copied"));
-    setTimeout(() => setCopied(false), 2000);
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      toast.success(t("artifact_copied"));
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+    } catch {
+      toast.error(t("copy_failed"));
+    }
   };
 
   const activeFileName = activePath ? activePath.replace(/\\/g, "/").split("/").pop() : t("artifact_canvas");
 
   const [viewMode, setViewMode] = React.useState<"markdown" | "preview" | "code">("markdown");
 
+  React.useEffect(() => {
+    setViewMode("markdown");
+  }, [activePath]);
+
   const previewSrcDoc = React.useMemo(() => {
     if (!content) return "";
-    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https:;">`;
-    if (content.includes("<head>")) {
-      return content.replace("<head>", `<head>${cspMeta}`);
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https:; form-action 'none'; base-uri 'none';">`;
+    if (/<head[^>]*>/i.test(content)) {
+      return content.replace(/<head[^>]*>/i, (match) => `${match}${cspMeta}`);
     }
     return `${cspMeta}${content}`;
   }, [content]);
@@ -303,7 +324,13 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
   const isHtmlOrSvg = React.useMemo(() => {
     if (!activePath) return false;
     const lower = activePath.toLowerCase();
-    return lower.endsWith(".html") || lower.endsWith(".svg") || (content && (content.includes("<!DOCTYPE html>") || content.includes("<svg")));
+    if (lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".svg")) {
+      return true;
+    }
+    return Boolean(
+      content &&
+        /^\s*(?:<!doctype\s+html\b|<html[\s>]|<svg[\s>]|<\?xml\b[\s\S]*<svg[\s>])/i.test(content),
+    );
   }, [activePath, content]);
 
   return (
@@ -418,7 +445,7 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
 
       {/* View Content */}
       {activePath && content ? (
-        viewMode === "preview" ? (
+        viewMode === "preview" && isHtmlOrSvg ? (
           <div className="flex-1 w-full h-full bg-white relative overflow-hidden">
             <iframe
               srcDoc={previewSrcDoc}
@@ -428,7 +455,7 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
             />
           </div>
         ) : viewMode === "code" ? (
-          <div className="flex-1 p-3 overflow-y-auto">
+          <div className="flex-1 min-h-0 p-3 overflow-y-auto">
             <CodeBlock
               language={activePath.split(".").pop() || "text"}
               value={content}

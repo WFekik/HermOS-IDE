@@ -30,11 +30,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet, ApiRequestError } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
@@ -75,6 +70,8 @@ interface GrepResponse {
   matches: GrepMatch[];
   query: string;
   workspace: { name: string };
+  truncated?: boolean;
+  reason?: string;
 }
 
 const MAX_RESULTS_OPTIONS = [50, 100, 200] as const;
@@ -117,6 +114,10 @@ function groupByPath(matches: GrepMatch[]): FileGroup[] {
 
 export function FindInFilesPanel() {
   const { t } = useTranslation();
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
   const open = useAppStore((s) => s.findInFilesOpen);
   const setOpen = useAppStore((s) => s.setFindInFilesOpen);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
@@ -127,6 +128,9 @@ export function FindInFilesPanel() {
   const [maxResults, setMaxResults] = React.useState<number>(100);
 
   const [results, setResults] = React.useState<GrepMatch[] | null>(null);
+  const [truncatedInfo, setTruncatedInfo] = React.useState<{ truncated: boolean; reason?: string }>({
+    truncated: false,
+  });
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -145,6 +149,7 @@ export function FindInFilesPanel() {
     const q = query.trim();
     if (!q) {
       setResults(null);
+      setTruncatedInfo({ truncated: false });
       setLoading(false);
       setError(null);
       return;
@@ -166,16 +171,21 @@ export function FindInFilesPanel() {
         .then((res) => {
           if (cancelled) return;
           setResults(res?.matches ?? []);
+          setTruncatedInfo({
+            truncated: Boolean(res?.truncated),
+            reason: res?.reason,
+          });
         })
         .catch((e: unknown) => {
           if (cancelled) return;
           setResults([]);
+          setTruncatedInfo({ truncated: false });
           if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
-            setError(t("search_not_available_err"));
+            setError(tRef.current("search_not_available_err"));
           } else if (e instanceof ApiRequestError) {
-            setError(e.message || t("search_failed_err"));
+            setError(e.message || tRef.current("search_failed_err"));
           } else {
-            setError(t("search_failed_err"));
+            setError(tRef.current("search_failed_err"));
           }
         })
         .finally(() => {
@@ -186,7 +196,7 @@ export function FindInFilesPanel() {
       cancelled = true;
       clearTimeout(tTimer);
     };
-  }, [query, useRegex, filePattern, maxResults, open, t]);
+  }, [query, useRegex, filePattern, maxResults, open]);
 
   // Keyboard: Esc is handled by Dialog. ⌘F inside the dialog focuses the
   // search input (browser default for ⌘F is hijacked to prevent clashing
@@ -367,12 +377,12 @@ export function FindInFilesPanel() {
         <DialogFooter className="px-4 py-2.5 border-t bg-muted/30 flex-row items-center justify-between sm:justify-between shrink-0">
           <span className="text-[11px] font-mono text-muted-foreground tabular-nums">
             {hasQuery && !loading && !error && results
-              ? t("results_in_files", {
+              ? `${t("results_in_files", {
                   matches: totalMatches,
                   matchesLabel: totalMatches === 1 ? t("result_singular") : t("results_plural"),
                   files: totalFiles,
                   filesLabel: totalFiles === 1 ? t("file_singular") : t("files_plural"),
-                })
+                })}${truncatedInfo.truncated ? ` (truncated${truncatedInfo.reason ? `: ${truncatedInfo.reason}` : ""})` : ""}`
               : "\u00A0"}
           </span>
           <Button
@@ -546,42 +556,5 @@ function ResultsSkeleton() {
         </div>
       ))}
     </div>
-  );
-}
-
-/* ------------------------------------------------------------------ *
- * LoaderGlyph — small re-export for callers that want a tiny inline
- * spinner (e.g. embedding the search state in a tooltip).
- * ------------------------------------------------------------------ */
-export function FindInFilesSpinner({ className }: { className?: string }) {
-  return <Loader2 className={cn("size-3 animate-spin", className)} />;
-}
-
-/** Re-exported for callers that want to dispatch open-file events with
- *  line/column metadata (kept here so the event shape is owned by the
- *  panel that originally introduced it). */
-export function dispatchFindInFilesOpenFile(detail: OpenFileDetail) {
-  dispatchOpenFile(detail);
-}
-
-/** Re-exported so tooltips elsewhere (e.g. top-bar) can describe the
- *  panel without re-importing internal types. */
-export type { OpenFileDetail as FindInFilesOpenFileDetail };
-
-/** A tooltip helper for buttons that trigger the find-in-files overlay.
- *  Renders a short label with the ⌘⇧F shortcut. */
-export function FindInFilesTriggerTooltip({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const { t } = useTranslation();
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent side="bottom" className="text-[11px]">
-        {t("find_in_files_shortcut")}
-      </TooltipContent>
-    </Tooltip>
   );
 }

@@ -1,4 +1,5 @@
 import { execFile as execFileCb } from "child_process";
+import fs from "fs";
 import { promisify } from "util";
 import path from "path";
 
@@ -41,6 +42,7 @@ export interface GitDiffFile {
   additions: number;
   deletions: number;
   patch: string;
+  binary?: boolean;
 }
 
 export interface GitDiffResult {
@@ -122,16 +124,42 @@ async function gitExec(rootDir: string, args: string[]): Promise<GitExecResult> 
   }
 }
 
-/** Convert a possibly-quoted git path to a plain posix-relative path, decoding C-style escapes. */
+/** Convert a possibly-quoted git path to a plain posix-relative path, decoding UTF-8 octal and C escapes. */
 function unquoteGitPath(p: string): string {
   if (!p) return p;
   if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) {
     const inner = p.slice(1, -1);
-    try {
-      return JSON.parse(`"${inner}"`) as string;
-    } catch {
-      return inner;
+    const bytes: number[] = [];
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === "\\" && i + 1 < inner.length) {
+        const next = inner[i + 1];
+        if (/^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+          bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8));
+          i += 3;
+          continue;
+        }
+        const escMap: Record<string, number> = {
+          a: 7,
+          b: 8,
+          t: 9,
+          n: 10,
+          v: 11,
+          f: 12,
+          r: 13,
+          "\\": 92,
+          '"': 34,
+        };
+        if (next in escMap) {
+          bytes.push(escMap[next]);
+          i += 1;
+          continue;
+        }
+      }
+      const utf8 = Buffer.from(ch, "utf8");
+      for (const b of utf8) bytes.push(b);
     }
+    return Buffer.from(bytes).toString("utf8");
   }
   return p;
 }
@@ -170,8 +198,6 @@ export async function gitStatus(rootDir: string): Promise<GitStatus> {
     "status",
     "--porcelain=v2",
     "--branch",
-    // Don't surface ignored files — they'd just be noise in the UI.
-    "--no-renames",
   ]);
   if (!res.ok) return emptyStatus();
 
@@ -225,27 +251,42 @@ export async function gitStatus(rootDir: string): Promise<GitStatus> {
     const X_UNMODIFIED = x === " " || x === ".";
     const Y_UNMODIFIED = y === " " || y === ".";
 
-    // Extract path: 9th field for ordinary entries, or "new" path for renames.
-    const pathStart = findPathStart(line);
+    // Extract path: 9th field for ordinary (`1`), 10th (`<new>\t<orig>`) for renames/copies (`2`),
+    // and 11th for unmerged (`u`) entries (which include 3 stage modes + 3 stage OIDs).
+    const pathStart = line.startsWith("u ")
+      ? findNthFieldStart(line, 10)
+      : line.startsWith("2 ")
+        ? findNthFieldStart(line, 9)
+        : findPathStart(line);
     if (pathStart === -1) continue;
-    let rawPath = line.slice(pathStart);
-    // For renamed entries, rawPath is "old\tnew" — take the new path.
-    if (rawPath.includes("\t")) {
-      const parts = rawPath.split("\t");
-      rawPath = parts[parts.length - 1];
+    const rawPathField = line.slice(pathStart);
+    let newPathRaw = rawPathField;
+    let oldPathRaw: string | undefined;
+    if (rawPathField.includes("\t")) {
+      const parts = rawPathField.split("\t");
+      newPathRaw = parts[0];
+      oldPathRaw = parts[1];
     }
-    const p = unquoteGitPath(rawPath.trim());
+    const p = unquoteGitPath(newPathRaw.trim());
     if (!p) continue;
     const posix = toPosix(p);
+    const oldPosix = oldPathRaw ? toPosix(unquoteGitPath(oldPathRaw.trim())) : undefined;
 
     // Staged: X is a real status char (not unmodified, not '?').
     if (!X_UNMODIFIED && x !== "?") {
-      status.staged.push({ path: posix, status: x as GitFileStatus });
+      status.staged.push({
+        path: posix,
+        status: x as GitFileStatus,
+        ...(oldPosix ? { oldPath: oldPosix } : {}),
+      });
       status.clean = false;
     }
     // Unstaged (modified): Y is a real status char (not unmodified, not '?').
     if (!Y_UNMODIFIED && y !== "?") {
-      status.modified.push({ path: posix, status: y as GitFileStatus });
+      status.modified.push({
+        path: posix,
+        status: y as GitFileStatus,
+      });
       status.clean = false;
     }
   }
@@ -253,17 +294,22 @@ export async function gitStatus(rootDir: string): Promise<GitStatus> {
   return status;
 }
 
-/** Find character offset where path field begins (after 8 space-delimited fields). */
-function findPathStart(line: string): number {
+/** Find character offset where the Nth space-delimited field begins. */
+function findNthFieldStart(line: string, fieldsToSkip: number): number {
   let spaces = 0;
   let i = 0;
-  for (; i < line.length && spaces < 8; i++) {
+  for (; i < line.length && spaces < fieldsToSkip; i++) {
     if (line[i] === " ") {
       spaces++;
       while (i + 1 < line.length && line[i + 1] === " ") i++;
     }
   }
-  return spaces === 8 ? i : -1;
+  return spaces === fieldsToSkip ? i : -1;
+}
+
+/** Find character offset where path field begins (after 8 space-delimited fields). */
+function findPathStart(line: string): number {
+  return findNthFieldStart(line, 8);
 }
 
 function emptyDiff(): GitDiffResult {
@@ -296,14 +342,20 @@ function parseUnifiedDiff(diff: string): GitDiffResult {
 
 function parseDiffChunk(chunk: string): GitDiffFile | null {
   const lines = chunk.split("\n");
-  let path = "";
+  let headerPath = "";
+  let filePath = "";
   let status: GitDiffFile["status"] = "modified";
   let additions = 0;
   let deletions = 0;
   let inHunk = false;
+  let binary = false;
 
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
+      const m = line.match(/^diff --git (?:"a\/([^"]+)"|a\/(\S+)) (?:"b\/([^"]+)"|b\/(\S+))/);
+      if (m) {
+        headerPath = unquoteGitPath(m[3] || m[4] || m[1] || m[2] || "");
+      }
       continue;
     }
     if (line.startsWith("new file mode")) {
@@ -319,42 +371,35 @@ function parseDiffChunk(chunk: string): GitDiffFile | null {
       continue;
     }
     if (line.startsWith("copy from") || line.startsWith("copy to")) {
-      // Treat copies like renames for UI purposes — they show up as a new
-      // path with a "from" link.
       status = "renamed";
+      continue;
+    }
+    if (line.startsWith("Binary files ") || line === "GIT binary patch") {
+      binary = true;
       continue;
     }
     if (line.startsWith("+++ ")) {
       if (line === "+++ /dev/null") {
-        // Deletion — path comes from `--- a/<path>` below.
         continue;
       }
-      // `+++ b/<path>` or `+++ "b/path with space"`.
       const raw = line.slice(4);
-      if (raw.startsWith("b/")) {
-        path = unquoteGitPath(raw.slice(2));
-      } else if (raw.startsWith("a/")) {
-        // Defensive — git shouldn't do this for +++, but handle it.
-        path = unquoteGitPath(raw.slice(2));
+      if (raw.startsWith("b/") || raw.startsWith("a/")) {
+        filePath = unquoteGitPath(raw.slice(2));
       } else {
-        path = unquoteGitPath(raw);
+        filePath = unquoteGitPath(raw);
       }
       continue;
     }
     if (line.startsWith("--- ")) {
       if (line === "--- /dev/null") {
-        // New file — path already captured from +++ b/.
         continue;
       }
-      if (!path) {
-        // Deletion: capture path from --- a/<path> when +++ was /dev/null.
+      if (!filePath) {
         const raw = line.slice(4);
-        if (raw.startsWith("a/")) {
-          path = unquoteGitPath(raw.slice(2));
-        } else if (raw.startsWith("b/")) {
-          path = unquoteGitPath(raw.slice(2));
+        if (raw.startsWith("a/") || raw.startsWith("b/")) {
+          filePath = unquoteGitPath(raw.slice(2));
         } else {
-          path = unquoteGitPath(raw);
+          filePath = unquoteGitPath(raw);
         }
       }
       continue;
@@ -364,29 +409,41 @@ function parseDiffChunk(chunk: string): GitDiffFile | null {
       continue;
     }
     if (line.startsWith("diff --git")) {
-      // Shouldn't reach here (we split on `diff --git `), but defensive.
       break;
     }
     if (!inHunk) continue;
-    // Inside a hunk — count + / - lines (NOT +++ / --- which are headers).
     if (line.startsWith("+")) {
       additions++;
     } else if (line.startsWith("-")) {
       deletions++;
     }
-    // Context lines (start with space) and `\ No newline at end of file`
-    // are not counted.
   }
 
-  if (!path) return null;
+  const finalPath = filePath || headerPath;
+  if (!finalPath) return null;
 
-  // Truncate patch text to MAX_PATCH_CHARS if oversized.
   const patch =
     chunk.length > MAX_PATCH_CHARS
       ? chunk.slice(0, MAX_PATCH_CHARS) + "\n…[patch truncated]"
       : chunk;
 
-  return { path, status, additions, deletions, patch };
+  return {
+    path: finalPath,
+    status,
+    additions,
+    deletions,
+    patch,
+    ...(binary ? { binary: true } : {}),
+  };
+}
+
+function isRealPathInside(target: string, base: string): boolean {
+  const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const t = norm(target);
+  const b = norm(base);
+  if (t === b) return true;
+  const bSep = b.endsWith(path.sep) ? b : b + path.sep;
+  return t.startsWith(bSep);
 }
 
 /** Run `git diff` for unstaged or staged changes, optionally filtered by relative path. */
@@ -417,17 +474,95 @@ export async function gitDiff(
     }
 
     if (parsed.files.length === 0) {
+      const fsPromises = fs.promises;
+      const resolvedRoot = path.resolve(rootDir);
+      const absFile = path.resolve(resolvedRoot, opts.path);
+      const relCheck = path.relative(resolvedRoot, absFile);
+      if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+        return emptyDiff();
+      }
+      const [realRoot, realFile, lstatRes] = await Promise.all([
+        fsPromises.realpath(resolvedRoot).catch(() => null),
+        fsPromises.realpath(absFile).catch(() => null),
+        fsPromises.lstat(absFile).catch(() => null),
+      ]);
+      if (
+        !realRoot ||
+        !realFile ||
+        !lstatRes ||
+        lstatRes.isSymbolicLink() ||
+        !lstatRes.isFile() ||
+        !isRealPathInside(realFile, realRoot)
+      ) {
+        return emptyDiff();
+      }
+
+      const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
       const untrackedRes = await gitExec(rootDir, [
         "diff",
         "--no-renames",
         "--no-color",
         "--no-index",
         "--",
-        "/dev/null",
+        nullDevice,
         opts.path,
       ]);
       if ((untrackedRes.ok || untrackedRes.exitCode === 1) && untrackedRes.stdout.trim().length > 0) {
         parsed = parseUnifiedDiff(untrackedRes.stdout);
+      } else if (lstatRes.size <= 512_000) {
+        // Fallback for untracked files when `git diff --no-index` with NUL yields empty on some Git builds.
+        const buf = await fsPromises.readFile(realFile).catch(() => null);
+        if (buf) {
+          const isBin = buf.subarray(0, 8192).includes(0);
+          const cleanPath = toPosix(opts.path);
+          if (isBin) {
+            parsed = {
+              files: [
+                {
+                  path: cleanPath,
+                  status: "added",
+                  additions: 0,
+                  deletions: 0,
+                  binary: true,
+                  patch: `diff --git a/${cleanPath} b/${cleanPath}\nnew file mode 100644\nBinary files /dev/null and b/${cleanPath} differ\n`,
+                },
+              ],
+              totalAdditions: 0,
+              totalDeletions: 0,
+            };
+          } else {
+            const text = buf.toString("utf8");
+            const lines = text === "" ? [] : text.split(/\r?\n/);
+            if (text.endsWith("\n") && lines.length > 0) lines.pop();
+            const plusLines = lines.map((l) => `+${l}`).join("\n");
+            const patch = [
+              `diff --git a/${cleanPath} b/${cleanPath}`,
+              "new file mode 100644",
+              "--- /dev/null",
+              `+++ b/${cleanPath}`,
+              `@@ -0,0 +1,${lines.length} @@`,
+              plusLines,
+            ]
+              .filter(Boolean)
+              .join("\n");
+            parsed = {
+              files: [
+                {
+                  path: cleanPath,
+                  status: "added",
+                  additions: lines.length,
+                  deletions: 0,
+                  patch:
+                    patch.length > MAX_PATCH_CHARS
+                      ? patch.slice(0, MAX_PATCH_CHARS) + "\n…[patch truncated]"
+                      : patch,
+                },
+              ],
+              totalAdditions: lines.length,
+              totalDeletions: 0,
+            };
+          }
+        }
       }
     }
   }
@@ -651,21 +786,29 @@ export async function gitWorktreeAdd(
   rootDir: string,
   branch: string,
   targetPath: string,
-): Promise<{ ok: boolean; path: string }> {
-  if (!rootDir) return { ok: false, path: targetPath };
-  if (!isValidBranchName(branch)) return { ok: false, path: targetPath };
+  opts?: { createBranch?: boolean },
+): Promise<{ ok: boolean; path: string; error?: string }> {
+  if (!rootDir) return { ok: false, path: targetPath, error: "Workspace root is missing." };
+  if (!isValidBranchName(branch)) return { ok: false, path: targetPath, error: "Invalid branch name." };
   const confined = confineWorktreePath(rootDir, targetPath);
-  if (!confined) return { ok: false, path: targetPath };
+  if (!confined) {
+    return {
+      ok: false,
+      path: targetPath,
+      error: "Worktree path must be inside .worktrees/<name> within the workspace.",
+    };
+  }
 
-  const res = await gitExec(rootDir, [
-    "worktree",
-    "add",
-    confined,
-    "--",
-    branch,
-  ]);
+  const args = opts?.createBranch
+    ? ["worktree", "add", "-b", branch, confined]
+    : ["worktree", "add", confined, "--", branch];
+  const res = await gitExec(rootDir, args);
   if (!res.ok) {
-    return { ok: false, path: confined };
+    return {
+      ok: false,
+      path: confined,
+      error: res.stderr || res.stdout || "Failed to create worktree.",
+    };
   }
   return { ok: true, path: confined };
 }
@@ -736,4 +879,223 @@ export async function gitCheckout(
     return { ok: false, reason: "conflict", stderr: res.stderr };
   }
   return { ok: false, reason: "error", stderr: res.stderr };
+}
+
+export interface GitOpResult {
+  ok: boolean;
+  stdout?: string;
+  stderr?: string;
+  error?: string;
+  hash?: string;
+}
+
+/** Validate repo-relative paths passed to git mutations (rejects flags, traversals, NUL). */
+function sanitizeGitPaths(paths: string[]): string[] | null {
+  const out: string[] = [];
+  for (const p of paths) {
+    if (typeof p !== "string") return null;
+    const trimmed = p.trim();
+    if (!trimmed || trimmed.includes("\u0000") || trimmed.length > 500) return null;
+    const posix = trimmed.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!posix || posix === "." || posix.startsWith("/") || posix.split("/").includes("..")) {
+      return null;
+    }
+    out.push(posix);
+  }
+  return out;
+}
+
+/** Stage specified paths (or all changes when `paths` is omitted/empty). */
+export async function gitStage(
+  rootDir: string,
+  paths?: string[],
+): Promise<GitOpResult> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  if (!paths || paths.length === 0) {
+    const res = await gitExec(rootDir, ["add", "-A"]);
+    return res.ok ? { ok: true } : { ok: false, stderr: res.stderr, error: res.stderr || "Failed to stage changes." };
+  }
+  const clean = sanitizeGitPaths(paths);
+  if (!clean || clean.length === 0) return { ok: false, error: "Invalid file paths." };
+  const res = await gitExec(rootDir, ["add", "-A", "--", ...clean]);
+  return res.ok ? { ok: true } : { ok: false, stderr: res.stderr, error: res.stderr || "Failed to stage files." };
+}
+
+/** Unstage specified paths (or all staged changes when `paths` is omitted/empty). */
+export async function gitUnstage(
+  rootDir: string,
+  paths?: string[],
+): Promise<GitOpResult> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  const hasHead = (await gitExec(rootDir, ["rev-parse", "--verify", "HEAD"])).ok;
+  if (!paths || paths.length === 0) {
+    const args = hasHead ? ["reset", "-q", "HEAD"] : ["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."];
+    const res = await gitExec(rootDir, args);
+    return res.ok ? { ok: true } : { ok: false, stderr: res.stderr, error: res.stderr || "Failed to unstage changes." };
+  }
+  const clean = sanitizeGitPaths(paths);
+  if (!clean || clean.length === 0) return { ok: false, error: "Invalid file paths." };
+  const args = hasHead
+    ? ["reset", "-q", "HEAD", "--", ...clean]
+    : ["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--", ...clean];
+  const res = await gitExec(rootDir, args);
+  return res.ok ? { ok: true } : { ok: false, stderr: res.stderr, error: res.stderr || "Failed to unstage files." };
+}
+
+/**
+ * Discard unstaged changes in tracked files, or delete explicitly listed untracked files
+ * confined strictly inside `rootDir`.
+ */
+export async function gitDiscard(
+  rootDir: string,
+  paths: string[],
+): Promise<GitOpResult> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  const clean = sanitizeGitPaths(paths);
+  if (!clean || clean.length === 0) return { ok: false, error: "Paths are required to discard." };
+
+  const status = await gitStatus(rootDir);
+  const untrackedRoots = status.untracked.map((u) => u.path.replace(/\/+$/, ""));
+  const trackedToRestore: string[] = [];
+  const untrackedToRemove: string[] = [];
+
+  for (const rel of clean) {
+    const normRel = rel.replace(/\/+$/, "");
+    if (!normRel) continue;
+    const isUntracked = untrackedRoots.some(
+      (u) => normRel === u || normRel.startsWith(`${u}/`),
+    );
+    if (isUntracked) untrackedToRemove.push(normRel);
+    else trackedToRestore.push(rel);
+  }
+
+  if (trackedToRestore.length > 0) {
+    const res = await gitExec(rootDir, ["checkout", "--", ...trackedToRestore]);
+    if (!res.ok) {
+      return { ok: false, stderr: res.stderr, error: res.stderr || "Failed to discard tracked changes." };
+    }
+  }
+
+  if (untrackedToRemove.length > 0) {
+    const fsPromises = fs.promises;
+    const base = path.resolve(rootDir);
+    const realBase = await fsPromises.realpath(base).catch(() => null);
+    if (!realBase) {
+      return { ok: false, error: "Workspace root could not be resolved." };
+    }
+    for (const rel of untrackedToRemove) {
+      const abs = path.resolve(base, rel);
+      const check = path.relative(base, abs);
+      if (check.startsWith("..") || path.isAbsolute(check)) {
+        return { ok: false, error: `Refused to remove escaping path: ${rel}` };
+      }
+      const realParent = await fsPromises.realpath(path.dirname(abs)).catch(() => null);
+      if (!realParent || !isRealPathInside(realParent, realBase)) {
+        return { ok: false, error: `Refused to remove symlink-escaping path: ${rel}` };
+      }
+      await fsPromises.rm(abs, { recursive: true, force: true });
+    }
+  }
+
+  return { ok: true };
+}
+
+/** Create a commit with the staged changes. */
+export async function gitCommit(
+  rootDir: string,
+  message: string,
+  opts?: { amend?: boolean },
+): Promise<GitOpResult> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  const msg = (message || "").trim();
+  if (!msg || msg.includes("\u0000")) {
+    return { ok: false, error: "Commit message is required." };
+  }
+  const args = ["commit", "-m", msg];
+  if (opts?.amend) args.push("--amend");
+  const res = await gitExec(rootDir, args);
+  if (!res.ok) {
+    return {
+      ok: false,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      error: res.stderr || res.stdout || "Commit failed.",
+    };
+  }
+  const shaRes = await gitExec(rootDir, ["rev-parse", "--short", "HEAD"]);
+  return {
+    ok: true,
+    stdout: res.stdout,
+    hash: shaRes.ok ? shaRes.stdout.trim() : undefined,
+  };
+}
+
+/** Create a new local branch (optionally checking it out immediately). */
+export async function gitCreateBranch(
+  rootDir: string,
+  branch: string,
+  opts?: { checkout?: boolean; from?: string },
+): Promise<GitOpResult & { branch?: string }> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  if (!isValidBranchName(branch)) {
+    return { ok: false, error: "Invalid branch name." };
+  }
+  if (opts?.from && !isValidBranchName(opts.from)) {
+    return { ok: false, error: "Invalid start ref." };
+  }
+  const args = opts?.checkout ? ["checkout", "-b", branch] : ["branch", branch];
+  if (opts?.from) args.push(opts.from);
+  const res = await gitExec(rootDir, args);
+  if (!res.ok) {
+    return { ok: false, stderr: res.stderr, error: res.stderr || "Failed to create branch." };
+  }
+  return { ok: true, branch };
+}
+
+function isValidRemoteName(name: string): boolean {
+  return /^[A-Za-z0-9._-]{1,64}$/.test(name) && !name.startsWith("-");
+}
+
+/** Pull from remote cleanly (non-interactive). */
+export async function gitPull(
+  rootDir: string,
+  opts?: { remote?: string; branch?: string; rebase?: boolean },
+): Promise<GitOpResult> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  const args = ["pull"];
+  if (opts?.rebase) args.push("--rebase");
+  if (opts?.remote) {
+    if (!isValidRemoteName(opts.remote)) return { ok: false, error: "Invalid remote name." };
+    args.push(opts.remote);
+    if (opts.branch) {
+      if (!isValidBranchName(opts.branch)) return { ok: false, error: "Invalid branch name." };
+      args.push(opts.branch);
+    }
+  }
+  const res = await gitExec(rootDir, args);
+  return res.ok
+    ? { ok: true, stdout: res.stdout, stderr: res.stderr }
+    : { ok: false, stdout: res.stdout, stderr: res.stderr, error: res.stderr || res.stdout || "Pull failed." };
+}
+
+/** Push to remote cleanly (non-interactive). */
+export async function gitPush(
+  rootDir: string,
+  opts?: { remote?: string; branch?: string; setUpstream?: boolean },
+): Promise<GitOpResult> {
+  if (!rootDir) return { ok: false, error: "Workspace root is missing." };
+  const args = ["push"];
+  if (opts?.setUpstream) args.push("-u");
+  if (opts?.remote) {
+    if (!isValidRemoteName(opts.remote)) return { ok: false, error: "Invalid remote name." };
+    args.push(opts.remote);
+    if (opts.branch) {
+      if (!isValidBranchName(opts.branch)) return { ok: false, error: "Invalid branch name." };
+      args.push(opts.branch);
+    }
+  }
+  const res = await gitExec(rootDir, args);
+  return res.ok
+    ? { ok: true, stdout: res.stdout, stderr: res.stderr }
+    : { ok: false, stdout: res.stdout, stderr: res.stderr, error: res.stderr || res.stdout || "Push failed." };
 }

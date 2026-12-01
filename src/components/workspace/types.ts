@@ -10,7 +10,31 @@
  */
 
 import { apiGet, apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
+import { getDefaultShell, type PlatformShell } from "@/lib/platform";
 import type { TerminalResponse } from "@/lib/types";
+import type {
+  LspCompletionItem,
+  LspCompletionsResult,
+  LspDiagnostic,
+  LspHoverResult,
+  LspLocation,
+  LspRange,
+  LspServerStatus,
+  LspSeverity,
+  LspSymbolNode,
+} from "@/lib/lsp/types";
+
+export type {
+  LspCompletionItem,
+  LspCompletionsResult,
+  LspDiagnostic,
+  LspHoverResult,
+  LspLocation,
+  LspRange,
+  LspServerStatus,
+  LspSeverity,
+  LspSymbolNode,
+};
 
 // Types — mirror the server-side contract from src/lib/workspace.ts
 
@@ -47,6 +71,13 @@ export interface WorkspaceFile {
   endLine?: number;
   /** True when the backend detected binary content. Never editable. */
   isBinary?: boolean;
+  /** True when the backend classified the binary file as an image/media asset. */
+  isImage?: boolean;
+  /** MIME type reported for image/media files. */
+  mimeType?: string;
+  /** Content SHA-256 hash & mtime returned by backend for optimistic concurrency. */
+  hash?: string;
+  mtimeMs?: number;
 }
 
 export interface CommandResult extends TerminalResponse {
@@ -62,9 +93,14 @@ export const workspaceKeys = {
   list: ["workspace", "list"] as const,
   /** Default file-content query (no range). */
   file: (path: string) => ["workspace", "file", path] as const,
+  /** Full-file paged load (bypasses the 500KB auto-page slice). */
+  fileFull: (path: string) => ["workspace", "file-full", path] as const,
   /** Range-read query for a file (startLine/endLine inclusive, 1-based). */
   fileRange: (path: string, start: number, end: number) =>
     ["workspace", "file-range", path, start, end] as const,
+  lspDiagnostics: (path?: string) =>
+    ["workspace", "lsp-diagnostics", path ?? "__all__"] as const,
+  lspStatus: ["workspace", "lsp-status"] as const,
 };
 
 /* ------------------------------------------------------------------ *
@@ -74,12 +110,27 @@ export const workspaceKeys = {
 /** File extensions supported by the lightweight formatter. */
 const FORMATTABLE_EXTS = new Set([
   ".json",
+  ".jsonc",
   ".ts",
   ".tsx",
+  ".mts",
+  ".cts",
   ".js",
   ".jsx",
+  ".mjs",
+  ".cjs",
   ".css",
+  ".scss",
+  ".less",
+  ".html",
   ".md",
+  ".mdx",
+  ".yaml",
+  ".yml",
+  ".rs",
+  ".py",
+  ".pyi",
+  ".go",
 ]);
 
 /** Return true if the path's extension is supported by the formatter. */
@@ -125,9 +176,11 @@ interface TreeResponse {
 interface FileResponse {
   file: WorkspaceFile;
 }
-interface WriteResponse {
+export interface WriteResponse {
   path: string;
   bytes?: number;
+  hash?: string;
+  mtimeMs?: number;
 }
 interface CreateResponse {
   path: string;
@@ -199,19 +252,81 @@ export async function fetchFileRange(
   return res.file;
 }
 
+const FULL_FILE_CHUNK_LINES = 1000;
+const FULL_FILE_MAX_CHUNKS = 100;
+
+/**
+ * Load a complete multi-page text file by stitching 1000-line `/api/workspace/file`
+ * range chunks sequentially so large (>500KB) files are loaded cleanly in full.
+ */
+export async function fetchFullFile(
+  path: string,
+  totalLinesHint?: number,
+): Promise<WorkspaceFile> {
+  const first = await fetchFileRange(path, 1, FULL_FILE_CHUNK_LINES);
+  const total = first.totalLines ?? totalLinesHint ?? first.endLine ?? 0;
+  let lastEnd = first.endLine ?? (first.content ? first.content.split("\n").length : 0);
+  if (!total || lastEnd >= total || first.isBinary) {
+    return {
+      ...first,
+      startLine: 1,
+      endLine: lastEnd || total,
+      totalLines: total || lastEnd,
+      truncated: false,
+    };
+  }
+
+  const chunks: string[] = [first.content];
+  let hash = first.hash;
+  let mtimeMs = first.mtimeMs;
+  let count = 1;
+
+  while (lastEnd < total && count < FULL_FILE_MAX_CHUNKS) {
+    const nextStart = lastEnd + 1;
+    const nextEnd = Math.min(total, nextStart + FULL_FILE_CHUNK_LINES - 1);
+    const page = await fetchFileRange(path, nextStart, nextEnd);
+    const pageEnd = page.endLine ?? nextEnd;
+    if (pageEnd <= lastEnd) break;
+    chunks.push(page.content);
+    lastEnd = pageEnd;
+    if (page.hash) hash = page.hash;
+    if (page.mtimeMs !== undefined) mtimeMs = page.mtimeMs;
+    count++;
+  }
+
+  return {
+    ...first,
+    content: chunks.join("\n"),
+    startLine: 1,
+    endLine: lastEnd,
+    totalLines: total,
+    truncated: lastEnd < total,
+    hash,
+    mtimeMs,
+  };
+}
+
+export interface SaveFileOptions {
+  expectedHash?: string;
+  expectedMtimeMs?: number;
+}
+
 export async function putFile(
   path: string,
   content: string,
+  opts?: SaveFileOptions,
 ): Promise<WriteResponse> {
-  // api-client.ts does not export an apiPut helper; use fetch directly with
-  // the same envelope parsing semantics (throws ApiRequestError on { error }).
+  const body: Record<string, unknown> = { path, content };
+  if (opts?.expectedHash !== undefined) body.expectedHash = opts.expectedHash;
+  if (opts?.expectedMtimeMs !== undefined) body.expectedMtimeMs = opts.expectedMtimeMs;
+
   const res = await fetch("/api/workspace/file", {
     method: "PUT",
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ path, content }),
+    body: JSON.stringify(body),
     credentials: "include",
   });
   const text = await res.text();
@@ -236,7 +351,27 @@ export async function putFile(
     const e = json as { error: string; code?: string; details?: unknown };
     throw new ApiRequestError(e.error, e.code, res.status, e.details);
   }
-  return json as WriteResponse;
+  if (!res.ok) {
+    throw new ApiRequestError(
+      `HTTP ${res.status} ${res.statusText}`.trim(),
+      undefined,
+      res.status,
+      json,
+    );
+  }
+  const envelope = json as { file?: WriteResponse } & WriteResponse;
+  return envelope?.file ?? envelope;
+}
+
+export async function autosaveFile(
+  path: string,
+  content: string,
+  opts?: SaveFileOptions,
+): Promise<WriteResponse> {
+  const body: Record<string, unknown> = { path, content };
+  if (opts?.expectedHash !== undefined) body.expectedHash = opts.expectedHash;
+  if (opts?.expectedMtimeMs !== undefined) body.expectedMtimeMs = opts.expectedMtimeMs;
+  return apiPost<WriteResponse>("/api/workspace/autosave", body);
 }
 
 export async function createFile(
@@ -262,10 +397,98 @@ export async function renamePath(
   return apiPost<RenameResponse>("/api/workspace/rename", { from, to, overwrite: opts?.overwrite ?? false });
 }
 
-export async function runCommand(command: string): Promise<CommandResponse> {
-  // Arbitrary user commands (npm install, test suites, long builds) can run
-  // well past the 30s default; give them the same budget as the terminal.
-  return apiPost<CommandResponse>("/api/workspace/command", { command }, { timeoutMs: 10 * 60_000 });
+export async function runCommand(
+  command: string,
+  opts?: { signal?: AbortSignal; shell?: PlatformShell; cwd?: string },
+): Promise<CommandResponse> {
+  const res = await apiPost<TerminalResponse>(
+    "/api/terminal/run",
+    { command, shell: opts?.shell ?? getDefaultShell() },
+    { timeoutMs: 10 * 60_000, signal: opts?.signal },
+  );
+  return {
+    ...res,
+    cwd: opts?.cwd ?? "",
+  };
+}
+
+// LSP client helpers
+
+export interface LspDiagnosticsResponse {
+  diagnostics: LspDiagnostic[];
+  truncated: boolean;
+  source: string;
+  serverAvailable: boolean;
+  path: string | null;
+}
+
+export async function fetchLspDiagnostics(path?: string): Promise<LspDiagnosticsResponse> {
+  return apiGet<LspDiagnosticsResponse>("/api/lsp/diagnostics", {
+    query: path ? { path } : undefined,
+  });
+}
+
+export async function syncLspDiagnostics(
+  path: string,
+  content?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<LspDiagnosticsResponse> {
+  return apiPost<LspDiagnosticsResponse>(
+    "/api/lsp/diagnostics",
+    content !== undefined ? { path, content } : { path },
+    { signal: opts?.signal },
+  );
+}
+
+export async function clearLspBuffer(path: string): Promise<void> {
+  await apiDelete(`/api/lsp/diagnostics?path=${encodeURIComponent(path)}`);
+}
+
+export async function fetchLspHover(
+  path: string,
+  line: number,
+  col: number,
+  content?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<{ hover: LspHoverResult | null; source: string; serverAvailable: boolean }> {
+  return apiPost("/api/lsp/hover", { path, line, col, content }, { signal: opts?.signal });
+}
+
+export async function fetchLspDefinition(
+  path: string,
+  line: number,
+  col: number,
+  content?: string,
+): Promise<{ locations: LspLocation[]; source: string; serverAvailable: boolean }> {
+  return apiPost("/api/lsp/definition", { path, line, col, content });
+}
+
+export async function fetchLspReferences(
+  path: string,
+  line: number,
+  col: number,
+  content?: string,
+): Promise<{ locations: LspLocation[]; source: string; serverAvailable: boolean }> {
+  return apiPost("/api/lsp/references", { path, line, col, content });
+}
+
+export async function fetchLspCompletions(
+  path: string,
+  line: number,
+  col: number,
+  triggerCharacter?: string,
+  content?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<LspCompletionsResult & { source: string; serverAvailable: boolean }> {
+  return apiPost(
+    "/api/lsp/completions",
+    { path, line, col, triggerCharacter, content },
+    { signal: opts?.signal },
+  );
+}
+
+export async function fetchLspStatus(): Promise<{ servers: LspServerStatus[] }> {
+  return apiGet<{ servers: LspServerStatus[] }>("/api/lsp/status");
 }
 
 // UI helpers

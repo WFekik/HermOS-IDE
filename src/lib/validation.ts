@@ -19,6 +19,7 @@ const PROVIDER_IDS = [
   "zen-go",
   "ollama",
   "lmstudio",
+  "github-copilot",
   "custom",
 ] as const;
 
@@ -45,13 +46,7 @@ export const providerIdSchema = z.string().trim().min(1).max(100).refine(
   { message: "Invalid provider ID" }
 );
 export const agentModeSchema = z.enum(AGENT_MODES);
-// streamable-http is accepted by the DB layer but NOT implemented by the MCP
-// manager — reject it at save time with a clear message instead of failing an
-// opaque "Unsupported transport format: streamable-http" at connect time.
-export const mcpTransportSchema = z.enum(MCP_TRANSPORTS).refine(
-  (val) => val !== "streamable-http",
-  { message: "streamable-http transport is not supported yet — use stdio or sse." }
-);
+export const mcpTransportSchema = z.enum(MCP_TRANSPORTS);
 export const shellSchema = z.enum(SHELLS);
 
 /** UI language code sent by the client — fallback only; the message text
@@ -265,15 +260,35 @@ export const saveKeySchema = z
     path: ["apiKey"],
   });
 
-export const createMcpServerSchema = z.object({
-  name: SAFE_STRING(120),
-  transport: mcpTransportSchema,
-  command: z.string().trim().max(500).optional(),
-  args: z.array(z.string().trim().max(500)).max(50).optional(),
-  env: z.record(z.string(), z.string().trim().max(500)).optional(),
-  url: z.string().trim().url().max(2048).optional(),
-  headers: z.record(z.string(), z.string().trim().max(2000)).optional(),
-});
+export const createMcpServerSchema = z
+  .object({
+    name: SAFE_STRING(120),
+    transport: mcpTransportSchema,
+    command: z.string().trim().max(500).optional(),
+    args: z.array(z.string().trim().max(500)).max(50).optional(),
+    env: z.record(z.string(), z.string().trim().max(500)).optional(),
+    url: z.string().trim().url().max(2048).optional(),
+    headers: z.record(z.string(), z.string().trim().max(2000)).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.transport === "stdio" && (!data.command || data.command.trim().length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["command"],
+        message: "Command is required for stdio transport.",
+      });
+    }
+    if (
+      (data.transport === "sse" || data.transport === "streamable-http") &&
+      (!data.url || data.url.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["url"],
+        message: "URL is required for sse and streamable-http transports.",
+      });
+    }
+  });
 
 export const terminalSchema = z
   .object({

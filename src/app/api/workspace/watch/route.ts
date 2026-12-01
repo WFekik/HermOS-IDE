@@ -1,47 +1,58 @@
+import { randomUUID } from "crypto";
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { getActiveWorkspace, ensureDefaultWorkspace } from "@/lib/workspace";
-import { subscribeToFileWatch, type FileWatchEvent } from "@/lib/file-watcher";
+import {
+  addGlobalWatchHook,
+  subscribeToFileWatch,
+  type FileWatchEvent,
+} from "@/lib/file-watcher";
+import { notifyLspFileChanged } from "@/lib/lsp/client-manager";
 import { unauthorized, apiError, enforceLoopbackRequest } from "@/app/api/_lib/helpers";
 
-/**
- * GET /api/workspace/watch
- *
- * Server-Sent Events endpoint that streams file-change events for the
- * user's active workspace. The frontend uses this to refresh the file
- * tree / editor when files change on disk (agent edits, terminal commands,
- * autosaves, or external edits).
- *
- * Wire format (standard SSE):
- *   - File event:  `data: {"path":"src/foo.ts","event":"change","timestamp":1700...}\n\n`
- *   - Heartbeat:   `: keepalive\n\n`  (every 15s — keeps proxies from closing idle SSE)
- *
- * Connection lifecycle:
- *   - One connection per user: if a new connection opens, the previous one
- *     is closed (we track active connections in `activeConns` and abort
- *     the previous stream when a new one arrives). This prevents a single
- *     user from amassing watchers across lost tabs.
- *   - On client disconnect (request.signal.aborted), the SSE listener is
- *     unsubscribed. When the last listener is gone, the underlying
- *     `fs.FSWatcher` is closed (see `file-watcher.ts`).
- *
- * No rate limit — SSE is a long-lived connection; rate-limiting it would
- * just close the stream. Auth is still required (401 on no session).
- */
 export const dynamic = "force-dynamic";
-// SSE must not be cached — force the runtime to flush every chunk immediately.
 export const runtime = "nodejs";
 
 const HEARTBEAT_MS = 15_000;
+const MAX_CONNS_PER_USER = 4;
 
-// Active SSE controllers per user. Used to enforce the one-connection-per-user
-// rule: when a new connection opens for a user, we abort the previous one.
 interface ActiveConn {
-  controller: ReadableStreamDefaultController<Uint8Array>;
+  id: string;
+  userId: string;
+  tabKey: string;
+  cleanup: () => void;
   closed: boolean;
 }
-const activeConns = new Map<string, ActiveConn>();
 
+const g = globalThis as unknown as {
+  __hermosWatchConns?: Map<string, ActiveConn[]>;
+  __hermosLspWatchHooked?: boolean;
+};
+
+const activeConnsByUser = (g.__hermosWatchConns ??= new Map<string, ActiveConn[]>());
+
+// Bridge disk changes to TypeScript & stdio LSP caches once per process.
+if (!g.__hermosLspWatchHooked) {
+  g.__hermosLspWatchHooked = true;
+  addGlobalWatchHook((workspaceRoot, ev) => {
+    if (!ev.path || ev.path === ".") return;
+    const mapped =
+      ev.event === "delete"
+        ? "delete"
+        : ev.event === "rename"
+          ? "rename"
+          : "change";
+    notifyLspFileChanged(workspaceRoot, ev.path, mapped);
+  });
+}
+
+/**
+ * GET /api/workspace/watch?clientId=<optional>
+ *
+ * Streams debounced workspace file-watch events over SSE.
+ * Tracks per-tab client connections cleanly (up to 4 concurrent tabs/windows per user)
+ * and cleans up heartbeat timers + watcher subscriptions on cancel or abort.
+ */
 export async function GET(req: NextRequest): Promise<Response> {
   const blocked = enforceLoopbackRequest(req);
   if (blocked) return blocked;
@@ -52,8 +63,6 @@ export async function GET(req: NextRequest): Promise<Response> {
     return unauthorized();
   }
 
-  // Resolve the active workspace (auto-provision a default if the user has
-  // none yet). The watcher is bound to this root.
   let ws = await getActiveWorkspace(user.id);
   if (!ws) ws = await ensureDefaultWorkspace(user.id);
 
@@ -61,25 +70,76 @@ export async function GET(req: NextRequest): Promise<Response> {
     return apiError("No workspace root available.", 500);
   }
 
+  const clientParam = new URL(req.url).searchParams.get("clientId")?.trim();
+  const tabKey = clientParam ? `${user.id}:${clientParam.slice(0, 64)}` : `${user.id}:${randomUUID()}`;
   const encoder = new TextEncoder();
   const userId = user.id;
+  const rootDir = ws.rootDir;
 
-  // Enforce one-connection-per-user: if there's an existing live SSE for
-  // this user, gracefully close it (the client sees a normal stream end).
-  const prev = activeConns.get(userId);
-  if (prev && !prev.closed) {
-    prev.closed = true;
-    try {
-      prev.controller.close();
-    } catch {
-      // Already closed or errored — that's fine.
+  // Replace existing connection with the same tabKey, or cap total per-user sockets cleanly.
+  const userList = activeConnsByUser.get(userId) ?? [];
+  for (let i = userList.length - 1; i >= 0; i--) {
+    if (userList[i].tabKey === tabKey) {
+      userList[i].cleanup();
     }
   }
+  const remaining = activeConnsByUser.get(userId) ?? [];
+  while (remaining.length >= MAX_CONNS_PER_USER) {
+    const oldest = remaining.shift();
+    oldest?.cleanup();
+  }
+
+  let activeCleanup: (() => void) | null = null;
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const conn: ActiveConn = { controller, closed: false };
-      activeConns.set(userId, conn);
+      const connId = randomUUID();
+      let heartbeat: NodeJS.Timeout | null = null;
+      let unsubscribe: (() => void) | null = null;
+
+      const conn: ActiveConn = {
+        id: connId,
+        userId,
+        tabKey,
+        closed: false,
+        cleanup: () => {
+          if (conn.closed) return;
+          conn.closed = true;
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = null;
+          }
+          if (req.signal) {
+            req.signal.removeEventListener("abort", onAbort);
+          }
+          if (unsubscribe) {
+            try {
+              unsubscribe();
+            } catch {
+              /* ignore */
+            }
+            unsubscribe = null;
+          }
+          const list = activeConnsByUser.get(userId);
+          if (list) {
+            const next = list.filter((c) => c.id !== connId);
+            if (next.length === 0) activeConnsByUser.delete(userId);
+            else activeConnsByUser.set(userId, next);
+          }
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        },
+      };
+
+      const onAbort = () => conn.cleanup();
+      activeCleanup = conn.cleanup;
+
+      const list = activeConnsByUser.get(userId) ?? [];
+      list.push(conn);
+      activeConnsByUser.set(userId, list);
 
       const safeEnqueue = (bytes: Uint8Array): boolean => {
         if (conn.closed) return false;
@@ -87,7 +147,7 @@ export async function GET(req: NextRequest): Promise<Response> {
           controller.enqueue(bytes);
           return true;
         } catch {
-          conn.closed = true;
+          conn.cleanup();
           return false;
         }
       };
@@ -97,50 +157,21 @@ export async function GET(req: NextRequest): Promise<Response> {
         safeEnqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
       };
 
-      const unsubscribe = subscribeToFileWatch(userId, ws!.rootDir, onEvent);
+      unsubscribe = subscribeToFileWatch(userId, rootDir, onEvent);
 
-      const heartbeat = setInterval(() => {
+      heartbeat = setInterval(() => {
         if (conn.closed) return;
-        if (!safeEnqueue(encoder.encode(`: keepalive\n\n`))) {
-          clearInterval(heartbeat);
-        }
+        safeEnqueue(encoder.encode(`: keepalive\n\n`));
       }, HEARTBEAT_MS);
 
-      const cleanup = () => {
-        conn.closed = true;
-        clearInterval(heartbeat);
-        try {
-          unsubscribe();
-        } catch {
-          /* ignore */
-        }
-        // Only clear the active-conn slot if it's still ours (a newer
-        // connection may have already replaced us).
-        const current = activeConns.get(userId);
-        if (current === conn) {
-          activeConns.delete(userId);
-        }
-        try {
-          controller.close();
-        } catch {
-          /* already closed */
-        }
-      };
-
-      // request.signal fires when the client disconnects (browser closes
-      // the tab, network drops, etc.). We use its "abort" event rather
-      // than polling, so cleanup is immediate.
       if (req.signal) {
         if (req.signal.aborted) {
-          cleanup();
+          conn.cleanup();
           return;
         }
-        req.signal.addEventListener("abort", cleanup, { once: true });
+        req.signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      // Send an initial hello so the client knows the stream is alive
-      // before the first file event arrives. No absolute paths — the client
-      // only needs liveness, never the server's filesystem layout.
       safeEnqueue(
         encoder.encode(
           `data: ${JSON.stringify({
@@ -152,8 +183,7 @@ export async function GET(req: NextRequest): Promise<Response> {
       );
     },
     cancel() {
-      // The consumer (browser) cancelled the stream. The abort handler
-      // above will run cleanup; this is just a backstop.
+      activeCleanup?.();
     },
   });
 
@@ -162,8 +192,6 @@ export async function GET(req: NextRequest): Promise<Response> {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
-      // Disable proxy buffering (Caddy, nginx, etc.) so events flush
-      // immediately instead of being batched.
       "X-Accel-Buffering": "no",
     },
   });

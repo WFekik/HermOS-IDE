@@ -1,7 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { SyntaxHighlighter, oneDark, oneLight, normalizePrismLanguage } from "@/lib/prism";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  SyntaxHighlighter,
+  oneDark,
+  oneLight,
+  normalizePrismLanguage,
+} from "@/lib/prism";
 import { useTheme } from "@/components/theme/theme-provider";
 import { toast } from "sonner";
 import {
@@ -19,11 +25,16 @@ import {
   Eye,
   EyeOff,
   Columns2,
+  Sparkles,
+  Search,
+  ChevronUp,
+  ChevronDown,
+  ChevronRight,
+  Replace,
+  AlertCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -46,16 +57,49 @@ import {
   isFormattablePath,
   isBinaryPlaceholder,
   formatFile,
+  autosaveFile,
+  syncLspDiagnostics,
+  clearLspBuffer,
+  fetchLspHover,
+  fetchLspDefinition,
+  fetchLspCompletions,
   type WorkspaceFile,
+  type WriteResponse,
+  type SaveFileOptions,
+  type LspDiagnostic,
+  type LspHoverResult,
+  type LspLocation,
+  type LspCompletionItem,
 } from "@/components/workspace/types";
+import {
+  EDITOR_LINE_HEIGHT_PX,
+  EDITOR_PADDING_BOTTOM_PX,
+  EDITOR_PADDING_LEFT_PX,
+  EDITOR_PADDING_TOP_PX,
+  applyAutoClosePair,
+  applyEnterAutoIndent,
+  applyPairBackspace,
+  applyTabIndent,
+  findMatches,
+  getSelectionSlice,
+  isPartialWorkspaceFile,
+  lineColToOffset,
+  offsetToLineCol,
+  spliceTextRange,
+  type LineCol,
+  type SelectionSlice,
+} from "@/components/workspace/editor-utils";
 import { DiffViewer } from "@/components/ide/diff-viewer";
 import { ApiRequestError } from "@/lib/api-client";
 import { subscribeWatch } from "@/lib/watch-client";
 import { Minimap, type MinimapViewport } from "@/components/workspace/minimap";
 import { BreadcrumbBar } from "@/components/workspace/breadcrumb-bar";
 import { InlineAiLens } from "@/components/ide/inline-ai-lens";
+import { MediaPanel } from "@/components/panels/media-panel";
+import { isMediaFilePath } from "@/lib/dock-tabs";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
+import { tOr } from "@/lib/i18n";
 
 /** A line-range request. `null` = default read (full file). */
 export interface FileRange {
@@ -63,13 +107,6 @@ export interface FileRange {
   end: number;
 }
 
-/**
- * Which side of the split editor this FileEditor renders on.
- * - `"left"` (or `undefined`) — the primary editor. Renders the "Split
- *   editor" toggle button in its header.
- * - `"right"` — the secondary editor in a split. Renders a "Close split"
- *   X button instead of the split toggle.
- */
 export type EditorSide = "left" | "right";
 
 export interface FileEditorProps {
@@ -79,45 +116,36 @@ export interface FileEditorProps {
   error: Error | null;
   /** Current range being viewed (null = default read). */
   range: FileRange | null;
-  onSave: (path: string, content: string) => Promise<void>;
+  onSave: (
+    path: string,
+    content: string,
+    opts?: SaveFileOptions,
+  ) => Promise<WriteResponse | void>;
+  onAutosave?: (
+    path: string,
+    content: string,
+    opts?: SaveFileOptions,
+  ) => Promise<WriteResponse | void>;
   onRetry?: () => void;
-  /** Load the full file by requesting the full line range. */
+  /** Load the full file cleanly (stitching chunks if >500KB). */
   onLoadFull: () => void;
   /** Load a specific line range. Capped at MAX_RANGE per request. */
   onLoadRange: (start: number, end: number) => void;
-  /** Reset to the default full-file read (drops any active range). */
+  /** Reset to the default file read (drops any active range). */
   onLoadDefault: () => void;
-  /**
-   * Called when the file-watch SSE reports that the open file changed on
-   * disk. The container typically invalidates the file-content query so
-   * the editor re-fetches the latest content. Only called when the editor
-   * is NOT in edit mode (so the user's unsaved edits are never clobbered).
-   */
+  /** Called when watch detects an external modification while buffer is clean. */
   onExternalChange?: () => void;
-  /**
-   * Which side of the split editor this instance renders on. Defaults to
-   * "left" (the primary, single-pane editor). When "right", the header
-   * shows a "Close split" X button instead of the "Split editor" toggle.
-   */
   side?: EditorSide;
-  /**
-   * Whether this editor is the active one (the one that should handle
-   * global keyboard shortcuts like ⌘L go-to-line). In split mode, only
-   * the focused side has this set to true. Defaults to true when not in
-   * split mode (so the primary editor always handles shortcuts).
-   */
   isActive?: boolean;
-  /**
-   * Called when the editor body receives focus (click / keyboard). The
-   * parent uses this to track which side is active in split mode.
-   */
   onFocusSide?: () => void;
-  /**
-   * Called when the user clicks the "Close split" X button on the right
-   * editor. The parent closes the split (clears splitEditorOpen).
-   */
   onCloseSplit?: () => void;
 }
+
+const AUTOSAVE_DEBOUNCE_MS = 1400;
+const DIAGNOSTICS_DEBOUNCE_MS = 450;
+const HOVER_DEBOUNCE_MS = 260;
+const COMPLETIONS_DEBOUNCE_MS = 160;
+const SLICE_PAGE_SIZE = 1000;
 
 export function FileEditor({
   path,
@@ -126,6 +154,7 @@ export function FileEditor({
   error,
   range,
   onSave,
+  onAutosave,
   onRetry,
   onLoadFull,
   onLoadRange,
@@ -136,11 +165,22 @@ export function FileEditor({
   onFocusSide,
   onCloseSplit,
 }: FileEditorProps) {
-  const { t } = useTranslation();
-  const [mode, setMode] = React.useState<"view" | "edit">("view");
+  const { t, language } = useTranslation();
+  const { resolvedTheme } = useTheme();
+  const isDark = resolvedTheme === "dark";
+  const langKey = language ?? "en";
+
   const [draft, setDraft] = React.useState("");
+  const [hasEdited, setHasEdited] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const [autosaveState, setAutosaveState] = React.useState<
+    "idle" | "saving" | "saved"
+  >("idle");
   const [copied, setCopied] = React.useState(false);
+
+  const [conflictState, setConflictState] = React.useState<
+    null | "external" | "save-409"
+  >(null);
 
   const [formatBusy, setFormatBusy] = React.useState(false);
   const [formatResult, setFormatResult] = React.useState<{
@@ -155,73 +195,194 @@ export function FileEditor({
   const [gotoError, setGotoError] = React.useState<string | null>(null);
 
   const [lensOpen, setLensOpen] = React.useState(false);
-  const [lensCode, setLensCode] = React.useState("");
+  const [lensSlice, setLensSlice] = React.useState<SelectionSlice | null>(null);
 
-  // Highlighted line (brief emerald flash after go-to-line)
-  const [highlightedLine, setHighlightedLine] = React.useState<number | null>(null);
-  const highlightTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [findOpen, setFindOpen] = React.useState(false);
+  const [replaceOpen, setReplaceOpen] = React.useState(false);
+  const [findQuery, setFindQuery] = React.useState("");
+  const [replaceQuery, setReplaceQuery] = React.useState("");
+  const [caseSensitive, setCaseSensitive] = React.useState(false);
+  const [activeMatchIdx, setActiveMatchIdx] = React.useState(0);
 
-  // Minimap viewport — the currently-visible line range in the editor's
-  // scroll area. Tracked via a scroll listener on the ScrollArea viewport.
-  const [minimapViewport, setMinimapViewport] = React.useState<MinimapViewport | null>(null);
+  const [cursor, setCursor] = React.useState<LineCol>({ line: 1, col: 1 });
+  const [highlightedLine, setHighlightedLine] = React.useState<number | null>(
+    null,
+  );
+  const highlightTimer = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
-  // This instance's editor body container. All DOM lookups for scroll /
-  // go-to-line are scoped through this ref — querying the document
-  // globally would grab whichever editor (e.g. the other split pane)
-  // happened to mount first.
+  const [minimapViewport, setMinimapViewport] =
+    React.useState<MinimapViewport | null>(null);
+
+  // LSP state
+  const [diagnostics, setDiagnostics] = React.useState<LspDiagnostic[]>([]);
+  const [hoverInfo, setHoverInfo] = React.useState<{
+    line: number;
+    col: number;
+    result: LspHoverResult | null;
+    diagnostic?: LspDiagnostic;
+  } | null>(null);
+  const [definitionsPicker, setDefinitionsPicker] = React.useState<
+    LspLocation[] | null
+  >(null);
+  const [completions, setCompletions] = React.useState<{
+    items: LspCompletionItem[];
+    line: number;
+    col: number;
+    selectedIdx: number;
+    prefixStartOffset: number;
+  } | null>(null);
+
   const editorBodyRef = React.useRef<HTMLDivElement | null>(null);
+  const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const findInputRef = React.useRef<HTMLInputElement | null>(null);
+  const measureRef = React.useRef<HTMLSpanElement | null>(null);
+  const [charWidth, setCharWidth] = React.useState(7.2);
 
-  // File-watch preference + connection state (store-backed so the status
-  // bar can show a "watching" indicator).
+  // Concurrency baseline refs (track disk state without clobbering edits)
+  const baseContentRef = React.useRef<string>("");
+  const baseHashRef = React.useRef<string | undefined>(undefined);
+  const baseMtimeRef = React.useRef<number | undefined>(undefined);
+  const lastSelfWriteAtRef = React.useRef<number>(0);
+
+  // Pending scroll/jump resolved once target line enters loaded range
+  const pendingJumpRef = React.useRef<{ line: number; col?: number } | null>(
+    null,
+  );
+
   const fileWatchEnabled = useAppStore((s) => s.fileWatchEnabled);
   const toggleFileWatchEnabled = useAppStore((s) => s.toggleFileWatchEnabled);
   const setFileWatchConnected = useAppStore((s) => s.setFileWatchConnected);
   const closeFileTab = useAppStore((s) => s.closeFileTab);
-  // Split editor — only the LEFT side renders the toggle button. The
-  // RIGHT side renders a "Close split" X instead.
+  const setFileTabDirty = useAppStore((s) => s.setFileTabDirty);
   const splitEditorOpen = useAppStore((s) => s.splitEditorOpen);
   const toggleSplitEditor = useAppStore((s) => s.toggleSplitEditor);
+  const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
+  const setEditorCursor = useAppStore((s) => s.setEditorCursor);
 
+  const isBinaryFile =
+    file?.isBinary === true || isBinaryPlaceholder(file?.content ?? "");
+  const isPartialFile = isPartialWorkspaceFile(file);
+  const readOnly = isBinaryFile || isPartialFile || !file;
+
+  const activeContent = hasEdited ? draft : (file?.content ?? "");
+  const dirty =
+    hasEdited &&
+    file != null &&
+    !isPartialFile &&
+    !isBinaryFile &&
+    draft !== baseContentRef.current;
+
+  const lines = React.useMemo(
+    () => (activeContent ? activeContent.split("\n") : [""]),
+    [activeContent],
+  );
+  const totalLines = file?.totalLines ?? (activeContent ? lines.length : 0);
+  const visibleStart = file?.startLine ?? range?.start ?? 1;
+  const lineOffset = Math.max(0, visibleStart - 1);
+  const visibleEnd = isPartialFile
+    ? (file?.endLine ?? range?.end ?? lineOffset + lines.length)
+    : lineOffset + lines.length;
+  const isRangeView =
+    range !== null || file?.startLine !== undefined || isPartialFile;
+
+  const draftRef = React.useRef(draft);
+  const hasEditedRef = React.useRef(hasEdited);
+  const fileRef = React.useRef(file);
   React.useEffect(() => {
-    setMode("view");
+    draftRef.current = draft;
+    hasEditedRef.current = hasEdited;
+    fileRef.current = file;
+  }, [draft, hasEdited, file]);
+  const prevFileRef = React.useRef<WorkspaceFile | undefined>(undefined);
+
+  // Reset per-file state when path switches
+  const prevPathRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const oldPath = prevPathRef.current;
+    if (oldPath && oldPath !== path) {
+      void clearLspBuffer(oldPath).catch(() => {});
+    }
+    prevPathRef.current = path;
+    prevFileRef.current = undefined;
+    setHasEdited(false);
     setDraft("");
+    setAutosaveState("idle");
+    setConflictState(null);
     setFormatResult(null);
     setGotoOpen(false);
     setGotoValue("");
     setGotoError(null);
+    setLensOpen(false);
+    setLensSlice(null);
     setHighlightedLine(null);
+    setDiagnostics([]);
+    setHoverInfo(null);
+    setDefinitionsPicker(null);
+    setCompletions(null);
+    baseContentRef.current = "";
+    baseHashRef.current = undefined;
+    baseMtimeRef.current = undefined;
   }, [path]);
 
-  // Clear the highlight timer on unmount.
+  // Sync baseline only when a fresh/changed file response arrives while clean
   React.useEffect(() => {
-    return () => {
-      if (highlightTimer.current) clearTimeout(highlightTimer.current);
-    };
-  }, []);
+    if (!file || file.path !== path) return;
+    const prev = prevFileRef.current;
+    const fileChanged =
+      !prev ||
+      prev.path !== file.path ||
+      prev.content !== file.content ||
+      prev.hash !== file.hash ||
+      prev.mtimeMs !== file.mtimeMs;
+    if (!fileChanged) return;
+    prevFileRef.current = file;
+    if (!hasEditedRef.current || draftRef.current === baseContentRef.current) {
+      baseContentRef.current = file.content;
+      baseHashRef.current = file.hash;
+      baseMtimeRef.current = file.mtimeMs;
+      if (hasEditedRef.current) {
+        setHasEdited(false);
+        setDraft("");
+      }
+    }
+  }, [file, path]);
 
-  const dirty = mode === "edit" && file != null && draft !== file.content;
-
-  // Report dirty state to the tab bar (dirty dot + close guard). Cleared on
-  // save/cancel/unmount/path-change via the same flag.
-  const setFileTabDirty = useAppStore((s) => s.setFileTabDirty);
+  // Report dirty state to tab bar
   React.useEffect(() => {
     if (!path) return;
     setFileTabDirty(path, dirty);
   }, [path, dirty, setFileTabDirty]);
+
   React.useEffect(() => {
     return () => {
       if (path) setFileTabDirty(path, false);
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
     };
   }, [path, setFileTabDirty]);
 
-  // Warn on window/tab close when edits would be lost. In-app tab switches are
-  // handled by the parent (which owns the tab list); this is the last line of
-  // defense against silent data loss.
+  // Report active editor cursor to global StatusBar store
+  React.useEffect(() => {
+    if (!isActive) return;
+    if (!path || !file) {
+      setEditorCursor(null);
+      return;
+    }
+    setEditorCursor(cursor);
+  }, [isActive, path, file, cursor, setEditorCursor]);
+
+  React.useEffect(() => {
+    return () => {
+      if (isActive) setEditorCursor(null);
+    };
+  }, [isActive, setEditorCursor]);
+
+  // Warn on window close if dirty
   React.useEffect(() => {
     if (!dirty) return;
     const handler = (e: BeforeUnloadEvent) => {
-      // Chrome/Edge require returnValue to be set (preventDefault alone
-      // is a no-op there) — without it the prompt never shows.
       e.preventDefault();
       e.returnValue = "";
     };
@@ -229,71 +390,475 @@ export function FileEditor({
     return () => window.removeEventListener("beforeunload", handler);
   }, [dirty]);
 
-  const isBinaryFile =
-    file?.isBinary === true || isBinaryPlaceholder(file?.content ?? "");
+  // Measure exact monospace character advance width for caret/hover alignment
+  React.useLayoutEffect(() => {
+    const el = measureRef.current;
+    if (!el) return;
+    const w = el.getBoundingClientRect().width;
+    if (w > 10) setCharWidth(w / 10);
+  }, [path, isDark]);
 
-  const enterEdit = () => {
-    if (!file || isBinaryFile) return;
-    setDraft(file.content);
-    setMode("edit");
-  };
+  // Virtualizer for syntax-highlighted rows & gutter
+  const rowVirtualizer = useVirtualizer({
+    count: lines.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => EDITOR_LINE_HEIGHT_PX,
+    overscan: 25,
+    initialRect: { width: 800, height: 600 },
+  });
 
-  const cancelEdit = () => {
-    setMode("view");
-    setDraft("");
-  };
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const firstRenderedIdx = virtualItems[0]?.index ?? 0;
+  const lastRenderedIdx =
+    virtualItems[virtualItems.length - 1]?.index ??
+    Math.min(lines.length - 1, 59);
 
-  const save = async () => {
-    if (!path || !file) return;
-    setSaving(true);
-    try {
-      await onSave(path, draft);
-      setMode("view");
-      setDraft("");
-    } finally {
-      setSaving(false);
-    }
-  };
-
+  // Sync minimap viewport from scrollRef (rAF-throttled)
   React.useEffect(() => {
-    if (mode !== "edit") return;
-    const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        if (!saving && dirty) void save();
+    const scroller = scrollRef.current;
+    if (!scroller || !file) {
+      setMinimapViewport(null);
+      return;
+    }
+    let rafId: number | null = null;
+    const update = () => {
+      rafId = null;
+      const top = scroller.scrollTop;
+      const h = scroller.clientHeight;
+      if (h <= 0) return;
+      const localStart = Math.max(
+        1,
+        Math.floor((top - EDITOR_PADDING_TOP_PX) / EDITOR_LINE_HEIGHT_PX) + 1,
+      );
+      const localEnd = Math.max(
+        localStart,
+        Math.floor((top + h - EDITOR_PADDING_TOP_PX) / EDITOR_LINE_HEIGHT_PX) + 1,
+      );
+      const startLine = lineOffset + localStart;
+      const endLine = lineOffset + localEnd;
+      setMinimapViewport((prev) =>
+        prev && prev.startLine === startLine && prev.endLine === endLine
+          ? prev
+          : { startLine, endLine },
+      );
+    };
+    const scheduleUpdate = () => {
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(update);
+      } else {
+        update();
       }
     };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [mode, saving, dirty, draft, path, file]);
+    update();
+    scroller.addEventListener("scroll", scheduleUpdate, { passive: true });
+    window.addEventListener("resize", scheduleUpdate);
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      scroller.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
+    };
+  }, [file, lineOffset, lines.length]);
 
+  const dirtyRef = React.useRef(dirty);
+  React.useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+
+  // Keep SSE watch connected even while editing so dirty conflicts are surfaced
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!path || !fileWatchEnabled || typeof EventSource === "undefined") {
+      setFileWatchConnected(false);
+      return;
+    }
+
+    let disposed = false;
+    const unsubscribe = subscribeWatch(
+      "/api/workspace/watch",
+      (ev) => {
+        if (disposed) return;
+        let payload: { path?: string; event?: string } | null = null;
+        try {
+          payload = JSON.parse(ev.data) as { path?: string; event?: string };
+        } catch {
+          return;
+        }
+        if (!payload || payload.path !== path) return;
+        if (payload.event === "delete") {
+          closeFileTab(path);
+          toast.warning(t("file_was_deleted"), { description: path });
+          return;
+        }
+        if (payload.event === "change" || payload.event === "rename") {
+          if (Date.now() - lastSelfWriteAtRef.current < 2200) return;
+          if (dirtyRef.current) {
+            setConflictState("external");
+          } else {
+            onExternalChange?.();
+          }
+        }
+      },
+      (connected) => {
+        if (!disposed) setFileWatchConnected(connected);
+      },
+    );
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+      setFileWatchConnected(false);
+    };
+  }, [path, fileWatchEnabled, closeFileTab, onExternalChange, setFileWatchConnected, t]);
+
+  const updateDraft = React.useCallback(
+    (nextValue: string) => {
+      if (readOnly) return;
+      setHasEdited(true);
+      setDraft(nextValue);
+      setAutosaveState("idle");
+      if (conflictState === "save-409") setConflictState(null);
+    },
+    [readOnly, conflictState],
+  );
+
+  const commitWriteResult = React.useCallback(
+    (writtenContent: string, res?: WriteResponse | void) => {
+      lastSelfWriteAtRef.current = Date.now();
+      baseContentRef.current = writtenContent;
+      if (res && typeof res === "object") {
+        if (res.hash !== undefined) baseHashRef.current = res.hash;
+        if (res.mtimeMs !== undefined) baseMtimeRef.current = res.mtimeMs;
+      }
+      if (fileRef.current?.content === writtenContent) {
+        setHasEdited(false);
+        setDraft("");
+      } else {
+        setHasEdited(true);
+        setDraft(writtenContent);
+      }
+      setConflictState(null);
+    },
+    [],
+  );
+
+  const save = React.useCallback(
+    async (forceOverwrite = false) => {
+      if (!path || !file || readOnly || !dirty) return;
+      setSaving(true);
+      try {
+        const opts: SaveFileOptions | undefined = forceOverwrite
+          ? undefined
+          : {
+              expectedHash: baseHashRef.current,
+              expectedMtimeMs: baseMtimeRef.current,
+            };
+        const res = await onSave(path, draft, opts);
+        commitWriteResult(draft, res);
+        setAutosaveState("saved");
+      } catch (e) {
+        if (e instanceof ApiRequestError && e.status === 409) {
+          setConflictState("save-409");
+        }
+      } finally {
+        setSaving(false);
+      }
+    },
+    [path, file, readOnly, dirty, draft, onSave, commitWriteResult],
+  );
+
+  const cancelEdit = React.useCallback(() => {
+    if (path && hasEdited) {
+      void clearLspBuffer(path).catch(() => {});
+    }
+    setHasEdited(false);
+    setDraft("");
+    setConflictState(null);
+    setAutosaveState("idle");
+  }, [path, hasEdited]);
+
+  // Debounced background autosave
+  React.useEffect(() => {
+    if (!path || !file || readOnly || !dirty || saving || conflictState) {
+      return;
+    }
+    const contentSnapshot = draft;
+    const expectedHash = baseHashRef.current;
+    const expectedMtimeMs = baseMtimeRef.current;
+
+    const timer = window.setTimeout(() => {
+      setAutosaveState("saving");
+      const runner =
+        onAutosave ??
+        ((p: string, c: string, o?: SaveFileOptions) => autosaveFile(p, c, o));
+      void runner(path, contentSnapshot, { expectedHash, expectedMtimeMs })
+        .then((res) => {
+          lastSelfWriteAtRef.current = Date.now();
+          if (res && typeof res === "object") {
+            if (res.hash !== undefined) baseHashRef.current = res.hash;
+            if (res.mtimeMs !== undefined) baseMtimeRef.current = res.mtimeMs;
+          }
+          baseContentRef.current = contentSnapshot;
+          if (draftRef.current === contentSnapshot && fileRef.current?.content === contentSnapshot) {
+            setHasEdited(false);
+            setDraft("");
+          }
+          setAutosaveState("saved");
+        })
+        .catch((e) => {
+          setAutosaveState("idle");
+          if (e instanceof ApiRequestError && e.status === 409) {
+            setConflictState("save-409");
+          }
+        });
+    }, AUTOSAVE_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [path, file, readOnly, dirty, draft, saving, conflictState, onAutosave]);
+
+  // Live LSP Diagnostics sync
+  React.useEffect(() => {
+    if (!path || !file || isBinaryFile || isPartialFile || loading || error) {
+      setDiagnostics([]);
+      return;
+    }
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => {
+      void syncLspDiagnostics(
+        path,
+        hasEdited ? activeContent : undefined,
+        { signal: ac.signal },
+      )
+        .then((res) => {
+          if (!ac.signal.aborted) {
+            setDiagnostics(Array.isArray(res.diagnostics) ? res.diagnostics : []);
+          }
+        })
+        .catch(() => {});
+    }, hasEdited ? DIAGNOSTICS_DEBOUNCE_MS : 60);
+
+    return () => {
+      ac.abort();
+      window.clearTimeout(timer);
+    };
+  }, [path, file, isBinaryFile, isPartialFile, loading, error, hasEdited, activeContent]);
+
+  // Scroll + highlight + optional caret placement
+  const scrollToLine = React.useCallback(
+    (lineNo: number, col?: number) => {
+      const localLine = Math.max(1, lineNo - lineOffset);
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const targetY =
+          EDITOR_PADDING_TOP_PX + (localLine - 1) * EDITOR_LINE_HEIGHT_PX;
+        const centered = Math.max(0, targetY - scroller.clientHeight / 3);
+        scroller.scrollTo({ top: centered, behavior: "smooth" });
+      }
+      setHighlightedLine(lineNo);
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
+      highlightTimer.current = setTimeout(
+        () => setHighlightedLine(null),
+        1400,
+      );
+
+      if (col !== undefined && textareaRef.current && !isPartialFile) {
+        const offset = lineColToOffset(activeContent, lineNo, col, lineOffset);
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(offset, offset);
+        setCursor({ line: lineNo, col });
+      }
+    },
+    [lineOffset, activeContent, isPartialFile],
+  );
+
+  // Fulfill deferred jump as soon as target line enters loaded file range
+  React.useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending || !file || loading) return;
+    if (pending.line >= visibleStart && pending.line <= visibleEnd) {
+      pendingJumpRef.current = null;
+      requestAnimationFrame(() => scrollToLine(pending.line, pending.col));
+    }
+  }, [file, loading, visibleStart, visibleEnd, scrollToLine]);
+
+  const navigateToLine = React.useCallback(
+    (lineNo: number, col?: number) => {
+      const needRangeLoad =
+        !!path && (lineNo < visibleStart || lineNo > visibleEnd);
+      if (needRangeLoad) {
+        pendingJumpRef.current = { line: lineNo, col };
+        const newStart = Math.max(1, lineNo - 20);
+        const newEnd =
+          totalLines > 0 ? Math.min(totalLines, lineNo + 20) : lineNo + 20;
+        onLoadRange(newStart, newEnd);
+        return;
+      }
+      scrollToLine(lineNo, col);
+    },
+    [path, visibleStart, visibleEnd, totalLines, onLoadRange, scrollToLine],
+  );
+
+  const openInlineAiLens = React.useCallback(() => {
+    if (!file || isBinaryFile || isPartialFile) return;
+    const ta = textareaRef.current;
+    const start = ta?.selectionStart ?? 0;
+    const end = ta?.selectionEnd ?? start;
+    const slice = getSelectionSlice(activeContent, start, end, lineOffset);
+    setLensSlice(slice);
+    setLensOpen(true);
+  }, [file, isBinaryFile, isPartialFile, activeContent, lineOffset]);
+
+  // Keyboard shortcuts (Save, Inline AI, Find, Replace)
   React.useEffect(() => {
     if (!isActive || !file) return;
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "i") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "s") {
         e.preventDefault();
-        const sel = window.getSelection()?.toString() || file.content.slice(0, 1000);
-        setLensCode(sel);
-        setLensOpen(true);
+        if (!saving && dirty) void save();
+      } else if (key === "i") {
+        e.preventDefault();
+        openInlineAiLens();
+      } else if (key === "f") {
+        e.preventDefault();
+        setFindOpen(true);
+        requestAnimationFrame(() => findInputRef.current?.focus());
+      } else if (key === "h" && !readOnly) {
+        e.preventDefault();
+        setFindOpen(true);
+        setReplaceOpen(true);
+        requestAnimationFrame(() => findInputRef.current?.focus());
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [isActive, file]);
+  }, [isActive, file, saving, dirty, save, openInlineAiLens, readOnly]);
+
+  const openGoto = React.useCallback(() => {
+    setGotoValue("");
+    setGotoError(null);
+    setGotoOpen(true);
+  }, []);
+
+  React.useEffect(() => {
+    const handler = (e: Event) => {
+      if (!isActive) return;
+      const detail = (e as CustomEvent<{ side?: "left" | "right" }>).detail;
+      if (detail?.side && detail.side !== side) return;
+      if (path) openGoto();
+    };
+    window.addEventListener("hermos:go-to-line", handler);
+    return () => window.removeEventListener("hermos:go-to-line", handler);
+  }, [path, openGoto, isActive, side]);
+
+  React.useEffect(() => {
+    const handler = (e: Event) => {
+      if (!isActive) return;
+      const detail = (
+        e as CustomEvent<{ line: number; column?: number; side?: "left" | "right" }>
+      ).detail;
+      if (!detail || typeof detail.line !== "number") return;
+      if (detail.side && detail.side !== side) return;
+      navigateToLine(detail.line, detail.column);
+    };
+    window.addEventListener("hermos:scroll-to-line", handler as EventListener);
+    return () =>
+      window.removeEventListener("hermos:scroll-to-line", handler as EventListener);
+  }, [isActive, side, navigateToLine]);
+
+  // Find & Replace matching
+  const matches = React.useMemo(
+    () => (findOpen && findQuery ? findMatches(activeContent, findQuery, { caseSensitive }) : []),
+    [findOpen, findQuery, activeContent, caseSensitive],
+  );
+
+  React.useEffect(() => {
+    if (matches.length === 0) {
+      setActiveMatchIdx(0);
+    } else if (activeMatchIdx >= matches.length) {
+      setActiveMatchIdx(0);
+    }
+  }, [matches.length, activeMatchIdx]);
+
+  const jumpToMatch = React.useCallback(
+    (idx: number) => {
+      if (matches.length === 0) return;
+      const wrapped = ((idx % matches.length) + matches.length) % matches.length;
+      setActiveMatchIdx(wrapped);
+      const m = matches[wrapped];
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const y =
+          EDITOR_PADDING_TOP_PX + (m.line - 1) * EDITOR_LINE_HEIGHT_PX;
+        scroller.scrollTo({
+          top: Math.max(0, y - scroller.clientHeight / 3),
+          behavior: "smooth",
+        });
+      }
+      if (textareaRef.current && !isPartialFile) {
+        textareaRef.current.setSelectionRange(m.start, m.end);
+      }
+    },
+    [matches, isPartialFile],
+  );
+
+  const handleReplaceCurrent = () => {
+    if (readOnly || matches.length === 0) return;
+    const m = matches[activeMatchIdx] ?? matches[0];
+    const next = spliceTextRange(activeContent, m.start, m.end, replaceQuery);
+    updateDraft(next);
+  };
+
+  const handleReplaceAll = () => {
+    if (readOnly || !findQuery || matches.length === 0) return;
+    let out = "";
+    let lastIdx = 0;
+    for (const m of matches) {
+      out += activeContent.slice(lastIdx, m.start) + replaceQuery;
+      lastIdx = m.end;
+    }
+    out += activeContent.slice(lastIdx);
+    updateDraft(out);
+  };
+
+  const submitGoto = async () => {
+    if (!path) return;
+    const n = parseInt(gotoValue.trim(), 10);
+    if (!Number.isFinite(n) || n < 1) {
+      setGotoError(t("enter_positive_line_number"));
+      return;
+    }
+    if (totalLines > 0 && n > totalLines) {
+      setGotoError(t("line_number_out_of_range", { max: totalLines }));
+      return;
+    }
+    setGotoOpen(false);
+    navigateToLine(n);
+  };
 
   const copy = async () => {
     if (!file) return;
     try {
-      await navigator.clipboard.writeText(file.content);
+      await navigator.clipboard.writeText(activeContent);
       setCopied(true);
       setTimeout(() => setCopied(false), 1400);
     } catch {}
   };
 
-  const canFormat = !!path && isFormattablePath(path) && mode === "view" && !!file;
+  const canFormat =
+    !!path &&
+    isFormattablePath(path) &&
+    !dirty &&
+    !isPartialFile &&
+    !isBinaryFile &&
+    !!file;
 
   const runFormat = async () => {
-    if (!path) return;
+    if (!path || !canFormat) return;
     setFormatBusy(true);
     try {
       const res = await formatFile(path);
@@ -328,16 +893,22 @@ export function FileEditor({
     if (!formatResult || !path) return;
     setFormatApplyBusy(true);
     try {
-      // Rebase check: refuse to clobber edits that landed after the preview
-      // was taken. No silent merge — the user re-runs format on fresh content.
-      if (file && formatResult.oldContent !== undefined && file.content !== formatResult.oldContent) {
+      if (
+        file &&
+        formatResult.oldContent !== undefined &&
+        activeContent !== formatResult.oldContent
+      ) {
         toast.error(t("format_stale"), {
           description: t("format_stale_desc"),
         });
         setFormatResult(null);
         return;
       }
-      await onSave(path, formatResult.newContent);
+      const res = await onSave(path, formatResult.newContent, {
+        expectedHash: baseHashRef.current,
+        expectedMtimeMs: baseMtimeRef.current,
+      });
+      commitWriteResult(formatResult.newContent, res);
       setFormatResult(null);
       toast.success(t("file_formatted"));
     } catch (e) {
@@ -348,261 +919,393 @@ export function FileEditor({
     }
   };
 
-  const totalLines = file?.totalLines ?? file?.content?.split("\n").length ?? 0;
-  // Prefer the backend-reported startLine/endLine (which reflect actual
-  // clamping) over the requested range; fall back to the content length
-  // for default reads.
-  const visibleStart = file?.startLine ?? range?.start ?? 1;
-  const visibleEnd =
-    file?.endLine ?? range?.end ?? file?.content?.split("\n").length ?? 0;
-  const isRangeView = range !== null || file?.startLine !== undefined;
-
-  // Whether to render the minimap. Hidden for:
-  //  - files <30 lines (not useful at that scale)
-  //  - edit mode (the Textarea owns the body)
-  //  - loading / error states (no content to render)
-  const contentLineCount = file?.content?.split("\n").length ?? 0;
-  const showMinimap =
-    mode === "view" &&
-    !!file &&
-    !loading &&
-    !error &&
-    contentLineCount >= 30;
-
-  const openGoto = React.useCallback(() => {
-    setGotoValue("");
-    setGotoError(null);
-    setGotoOpen(true);
-  }, []);
-
-  // Listen for the global `hermos:go-to-line` event (dispatched by the ⌘L
-  // keyboard shortcut and the command palette). In split mode, the event
-  // carries `detail.side` ("left" | "right") so only the focused editor
-  // opens its dialog. Without a `side` (e.g. from the command palette
-  // when no split is open), only the LEFT editor handles it.
-  React.useEffect(() => {
-    const handler = (e: Event) => {
-      if (!isActive) return;
-      const detail = (e as CustomEvent<{ side?: "left" | "right" }>).detail;
-      if (detail && detail.side && detail.side !== side) return;
-      if (path) openGoto();
-    };
-    window.addEventListener("hermos:go-to-line", handler);
-    return () => window.removeEventListener("hermos:go-to-line", handler);
-  }, [path, openGoto, isActive, side]);
-
-  // Subscribe to the shared multiplexed file-watch SSE client on
-  // /api/workspace/watch while a file is open and the user has watch
-  // enabled. Every editor instance + the workspace panel share ONE
-  // EventSource per URL (see @/lib/watch-client) instead of each owning
-  // its own, which used to exhaust the browser's per-host connection cap
-  // with several tabs open. On a "change" event for the active path, ask
-  // the container to refetch (only when NOT in edit mode, so the user's
-  // unsaved edits are never clobbered). On a "delete" event, close the
-  // tab + toast. The endpoint may 404 if the backend hasn't shipped the
-  // watch route yet — the client then reports "disconnected" (the editor
-  // header shows an EyeOff state without spamming toasts).
-  React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    if (!path || !fileWatchEnabled || mode !== "view") {
-      setFileWatchConnected(false);
-      return;
-    }
-    // Some browsers don't support EventSource (very old Safari). Guard.
-    if (typeof EventSource === "undefined") {
-      setFileWatchConnected(false);
-      return;
-    }
-    let disposed = false;
-
-    const unsubscribe = subscribeWatch(
-      "/api/workspace/watch",
-      (ev) => {
-        if (disposed) return;
-        // The endpoint emits `data: {json}` frames. Parse defensively —
-        // any malformed frame is ignored (never crash the editor).
-        let payload: { path?: string; event?: string } | null = null;
-        try {
-          payload = JSON.parse(ev.data) as { path?: string; event?: string };
-        } catch {
-          return;
-        }
-        if (!payload || typeof payload !== "object") return;
-        const evtPath = typeof payload.path === "string" ? payload.path : null;
-        const evtType = typeof payload.event === "string" ? payload.event : null;
-        // Ignore events for other files — the watch is workspace-wide and
-        // the backend may broadcast changes to files we don't have open.
-        if (!evtPath || evtPath !== path) return;
-        if (evtType === "delete") {
-          closeFileTab(path);
-          toast.warning(t("file_was_deleted"), { description: path });
-          return;
-        }
-        if (evtType === "change" || evtType === "rename") {
-          // Only refetch when not in edit mode (don't clobber user edits).
-          // We re-read `mode` from a ref because the closure captures the
-          // value at subscription time. `rename` covers create/replace flows
-          // (atomic save = tmp write + rename) that `change` alone misses.
-          if (modeRef.current !== "edit") {
-            onExternalChange?.();
-          }
-        }
-      },
-      (connected) => {
-        if (disposed) return;
-        setFileWatchConnected(connected);
-      },
-    );
-
-    return () => {
-      disposed = true;
-      unsubscribe();
-      setFileWatchConnected(false);
-    };
-  }, [path, fileWatchEnabled, mode, closeFileTab, onExternalChange, setFileWatchConnected]);
-
-  // Keep a ref of the current edit mode so the SSE onmessage handler
-  // (which closes over `mode` at subscription time) can read the latest
-  // value without re-subscribing on every mode change.
-  const modeRef = React.useRef(mode);
-  React.useEffect(() => {
-    modeRef.current = mode;
-  }, [mode]);
-
-  // Attach a scroll listener to the editor's ScrollArea viewport so the
-  // minimap can show a translucent rectangle over the currently-visible
-  // line range. Best-effort — if the ScrollArea structure changes the
-  // listener just never fires and the minimap renders without a viewport
-  // indicator (still useful for click-to-scroll).
-  React.useEffect(() => {
-    if (mode !== "view") {
-      setMinimapViewport(null);
-      return;
-    }
-    const body = editorBodyRef.current;
-    if (!body) return;
-    const scroller =
-      (body.querySelector("[data-code-scroller]") as HTMLElement | null) ??
-      (body.querySelector("[data-radix-scroll-area-viewport]") as HTMLElement | null) ??
-      (body.firstElementChild as HTMLElement | null);
-    if (!scroller) return;
-
-    // The SyntaxHighlighter uses 12px font * 1.55 line-height ≈ 18.6px
-    // per line, with 0.75rem (12px) top padding before the first line.
-    const LINE_HEIGHT_PX = 18.6;
-    const PADDING_TOP_PX = 12;
-
-    const update = () => {
-      const top = scroller.scrollTop;
-      const h = scroller.clientHeight;
-      if (h <= 0) return;
-      const start = Math.max(1, Math.floor((top - PADDING_TOP_PX) / LINE_HEIGHT_PX) + 1);
-      const end = Math.max(
-        start,
-        Math.floor((top + h - PADDING_TOP_PX) / LINE_HEIGHT_PX) + 1,
+  // Caret sync & LSP completion trigger helpers
+  const syncCursorFromTextarea = React.useCallback(
+    (ta: HTMLTextAreaElement, textValue = ta.value) => {
+      const pos = offsetToLineCol(textValue, ta.selectionStart ?? 0, lineOffset);
+      setCursor((prev) =>
+        prev.line === pos.line && prev.col === pos.col ? prev : pos,
       );
-      setMinimapViewport((prev) => {
-        if (prev && prev.startLine === start && prev.endLine === end) return prev;
-        return { startLine: start, endLine: end };
-      });
-    };
-    update();
-    scroller.addEventListener("scroll", update, { passive: true });
-    // Also update on window resize (the editor body height changes).
-    window.addEventListener("resize", update);
-    return () => {
-      scroller.removeEventListener("scroll", update);
-      window.removeEventListener("resize", update);
-    };
-  }, [mode, path, file, loading]);
+      return pos;
+    },
+    [lineOffset],
+  );
 
-  /**
-   * Scroll the editor to a specific line number (1-based, absolute) and
-   * briefly highlight it with an emerald tint. If the line is outside the
-   * currently-visible range, the caller is expected to load that range
-   * first; this function only handles the scroll + flash.
-   */
-  const scrollToLine = React.useCallback((lineNo: number) => {
-    const container = editorBodyRef.current;
-    if (!container) return;
-    const el = container.querySelector(`[data-line="${CSS.escape(String(lineNo))}"]`) as HTMLElement | null;
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    setHighlightedLine(lineNo);
-    if (highlightTimer.current) clearTimeout(highlightTimer.current);
-    highlightTimer.current = setTimeout(() => setHighlightedLine(null), 1400);
-  }, []);
+  const compAbortRef = React.useRef<AbortController | null>(null);
+  const compTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Listen for `hermos:scroll-to-line` events (dispatched by the symbol
-  // outline panel and the minimap click handler). Unlike `hermos:go-to-line`
-  // (which opens the dialog), this immediately scrolls to the line. If the
-  // target line is outside the loaded range, the range around it is loaded
-  // first (mirrors the go-to-line dialog's logic).
-  //
-  // In split mode, the event carries `detail.side` so only the targeted
-  // editor scrolls. Without a `side`, only the LEFT editor handles it.
-  React.useEffect(() => {
-    const handler = (e: Event) => {
-      if (!isActive) return;
-      const detail = (e as CustomEvent<{ line: number; side?: "left" | "right" }>).detail;
-      if (!detail || typeof detail.line !== "number") return;
-      if (detail.side && detail.side !== side) return;
-      const n = detail.line;
-      const needRangeLoad =
-        !!path && (n < visibleStart || n > visibleEnd);
-      if (needRangeLoad) {
-        const newStart = Math.max(1, n - 20);
-        const newEnd = totalLines > 0 ? Math.min(totalLines, n + 20) : n + 20;
-        onLoadRange(newStart, newEnd);
-        setTimeout(() => scrollToLine(n), 280);
+  const triggerCompletions = React.useCallback(
+    (
+      textVal: string,
+      caretOffset: number,
+      triggerChar?: string,
+      immediate = false,
+    ) => {
+      if (!path || readOnly || isPartialFile) return;
+      if (compTimerRef.current) clearTimeout(compTimerRef.current);
+      if (compAbortRef.current) compAbortRef.current.abort();
+
+      const before = textVal.slice(0, caretOffset);
+      const wordMatch = before.match(/[a-zA-Z0-9_$]+$/);
+      const prefixLen = wordMatch ? wordMatch[0].length : 0;
+      const shouldQuery =
+        immediate || triggerChar === "." || prefixLen >= 1;
+      if (!shouldQuery) {
+        setCompletions(null);
         return;
       }
-      scrollToLine(n);
-    };
-    window.addEventListener("hermos:scroll-to-line", handler as EventListener);
-    return () =>
-      window.removeEventListener("hermos:scroll-to-line", handler as EventListener);
-  }, [path, visibleStart, visibleEnd, totalLines, onLoadRange, scrollToLine, isActive, side]);
 
-  /**
-   * Validate the go-to-line input and either scroll to the line (if it's in
-   * the current view) or load the range around it first.
-   */
-  const submitGoto = async () => {
-    if (!path) return;
-    const trimmed = gotoValue.trim();
-    const n = parseInt(trimmed, 10);
-    if (!Number.isFinite(n) || n < 1) {
-      setGotoError(t("enter_positive_line_number"));
-      return;
-    }
-    if (totalLines > 0 && n > totalLines) {
-      setGotoError(t("line_number_out_of_range", { max: totalLines }));
-      return;
-    }
-    setGotoOpen(false);
+      const pos = offsetToLineCol(textVal, caretOffset, lineOffset);
+      const ac = new AbortController();
+      compAbortRef.current = ac;
 
-    // If the target line is outside the visible range, load the range
-    // around it first (±20 lines, clamped).
-    const needRangeLoad = n < visibleStart || n > visibleEnd;
-    if (needRangeLoad) {
-      const newStart = Math.max(1, n - 20);
-      const newEnd = totalLines > 0 ? Math.min(totalLines, n + 20) : n + 20;
-      onLoadRange(newStart, newEnd);
-      // Defer the scroll until the new range renders. The exact timing is
-      // not critical — the highlight is brief and the scrollIntoView call
-      // will work once the line div is in the DOM.
-      setTimeout(() => scrollToLine(n), 280);
-      return;
-    }
-    scrollToLine(n);
+      compTimerRef.current = setTimeout(() => {
+        void fetchLspCompletions(
+          path,
+          pos.line,
+          pos.col,
+          triggerChar,
+          textVal,
+          { signal: ac.signal },
+        )
+          .then((res) => {
+            if (ac.signal.aborted) return;
+            if (!res.items?.length) {
+              setCompletions(null);
+              return;
+            }
+            setCompletions({
+              items: res.items.slice(0, 30),
+              line: pos.line,
+              col: pos.col,
+              selectedIdx: 0,
+              prefixStartOffset: caretOffset - prefixLen,
+            });
+          })
+          .catch(() => {
+            if (!ac.signal.aborted) setCompletions(null);
+          });
+      }, immediate ? 0 : COMPLETIONS_DEBOUNCE_MS);
+    },
+    [path, readOnly, isPartialFile, lineOffset],
+  );
+
+  const applyCompletionItem = React.useCallback(
+    (item: LspCompletionItem) => {
+      const ta = textareaRef.current;
+      if (!completions || !ta || readOnly) return;
+      const caret = ta.selectionStart ?? completions.prefixStartOffset;
+      const insertText = item.insertText || item.label;
+      const nextValue = spliceTextRange(
+        activeContent,
+        completions.prefixStartOffset,
+        caret,
+        insertText,
+      );
+      const nextCaret = completions.prefixStartOffset + insertText.length;
+      updateDraft(nextValue);
+      setCompletions(null);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(nextCaret, nextCaret);
+          syncCursorFromTextarea(textareaRef.current, nextValue);
+        }
+      });
+    },
+    [completions, readOnly, activeContent, updateDraft, syncCursorFromTextarea],
+  );
+
+  // Hover + Ctrl/Cmd+Click definition handlers
+  const hoverAbortRef = React.useRef<AbortController | null>(null);
+  const hoverTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+
+  const stagePosFromMouse = React.useCallback(
+    (e: React.MouseEvent<HTMLElement>): LineCol | null => {
+      const ta = textareaRef.current;
+      if (!ta) return null;
+      const rect = ta.getBoundingClientRect();
+      const x = e.clientX - rect.left - EDITOR_PADDING_LEFT_PX;
+      const y = e.clientY - rect.top - EDITOR_PADDING_TOP_PX;
+      if (x < 0 || y < 0) return null;
+      const localLine = Math.max(
+        1,
+        Math.min(lines.length, Math.floor(y / EDITOR_LINE_HEIGHT_PX) + 1),
+      );
+      const col = Math.max(1, Math.floor(x / charWidth) + 1);
+      return { line: lineOffset + localLine, col };
+    },
+    [lines.length, charWidth, lineOffset],
+  );
+
+  const handleTextareaMouseMove = React.useCallback(
+    (e: React.MouseEvent<HTMLTextAreaElement>) => {
+      if (!path || !file || isBinaryFile || isPartialFile) return;
+      const pos = stagePosFromMouse(e);
+      if (!pos) return;
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+      if (hoverAbortRef.current) hoverAbortRef.current.abort();
+
+      const matchingDiag = diagnostics.find(
+        (d) =>
+          d.line === pos.line &&
+          pos.col >= Math.max(1, d.col - 1) &&
+          pos.col <= Math.max(d.endCol + 1, d.col + 2),
+      );
+
+      hoverTimerRef.current = setTimeout(() => {
+        const ac = new AbortController();
+        hoverAbortRef.current = ac;
+        void fetchLspHover(
+          path,
+          pos.line,
+          pos.col,
+          hasEdited ? activeContent : undefined,
+          { signal: ac.signal },
+        )
+          .then((res) => {
+            if (ac.signal.aborted) return;
+            if (!res.hover && !matchingDiag) {
+              setHoverInfo(null);
+              return;
+            }
+            setHoverInfo({
+              line: pos.line,
+              col: pos.col,
+              result: res.hover,
+              diagnostic: matchingDiag,
+            });
+          })
+          .catch(() => {
+            if (!ac.signal.aborted && matchingDiag) {
+              setHoverInfo({
+                line: pos.line,
+                col: pos.col,
+                result: null,
+                diagnostic: matchingDiag,
+              });
+            }
+          });
+      }, HOVER_DEBOUNCE_MS);
+    },
+    [
+      path,
+      file,
+      isBinaryFile,
+      isPartialFile,
+      stagePosFromMouse,
+      diagnostics,
+      hasEdited,
+      activeContent,
+    ],
+  );
+
+  const handleTextareaMouseLeave = React.useCallback(() => {
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    if (hoverAbortRef.current) hoverAbortRef.current.abort();
+    setHoverInfo(null);
+  }, []);
+
+  const jumpToLspLocation = React.useCallback(
+    (loc: LspLocation) => {
+      setDefinitionsPicker(null);
+      if (loc.path === path) {
+        navigateToLine(loc.line, loc.col);
+        return;
+      }
+      if (!loc.external) {
+        window.dispatchEvent(
+          new CustomEvent("hermos:open-file", {
+            detail: {
+              path: loc.path,
+              line: loc.line,
+              column: loc.col,
+              side,
+            },
+          }),
+        );
+      }
+    },
+    [path, navigateToLine, side],
+  );
+
+  const handleTextareaMouseDown = React.useCallback(
+    (e: React.MouseEvent<HTMLTextAreaElement>) => {
+      onFocusSide?.();
+      setDefinitionsPicker(null);
+      if (!(e.metaKey || e.ctrlKey) || !path || isBinaryFile || isPartialFile) {
+        return;
+      }
+      const pos = stagePosFromMouse(e);
+      if (!pos) return;
+      void fetchLspDefinition(
+        path,
+        pos.line,
+        pos.col,
+        hasEdited ? activeContent : undefined,
+      )
+        .then((res) => {
+          const locs = res.locations ?? [];
+          if (locs.length === 1) {
+            jumpToLspLocation(locs[0]);
+          } else if (locs.length > 1) {
+            setDefinitionsPicker(locs);
+          }
+        })
+        .catch(() => {});
+    },
+    [
+      onFocusSide,
+      path,
+      isBinaryFile,
+      isPartialFile,
+      stagePosFromMouse,
+      hasEdited,
+      activeContent,
+      jumpToLspLocation,
+    ],
+  );
+
+  const applyEditMutation = (
+    mut: { value: string; selectionStart: number; selectionEnd: number },
+    ta: HTMLTextAreaElement,
+  ) => {
+    updateDraft(mut.value);
+    requestAnimationFrame(() => {
+      ta.setSelectionRange(mut.selectionStart, mut.selectionEnd);
+      syncCursorFromTextarea(ta, mut.value);
+    });
   };
 
-  // Empty state: no file selected. When the parent is the right side of
-  // a split editor and no file has been picked yet, the parent renders
-  // its own empty "pick a file" state instead of mounting a FileEditor
-  // — so this branch is only hit for the primary (left) editor with no
-  // open file.
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const ta = e.currentTarget;
+    if (completions && completions.items.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setCompletions((prev) =>
+          prev
+            ? {
+                ...prev,
+                selectedIdx: (prev.selectedIdx + 1) % prev.items.length,
+              }
+            : null,
+        );
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setCompletions((prev) =>
+          prev
+            ? {
+                ...prev,
+                selectedIdx:
+                  (prev.selectedIdx - 1 + prev.items.length) % prev.items.length,
+              }
+            : null,
+        );
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        applyCompletionItem(completions.items[completions.selectedIdx]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setCompletions(null);
+        return;
+      }
+    }
+
+    if (e.ctrlKey && e.code === "Space" && !readOnly) {
+      e.preventDefault();
+      triggerCompletions(activeContent, ta.selectionStart ?? 0, undefined, true);
+      return;
+    }
+
+    if (readOnly) return;
+
+    const selStart = ta.selectionStart ?? 0;
+    const selEnd = ta.selectionEnd ?? selStart;
+
+    if (e.key === "Tab") {
+      e.preventDefault();
+      applyEditMutation(
+        applyTabIndent(activeContent, selStart, selEnd, e.shiftKey),
+        ta,
+      );
+      return;
+    }
+
+    if (e.key === "Backspace") {
+      const mut = applyPairBackspace(activeContent, selStart, selEnd);
+      if (mut) {
+        e.preventDefault();
+        applyEditMutation(mut, ta);
+      }
+      return;
+    }
+
+    if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      applyEditMutation(
+        applyEnterAutoIndent(activeContent, selStart, selEnd),
+        ta,
+      );
+      return;
+    }
+
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1) {
+      const mut = applyAutoClosePair(activeContent, selStart, selEnd, e.key);
+      if (mut) {
+        e.preventDefault();
+        applyEditMutation(mut, ta);
+      }
+    }
+  };
+
+  const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    if (readOnly) return;
+    const nextValue = e.target.value;
+    const caret = e.target.selectionStart ?? 0;
+    updateDraft(nextValue);
+    syncCursorFromTextarea(e.target, nextValue);
+    const typedChar = caret > 0 ? nextValue[caret - 1] : undefined;
+    triggerCompletions(
+      nextValue,
+      caret,
+      typedChar === "." ? "." : undefined,
+      false,
+    );
+  };
+
+  const maxCols = React.useMemo(() => {
+    let m = 80;
+    for (const l of lines) {
+      if (l.length > m) m = l.length;
+    }
+    return m;
+  }, [lines]);
+
+  const visibleSlice = lines.slice(firstRenderedIdx, lastRenderedIdx + 1);
+  const hasMinifiedLongLine = React.useMemo(
+    () => visibleSlice.some((l) => l.length > 2500),
+    [visibleSlice],
+  );
+  const visibleCodeChunk = visibleSlice.join("\n");
+
+  const diagByLine = React.useMemo(() => {
+    const map = new Map<number, LspDiagnostic[]>();
+    for (const d of diagnostics) {
+      const list = map.get(d.line);
+      if (list) list.push(d);
+      else map.set(d.line, [d]);
+    }
+    return map;
+  }, [diagnostics]);
+
   if (!path) {
     return (
       <div
@@ -620,155 +1323,177 @@ export function FileEditor({
     );
   }
 
-  // Whether the "Split editor" toggle should render in the header. Only
-  // the LEFT (primary) editor shows it, and only when there's a file
-  // open and the editor is in view mode (the toggle is meaningless while
-  // editing — the user should commit/discard their edits first).
-  const showSplitToggle = side === "left" && !!file && mode === "view";
+  const showSplitToggle = side === "left" && !!file && !dirty;
   const showCloseSplit = side === "right";
+  const showMinimap = !!file && !loading && !error && !isBinaryFile && lines.length >= 30;
+
+  const lang = langFromPath(path);
+  const gutterDigits = Math.max(2, String(lineOffset + lines.length).length);
+  const gutterWidthPx = Math.max(40, gutterDigits * 8 + 20);
+  const totalHeightPx =
+    EDITOR_PADDING_TOP_PX +
+    lines.length * EDITOR_LINE_HEIGHT_PX +
+    EDITOR_PADDING_BOTTOM_PX;
+  const minStageWidthPx = Math.max(
+    320,
+    Math.ceil(maxCols * charWidth + EDITOR_PADDING_LEFT_PX + 48),
+  );
+
+  const errorCount = diagnostics.filter((d) => d.severity === "error").length;
+  const warningCount = diagnostics.filter((d) => d.severity === "warning").length;
 
   return (
     <div
       className={cn(
         "flex h-full flex-col",
-        // In split mode, paint a subtle focus ring around the active
-        // editor so the user can see which side keyboard shortcuts will
-        // target. The LEFT side gets the ring when splitEditorActive is
-        // "left" (or when not in split mode at all); the RIGHT side gets
-        // it when splitEditorActive is "right".
         side === "left" && !isActive && splitEditorOpen && "opacity-95",
         side === "right" && !isActive && "opacity-95",
       )}
       onMouseDown={onFocusSide}
       onFocus={onFocusSide}
     >
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b px-3 overflow-x-auto no-scrollbar">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span
-            className="truncate font-mono text-xs text-foreground/80"
-            title={path}
-          >
-            {path}
-          </span>
+      {/* Header Toolbar */}
+      <div className="@container/toolbar flex h-9 w-full shrink-0 items-center gap-2 border-b px-3 overflow-x-auto no-scrollbar">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          {path && <BreadcrumbBar path={path} inline className="min-w-0 shrink" />}
           {dirty && (
             <span
               className="size-1.5 shrink-0 rounded-full bg-brand"
               aria-label={t("unsaved_changes")}
             />
           )}
+          {autosaveState === "saving" && (
+            <span className="hidden @[580px]/toolbar:inline shrink-0 text-[10px] text-muted-foreground">
+              {tOr("editor_autosaving", "Autosaving…", langKey)}
+            </span>
+          )}
+          {autosaveState === "saved" && !dirty && (
+            <span className="hidden @[580px]/toolbar:inline shrink-0 text-[10px] text-emerald-500">
+              {tOr("editor_autosaved", "Autosaved", langKey)}
+            </span>
+          )}
           {file && (
-            <span className="hidden sm:inline shrink-0 text-[10px] text-muted-foreground font-mono">
+            <span className="hidden @[520px]/toolbar:inline shrink-0 text-[10px] text-muted-foreground font-mono">
               {formatBytes(file.size)}
             </span>
           )}
           {totalLines > 0 && (
-            <span className="hidden sm:inline shrink-0 font-mono text-[10px] text-muted-foreground">
+            <span className="hidden @[520px]/toolbar:inline shrink-0 font-mono text-[10px] text-muted-foreground">
               L{visibleStart}-L{visibleEnd}
             </span>
+          )}
+          {(errorCount > 0 || warningCount > 0) && (
+            <button
+              type="button"
+              onClick={() => setRightPanelTab("problems")}
+              className="shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono hover:bg-muted"
+              title={t("problems")}
+            >
+              {errorCount > 0 && (
+                <span className="text-destructive">{errorCount}E</span>
+              )}
+              {warningCount > 0 && (
+                <span className="text-amber-500">{warningCount}W</span>
+              )}
+            </button>
           )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {mode === "view" ? (
-            <>
-              <HeaderIconButton
-                label={t("inline_ai_lens_shortcut")}
-                onClick={() => {
-                  setLensCode(file?.content?.slice(0, 1000) || "");
-                  setLensOpen((v) => !v);
-                }}
-                disabled={!file || loading}
-              >
-                <Wand2 className={cn("size-3", lensOpen ? "text-brand" : "")} />
-              </HeaderIconButton>
-              <HeaderIconButton
-                label={t("go_to_line_shortcut")}
-                onClick={openGoto}
-                disabled={!file || loading}
-              >
-                <Hash className="size-3" />
-              </HeaderIconButton>
-              <HeaderIconButton
-                label={t("format_file")}
-                onClick={() => void runFormat()}
-                disabled={!canFormat || formatBusy}
-              >
-                {formatBusy ? (
-                  <Loader2 className="size-3 animate-spin" />
-                ) : (
-                  <Wand2 className="size-3" />
+          <HeaderIconButton
+            label={t("inline_ai_lens_shortcut")}
+            onClick={openInlineAiLens}
+            disabled={!file || loading || isBinaryFile || isPartialFile}
+          >
+            <Sparkles className={cn("size-3", lensOpen ? "text-brand" : "")} />
+          </HeaderIconButton>
+          <HeaderIconButton
+            label={tOr("editor_find_shortcut", "Find / Replace (⌘F)", langKey)}
+            onClick={() => {
+              setFindOpen((v) => !v);
+              requestAnimationFrame(() => findInputRef.current?.focus());
+            }}
+            disabled={!file || loading}
+          >
+            <Search className={cn("size-3", findOpen ? "text-brand" : "")} />
+          </HeaderIconButton>
+          <HeaderIconButton
+            label={t("go_to_line_shortcut")}
+            onClick={openGoto}
+            disabled={!file || loading}
+          >
+            <Hash className="size-3" />
+          </HeaderIconButton>
+          <HeaderIconButton
+            label={t("format_file")}
+            onClick={() => void runFormat()}
+            disabled={!canFormat || formatBusy}
+          >
+            {formatBusy ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Wand2 className="size-3" />
+            )}
+          </HeaderIconButton>
+          <HeaderIconButton
+            label={
+              fileWatchEnabled
+                ? t("file_watch_on_desc")
+                : t("file_watch_off_desc")
+            }
+            onClick={toggleFileWatchEnabled}
+            disabled={!file}
+          >
+            {fileWatchEnabled ? (
+              <Eye className="size-3 text-brand" />
+            ) : (
+              <EyeOff className="size-3 text-muted-foreground" />
+            )}
+          </HeaderIconButton>
+          {showSplitToggle && (
+            <HeaderIconButton
+              label={
+                splitEditorOpen
+                  ? t("close_split_editor_shortcut")
+                  : t("split_editor_shortcut")
+              }
+              onClick={toggleSplitEditor}
+            >
+              <Columns2
+                className={cn(
+                  "size-3",
+                  splitEditorOpen ? "text-brand" : "text-muted-foreground",
                 )}
-              </HeaderIconButton>
-              <HeaderIconButton
-                label={
-                  fileWatchEnabled
-                    ? t("file_watch_on_desc")
-                    : t("file_watch_off_desc")
-                }
-                onClick={toggleFileWatchEnabled}
-                disabled={!file}
-              >
-                {fileWatchEnabled ? (
-                  <Eye className="size-3 text-brand" />
-                ) : (
-                  <EyeOff className="size-3 text-muted-foreground" />
-                )}
-              </HeaderIconButton>
-              {showSplitToggle && (
-                <HeaderIconButton
-                  label={
-                    splitEditorOpen
-                      ? t("close_split_editor_shortcut")
-                      : t("split_editor_shortcut")
-                  }
-                  onClick={toggleSplitEditor}
-                >
-                  <Columns2
-                    className={cn(
-                      "size-3",
-                      splitEditorOpen ? "text-brand" : "text-muted-foreground",
-                    )}
-                  />
-                </HeaderIconButton>
-              )}
-              {showCloseSplit && (
-                <HeaderIconButton
-                  label={t("close_split_shortcut")}
-                  onClick={() => onCloseSplit?.()}
-                >
-                  <X className="size-3" />
-                </HeaderIconButton>
-              )}
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 gap-1 px-2 text-[11px]"
-                onClick={copy}
-                disabled={!file}
-                aria-label={t("copy_file_contents")}
-              >
-                {copied ? (
-                  <>
-                    <Check className="size-3 text-brand" /> {t("copied")}
-                  </>
-                ) : (
-                  <>
-                    <Copy className="size-3" /> {t("copy")}
-                  </>
-                )}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 gap-1 px-2 text-[11px]"
-                onClick={enterEdit}
-                disabled={!file || loading || isBinaryFile}
-                title={isBinaryFile ? t("binary_not_editable") : undefined}
-              >
-                <Pencil className="size-3" /> {t("edit")}
-              </Button>
-            </>
-          ) : (
+              />
+            </HeaderIconButton>
+          )}
+          {showCloseSplit && (
+            <HeaderIconButton
+              label={t("close_split_shortcut")}
+              onClick={() => onCloseSplit?.()}
+            >
+              <X className="size-3" />
+            </HeaderIconButton>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 gap-1 px-2 text-[11px]"
+            onClick={copy}
+            disabled={!file}
+            aria-label={t("copy_file_contents")}
+          >
+            {copied ? (
+              <>
+                <Check className="size-3 text-brand" /> {t("copied")}
+              </>
+            ) : (
+              <>
+                <Copy className="size-3" /> {t("copy")}
+              </>
+            )}
+          </Button>
+          {dirty ? (
             <>
               <Button
                 size="sm"
@@ -784,7 +1509,7 @@ export function FileEditor({
                 variant="default"
                 className="h-6 gap-1 px-2 text-[11px] bg-brand text-brand-foreground hover:bg-brand/90"
                 onClick={() => void save()}
-                disabled={saving || !dirty}
+                disabled={saving || isPartialFile}
               >
                 {saving ? (
                   <>
@@ -797,33 +1522,342 @@ export function FileEditor({
                 )}
               </Button>
             </>
+          ) : (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 gap-1 px-2 text-[11px]"
+              onClick={() => {
+                if (isPartialFile) {
+                  onLoadFull();
+                  return;
+                }
+                textareaRef.current?.focus();
+              }}
+              disabled={!file || loading || isBinaryFile}
+              title={
+                isBinaryFile
+                  ? t("binary_not_editable")
+                  : isPartialFile
+                    ? tOr(
+                        "load_full_to_edit",
+                        "Load full file before editing",
+                        langKey,
+                      )
+                    : undefined
+              }
+            >
+              <Pencil className="size-3" /> {t("edit")}
+            </Button>
           )}
         </div>
       </div>
 
-      {/* Breadcrumb path bar — clickable segments + copy-path button.
-          Hidden while loading or in error state (no path to show). */}
-      {path && !loading && !error && (
-        <BreadcrumbBar path={path} />
+      {/* Truncation / Partial File Guard Banner */}
+      {file && !loading && !error && (isPartialFile || isRangeView) && (
+        <div
+          role="status"
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px]",
+            isPartialFile
+              ? "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20"
+              : "bg-muted/40 text-muted-foreground",
+          )}
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span className="truncate">
+              {isPartialFile
+                ? tOr(
+                    "editor_partial_file_banner",
+                    `Partial view (lines ${visibleStart}–${visibleEnd} of ${totalLines}). Editing is locked until the full file is loaded.`,
+                    langKey,
+                  )
+                : tOr(
+                    "editor_range_view_banner",
+                    `Viewing lines ${visibleStart}–${visibleEnd} of ${totalLines}.`,
+                    langKey,
+                  )}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isPartialFile && visibleStart > 1 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => {
+                  const prevStart = Math.max(1, visibleStart - SLICE_PAGE_SIZE);
+                  onLoadRange(prevStart, Math.max(prevStart, visibleStart - 1));
+                }}
+              >
+                {tOr("editor_prev_slice", "Prev", langKey)}
+              </Button>
+            )}
+            {isPartialFile && totalLines > visibleEnd && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => {
+                  const nextStart = visibleEnd + 1;
+                  onLoadRange(
+                    nextStart,
+                    Math.min(totalLines, nextStart + SLICE_PAGE_SIZE - 1),
+                  );
+                }}
+              >
+                {tOr("editor_next_slice", "Next", langKey)}
+              </Button>
+            )}
+            {isPartialFile ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                className="h-6 px-2 text-[11px] bg-amber-600 text-white hover:bg-amber-700"
+                onClick={onLoadFull}
+              >
+                {tOr("editor_load_full_file", "Load full file", langKey)}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                onClick={onLoadDefault}
+              >
+                {tOr("editor_show_full_file", "Show full file", langKey)}
+              </Button>
+            )}
+          </div>
+        </div>
       )}
 
-      {path && lensOpen && (
+      {/* Optimistic Concurrency / External Conflict Banner */}
+      {conflictState && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive"
+        >
+          <div className="flex items-center gap-1.5">
+            <AlertCircle className="size-3.5 shrink-0" />
+            <span>
+              {conflictState === "save-409"
+                ? tOr(
+                    "editor_conflict_save",
+                    "Save conflict: file changed on disk since you started editing.",
+                    langKey,
+                  )
+                : tOr(
+                    "editor_conflict_external",
+                    "File changed externally on disk while you have unsaved edits.",
+                    langKey,
+                  )}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => {
+                cancelEdit();
+                onExternalChange?.();
+                onRetry?.();
+              }}
+            >
+              {tOr("editor_reload_disk", "Reload from disk", langKey)}
+            </Button>
+            {conflictState === "save-409" ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => void save(true)}
+                disabled={saving}
+              >
+                {tOr("editor_overwrite_disk", "Overwrite", langKey)}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => setConflictState(null)}
+              >
+                {tOr("editor_keep_mine", "Keep my edits", langKey)}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Inline Find & Replace Bar */}
+      {findOpen && file && !loading && !error && (
+        <div className="flex flex-col gap-1.5 border-b bg-muted/30 px-3 py-1.5">
+          <div className="flex items-center gap-1.5">
+            {!readOnly && (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-6 shrink-0"
+                aria-label={tOr("editor_toggle_replace", "Toggle replace", langKey)}
+                onClick={() => setReplaceOpen((v) => !v)}
+              >
+                {replaceOpen ? (
+                  <ChevronDown className="size-3" />
+                ) : (
+                  <ChevronRight className="size-3" />
+                )}
+              </Button>
+            )}
+            <Input
+              ref={findInputRef}
+              value={findQuery}
+              onChange={(e) => {
+                setFindQuery(e.target.value);
+                setActiveMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setFindOpen(false);
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  jumpToMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+                }
+              }}
+              placeholder={tOr("editor_find_placeholder", "Find in file…", langKey)}
+              className="h-6 max-w-[220px] font-mono text-xs"
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant={caseSensitive ? "secondary" : "ghost"}
+              className="h-6 px-1.5 font-mono text-[10px]"
+              onClick={() => setCaseSensitive((v) => !v)}
+              title={tOr("editor_match_case", "Match case", langKey)}
+            >
+              Aa
+            </Button>
+            <span className="font-mono text-[10px] text-muted-foreground min-w-[54px]">
+              {findQuery
+                ? matches.length > 0
+                  ? `${activeMatchIdx + 1}/${matches.length}`
+                  : tOr("editor_no_matches", "0 results", langKey)
+                : ""}
+            </span>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-6"
+              disabled={matches.length === 0}
+              aria-label={tOr("editor_prev_match", "Previous match", langKey)}
+              onClick={() => jumpToMatch(activeMatchIdx - 1)}
+            >
+              <ChevronUp className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-6"
+              disabled={matches.length === 0}
+              aria-label={tOr("editor_next_match", "Next match", langKey)}
+              onClick={() => jumpToMatch(activeMatchIdx + 1)}
+            >
+              <ChevronDown className="size-3" />
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="size-6 ms-auto"
+              aria-label={t("close")}
+              onClick={() => setFindOpen(false)}
+            >
+              <X className="size-3" />
+            </Button>
+          </div>
+          {replaceOpen && !readOnly && (
+            <div className="flex items-center gap-1.5 ps-7">
+              <Input
+                value={replaceQuery}
+                onChange={(e) => setReplaceQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setFindOpen(false);
+                  }
+                }}
+                placeholder={tOr("editor_replace_placeholder", "Replace with…", langKey)}
+                className="h-6 max-w-[220px] font-mono text-xs"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-[11px]"
+                disabled={matches.length === 0}
+                onClick={handleReplaceCurrent}
+              >
+                <Replace className="size-3" />
+                {tOr("editor_replace", "Replace", langKey)}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                disabled={matches.length === 0}
+                onClick={handleReplaceAll}
+              >
+                {tOr("editor_replace_all", "All", langKey)}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Inline AI Lens */}
+      {path && lensOpen && lensSlice && (
         <div className="px-3">
           <InlineAiLens
             path={path}
-            selectedCode={lensCode || file?.content || ""}
+            selectedCode={lensSlice.selectedCode}
+            fullContent={activeContent}
+            startLine={lensSlice.startLine}
+            endLine={lensSlice.endLine}
             onAccept={(newCode) => {
-              if (file) {
-                setDraft(newCode);
-                setMode("edit");
-              }
+              const updated = spliceTextRange(
+                activeContent,
+                lensSlice.replaceStart,
+                lensSlice.replaceEnd,
+                newCode,
+              );
+              updateDraft(updated);
+              setLensSlice(null);
             }}
             onClose={() => setLensOpen(false)}
           />
         </div>
       )}
 
-      <div ref={editorBodyRef} className="relative min-h-0 flex-1" data-editor-body="true">
+      {/* Main Editor Body */}
+      <div
+        ref={editorBodyRef}
+        className="relative min-h-0 flex-1 flex flex-col"
+        data-editor-body="true"
+      >
         {loading ? (
           <div className="space-y-2 p-4">
             <div className="h-3 w-1/3 rounded bg-muted/60 animate-pulse" />
@@ -854,50 +1888,435 @@ export function FileEditor({
               )}
             </div>
           </div>
-        ) : mode === "edit" ? (
-          <Textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            className="h-full w-full resize-none rounded-none border-0 bg-transparent font-mono text-xs leading-relaxed focus-visible:ring-0 focus-visible:ring-offset-0"
-            spellCheck={false}
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            aria-label={t("edit_file_contents")}
-          />
-        ) : file ? (
-          <div className="relative h-full">
-            <CodeView
-              path={path}
-              content={file.content}
-              lineOffset={(file.startLine ?? 1) - 1}
-              highlightedLine={highlightedLine}
-              // Pad the right side so the code doesn't slide under the
-              // minimap. The minimap is 60px wide.
-              padRight={showMinimap}
+        ) : file && path && (file.isImage || isMediaFilePath(path)) ? (
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <MediaPanel
+              src={`/api/workspace/file?raw=true&path=${encodeURIComponent(path)}`}
+              title={path.split(/[\\/]/).pop() || path}
+              filePath={path}
+              mimeType={file.mimeType}
+              sizeBytes={file.size}
             />
-            {showMinimap && (
-              <Minimap
-                content={file.content}
-                onScrollTo={(line) => {
-                  const needRangeLoad = line < visibleStart || line > visibleEnd;
-                  if (needRangeLoad) {
-                    const newStart = Math.max(1, line - 20);
-                    const newEnd = totalLines > 0 ? Math.min(totalLines, line + 20) : line + 20;
-                    onLoadRange(newStart, newEnd);
-                    setTimeout(() => scrollToLine(line), 280);
-                    return;
-                  }
-                  scrollToLine(line);
-                }}
-                activeLine={highlightedLine}
-                viewport={minimapViewport}
-              />
-            )}
           </div>
+        ) : file ? (
+          <>
+            <div className="relative min-h-0 flex-1 flex bg-card">
+              <div
+                ref={scrollRef}
+                data-code-scroller="true"
+                className="relative flex-1 overflow-auto font-mono text-[12px] leading-[20px]"
+              >
+                {/* Hidden width probe for charWidth alignment */}
+                <span
+                  ref={measureRef}
+                  aria-hidden
+                  className="pointer-events-none invisible absolute whitespace-pre font-mono text-[12px] leading-[20px]"
+                >
+                  MMMMMMMMMM
+                </span>
+
+                <div
+                  className="relative flex min-w-full"
+                  style={{ height: `${totalHeightPx}px` }}
+                >
+                  {/* Sticky Virtualized Line-Number Gutter */}
+                  <div
+                    aria-hidden
+                    className="sticky left-0 z-20 shrink-0 select-none border-e border-border/40 bg-card/95 text-end font-mono text-[12px] leading-[20px] text-muted-foreground/60"
+                    style={{
+                      width: `${gutterWidthPx}px`,
+                      height: `${totalHeightPx}px`,
+                    }}
+                  >
+                    {virtualItems.map((vRow) => {
+                      const docLineNo = lineOffset + vRow.index + 1;
+                      const isHighlighted = highlightedLine === docLineNo;
+                      const isActiveCursor = cursor.line === docLineNo;
+                      const lineDiags = diagByLine.get(docLineNo);
+                      const hasErr = lineDiags?.some(
+                        (d) => d.severity === "error",
+                      );
+                      const hasWarn = lineDiags?.some(
+                        (d) => d.severity === "warning",
+                      );
+                      return (
+                        <div
+                          key={vRow.key}
+                          data-line={String(docLineNo)}
+                          onClick={() => scrollToLine(docLineNo, 1)}
+                          className={cn(
+                            "absolute inset-x-0 flex items-center justify-end gap-1 px-2 cursor-pointer",
+                            isHighlighted && "bg-brand/20 text-brand",
+                            !isHighlighted &&
+                              isActiveCursor &&
+                              "text-foreground font-medium",
+                          )}
+                          style={{
+                            top: `${EDITOR_PADDING_TOP_PX + vRow.index * EDITOR_LINE_HEIGHT_PX}px`,
+                            height: `${EDITOR_LINE_HEIGHT_PX}px`,
+                          }}
+                        >
+                          {(hasErr || hasWarn) && (
+                            <span
+                              className={cn(
+                                "size-1.5 rounded-full shrink-0",
+                                hasErr ? "bg-destructive" : "bg-amber-500",
+                              )}
+                              title={lineDiags?.[0]?.message}
+                            />
+                          )}
+                          <span>{docLineNo}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Synced Code Stage */}
+                  <div
+                    className="relative flex-1"
+                    style={{
+                      height: `${totalHeightPx}px`,
+                      minWidth: `${minStageWidthPx}px`,
+                    }}
+                  >
+                    {/* Active line + Go-to-line highlight bands */}
+                    <div
+                      aria-hidden
+                      className="pointer-events-none absolute inset-0"
+                    >
+                      {virtualItems.map((vRow) => {
+                        const docLineNo = lineOffset + vRow.index + 1;
+                        const isHighlighted = highlightedLine === docLineNo;
+                        const isCaretLine = cursor.line === docLineNo;
+                        if (!isHighlighted && !isCaretLine) return null;
+                        return (
+                          <div
+                            key={vRow.key}
+                            className={cn(
+                              "absolute inset-x-0",
+                              isHighlighted ? "bg-brand/15" : "bg-muted/25",
+                            )}
+                            style={{
+                              top: `${EDITOR_PADDING_TOP_PX + vRow.index * EDITOR_LINE_HEIGHT_PX}px`,
+                              height: `${EDITOR_LINE_HEIGHT_PX}px`,
+                            }}
+                          />
+                        );
+                      })}
+
+                      {/* Search match highlights (visible rows only) */}
+                      {matches.map((m, idx) => {
+                        if (
+                          m.line - 1 < firstRenderedIdx ||
+                          m.line - 1 > lastRenderedIdx
+                        ) {
+                          return null;
+                        }
+                        const isCurrent = idx === activeMatchIdx;
+                        return (
+                          <div
+                            key={`${m.start}-${idx}`}
+                            className={cn(
+                              "absolute rounded-[2px]",
+                              isCurrent
+                                ? "bg-amber-500/45 ring-1 ring-amber-400"
+                                : "bg-amber-400/20",
+                            )}
+                            style={{
+                              top: `${EDITOR_PADDING_TOP_PX + (m.line - 1) * EDITOR_LINE_HEIGHT_PX + 2}px`,
+                              left: `${EDITOR_PADDING_LEFT_PX + (m.col - 1) * charWidth}px`,
+                              width: `${Math.max(charWidth, m.length * charWidth)}px`,
+                              height: `${EDITOR_LINE_HEIGHT_PX - 4}px`,
+                            }}
+                          />
+                        );
+                      })}
+
+                      {/* Inline LSP Diagnostic Squiggles */}
+                      {diagnostics.map((d, idx) => {
+                        const localIdx = d.line - 1 - lineOffset;
+                        if (
+                          localIdx < firstRenderedIdx ||
+                          localIdx > lastRenderedIdx
+                        ) {
+                          return null;
+                        }
+                        const startCol = Math.max(1, d.col);
+                        const spanCols =
+                          d.endLine === d.line
+                            ? Math.max(1, d.endCol - startCol)
+                            : 8;
+                        return (
+                          <div
+                            key={`${d.line}:${d.col}:${idx}`}
+                            className={cn(
+                              "absolute border-b-2 border-dotted",
+                              d.severity === "error"
+                                ? "border-destructive bg-destructive/10"
+                                : d.severity === "warning"
+                                  ? "border-amber-500 bg-amber-500/10"
+                                  : "border-sky-500",
+                            )}
+                            style={{
+                              top: `${EDITOR_PADDING_TOP_PX + localIdx * EDITOR_LINE_HEIGHT_PX}px`,
+                              left: `${EDITOR_PADDING_LEFT_PX + (startCol - 1) * charWidth}px`,
+                              width: `${Math.max(charWidth, spanCols * charWidth)}px`,
+                              height: `${EDITOR_LINE_HEIGHT_PX - 2}px`,
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {/* Virtualized Syntax Highlight Overlay */}
+                    <div
+                      aria-hidden
+                      className="pointer-events-none select-none absolute inset-x-0 [&_.token]:!font-normal [&_.token]:!not-italic"
+                      style={{
+                        top: `${EDITOR_PADDING_TOP_PX + firstRenderedIdx * EDITOR_LINE_HEIGHT_PX}px`,
+                        paddingLeft: `${EDITOR_PADDING_LEFT_PX}px`,
+                        paddingRight: "16px",
+                      }}
+                    >
+                      {hasMinifiedLongLine ? (
+                        <pre
+                          className="m-0 font-mono text-[12px] leading-[20px] whitespace-pre text-foreground/90"
+                          style={{ fontFamily: "var(--font-mono)", tabSize: 2 }}
+                        >
+                          {visibleCodeChunk}
+                        </pre>
+                      ) : (
+                        <SyntaxHighlighter
+                          language={normalizePrismLanguage(lang)}
+                          style={isDark ? oneDark : oneLight}
+                          showLineNumbers={false}
+                          customStyle={{
+                            margin: 0,
+                            padding: 0,
+                            background: "transparent",
+                            fontSize: "12px",
+                            lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+                            fontFamily: "var(--font-mono)",
+                            tabSize: 2,
+                            overflow: "visible",
+                          }}
+                          codeTagProps={{
+                            style: {
+                              fontFamily: "var(--font-mono)",
+                              fontSize: "12px",
+                              lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+                              tabSize: 2,
+                            },
+                          }}
+                          wrapLongLines={false}
+                        >
+                          {visibleCodeChunk}
+                        </SyntaxHighlighter>
+                      )}
+                    </div>
+
+                    {/* Synced Transparent Input Surface */}
+                    <textarea
+                      ref={textareaRef}
+                      value={activeContent}
+                      readOnly={readOnly}
+                      onChange={handleTextareaChange}
+                      onKeyDown={handleTextareaKeyDown}
+                      onSelect={(e) => syncCursorFromTextarea(e.currentTarget)}
+                      onClick={(e) => {
+                        setCompletions(null);
+                        syncCursorFromTextarea(e.currentTarget);
+                      }}
+                      onKeyUp={(e) => syncCursorFromTextarea(e.currentTarget)}
+                      onMouseDown={handleTextareaMouseDown}
+                      onMouseMove={handleTextareaMouseMove}
+                      onMouseLeave={handleTextareaMouseLeave}
+                      wrap="off"
+                      spellCheck={false}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      aria-label={t("edit_file_contents")}
+                      className="absolute inset-0 z-10 h-full w-full resize-none overflow-hidden bg-transparent text-transparent caret-foreground whitespace-pre selection:bg-brand/25 focus:outline-none"
+                      style={{
+                        paddingTop: `${EDITOR_PADDING_TOP_PX}px`,
+                        paddingBottom: `${EDITOR_PADDING_BOTTOM_PX}px`,
+                        paddingLeft: `${EDITOR_PADDING_LEFT_PX}px`,
+                        paddingRight: "16px",
+                        fontSize: "12px",
+                        lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+                        fontFamily: "var(--font-mono)",
+                        tabSize: 2,
+                      }}
+                    />
+
+                    {/* LSP Hover Tooltip */}
+                    {hoverInfo && (
+                      <div
+                        role="tooltip"
+                        className="pointer-events-none absolute z-30 max-w-md rounded-md border bg-popover px-2.5 py-1.5 text-[11px] shadow-lg"
+                        style={{
+                          top: `${
+                            EDITOR_PADDING_TOP_PX +
+                            (hoverInfo.line - lineOffset) *
+                              EDITOR_LINE_HEIGHT_PX +
+                            4
+                          }px`,
+                          left: `${Math.max(
+                            EDITOR_PADDING_LEFT_PX,
+                            EDITOR_PADDING_LEFT_PX +
+                              (hoverInfo.col - 1) * charWidth,
+                          )}px`,
+                        }}
+                      >
+                        {hoverInfo.diagnostic && (
+                          <div
+                            className={cn(
+                              "mb-1 font-medium",
+                              hoverInfo.diagnostic.severity === "error"
+                                ? "text-destructive"
+                                : "text-amber-500",
+                            )}
+                          >
+                            {hoverInfo.diagnostic.message}
+                          </div>
+                        )}
+                        {hoverInfo.result?.contents && (
+                          <pre className="whitespace-pre-wrap font-mono text-[11px] text-foreground/90">
+                            {hoverInfo.result.contents}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
+                    {/* LSP Autocomplete Popup */}
+                    {completions && completions.items.length > 0 && (
+                      <div
+                        role="listbox"
+                        aria-label={tOr(
+                          "editor_completions",
+                          "Completions",
+                          langKey,
+                        )}
+                        className="absolute z-40 max-h-48 w-64 overflow-y-auto rounded-md border bg-popover p-1 shadow-xl"
+                        style={{
+                          top: `${
+                            EDITOR_PADDING_TOP_PX +
+                            (completions.line - lineOffset) *
+                              EDITOR_LINE_HEIGHT_PX +
+                            2
+                          }px`,
+                          left: `${Math.max(
+                            EDITOR_PADDING_LEFT_PX,
+                            EDITOR_PADDING_LEFT_PX +
+                              (completions.col - 1) * charWidth,
+                          )}px`,
+                        }}
+                      >
+                        {completions.items.map((item, idx) => (
+                          <button
+                            key={`${item.label}-${idx}`}
+                            type="button"
+                            role="option"
+                            aria-selected={idx === completions.selectedIdx}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyCompletionItem(item);
+                            }}
+                            className={cn(
+                              "flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left font-mono text-[11px]",
+                              idx === completions.selectedIdx
+                                ? "bg-accent text-accent-foreground"
+                                : "hover:bg-accent/50",
+                            )}
+                          >
+                            <span className="truncate">{item.label}</span>
+                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                              {item.kind}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Multiple Go-To-Definition Picker */}
+                    {definitionsPicker && definitionsPicker.length > 1 && (
+                      <div className="absolute z-40 max-h-48 w-72 overflow-y-auto rounded-md border bg-popover p-1.5 shadow-xl top-3 left-3">
+                        <div className="flex items-center justify-between px-1.5 pb-1 text-[10px] font-medium text-muted-foreground">
+                          <span>
+                            {tOr(
+                              "editor_definitions",
+                              "Definitions",
+                              langKey,
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setDefinitionsPicker(null)}
+                            className="hover:text-foreground"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </div>
+                        {definitionsPicker.map((loc, idx) => (
+                          <button
+                            key={`${loc.path}:${loc.line}:${idx}`}
+                            type="button"
+                            onClick={() => jumpToLspLocation(loc)}
+                            className="flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono text-[11px] hover:bg-accent"
+                          >
+                            <span className="truncate">{loc.path}</span>
+                            <span className="ms-2 shrink-0 text-muted-foreground">
+                              :{loc.line}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {showMinimap && (
+                <Minimap
+                  content={activeContent}
+                  lines={lines}
+                  lineOffset={lineOffset}
+                  onScrollTo={(line) => navigateToLine(line)}
+                  activeLine={highlightedLine ?? cursor.line}
+                  viewport={minimapViewport}
+                  className="static"
+                />
+              )}
+            </div>
+
+            {/* Footer Status Strip */}
+            <div className="flex items-center justify-between border-t bg-muted/30 px-3 py-1">
+              <div className="flex items-center gap-2">
+                <Badge
+                  variant="outline"
+                  className="text-[10px] font-mono uppercase"
+                >
+                  {lang}
+                </Badge>
+                <span className="text-[10px] font-mono text-muted-foreground">
+                  Ln {cursor.line}, Col {cursor.col}
+                </span>
+              </div>
+              <span className="text-[10px] text-muted-foreground font-mono">
+                {lineOffset > 0
+                  ? t("lines_range", {
+                      start: lineOffset + 1,
+                      end: lineOffset + lines.length,
+                    })
+                  : t("lines_count", { count: lines.length })}
+              </span>
+            </div>
+          </>
         ) : null}
       </div>
 
+      {/* Format Preview Dialog */}
       <Dialog
         open={formatResult !== null}
         onOpenChange={(o) => {
@@ -954,6 +2373,7 @@ export function FileEditor({
         </DialogContent>
       </Dialog>
 
+      {/* Go To Line Dialog */}
       <Dialog open={gotoOpen} onOpenChange={(o) => !o && setGotoOpen(false)}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
@@ -962,7 +2382,9 @@ export function FileEditor({
               {t("go_to_line")}
             </DialogTitle>
             <DialogDescription className="text-xs">
-              {t("enter_line_number", { max: totalLines > 0 ? totalLines : "…" })}
+              {t("enter_line_number", {
+                max: totalLines > 0 ? totalLines : "…",
+              })}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-1.5">
@@ -1044,139 +2466,3 @@ function HeaderIconButton({
     </Tooltip>
   );
 }
-
-const CodeView = React.memo(function CodeView({
-  path,
-  content,
-  lineOffset,
-  highlightedLine,
-  padRight,
-}: {
-  path: string;
-  content: string;
-  lineOffset: number;
-  highlightedLine: number | null;
-  /** When true, reserve 60px on the right for the minimap overlay. */
-  padRight?: boolean;
-}) {
-  const { resolvedTheme } = useTheme();
-  const { t } = useTranslation();
-  const isDark = resolvedTheme === "dark";
-  const lang = langFromPath(path);
-
-  const lineCount = React.useMemo(() => (content ? content.split("\n").length : 0), [content]);
-  // High-performance plain mode is reserved for massive files (>350 KB or >3500 lines)
-  const isLargeFile = content.length > 350_000 || lineCount > 3500;
-
-  return (
-    <div className="h-full overflow-y-auto overflow-x-hidden" data-code-scroller="true">
-      <div
-        className="min-w-full bg-card"
-        style={padRight ? { paddingInlineEnd: "60px" } : undefined}
-      >
-        <div className="flex">
-          <LineNumbers
-            lineCount={lineCount}
-            lineOffset={lineOffset}
-            highlightedLine={highlightedLine}
-          />
-          <div className="min-w-0 flex-1 overflow-x-auto">
-            {isLargeFile ? (
-              <pre
-                className="m-0 p-3 font-mono text-xs leading-[1.55] whitespace-pre text-foreground/90 select-text"
-                style={{
-                  fontFamily:
-                    "var(--font-mono)",
-                }}
-              >
-                {content}
-              </pre>
-            ) : (
-              <SyntaxHighlighter
-                language={normalizePrismLanguage(lang)}
-                style={isDark ? oneDark : oneLight}
-                showLineNumbers={false}
-                customStyle={{
-                  margin: 0,
-                  padding: "0.75rem 1rem 1.5rem 0.75rem",
-                  background: "var(--card)",
-                  fontSize: "12px",
-                  lineHeight: "1.55",
-                  fontFamily:
-                    "var(--font-mono)",
-                }}
-                codeTagProps={{
-                  style: {
-                    fontFamily:
-                      "var(--font-mono)",
-                  },
-                }}
-                wrapLongLines={false}
-              >
-                {content}
-              </SyntaxHighlighter>
-            )}
-          </div>
-        </div>
-      </div>
-      <div className="flex items-center justify-between border-t bg-muted/30 px-3 py-1">
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="text-[10px] font-mono uppercase">
-            {lang}
-          </Badge>
-          {isLargeFile && (
-            <Badge variant="secondary" className="text-[9px] font-mono text-amber-600 dark:text-amber-400">
-              {t("high_performance_mode_large_file")}
-            </Badge>
-          )}
-        </div>
-        <span className="text-[10px] text-muted-foreground font-mono">
-          {lineOffset > 0
-            ? t("lines_range", { start: lineOffset + 1, end: lineOffset + lineCount })
-            : t("lines_count", { count: lineCount })}
-        </span>
-      </div>
-    </div>
-  );
-});
-
-const LineNumbers = React.memo(function LineNumbers({
-  lineCount,
-  lineOffset,
-  highlightedLine,
-}: {
-  lineCount: number;
-  lineOffset: number;
-  highlightedLine: number | null;
-}) {
-  const lineElements = React.useMemo(() => {
-    const items = [];
-    for (let i = 0; i < lineCount; i++) {
-      const lineNo = i + 1 + lineOffset;
-      const isHighlighted = highlightedLine === lineNo;
-      items.push(
-        <div
-          key={i}
-          data-line={String(lineNo)}
-          className={cn(
-            "px-1 -mx-1 transition-colors",
-            isHighlighted && "bg-brand/20 text-brand rounded-sm",
-          )}
-        >
-          {lineNo}
-        </div>,
-      );
-    }
-    return items;
-  }, [lineCount, lineOffset, highlightedLine]);
-
-  return (
-    <div
-      aria-hidden
-      className="select-none border-e border-border/40 bg-muted/20 px-2 pt-3 pb-6 text-end font-mono text-[12px] leading-[1.55] text-muted-foreground/60"
-      style={{ minWidth: "2.5rem" }}
-    >
-      {lineElements}
-    </div>
-  );
-});

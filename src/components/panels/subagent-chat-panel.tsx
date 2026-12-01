@@ -1,14 +1,28 @@
 "use client";
 
 import * as React from "react";
-import { ArrowLeft, Bot, Loader2, AlertTriangle, ShieldAlert } from "lucide-react";
+import {
+  ArrowLeft,
+  Bot,
+  Loader2,
+  AlertTriangle,
+  ShieldAlert,
+  Maximize2,
+  Minimize2,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { apiGet } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
 import { MessageRenderer } from "@/components/ide/message-renderer";
+import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import type { Subagent, SubagentMessage } from "@/lib/ai/subagents";
-import type { UIMessage } from "@/stores/app-store";
+import {
+  useAppStore,
+  type UIMessage,
+  type LiveToolCall,
+  type SubagentPartialToolCall,
+} from "@/stores/app-store";
 
 interface SubagentChatPanelProps {
   subagentId: string;
@@ -17,17 +31,22 @@ interface SubagentChatPanelProps {
 
 export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps) {
   const { t } = useTranslation();
+  const chatLayoutMode = useAppStore((s) => s.chatLayoutMode);
+  const focusBrowserPanel = useAppStore((s) => s.focusBrowserPanel);
+  const restoreChatLayout = useAppStore((s) => s.restoreChatLayout);
   const [subagent, setSubagent] = React.useState<Subagent | null>(null);
   const [messages, setMessages] = React.useState<SubagentMessage[] | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [liveContent, setLiveContent] = React.useState("");
   const [liveThinking, setLiveThinking] = React.useState<string | undefined>(undefined);
+  const [liveToolCalls, setLiveToolCalls] = React.useState<SubagentPartialToolCall[]>([]);
+  const [liveCreatedAt, setLiveCreatedAt] = React.useState("");
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
-  // Tracks the last observed status and streamed-draft state for THIS session
-  // so the `update` handler only refetches when something actually changed.
+  // Tracks the last observed turn/status signature for THIS session
+  // so the `update` handler refetches across multi-step tool turns as well.
   const lastSeenRef = React.useRef<string | null>(null);
   const hadDraftRef = React.useRef<boolean>(false);
   // Sequencing guard: overlapping fetches (initial load, 5s poll, SSE-triggered
@@ -80,94 +99,65 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
     return () => clearInterval(interval);
   }, [subagent, fetchHistory]);
 
-  // Live token-level streaming via the same SSE the list panel uses. Shows the
-  // subagent's answer appearing in real time (like the main agent) and uses
-  // full `update` events to snag committed turns immediately instead of waiting
-  // for the 5s poll.
+  // Live token-level & tool-call streaming via shared multiplexed SSE client.
   React.useEffect(() => {
     if (typeof EventSource === "undefined") return;
-    if (!subagent?.conversationId) return;
+    const convId = subagent?.conversationId;
+    if (!convId) return;
 
-    let es: EventSource | null = null;
-    let closed = false;
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
-    try {
-      const url = `/api/agents/subagents/stream?conversationId=${encodeURIComponent(subagent.conversationId)}`;
-      es = new EventSource(url);
-
-      es.addEventListener("partial", (e: MessageEvent) => {
-        if (closed) return;
-        try {
-          const data = JSON.parse(e.data);
-          if (data.sessionId !== subagentId || !data.partial) return;
-          setLiveContent(data.partial.content ?? "");
-          setLiveThinking(data.partial.thinking ?? undefined);
-        } catch { /* ignore parse errors */ }
-      });
-
-      es.addEventListener("update", (e: MessageEvent) => {
-        if (closed) return;
-        let mine: {
-          id: string;
-          status: string;
-          partial?: { content?: string } | null;
-        } | null = null;
-        try {
-          const data = JSON.parse(e.data);
-          mine = Array.isArray(data.subagents)
-            ? (data.subagents.find((s: { id: string }) => s.id === subagentId) ?? null)
-            : null;
-        } catch { /* ignore parse errors */ }
-
-        // Drop the live overlay only when the snapshot NO LONGER carries a
-        // draft (turn committed or terminal). The DTO keeps `session.partial`
-        // while a turn streams, so clearing on its presence would wipe the
-        // live text on every interleaved `update` event.
-        const draft = !!mine?.partial?.content;
-        if (mine && !draft) {
+    const unsubscribe = subscribeSubagentStream(convId, {
+      onPartial: (sessionId, partial) => {
+        if (sessionId !== subagentId || !partial) return;
+        setLiveCreatedAt((prev) => prev || new Date().toISOString());
+        setLiveContent(partial.content ?? "");
+        setLiveThinking(partial.thinking ?? undefined);
+        setLiveToolCalls(Array.isArray(partial.toolCalls) ? partial.toolCalls : []);
+      },
+      onUpdate: (list) => {
+        const mine = list.find((s) => s.id === subagentId) ?? null;
+        const hasDraft = Boolean(
+          mine?.partial?.content ||
+          mine?.partial?.thinking ||
+          (mine?.partial?.toolCalls && mine.partial.toolCalls.length > 0),
+        );
+        if (mine && !hasDraft) {
+          setLiveCreatedAt("");
           setLiveContent("");
           setLiveThinking(undefined);
+          setLiveToolCalls([]);
         }
-
         if (!mine) return;
 
-        // Only refetch when THIS session actually changed status
-        // or a streamed turn just committed (draft present → gone).
-        const signature = mine.status;
-        const committed = hadDraftRef.current && !draft;
-        hadDraftRef.current = draft;
+        // Include updatedAt & progress so multi-step tool turns where status stays
+        // "running" still trigger immediate history reconciliation without 5s poll lag.
+        const signature = `${mine.status}:${mine.updatedAt}:${mine.progress ?? ""}:${mine.pendingPermission?.approvalId ?? ""}`;
+        const committed = hadDraftRef.current && !hasDraft;
+        hadDraftRef.current = hasDraft;
         if (lastSeenRef.current === signature && !committed) return;
         lastSeenRef.current = signature;
 
         if (refreshTimer) clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => {
           void fetchHistory(false);
-        }, 150);
-      });
-
-      es.onerror = () => { /* EventSource auto-reconnects */ };
-    } catch (err) {
-      // SSE unavailable — the 5s poll remains the fallback.
-      console.warn("[SubagentChatPanel] SSE unavailable:", err);
-    }
+        }, 120);
+      },
+    });
 
     return () => {
-      closed = true;
       if (refreshTimer) clearTimeout(refreshTimer);
-      try { es?.close(); } catch { /* ignore */ }
+      unsubscribe();
     };
   }, [subagent?.conversationId, subagentId, fetchHistory]);
 
-  // Auto-scroll when messages update OR when live tokens stream in (the
-  // rendered text grows from `partial` increments, so keying only on committed
-  // `messages` leaves the panel pinned above the live draft).
+  // Auto-scroll when messages update OR when live tokens/tools stream in.
   React.useEffect(() => {
     if (!stickRef.current) return;
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages, liveContent, liveThinking, subagent?.status]);
+  }, [messages, liveContent, liveThinking, liveToolCalls, subagent?.status]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -177,15 +167,17 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
   };
 
   // Map subagent logs to UIMessage structure for MessageRenderer
+  const fallbackCreatedAt =
+    subagent?.createdAt != null ? String(subagent.createdAt) : "";
   const uiMessages = React.useMemo(() => {
     if (!messages) return [];
-    return mapSubagentMessages(messages);
-  }, [messages]);
+    return mapSubagentMessages(messages, fallbackCreatedAt);
+  }, [messages, fallbackCreatedAt]);
 
   const status = subagent?.status || "pending";
 
   return (
-    <div className="flex h-full flex-col bg-background select-none">
+    <div className="flex h-full flex-col bg-background">
       {/* Header */}
       <div className="flex items-center gap-2 border-b px-3 py-2 shrink-0 bg-card">
         <Button
@@ -205,6 +197,26 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
             {subagent?.task}
           </span>
         </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground shrink-0"
+          onClick={() => {
+            if (chatLayoutMode === "normal") {
+              focusBrowserPanel({ mode: "collapsed", tab: "subagents", collapseSidebar: true });
+            } else {
+              restoreChatLayout();
+            }
+          }}
+          aria-label={chatLayoutMode === "normal" ? t("collapse") : t("expand")}
+          title={chatLayoutMode === "normal" ? "Focus panel & collapse chat" : "Restore chat split"}
+        >
+          {chatLayoutMode === "normal" ? (
+            <Maximize2 className="size-3.5" />
+          ) : (
+            <Minimize2 className="size-3.5" />
+          )}
+        </Button>
         <StatusBadge status={status} />
       </div>
 
@@ -240,7 +252,7 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
               {t("retry")}
             </Button>
           </div>
-        ) : uiMessages.length === 0 && !liveContent && !liveThinking ? (
+        ) : uiMessages.length === 0 && !liveContent && !liveThinking && liveToolCalls.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
             <Bot className="size-7 text-muted-foreground/30 mb-2 animate-pulse" />
             <p className="text-xs font-medium">{t("initialising_subagent_workspace")}</p>
@@ -253,10 +265,15 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
                 message={msg}
               />
             ))}
-            {(liveContent || liveThinking) && (status === "running" || status === "pending") ? (
+            {(liveContent || liveThinking || liveToolCalls.length > 0) && (status === "running" || status === "pending") ? (
               <SubagentMessageRow
                 key="sa-live-stream"
-                message={buildLiveMessage(liveContent, liveThinking)}
+                message={buildLiveMessage(
+                  liveContent,
+                  liveThinking,
+                  liveToolCalls,
+                  liveCreatedAt || fallbackCreatedAt,
+                )}
               />
             ) : null}
           </div>
@@ -294,12 +311,32 @@ const SubagentMessageRow = React.memo(
 
 /* ------------------------------ DTO Mapping ------------------------------ */
 
-/** Fold the token-level live draft into a renderable UIMessage (final turn). */
+/** Fold the token-level and tool-call live draft into a renderable UIMessage. */
 function buildLiveMessage(
   content: string,
   thinking: string | undefined,
+  partialTools: SubagentPartialToolCall[] = [],
+  createdAt = "",
 ): UIMessage {
   const segments: UIMessage["segments"] = [];
+  const liveToolCalls: LiveToolCall[] = partialTools.map((tc) => {
+    const rawArgs = tc.arguments ?? "{}";
+    let parsedArgs: Record<string, unknown> | undefined;
+    try {
+      const parsed: unknown = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        parsedArgs = parsed as Record<string, unknown>;
+      }
+    } catch {}
+    return {
+      id: tc.id,
+      name: tc.name,
+      args: rawArgs,
+      parsedArgs,
+      status: tc.status ?? "running",
+    };
+  });
+
   if (thinking) {
     segments.push({
       kind: "thinking",
@@ -314,6 +351,13 @@ function buildLiveMessage(
       content,
     });
   }
+  for (const tc of liveToolCalls) {
+    segments.push({
+      kind: "tool_call",
+      id: `sa-live-tc-${tc.id}`,
+      toolCallId: tc.id,
+    });
+  }
   if (segments.length === 0) {
     segments.push({ kind: "text", id: "sa-live-seg-text", content: "" });
   }
@@ -322,14 +366,14 @@ function buildLiveMessage(
     role: "assistant",
     content,
     thinking: thinking || undefined,
-    createdAt: new Date().toISOString(),
-    liveToolCalls: [],
+    createdAt,
+    liveToolCalls,
     streaming: true,
     segments,
   };
 }
 
-function mapSubagentMessages(messages: SubagentMessage[]): UIMessage[] {
+function mapSubagentMessages(messages: SubagentMessage[], fallbackCreatedAt = ""): UIMessage[] {
   const uiMessages: UIMessage[] = [];
 
   // Group tool messages by toolCallId for easy lookup
@@ -351,7 +395,7 @@ function mapSubagentMessages(messages: SubagentMessage[]): UIMessage[] {
       role: msg.role === "user" ? "user" : "assistant",
       content: msg.content || "",
       thinking: msg.thinking || undefined,
-      createdAt: new Date().toISOString(),
+      createdAt: (msg as { createdAt?: string }).createdAt ?? fallbackCreatedAt,
       liveToolCalls: [],
       segments: [],
     };

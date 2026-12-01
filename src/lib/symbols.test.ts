@@ -165,3 +165,25 @@ describe("languageFromExt", () => {
     expect(languageFromExt("file.JS")).toBe("javascript");
   });
 });
+
+describe("AST symbol upgrades (extends, nested parens, hierarchy)", () => {
+  it("extracts interfaces with extends/generics and functions with nested callback parens", async () => {
+    const { extractSymbolTree } = await import("./symbols");
+    const code = [
+      "export interface Sub extends Base<string>, Other {",
+      "  id: number;",
+      "}",
+      "export function mapItem(cb: (x: number) => string): string[] {",
+      "  return [];",
+      "}",
+    ].join("\n");
+    const flat = extractSymbols(code, "typescript");
+    expect(flat.find((s) => s.name === "Sub" && s.kind === "interface")).toBeDefined();
+    const fn = flat.find((s) => s.name === "mapItem" && s.kind === "function");
+    expect(fn).toBeDefined();
+    expect(fn!.params).toContain("=> string");
+
+    const tree = extractSymbolTree(code, "typescript");
+    expect(tree.find((n) => n.name === "Sub")?.children?.[0]?.name).toBe("id");
+  });
+});

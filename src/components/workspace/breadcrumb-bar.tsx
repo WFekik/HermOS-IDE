@@ -39,17 +39,13 @@ import { useTranslation } from "@/hooks/use-translation";
 export interface BreadcrumbBarProps {
   /** Workspace-relative path, e.g. "src/components/math.ts". */
   path: string;
-  /**
-   * Called when the user clicks a directory segment. Receives the
-   * directory's relative path (e.g. "src/components"). The bar
-   * dispatches `hermos:open-folder` itself; this callback lets the
-   * parent do anything extra (e.g. focus the file tree).
-   */
   onSegmentClick?: (dirPath: string) => void;
+  /** Compact single-row mode for embedding inline inside the editor toolbar. */
+  inline?: boolean;
   className?: string;
 }
 
-export function BreadcrumbBar({ path, onSegmentClick, className }: BreadcrumbBarProps) {
+export function BreadcrumbBar({ path, onSegmentClick, inline = false, className }: BreadcrumbBarProps) {
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
   const copyTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -108,14 +104,19 @@ export function BreadcrumbBar({ path, onSegmentClick, className }: BreadcrumbBar
   return (
     <div
       className={cn(
-        "flex h-7 shrink-0 items-stretch border-b bg-muted/20",
+        inline
+          ? "flex min-w-0 items-center gap-0.5 overflow-hidden"
+          : "flex h-7 shrink-0 items-stretch border-b bg-muted/20",
         className,
       )}
       role="navigation"
       aria-label={t("file_path")}
     >
       <div
-        className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto px-2 hermos-breadcrumb-scroll"
+        className={cn(
+          "flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto hermos-breadcrumb-scroll",
+          inline ? "px-0" : "px-2",
+        )}
         // Hide the scrollbar but keep scrolling. The CSS class adds the
         // webkit + firefox scrollbar-width: none rules.
         aria-label={`Path: ${path}`}
@@ -123,7 +124,6 @@ export function BreadcrumbBar({ path, onSegmentClick, className }: BreadcrumbBar
         <Folder className="size-3 shrink-0 text-muted-foreground/70" aria-hidden />
         {segments.map((seg, idx) => {
           const isLast = idx === segments.length - 1;
-          const isDir = !isLast;
           return (
             <React.Fragment key={`${seg}-${idx}`}>
               {idx > 0 && (
@@ -156,7 +156,7 @@ export function BreadcrumbBar({ path, onSegmentClick, className }: BreadcrumbBar
           );
         })}
       </div>
-      <div className="flex shrink-0 items-center pe-1 ps-0.5 border-s bg-background/40">
+      <div className={cn("flex shrink-0 items-center", inline ? "ps-0.5" : "pe-1 ps-0.5 border-s bg-background/40")}>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button

@@ -40,7 +40,8 @@ describe("writeFileWs — script and executable extensions are writable", () => 
 
   it("writes files with allowed extensions", async () => {
     const res = await writeFileWs("u1", "ws1", "ok.ts", "hello", root);
-    expect(res).toEqual({ path: "ok.ts", bytes: 5 });
+    expect(res).toMatchObject({ path: "ok.ts", bytes: 5 });
+    expect(typeof res.hash).toBe("string");
     const content = await fs.readFile(path.join(root, "ok.ts"), "utf8");
     expect(content).toBe("hello");
   });
@@ -237,5 +238,54 @@ describe("HEAVY_TREE_DIRS & grepWorkspace filter rules", () => {
     expect(paths.some((p) => p.includes(".coverage"))).toBe(false);
     expect(paths.some((p) => p.includes("coverage"))).toBe(false);
     expect(paths.some((p) => p.includes("node_modules"))).toBe(false);
+  });
+
+  it("does not hide nested src/build or src/out directories in grep or tree", async () => {
+    await fs.mkdir(path.join(root, "src", "build"), { recursive: true });
+    await fs.writeFile(path.join(root, "src", "build", "gen.ts"), "TARGET_STRING_IN_SRC_BUILD", "utf8");
+    const results = await grepWorkspace("u1", "ws1", "TARGET_STRING_IN_SRC_BUILD", { rootDir: root });
+    expect(results.some((r) => r.path === "src/build/gen.ts")).toBe(true);
+  });
+});
+
+describe("Wave 1 workspace integrity: conflict check, safe edit, range truncation, grep binary/truncation", () => {
+  it("prevents `return a` matching `return alpha` and rejects ambiguous edits without replaceAll", async () => {
+    const { applyEditToContent, editFileWs, writeFileWs, FileConflictError, readFileRangeWs } = await import("./workspace");
+    const noCorrupt = applyEditToContent(
+      "function f() {\n  return alpha;\n}\n",
+      "  return  a;",
+      "  return b;",
+    );
+    expect(noCorrupt.occurrences).toBe(0);
+    expect(noCorrupt.content).toContain("return alpha;");
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-ws-int-"));
+    try {
+      const first = await writeFileWs("u1", "ws1", "dup.ts", "const x = 1;\nconst y = 1;\n", dir);
+      await expect(
+        editFileWs("u1", "ws1", "dup.ts", "= 1;", "= 2;", false, dir),
+      ).rejects.toThrow(/Found 2 occurrences/);
+
+      // Optimistic conflict throws FileConflictError when expectedHash doesn't match disk
+      await expect(
+        writeFileWs("u1", "ws1", "dup.ts", "overwrite", dir, { expectedHash: "0".repeat(64) }),
+      ).rejects.toBeInstanceOf(FileConflictError);
+
+      // Valid expectedHash succeeds
+      const second = await writeFileWs("u1", "ws1", "dup.ts", "line1\nline2\nline3\n", dir, {
+        expectedHash: first.hash,
+      });
+      expect(second.hash).not.toBe(first.hash);
+
+      // readFileRangeWs reports truncated=true when sliced
+      const range = await readFileRangeWs("u1", "ws1", "dup.ts", 1, 2, dir);
+      expect(range.truncated).toBe(true);
+      expect(range.totalLines).toBe(3);
+
+      const fullRange = await readFileRangeWs("u1", "ws1", "dup.ts", 1, 3, dir);
+      expect(fullRange.truncated).toBe(false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });

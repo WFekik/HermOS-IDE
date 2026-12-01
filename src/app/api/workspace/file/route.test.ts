@@ -115,4 +115,15 @@ describe("GET /api/workspace/file — artifact confinement", () => {
     const body = await res.json();
     expect(body.content).toBe("# legacy artifact\n");
   });
+
+  it("returns sha256 hash in the isAbsExisting GET branch for workspace files", async () => {
+    const absWorkspaceFile = path.join(DIRS.workspace, "hello.txt");
+    await fs.writeFile(absWorkspaceFile, "hello hash\n", "utf8");
+    const res = await GET(fileRequest({ path: absWorkspaceFile }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.content).toBe("hello hash\n");
+    expect(body.file.isBinary).toBe(false);
+    expect(body.file.hash).toMatch(/^[a-f0-9]{64}$/);
+  });
 });

@@ -1,6 +1,10 @@
+import ts from "typescript";
+import type { LspSymbolNode } from "@/lib/lsp/types";
+
 /**
- * Lightweight regex-based symbol extractor for IDE Outline/Go-to-symbol UI (cap: 500 symbols/file, 1MB input).
- * Extracts functions, classes, interfaces, types, consts, and exports without AST overhead.
+ * AST-backed JS/TS symbol extractor (cap: 500 symbols/file, 1MB input).
+ * Uses TypeScript's parser (`ts.createSourceFile`) for accurate nested signatures,
+ * inheritance clauses, interfaces, enums, exports, and hierarchical trees.
  */
 
 export type SymbolLanguage =
@@ -21,6 +25,12 @@ export interface SymbolInfo {
     | "import";
   /** 1-based line number where the symbol is declared. */
   line: number;
+  /** 1-based column number where the symbol starts. */
+  col?: number;
+  /** 1-based line number where the symbol ends. */
+  endLine?: number;
+  /** Enclosing class/module name for methods/members. */
+  containerName?: string;
   /** For named exports: the exported name (or "default" for `export default`). */
   exportName?: string;
   /** For functions/arrow consts: the raw parameter list as a string. */
@@ -30,98 +40,38 @@ export interface SymbolInfo {
 const MAX_CONTENT_BYTES = 1_000_000;
 const MAX_SYMBOLS = 500;
 
-// Identifier pattern: matches JS/TS identifiers (including $ and _).
-const IDENT = "[A-Za-z_$][A-Za-z0-9_$]*";
-
-/** Builds an O(log n) line-number resolver using binary search over indexed line starts. */
-function makeLineCounter(content: string): (index: number) => number {
-  const starts: number[] = [0];
-  for (let i = 0; i < content.length; i++) {
-    if (content.charCodeAt(i) === 10) starts.push(i + 1);
-  }
-  return (index: number): number => {
-    let lo = 0;
-    let hi = starts.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (starts[mid] <= index) lo = mid;
-      else hi = mid - 1;
-    }
-    return lo + 1;
-  };
-}
-
-/** Best-effort check whether the line containing `index` is a comment line. */
-function isCommentLineAt(content: string, index: number): boolean {
-  let lineStart = index;
-  while (lineStart > 0 && content.charCodeAt(lineStart - 1) !== 10) {
-    lineStart--;
-  }
-  let i = lineStart;
-  while (i < content.length) {
-    const ch = content[i];
-    if (ch === " " || ch === "\t") {
-      i++;
-      continue;
-    }
-    break;
-  }
-  const rest = content.slice(i, i + 2);
-  if (rest === "//") return true;
-  if (rest === "/*") return true;
-  if (content[i] === "*") return true; // block-comment continuation line
-  return false;
-}
-
-interface ClaimRange {
-  start: number;
-  end: number;
-}
-
-/** Tracks character ranges claimed by earlier patterns to prevent duplicate reports. */
-function makeClaimSet() {
-  const ranges: ClaimRange[] = [];
-  return {
-    overlaps(start: number, end: number): boolean {
-      for (const r of ranges) {
-        if (start < r.end && end > r.start) return true;
-      }
-      return false;
-    },
-    claim(start: number, end: number) {
-      ranges.push({ start, end });
-    },
-  };
-}
-
-interface RawMatch {
-  /** Index of the match in `content`. */
-  index: number;
-  /** Full match text. */
-  full: string;
-  /** Captured groups. */
-  groups: string[];
-}
-
-/** Iterate all matches of a global regex. */
-function* matchAll(pattern: RegExp, content: string): Generator<RawMatch> {
-  if (!pattern.global) {
-    throw new Error("matchAll requires a global regex");
-  }
-  let m: RegExpExecArray | null;
-  pattern.lastIndex = 0;
-  while ((m = pattern.exec(content)) !== null) {
-    yield {
-      index: m.index,
-      full: m[0],
-      groups: m.slice(1),
-    };
-    // Guard against zero-width matches.
-    if (m.index === pattern.lastIndex) pattern.lastIndex++;
+function scriptKindFor(language: SymbolLanguage): ts.ScriptKind {
+  switch (language) {
+    case "tsx":
+      return ts.ScriptKind.TSX;
+    case "jsx":
+      return ts.ScriptKind.JSX;
+    case "javascript":
+      return ts.ScriptKind.JS;
+    case "typescript":
+    default:
+      return ts.ScriptKind.TS;
   }
 }
 
-/** Extracts JS/TS symbols from source content up to 500 entries. */
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+  return Boolean(mods?.some((m) => m.kind === kind));
+}
+
+function formatParams(sf: ts.SourceFile, params: ts.NodeArray<ts.ParameterDeclaration>): string {
+  return params.map((p) => p.getText(sf)).join(", ");
+}
+
+function lineColOf(sf: ts.SourceFile, pos: number): { line: number; col: number } {
+  const safe = Math.max(0, Math.min(sf.text.length, pos));
+  const lc = sf.getLineAndCharacterOfPosition(safe);
+  return { line: lc.line + 1, col: lc.character + 1 };
+}
+
+/**
+ * Extracts flat symbol list from JS/TS/TSX/JSX content via TypeScript's AST parser.
+ */
 export function extractSymbols(
   content: string,
   language: SymbolLanguage,
@@ -131,331 +81,455 @@ export function extractSymbols(
   if (content.length > MAX_CONTENT_BYTES) return [];
 
   const isTS = language === "typescript" || language === "tsx";
-  const symbols: SymbolInfo[] = [];
-  const claims = makeClaimSet();
-  const lineAt = makeLineCounter(content);
+  const sf = ts.createSourceFile(
+    `file.${language === "tsx" ? "tsx" : language === "jsx" ? "jsx" : language === "javascript" ? "js" : "ts"}`,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindFor(language),
+  );
 
-  const push = (s: SymbolInfo): boolean => {
+  const symbols: SymbolInfo[] = [];
+  const push = (sym: SymbolInfo): boolean => {
     if (symbols.length >= MAX_SYMBOLS) return false;
-    symbols.push(s);
+    symbols.push(sym);
     return true;
   };
 
-  // Pattern 1: `export default function NAME(PARAMS)` (also `async`).
-  // Emits: kind="function", exportName="default", name=NAME (or "default").
-  const exportDefaultFn = new RegExp(
-    String.raw`export\s+default\s+(?:async\s+)?function\s*\*?\s*(?:(${IDENT}))?\s*\(([^)]*)\)`,
-    "g",
-  );
-  for (const m of matchAll(exportDefaultFn, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0] || "default";
-    const params = (m.groups[1] || "").trim();
-    if (!push({
-      name,
-      kind: "function",
-      line: lineAt(m.index),
-      exportName: "default",
-      params,
-    })) return symbols;
-  }
+  const visit = (node: ts.Node, containerName?: string): boolean => {
+    if (symbols.length >= MAX_SYMBOLS) return false;
 
-  // Pattern 2: `export default class NAME`.
-  // Emits: kind="class", exportName="default".
-  const exportDefaultClass = new RegExp(
-    String.raw`export\s+default\s+class\s+(${IDENT})`,
-    "g",
-  );
-  for (const m of matchAll(exportDefaultClass, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    if (!push({
-      name,
-      kind: "class",
-      line: lineAt(m.index),
-      exportName: "default",
-    })) return symbols;
-  }
+    if (ts.isFunctionDeclaration(node)) {
+      const isExport = hasModifier(node, ts.SyntaxKind.ExportKeyword);
+      const isDefault = hasModifier(node, ts.SyntaxKind.DefaultKeyword);
+      const name = node.name?.text ?? (isDefault ? "default" : "");
+      if (name) {
+        const start = lineColOf(sf, node.getStart(sf));
+        const end = lineColOf(sf, node.getEnd());
+        if (
+          !push({
+            name,
+            kind: "function",
+            line: start.line,
+            col: start.col,
+            endLine: end.line,
+            ...(containerName ? { containerName } : {}),
+            ...(isDefault ? { exportName: "default" } : isExport ? { exportName: name } : {}),
+            params: formatParams(sf, node.parameters),
+          })
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
 
-  // Pattern 3: `export function NAME(PARAMS)` (also `async`, generators).
-  // Emits: kind="function", exportName=NAME.
-  const exportFn = new RegExp(
-    String.raw`\bexport\s+(?:async\s+)?function\s*\*?\s*(${IDENT})\s*\(([^)]*)\)`,
-    "g",
-  );
-  for (const m of matchAll(exportFn, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    const params = (m.groups[1] || "").trim();
-    if (!push({
-      name,
-      kind: "function",
-      line: lineAt(m.index),
-      exportName: name,
-      params,
-    })) return symbols;
-  }
+    if (ts.isClassDeclaration(node)) {
+      const isExport = hasModifier(node, ts.SyntaxKind.ExportKeyword);
+      const isDefault = hasModifier(node, ts.SyntaxKind.DefaultKeyword);
+      const name = node.name?.text ?? (isDefault ? "default" : "");
+      if (name) {
+        const start = lineColOf(sf, node.getStart(sf));
+        const end = lineColOf(sf, node.getEnd());
+        if (
+          !push({
+            name,
+            kind: "class",
+            line: start.line,
+            col: start.col,
+            endLine: end.line,
+            ...(containerName ? { containerName } : {}),
+            ...(isDefault ? { exportName: "default" } : isExport ? { exportName: name } : {}),
+          })
+        ) {
+          return false;
+        }
+        for (const member of node.members) {
+          if (
+            (ts.isMethodDeclaration(member) ||
+              ts.isGetAccessorDeclaration(member) ||
+              ts.isSetAccessorDeclaration(member)) &&
+            member.name
+          ) {
+            const mName = member.name.getText(sf);
+            const mStart = lineColOf(sf, member.getStart(sf));
+            const mEnd = lineColOf(sf, member.getEnd());
+            if (
+              !push({
+                name: mName,
+                kind: "function",
+                line: mStart.line,
+                col: mStart.col,
+                endLine: mEnd.line,
+                containerName: name,
+                params: formatParams(sf, member.parameters),
+              })
+            ) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    }
 
-  // Pattern 4: `export class NAME` (optionally `extends X`).
-  // Emits: kind="class", exportName=NAME.
-  const exportClass = new RegExp(
-    String.raw`\bexport\s+(?:default\s+)?(?:abstract\s+)?class\s+(${IDENT})`,
-    "g",
-  );
-  for (const m of matchAll(exportClass, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    if (!push({
-      name,
-      kind: "class",
-      line: lineAt(m.index),
-      exportName: name,
-    })) return symbols;
-  }
+    if (ts.isVariableStatement(node)) {
+      const isConst = (node.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      const isExport = hasModifier(node, ts.SyntaxKind.ExportKeyword);
+      if (isConst) {
+        for (const decl of node.declarationList.declarations) {
+          if (!ts.isIdentifier(decl.name)) continue;
+          const name = decl.name.text;
+          const start = lineColOf(sf, decl.getStart(sf));
+          const end = lineColOf(sf, decl.getEnd());
+          let params: string | undefined;
+          if (decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
+            params = formatParams(sf, decl.initializer.parameters);
+          }
+          if (
+            !push({
+              name,
+              kind: "const",
+              line: start.line,
+              col: start.col,
+              endLine: end.line,
+              ...(containerName ? { containerName } : {}),
+              ...(isExport ? { exportName: name } : {}),
+              ...(params !== undefined ? { params } : {}),
+            })
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
 
-  // Pattern 5: `export const NAME = (PARAMS) =>` (arrow function).
-  // Emits: kind="const", exportName=NAME, params=PARAMS.
-  const exportConstArrow = new RegExp(
-    String.raw`\bexport\s+const\s+(${IDENT})\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>`,
-    "g",
-  );
-  for (const m of matchAll(exportConstArrow, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    const params = (m.groups[1] || "").trim();
-    if (!push({
-      name,
-      kind: "const",
-      line: lineAt(m.index),
-      exportName: name,
-      params,
-    })) return symbols;
-  }
-
-  // Pattern 6: `export const NAME = ...` (value/expression). Emits: kind="const", exportName=NAME.
-  const exportConstOther = new RegExp(
-    String.raw`\bexport\s+const\s+(${IDENT})\s*=`,
-    "g",
-  );
-  for (const m of matchAll(exportConstOther, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    if (!push({
-      name,
-      kind: "const",
-      line: lineAt(m.index),
-      exportName: name,
-    })) return symbols;
-  }
-
-  // Pattern 7: `function NAME(PARAMS)` (non-export, also `async`, generators).
-  // Emits: kind="function".
-  const fn = new RegExp(
-    String.raw`\b(?:async\s+)?function\s*\*?\s*(${IDENT})\s*\(([^)]*)\)`,
-    "g",
-  );
-  for (const m of matchAll(fn, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    const params = (m.groups[1] || "").trim();
-    if (!push({
-      name,
-      kind: "function",
-      line: lineAt(m.index),
-      params,
-    })) return symbols;
-  }
-
-  // Pattern 8: `class NAME` (non-export, optionally `extends X`).
-  // Emits: kind="class".
-  const cls = new RegExp(
-    String.raw`\b(?:abstract\s+)?class\s+(${IDENT})`,
-    "g",
-  );
-  for (const m of matchAll(cls, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    if (!push({
-      name,
-      kind: "class",
-      line: lineAt(m.index),
-    })) return symbols;
-  }
-
-  // Pattern 9: `const NAME = (PARAMS) =>` (non-export arrow).
-  // Emits: kind="const", params=PARAMS.
-  const constArrow = new RegExp(
-    String.raw`\bconst\s+(${IDENT})\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>`,
-    "g",
-  );
-  for (const m of matchAll(constArrow, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    const params = (m.groups[1] || "").trim();
-    if (!push({
-      name,
-      kind: "const",
-      line: lineAt(m.index),
-      params,
-    })) return symbols;
-  }
-
-  // Pattern 10: `const NAME = ...` (non-export, non-arrow).
-  // Emits: kind="const".
-  const constOther = new RegExp(
-    String.raw`\bconst\s+(${IDENT})\s*=`,
-    "g",
-  );
-  for (const m of matchAll(constOther, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const name = m.groups[0];
-    if (!push({
-      name,
-      kind: "const",
-      line: lineAt(m.index),
-    })) return symbols;
-  }
-
-  // Pattern 11: `interface NAME {` (TS/TSX only).
-  // Emits: kind="interface".
-  if (isTS) {
-    const iface = new RegExp(
-      String.raw`\b(?:export\s+)?interface\s+(${IDENT})\s*(?:<[^>]*>)?\s*\{`,
-      "g",
-    );
-    for (const m of matchAll(iface, content)) {
-      if (isCommentLineAt(content, m.index)) continue;
-      if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-      claims.claim(m.index, m.index + m.full.length);
-      const name = m.groups[0];
-      if (!push({
-        name,
+    if (isTS && ts.isInterfaceDeclaration(node)) {
+      const start = lineColOf(sf, node.getStart(sf));
+      const end = lineColOf(sf, node.getEnd());
+      const isExport = hasModifier(node, ts.SyntaxKind.ExportKeyword);
+      return push({
+        name: node.name.text,
         kind: "interface",
-        line: lineAt(m.index),
-      })) return symbols;
+        line: start.line,
+        col: start.col,
+        endLine: end.line,
+        ...(isExport ? { exportName: node.name.text } : {}),
+      });
     }
 
-    // Pattern 12: `type NAME =` (TS/TSX only, also exported).
-    // Emits: kind="type".
-    const typeAlias = new RegExp(
-      String.raw`\b(?:export\s+)?type\s+(${IDENT})\s*(?:<[^>]*>)?\s*=`,
-      "g",
-    );
-    for (const m of matchAll(typeAlias, content)) {
-      if (isCommentLineAt(content, m.index)) continue;
-      if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-      claims.claim(m.index, m.index + m.full.length);
-      const name = m.groups[0];
-      if (!push({
-        name,
+    if (isTS && ts.isTypeAliasDeclaration(node)) {
+      const start = lineColOf(sf, node.getStart(sf));
+      const end = lineColOf(sf, node.getEnd());
+      const isExport = hasModifier(node, ts.SyntaxKind.ExportKeyword);
+      return push({
+        name: node.name.text,
         kind: "type",
-        line: lineAt(m.index),
-      })) return symbols;
+        line: start.line,
+        col: start.col,
+        endLine: end.line,
+        ...(isExport ? { exportName: node.name.text } : {}),
+      });
     }
+
+    if (isTS && ts.isEnumDeclaration(node)) {
+      const start = lineColOf(sf, node.getStart(sf));
+      const end = lineColOf(sf, node.getEnd());
+      const isExport = hasModifier(node, ts.SyntaxKind.ExportKeyword);
+      return push({
+        name: node.name.text,
+        kind: "type",
+        line: start.line,
+        col: start.col,
+        endLine: end.line,
+        ...(isExport ? { exportName: node.name.text } : {}),
+      });
+    }
+
+    if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
+      for (const spec of node.exportClause.elements) {
+        const local = spec.propertyName?.text ?? spec.name.text;
+        const start = lineColOf(sf, spec.getStart(sf));
+        if (
+          !push({
+            name: local,
+            kind: "export",
+            line: start.line,
+            col: start.col,
+            exportName: local,
+          })
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (ts.isImportDeclaration(node) && node.importClause) {
+      const clause = node.importClause;
+      if (clause.name) {
+        const start = lineColOf(sf, clause.name.getStart(sf));
+        if (
+          !push({
+            name: clause.name.text,
+            kind: "import",
+            line: start.line,
+            col: start.col,
+          })
+        ) {
+          return false;
+        }
+      }
+      if (clause.namedBindings) {
+        if (ts.isNamedImports(clause.namedBindings)) {
+          for (const spec of clause.namedBindings.elements) {
+            const start = lineColOf(sf, spec.getStart(sf));
+            if (
+              !push({
+                name: spec.name.text,
+                kind: "import",
+                line: start.line,
+                col: start.col,
+              })
+            ) {
+              return false;
+            }
+          }
+        } else if (ts.isNamespaceImport(clause.namedBindings)) {
+          const start = lineColOf(sf, clause.namedBindings.name.getStart(sf));
+          if (
+            !push({
+              name: clause.namedBindings.name.text,
+              kind: "import",
+              line: start.line,
+              col: start.col,
+            })
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    ts.forEachChild(node, (child) => {
+      if (symbols.length < MAX_SYMBOLS) {
+        visit(child, containerName);
+      }
+    });
+    return true;
+  };
+
+  for (const stmt of sf.statements) {
+    if (!visit(stmt)) break;
   }
 
-  // Pattern 13: `export { NAME1, NAME2 as ALIAS, ... }`.
-  // Emits one "export" symbol per exported name (using the local NAME).
-  const exportList = new RegExp(
-    String.raw`\bexport\s*\{([^}]*)\}`,
-    "g",
+  symbols.sort((a, b) => a.line - b.line || (a.col ?? 0) - (b.col ?? 0));
+  return symbols;
+}
+
+/**
+ * Extracts a hierarchical symbol tree for JS/TS/TSX/JSX content.
+ */
+export function extractSymbolTree(
+  content: string,
+  language: SymbolLanguage,
+): LspSymbolNode[] {
+  if (typeof content !== "string" || content.length === 0 || content.length > MAX_CONTENT_BYTES) {
+    return [];
+  }
+  const isTS = language === "typescript" || language === "tsx";
+  const sf = ts.createSourceFile(
+    `file.${language === "tsx" ? "tsx" : language === "jsx" ? "jsx" : language === "javascript" ? "js" : "ts"}`,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindFor(language),
   );
-  for (const m of matchAll(exportList, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const body = m.groups[0] || "";
-    const items = body.split(",");
-    for (const item of items) {
-      // Each item is `NAME` or `NAME as ALIAS` (possibly with `type` prefix).
-      const cleaned = item
-        .replace(/\/\/.*$/g, "")
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .trim();
-      if (!cleaned) continue;
-      // Strip a leading `type` modifier (TS `export { type Foo }`).
-      const noType = cleaned.replace(/^type\s+/, "");
-      const parts = noType.split(/\s+as\s+/);
-      const local = parts[0].trim();
-      if (!local) continue;
-      if (!new RegExp(`^${IDENT}$`).test(local)) continue;
-      if (!push({
-        name: local,
-        kind: "export",
-        line: lineAt(m.index),
-        exportName: local,
-      })) return symbols;
-    }
-  }
 
-  // Pattern 14: `import { NAME1, NAME2 as ALIAS, ... } from "..."`.
-  // Emits one "import" symbol per imported name (using the local NAME).
-  const importList = new RegExp(
-    String.raw`\bimport\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"]`,
-    "g",
-  );
-  for (const m of matchAll(importList, content)) {
-    if (isCommentLineAt(content, m.index)) continue;
-    if (claims.overlaps(m.index, m.index + m.full.length)) continue;
-    claims.claim(m.index, m.index + m.full.length);
-    const body = m.groups[0] || "";
-    const items = body.split(",");
-    for (const item of items) {
-      const cleaned = item
-        .replace(/\/\/.*$/g, "")
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .trim();
-      if (!cleaned) continue;
-      const noType = cleaned.replace(/^type\s+/, "");
-      const parts = noType.split(/\s+as\s+/);
-      const local = parts[parts.length - 1].trim(); // alias if present, else original
-      if (!local) continue;
-      if (!new RegExp(`^${IDENT}$`).test(local)) continue;
-      if (!push({
-        name: local,
-        kind: "import",
-        line: lineAt(m.index),
-      })) return symbols;
-    }
-  }
+  const buildNode = (node: ts.Node): LspSymbolNode | null => {
+    const s = lineColOf(sf, node.getStart(sf));
+    const e = lineColOf(sf, node.getEnd());
 
-  // Stable sort by line number and declaration order.
-  const indexed = symbols.map((s, i) => ({ s, i }));
-  indexed.sort((a, b) => {
-    if (a.s.line !== b.s.line) return a.s.line - b.s.line;
-    return a.i - b.i;
-  });
-  return indexed.map((x) => x.s);
+    if (ts.isFunctionDeclaration(node)) {
+      const name = node.name?.text ?? (hasModifier(node, ts.SyntaxKind.DefaultKeyword) ? "default" : "");
+      if (!name) return null;
+      return {
+        name,
+        kind: "function",
+        detail: `(${formatParams(sf, node.parameters)})`,
+        line: s.line,
+        col: s.col,
+        endLine: e.line,
+        endCol: e.col,
+      };
+    }
+
+    if (ts.isClassDeclaration(node)) {
+      const name = node.name?.text ?? (hasModifier(node, ts.SyntaxKind.DefaultKeyword) ? "default" : "");
+      if (!name) return null;
+      const children: LspSymbolNode[] = [];
+      for (const m of node.members) {
+        if (ts.isConstructorDeclaration(m)) {
+          const ms = lineColOf(sf, m.getStart(sf));
+          const me = lineColOf(sf, m.getEnd());
+          children.push({
+            name: "constructor",
+            kind: "method",
+            detail: `(${formatParams(sf, m.parameters)})`,
+            line: ms.line,
+            col: ms.col,
+            endLine: me.line,
+            endCol: me.col,
+          });
+        } else if (
+          (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) &&
+          m.name
+        ) {
+          const ms = lineColOf(sf, m.getStart(sf));
+          const me = lineColOf(sf, m.getEnd());
+          children.push({
+            name: m.name.getText(sf),
+            kind: "method",
+            detail: `(${formatParams(sf, m.parameters)})`,
+            line: ms.line,
+            col: ms.col,
+            endLine: me.line,
+            endCol: me.col,
+          });
+        } else if (ts.isPropertyDeclaration(m) && m.name) {
+          const ms = lineColOf(sf, m.getStart(sf));
+          const me = lineColOf(sf, m.getEnd());
+          children.push({
+            name: m.name.getText(sf),
+            kind: "property",
+            line: ms.line,
+            col: ms.col,
+            endLine: me.line,
+            endCol: me.col,
+          });
+        }
+      }
+      return {
+        name,
+        kind: "class",
+        line: s.line,
+        col: s.col,
+        endLine: e.line,
+        endCol: e.col,
+        ...(children.length > 0 ? { children } : {}),
+      };
+    }
+
+    if (isTS && ts.isInterfaceDeclaration(node)) {
+      const children: LspSymbolNode[] = [];
+      for (const m of node.members) {
+        if ((ts.isPropertySignature(m) || ts.isMethodSignature(m)) && m.name) {
+          const ms = lineColOf(sf, m.getStart(sf));
+          const me = lineColOf(sf, m.getEnd());
+          children.push({
+            name: m.name.getText(sf),
+            kind: ts.isMethodSignature(m) ? "method" : "property",
+            line: ms.line,
+            col: ms.col,
+            endLine: me.line,
+            endCol: me.col,
+          });
+        }
+      }
+      return {
+        name: node.name.text,
+        kind: "interface",
+        line: s.line,
+        col: s.col,
+        endLine: e.line,
+        endCol: e.col,
+        ...(children.length > 0 ? { children } : {}),
+      };
+    }
+
+    if (isTS && ts.isTypeAliasDeclaration(node)) {
+      return {
+        name: node.name.text,
+        kind: "type",
+        line: s.line,
+        col: s.col,
+        endLine: e.line,
+        endCol: e.col,
+      };
+    }
+
+    if (isTS && ts.isEnumDeclaration(node)) {
+      const children: LspSymbolNode[] = node.members.map((m) => {
+        const ms = lineColOf(sf, m.getStart(sf));
+        const me = lineColOf(sf, m.getEnd());
+        return {
+          name: m.name.getText(sf),
+          kind: "enumMember",
+          line: ms.line,
+          col: ms.col,
+          endLine: me.line,
+          endCol: me.col,
+        };
+      });
+      return {
+        name: node.name.text,
+        kind: "enum",
+        line: s.line,
+        col: s.col,
+        endLine: e.line,
+        endCol: e.col,
+        ...(children.length > 0 ? { children } : {}),
+      };
+    }
+
+    return null;
+  };
+
+  const out: LspSymbolNode[] = [];
+  for (const stmt of sf.statements) {
+    if (out.length >= MAX_SYMBOLS) break;
+    if (ts.isVariableStatement(stmt)) {
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue;
+        const s = lineColOf(sf, decl.getStart(sf));
+        const e = lineColOf(sf, decl.getEnd());
+        const isFn =
+          decl.initializer &&
+          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer));
+        out.push({
+          name: decl.name.text,
+          kind: isFn ? "function" : isConst ? "const" : "variable",
+          ...(isFn
+            ? {
+                detail: `(${formatParams(
+                  sf,
+                  (decl.initializer as ts.ArrowFunction | ts.FunctionExpression).parameters,
+                )})`,
+              }
+            : {}),
+          line: s.line,
+          col: s.col,
+          endLine: e.line,
+          endCol: e.col,
+        });
+      }
+      continue;
+    }
+    const built = buildNode(stmt);
+    if (built) out.push(built);
+  }
+  return out;
 }
 
 /** Resolves {@link SymbolLanguage} from file extension, returning null if unsupported. */
 export function languageFromExt(filename: string): SymbolLanguage | null {
   const lower = filename.toLowerCase();
   if (lower.endsWith(".tsx")) return "tsx";
-  if (lower.endsWith(".ts")) return "typescript";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "typescript";
   if (lower.endsWith(".jsx")) return "jsx";
-  if (lower.endsWith(".js")) return "javascript";
-  if (lower.endsWith(".mjs")) return "javascript";
-  if (lower.endsWith(".cjs")) return "javascript";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "javascript";
   return null;
 }

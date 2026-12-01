@@ -202,4 +202,41 @@ describe("ArtifactPanel scoping", () => {
     expect(st.artifactsByConversation["conv-2"]).toEqual(["other.md"]);
     expect(st.activeArtifactByConversation["conv-2"]).toBe("other.md");
   });
+
+  it("injects hardened CSP case-insensitively on <HEAD> and ignores <svg> in markdown prose", async () => {
+    vi.mocked(apiGet).mockResolvedValue({
+      content: "# Guide\n\nUse `<svg>` elements carefully.\n",
+    });
+
+    useAppStore.setState({
+      activeConversationId: "conv-1",
+      artifactsList: ["guide.md"],
+      activeArtifactPath: "guide.md",
+    });
+    const { rerender } = render(<ArtifactPanel />);
+    await waitFor(() => {
+      expect(screen.getByText("guide.md")).toBeDefined();
+    });
+    expect(screen.queryByText("view_preview")).toBeNull();
+
+    vi.mocked(apiGet).mockResolvedValue({
+      content: "<html><HEAD><title>Test</title></HEAD><body><p>Hi</p></body></html>",
+    });
+    useAppStore.setState({
+      artifactsList: ["page.html"],
+      activeArtifactPath: "page.html",
+    });
+    rerender(<ArtifactPanel />);
+
+    const previewBtn = await screen.findByText("view_preview");
+    previewBtn.click();
+
+    await waitFor(() => {
+      const iframe = document.querySelector("iframe");
+      expect(iframe).toBeTruthy();
+      const srcdoc = iframe?.getAttribute("srcdoc") ?? "";
+      expect(srcdoc).toContain("<HEAD><meta http-equiv=\"Content-Security-Policy\"");
+      expect(srcdoc).toContain("form-action 'none'; base-uri 'none';");
+    });
+  });
 });

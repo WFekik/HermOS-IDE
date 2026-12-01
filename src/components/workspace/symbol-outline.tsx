@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   SquareFunction,
   Box,
@@ -14,29 +15,21 @@ import {
   RefreshCw,
   FileText,
   ListTree,
+  ChevronRight,
+  ChevronDown,
+  Search,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { apiGet, ApiRequestError } from "@/lib/api-client";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
+import { tOr } from "@/lib/i18n";
+import type { LspSymbolNode } from "@/components/workspace/types";
 
-/* -------------------------------------------------------------------------- *
- * Symbol outline
- *
- * Lists the symbols (functions, classes, interfaces, types, consts, imports,
- * exports) declared in the active file. Fetches GET /api/workspace/symbols
- * ?path=<activeFile> and renders a flat list sorted by line number. Clicking
- * a symbol dispatches `hermos:scroll-to-line` (handled by the file editor),
- * which scrolls + briefly highlights the line.
- *
- * Auto-refreshes when the active file changes. Shows loading skeleton,
- * empty states ("Open a file…", "Symbols only available for .ts/.tsx/…",
- * "No symbols found"), and an error state with Retry.
- * -------------------------------------------------------------------------- */
-
-/** Matches the SymbolInfo type exported from src/lib/symbols.ts. */
 interface SymbolInfo {
   name: string;
   kind:
@@ -54,12 +47,33 @@ interface SymbolInfo {
 
 interface SymbolsResponse {
   symbols: SymbolInfo[];
+  tree?: LspSymbolNode[];
   path: string;
   language: string | null;
+  engine?: string;
 }
 
-/** File extensions for which the backend extractor returns symbols. */
-const SUPPORTED_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
+const SUPPORTED_EXTS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".mts",
+  ".cts",
+  ".rs",
+  ".py",
+  ".pyi",
+  ".go",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".h",
+  ".hh",
+  ".hpp",
+]);
 
 function isSupportedPath(path: string | null): boolean {
   if (!path) return false;
@@ -69,115 +83,163 @@ function isSupportedPath(path: string | null): boolean {
   return SUPPORTED_EXTS.has(lower.slice(dot));
 }
 
-const KIND_ICON: Record<SymbolInfo["kind"], React.ElementType> = {
-  function: SquareFunction,
-  class: Box,
-  interface: SquareStack,
-  type: Type,
-  const: Braces,
-  export: ArrowUpFromLine,
-  import: ArrowDownToLine,
-};
+function SymbolKindIcon({ kind, className }: { kind: string; className?: string }) {
+  switch (kind.toLowerCase()) {
+    case "function":
+    case "method":
+    case "constructor":
+      return <SquareFunction className={className} aria-hidden />;
+    case "class":
+    case "struct":
+    case "module":
+    case "namespace":
+      return <Box className={className} aria-hidden />;
+    case "interface":
+    case "enum":
+      return <SquareStack className={className} aria-hidden />;
+    case "type":
+    case "typeparameter":
+      return <Type className={className} aria-hidden />;
+    case "export":
+      return <ArrowUpFromLine className={className} aria-hidden />;
+    case "import":
+      return <ArrowDownToLine className={className} aria-hidden />;
+    default:
+      return <Braces className={className} aria-hidden />;
+  }
+}
 
 export interface SymbolOutlineProps {
-  /** Optional override for the file path to outline. Defaults to the store's activeFileTab. */
   path?: string | null;
-  /** Optional className for the root element. */
   className?: string;
 }
 
 export function SymbolOutline({ path: pathProp, className }: SymbolOutlineProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
+  const langKey = language ?? "en";
+  const queryClient = useQueryClient();
+
+  const activeWorkspaceId = useAppStore((s) => s.activeWorkspace?.id ?? null);
   const activeFileTab = useAppStore((s) => s.activeFileTab);
-  const path = pathProp !== undefined ? pathProp : activeFileTab;
+  const splitEditorOpen = useAppStore((s) => s.splitEditorOpen);
+  const splitEditorFile = useAppStore((s) => s.splitEditorFile);
+  const splitEditorActive = useAppStore((s) => s.splitEditorActive);
+  const editorCursor = useAppStore((s) => s.editorCursor);
 
-  const getKindLabel = (kind: SymbolInfo["kind"]) => {
-    switch (kind) {
-      case "function": return t("kind_function");
-      case "class": return t("kind_class");
-      case "interface": return t("kind_interface");
-      case "type": return t("kind_type");
-      case "const": return t("kind_const");
-      case "export": return t("kind_export");
-      case "import": return t("kind_import");
-      default: return kind;
-    }
-  };
+  const path =
+    pathProp !== undefined
+      ? pathProp
+      : splitEditorOpen && splitEditorActive === "right" && splitEditorFile
+        ? splitEditorFile
+        : activeFileTab;
 
-  const [symbols, setSymbols] = React.useState<SymbolInfo[] | null>(null);
-  const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const [unsupported, setUnsupported] = React.useState(false);
-
-  // Fetch symbols whenever the active path changes. Short-circuits unsupported
-  // extensions (no API call) so the UI shows the "only available for .ts/…"
-  // empty state immediately.
-  const fetchSymbols = React.useCallback(
-    async (filePath: string, checkCancelled?: () => boolean) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const res = await apiGet<SymbolsResponse>("/api/workspace/symbols", {
-          query: { path: filePath },
-          timeoutMs: 5 * 60_000,
-        });
-        if (checkCancelled && checkCancelled()) return;
-        const list = (res?.symbols ?? []).slice().sort((a, b) => a.line - b.line);
-        setSymbols(list);
-        setLoading(false);
-      } catch (e: unknown) {
-        if (checkCancelled && checkCancelled()) return;
-        if (e instanceof ApiRequestError && e.status === 404) {
-          setSymbols([]);
-          setLoading(false);
-          setError(null);
-          return;
-        }
-        const msg = e instanceof ApiRequestError ? e.message : "Failed to load symbols";
-        setSymbols(null);
-        setLoading(false);
-        setError(msg);
-      }
-    },
-    [],
+  const supported = isSupportedPath(path);
+  const [filter, setFilter] = React.useState("");
+  const [collapsedNodes, setCollapsedNodes] = React.useState<Set<string>>(
+    () => new Set(),
   );
 
   React.useEffect(() => {
-    if (!path) {
-      setSymbols(null);
-      setLoading(false);
-      setError(null);
-      setUnsupported(false);
-      return;
-    }
-    if (!isSupportedPath(path)) {
-      setSymbols([]);
-      setLoading(false);
-      setError(null);
-      setUnsupported(true);
-      return;
-    }
-    let cancelled = false;
-    setUnsupported(false);
-    void fetchSymbols(path, () => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [path, fetchSymbols]);
+    setCollapsedNodes(new Set());
+    setFilter("");
+  }, [path]);
+
+  const queryKey = React.useMemo(
+    () => ["workspace", "symbols", activeWorkspaceId ?? "__default__", path] as const,
+    [activeWorkspaceId, path],
+  );
+
+  const symbolsQuery = useQuery({
+    queryKey,
+    queryFn: async () => {
+      try {
+        return await apiGet<SymbolsResponse>("/api/workspace/symbols", {
+          query: { path: path! },
+          timeoutMs: 60_000,
+        });
+      } catch (e) {
+        if (e instanceof ApiRequestError && e.status === 404) {
+          return {
+            symbols: [],
+            tree: [],
+            path: path!,
+            language: null,
+            engine: "none",
+          };
+        }
+        throw e;
+      }
+    },
+    enabled: !!path && supported,
+    staleTime: 2_000,
+  });
 
   const refresh = React.useCallback(() => {
-    if (!path || !isSupportedPath(path)) return;
-    void fetchSymbols(path);
-  }, [path, fetchSymbols]);
+    if (!path || !supported) return;
+    void queryClient.invalidateQueries({ queryKey });
+  }, [path, supported, queryClient, queryKey]);
 
-  const handleSymbolClick = React.useCallback((line: number) => {
-    if (typeof window === "undefined") return;
-    window.dispatchEvent(
-      new CustomEvent<{ line: number }>("hermos:scroll-to-line", { detail: { line } }),
-    );
+  const handleSymbolClick = React.useCallback(
+    (line: number, col = 1) => {
+      if (typeof window === "undefined" || !path) return;
+      const side =
+        splitEditorOpen && splitEditorActive === "right" ? "right" : "left";
+      window.dispatchEvent(
+        new CustomEvent("hermos:open-file", {
+          detail: { path, line, column: col, side },
+        }),
+      );
+    },
+    [path, splitEditorOpen, splitEditorActive],
+  );
+
+  const toggleNode = React.useCallback((nodeKey: string) => {
+    setCollapsedNodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeKey)) next.delete(nodeKey);
+      else next.add(nodeKey);
+      return next;
+    });
   }, []);
 
-        // Render: states
+  const tree = React.useMemo(
+    () => symbolsQuery.data?.tree ?? [],
+    [symbolsQuery.data?.tree],
+  );
+  const flatSymbols = React.useMemo(
+    () => (symbolsQuery.data?.symbols ?? []).slice().sort((a, b) => a.line - b.line),
+    [symbolsQuery.data?.symbols],
+  );
+  const engine = symbolsQuery.data?.engine;
+  const totalCount =
+    tree.length > 0 ? countTreeNodes(tree) : flatSymbols.length;
+
+  const q = filter.trim().toLowerCase();
+  const filteredFlat = React.useMemo(
+    () => (q ? flatSymbols.filter((s) => s.name.toLowerCase().includes(q)) : flatSymbols),
+    [flatSymbols, q],
+  );
+  const filteredTree = React.useMemo(
+    () => (q ? filterTreeNodes(tree, q) : tree),
+    [tree, q],
+  );
+
+  const cursorLine = editorCursor?.line ?? null;
+  const activeFlatLine = React.useMemo(() => {
+    if (cursorLine === null || filteredFlat.length === 0) return null;
+    let best: number | null = null;
+    for (const sym of filteredFlat) {
+      if (sym.line <= cursorLine && (best === null || sym.line >= best)) {
+        best = sym.line;
+      }
+    }
+    return best;
+  }, [cursorLine, filteredFlat]);
+
+  const activeTreeKey = React.useMemo(() => {
+    if (cursorLine === null || filteredTree.length === 0) return null;
+    return findActiveTreeNodeKey(filteredTree, cursorLine);
+  }, [cursorLine, filteredTree]);
 
   if (!path) {
     return (
@@ -189,7 +251,7 @@ export function SymbolOutline({ path: pathProp, className }: SymbolOutlineProps)
     );
   }
 
-  if (unsupported) {
+  if (!supported) {
     return (
       <OutlineEmpty
         icon={<ListTree className="size-7 text-muted-foreground/40" />}
@@ -199,18 +261,27 @@ export function SymbolOutline({ path: pathProp, className }: SymbolOutlineProps)
     );
   }
 
-  if (loading && symbols === null) {
+  if (symbolsQuery.isLoading) {
     return <OutlineSkeleton />;
   }
 
-  if (error && symbols === null) {
+  if (symbolsQuery.error) {
+    const errMsg =
+      symbolsQuery.error instanceof ApiRequestError
+        ? symbolsQuery.error.message
+        : "Failed to load symbols";
     return (
       <div className={cn("flex h-full flex-col", className)}>
-        <OutlineHeader path={path} count={null} onRefresh={refresh} refreshing={loading} />
+        <OutlineHeader
+          path={path}
+          count={null}
+          onRefresh={refresh}
+          refreshing={symbolsQuery.isFetching}
+        />
         <div className="flex flex-1 items-center justify-center p-6">
           <div className="text-center">
             <AlertTriangle className="mx-auto size-7 text-amber-500" />
-            <p className="mt-2 text-xs text-muted-foreground">{error}</p>
+            <p className="mt-2 text-xs text-muted-foreground">{errMsg}</p>
             <Button
               size="sm"
               variant="outline"
@@ -225,10 +296,16 @@ export function SymbolOutline({ path: pathProp, className }: SymbolOutlineProps)
     );
   }
 
-  if (symbols && symbols.length === 0) {
+  if (totalCount === 0) {
     return (
       <div className={cn("flex h-full flex-col", className)}>
-        <OutlineHeader path={path} count={0} onRefresh={refresh} refreshing={loading} />
+        <OutlineHeader
+          path={path}
+          count={0}
+          engine={engine}
+          onRefresh={refresh}
+          refreshing={symbolsQuery.isFetching}
+        />
         <OutlineEmpty
           icon={<ListTree className="size-7 text-muted-foreground/40" />}
           title={t("no_symbols_found")}
@@ -238,70 +315,279 @@ export function SymbolOutline({ path: pathProp, className }: SymbolOutlineProps)
     );
   }
 
-        // Render: list
-
   return (
     <div className={cn("flex h-full flex-col", className)}>
       <OutlineHeader
         path={path}
-        count={symbols?.length ?? 0}
+        count={totalCount}
+        engine={engine}
         onRefresh={refresh}
-        refreshing={loading}
+        refreshing={symbolsQuery.isFetching}
       />
+      <div className="border-b px-2.5 py-1.5">
+        <div className="relative flex items-center">
+          <Search className="pointer-events-none absolute start-2 size-3 text-muted-foreground" />
+          <Input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder={tOr("filter_symbols", "Filter symbols…", langKey)}
+            className="h-6 ps-6 text-xs"
+          />
+        </div>
+      </div>
       <ScrollArea className="min-h-0 flex-1">
-        <ul className="py-1" role="list" aria-label={t("symbols_in_file")}>
-          {symbols?.map((sym, i) => {
-            const Icon = KIND_ICON[sym.kind] ?? SquareFunction;
-            const label =
-              sym.kind === "export" && sym.exportName
-                ? `export ${sym.exportName}`
-                : sym.name;
-            return (
-              <li key={`${sym.line}-${sym.kind}-${i}`}>
-                <button
-                  type="button"
-                  onClick={() => handleSymbolClick(sym.line)}
-                  className={cn(
-                    "group flex w-full items-center gap-2 px-3 py-1 text-start text-xs transition-colors",
-                    "hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none",
-                  )}
-                  title={`${getKindLabel(sym.kind)} • line ${sym.line}`}
-                  aria-label={`${getKindLabel(sym.kind)} ${sym.name} — line ${sym.line}`}
-                >
-                  <Icon className="size-3.5 shrink-0 text-brand" aria-hidden />
-                  <span className="min-w-0 flex-1 truncate font-mono text-foreground/90">
-                    {label}
-                  </span>
-                  {sym.params && (
-                    <span className="hidden shrink-0 truncate font-mono text-[10px] text-muted-foreground/70 sm:inline max-w-[120px]">
-                      {sym.params}
+        {tree.length > 0 && filteredTree.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 p-6 text-center">
+            <p className="text-xs text-muted-foreground">
+              {tOr("no_matching_symbols", "No matching symbols", langKey)}
+            </p>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => setFilter("")}
+            >
+              {t("clear_search")}
+            </Button>
+          </div>
+        ) : filteredTree.length > 0 ? (
+          <ul className="py-1" role="tree" aria-label={t("symbols_in_file")}>
+            {filteredTree.map((node, i) => (
+              <SymbolTreeBranch
+                key={`${node.name}-${node.line}-${i}`}
+                node={node}
+                depth={0}
+                nodeKey={`${node.name}:${node.line}:${i}`}
+                collapsedNodes={collapsedNodes}
+                forceExpand={!!q}
+                activeTreeKey={activeTreeKey}
+                onToggle={toggleNode}
+                onSelect={handleSymbolClick}
+              />
+            ))}
+          </ul>
+        ) : filteredFlat.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 p-6 text-center">
+            <p className="text-xs text-muted-foreground">
+              {tOr("no_matching_symbols", "No matching symbols", langKey)}
+            </p>
+            {q && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => setFilter("")}
+              >
+                {t("clear_search")}
+              </Button>
+            )}
+          </div>
+        ) : (
+          <ul className="py-1" role="list" aria-label={t("symbols_in_file")}>
+            {filteredFlat.map((sym, i) => {
+              const label =
+                sym.kind === "export" && sym.exportName
+                  ? `export ${sym.exportName}`
+                  : sym.name;
+              const isCursorActive = activeFlatLine === sym.line;
+              return (
+                <li key={`${sym.line}-${sym.kind}-${i}`}>
+                  <button
+                    type="button"
+                    aria-current={isCursorActive ? "location" : undefined}
+                    data-active={isCursorActive ? "true" : undefined}
+                    onClick={() => handleSymbolClick(sym.line, 1)}
+                    className={cn(
+                      "group flex w-full items-center gap-2 px-3 py-1 text-start text-xs transition-colors",
+                      isCursorActive
+                        ? "bg-brand/10 text-brand font-medium"
+                        : "hover:bg-accent/60 focus-visible:bg-accent/60",
+                      "focus-visible:outline-none",
+                    )}
+                    title={`${sym.kind} • line ${sym.line}`}
+                  >
+                    <SymbolKindIcon kind={sym.kind} className="size-3.5 shrink-0 text-brand" />
+                    <span
+                      className={cn(
+                        "min-w-0 flex-1 truncate font-mono",
+                        isCursorActive ? "text-brand" : "text-foreground/90",
+                      )}
+                    >
+                      {label}
                     </span>
-                  )}
-                  <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground/70">
-                    {sym.line}
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
+                    {sym.params && (
+                      <span className="hidden shrink-0 truncate font-mono text-[10px] text-muted-foreground/70 sm:inline max-w-[120px]">
+                        {sym.params}
+                      </span>
+                    )}
+                    <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground/70">
+                      {sym.line}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </ScrollArea>
     </div>
   );
 }
 
-/* -------------------------------------------------------------------------- *
- * Sub-components
- * -------------------------------------------------------------------------- */
+function SymbolTreeBranch({
+  node,
+  depth,
+  nodeKey,
+  collapsedNodes,
+  forceExpand,
+  activeTreeKey,
+  onToggle,
+  onSelect,
+}: {
+  node: LspSymbolNode;
+  depth: number;
+  nodeKey: string;
+  collapsedNodes: Set<string>;
+  forceExpand: boolean;
+  activeTreeKey: string | null;
+  onToggle: (key: string) => void;
+  onSelect: (line: number, col: number) => void;
+}) {
+  const hasChildren = (node.children?.length ?? 0) > 0;
+  const isOpen = forceExpand || !collapsedNodes.has(nodeKey);
+  const isCursorActive = activeTreeKey === nodeKey;
+
+  return (
+    <li>
+      <div
+        data-active={isCursorActive ? "true" : undefined}
+        className={cn(
+          "group flex w-full items-center gap-1 pe-3 py-1 text-xs",
+          isCursorActive ? "bg-brand/10 text-brand font-medium" : "hover:bg-accent/60",
+        )}
+        style={{ paddingInlineStart: `${8 + depth * 12}px` }}
+      >
+        {hasChildren ? (
+          <button
+            type="button"
+            onClick={() => onToggle(nodeKey)}
+            className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-muted"
+            aria-label={isOpen ? "Collapse" : "Expand"}
+          >
+            {isOpen ? (
+              <ChevronDown className="size-3 text-muted-foreground" />
+            ) : (
+              <ChevronRight className="size-3 text-muted-foreground" />
+            )}
+          </button>
+        ) : (
+          <span className="w-4 shrink-0" />
+        )}
+        <button
+          type="button"
+          aria-current={isCursorActive ? "location" : undefined}
+          onClick={() => onSelect(node.line, node.col)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-start focus-visible:outline-none"
+          title={`${node.kind} • line ${node.line}`}
+        >
+          <SymbolKindIcon kind={node.kind} className="size-3.5 shrink-0 text-brand" />
+          <span
+            className={cn(
+              "min-w-0 flex-1 truncate font-mono",
+              isCursorActive ? "text-brand" : "text-foreground/90",
+            )}
+          >
+            {node.name}
+          </span>
+          {node.detail && (
+            <span className="hidden truncate font-mono text-[10px] text-muted-foreground/70 sm:inline max-w-[100px]">
+              {node.detail}
+            </span>
+          )}
+          <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground/70">
+            {node.line}
+          </span>
+        </button>
+      </div>
+      {hasChildren && isOpen && (
+        <ul>
+          {node.children!.map((child, idx) => (
+            <SymbolTreeBranch
+              key={`${nodeKey}:${child.name}:${child.line}:${idx}`}
+              node={child}
+              depth={depth + 1}
+              nodeKey={`${nodeKey}:${child.name}:${child.line}:${idx}`}
+              collapsedNodes={collapsedNodes}
+              forceExpand={forceExpand}
+              activeTreeKey={activeTreeKey}
+              onToggle={onToggle}
+              onSelect={onSelect}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function findActiveTreeNodeKey(
+  nodes: LspSymbolNode[],
+  line: number,
+  prefix = "",
+): string | null {
+  let bestKey: string | null = null;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const key = prefix
+      ? `${prefix}:${node.name}:${node.line}:${i}`
+      : `${node.name}:${node.line}:${i}`;
+    const inSpan =
+      node.endLine !== undefined && node.endLine >= node.line
+        ? line >= node.line && line <= node.endLine
+        : line >= node.line;
+    if (inSpan) {
+      bestKey = key;
+      if (node.children && node.children.length > 0) {
+        const childHit = findActiveTreeNodeKey(node.children, line, key);
+        if (childHit) bestKey = childHit;
+      }
+    }
+  }
+  return bestKey;
+}
+
+function countTreeNodes(nodes: LspSymbolNode[]): number {
+  let count = 0;
+  for (const n of nodes) {
+    count += 1 + (n.children ? countTreeNodes(n.children) : 0);
+  }
+  return count;
+}
+
+function filterTreeNodes(nodes: LspSymbolNode[], q: string): LspSymbolNode[] {
+  const out: LspSymbolNode[] = [];
+  for (const n of nodes) {
+    const filteredChildren = n.children ? filterTreeNodes(n.children, q) : [];
+    if (n.name.toLowerCase().includes(q) || filteredChildren.length > 0) {
+      out.push({
+        ...n,
+        children: filteredChildren.length > 0 ? filteredChildren : n.children,
+      });
+    }
+  }
+  return out;
+}
 
 function OutlineHeader({
   path,
   count,
+  engine,
   onRefresh,
   refreshing,
 }: {
   path: string;
   count: number | null;
+  engine?: string;
   onRefresh: () => void;
   refreshing: boolean;
 }) {
@@ -318,6 +604,11 @@ function OutlineHeader({
           <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
             {count}
           </span>
+        )}
+        {engine && engine !== "none" && (
+          <Badge variant="outline" className="h-4 px-1 text-[9px] font-mono">
+            {engine}
+          </Badge>
         )}
       </div>
       <Button
@@ -350,7 +641,9 @@ function OutlineEmpty({
   return (
     <div className="flex h-full items-center justify-center p-6">
       <div className="text-center">
-        <div className="mx-auto flex size-9 items-center justify-center">{icon}</div>
+        <div className="mx-auto flex size-9 items-center justify-center">
+          {icon}
+        </div>
         <p className="mt-2 text-xs font-medium">{title}</p>
         <p className="mt-1 text-[11px] text-muted-foreground">{body}</p>
       </div>

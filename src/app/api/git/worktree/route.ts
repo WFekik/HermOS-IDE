@@ -25,6 +25,7 @@ export const runtime = "nodejs";
 const addSchema = z.object({
   branch: z.string().trim().min(1).max(200),
   path: z.string().trim().min(1).max(1000),
+  createBranch: z.boolean().optional(),
 });
 
 /**
@@ -123,17 +124,13 @@ export async function POST(req: NextRequest): Promise<Response> {
     return apiError("Invalid payload.", 400, { details: parsed.error.flatten() });
   }
 
-  const { branch, path: rawPath } = parsed.data;
+  const { branch, path: rawPath, createBranch } = parsed.data;
 
-  // Normalise the path. If the caller gave an absolute path that's already
-  // under `.worktrees/`, use it as-is. If they gave a relative path (or any
-  // path not under `.worktrees/`), prepend `<workspaceRoot>/.worktrees/`
-  // so e.g. `"feature"` becomes `<workspaceRoot>/.worktrees/feature`.
-  // The confine check inside `gitWorktreeAdd` then validates the final
-  // resolved path is under `<workspaceRoot>/.worktrees/`.
   const normalizedPath = normalizeWorktreePath(ws.rootDir, rawPath);
 
-  const result = await gitWorktreeAdd(ws.rootDir, branch, normalizedPath);
+  const result = await gitWorktreeAdd(ws.rootDir, branch, normalizedPath, {
+    createBranch,
+  });
   await audit(
     user.id,
     "git_worktree_add",
@@ -148,7 +145,8 @@ export async function POST(req: NextRequest): Promise<Response> {
 
   if (!result.ok) {
     return apiError(
-      "Failed to create worktree — branch may not exist, or the path is invalid/already exists.",
+      result.error ||
+        "Failed to create worktree — branch may not exist, or the path is invalid/already exists.",
       400,
       { ok: false, path: result.path },
     );

@@ -1,7 +1,18 @@
 "use client";
 
 import * as React from "react";
-import { Terminal as TerminalIcon, Trash2, CornerDownLeft, AlertTriangle, ChevronDown, Check, Square } from "lucide-react";
+import {
+  Terminal as TerminalIcon,
+  Trash2,
+  CornerDownLeft,
+  AlertTriangle,
+  ChevronDown,
+  Check,
+  Square,
+  Plus,
+  X,
+  Play,
+} from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -13,9 +24,19 @@ import {
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
+import { tOr } from "@/lib/i18n";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { getPlatformShells, getDefaultShell } from "@/lib/platform";
+import { AnsiText } from "@/components/workspace/ansi-text";
+import { fetchFile, fetchTree } from "@/components/workspace/types";
+import {
+  type QuickTask,
+  detectWorkspaceQuickTasks,
+  flattenWorkspaceFilePaths,
+  loadCustomQuickTasks,
+  saveCustomQuickTasks,
+} from "@/lib/workspace-tasks";
 import type { TerminalRequest } from "@/lib/types";
 
 type Shell = TerminalRequest["shell"];
@@ -28,6 +49,14 @@ type LinePayload =
 
 type Line = { id: string } & LinePayload;
 
+interface TerminalTab {
+  id: string;
+  title: string;
+  shell: Shell;
+  lines: Line[];
+  history: string[];
+}
+
 const PROMPTS: Record<Shell, string> = {
   bash: "$",
   zsh: "%",
@@ -35,53 +64,349 @@ const PROMPTS: Record<Shell, string> = {
   cmd: "C:\\>",
 };
 
+const MAX_PERSISTED_LINES = 200;
+const MAX_PERSISTED_HISTORY = 50;
+
+function makeId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `term-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function makeLine(payload: LinePayload): Line {
-  return { id: crypto.randomUUID(), ...payload };
+  return { id: makeId(), ...payload };
+}
+
+function createTab(
+  index: number,
+  shell: Shell,
+  welcomeText: string,
+): TerminalTab {
+  return {
+    id: makeId(),
+    title: `${shell} #${index}`,
+    shell,
+    lines: [makeLine({ kind: "banner", text: welcomeText })],
+    history: [],
+  };
+}
+
+function storageKeyForWorkspace(wsId: string | null | undefined): string {
+  return `hermos:terminal:tabs:${wsId || "__default__"}`;
+}
+
+function loadSavedTabs(
+  wsId: string | null | undefined,
+  defaultShell: Shell,
+  welcomeText: string,
+): TerminalTab[] {
+  if (typeof window === "undefined") {
+    return [createTab(1, defaultShell, welcomeText)];
+  }
+  try {
+    const raw = window.localStorage.getItem(storageKeyForWorkspace(wsId));
+    if (!raw) return [createTab(1, defaultShell, welcomeText)];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return [createTab(1, defaultShell, welcomeText)];
+    }
+    const valid: TerminalTab[] = parsed
+      .slice(0, 8)
+      .map((item, idx) => {
+        const t = item as Partial<TerminalTab>;
+        const shell: Shell =
+          t.shell === "bash" ||
+          t.shell === "zsh" ||
+          t.shell === "pwsh" ||
+          t.shell === "cmd"
+            ? t.shell
+            : defaultShell;
+        return {
+          id: typeof t.id === "string" ? t.id : makeId(),
+          title:
+            typeof t.title === "string" && t.title.trim()
+              ? t.title
+              : `${shell} #${idx + 1}`,
+          shell,
+          lines: Array.isArray(t.lines)
+            ? t.lines.slice(-MAX_PERSISTED_LINES)
+            : [makeLine({ kind: "banner", text: welcomeText })],
+          history: Array.isArray(t.history)
+            ? t.history.slice(-MAX_PERSISTED_HISTORY)
+            : [],
+        };
+      });
+    return valid.length > 0 ? valid : [createTab(1, defaultShell, welcomeText)];
+  } catch {
+    return [createTab(1, defaultShell, welcomeText)];
+  }
 }
 
 export function TerminalPanel() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
+  const langKey = language ?? "en";
+
   const runTerminal = useAppStore((s) => s.runTerminal);
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const availableShells = React.useMemo(() => getPlatformShells(), []);
-  const [shell, setShell] = React.useState<Shell>(() => getDefaultShell());
-  const wsPrefix = activeWorkspace?.name ? `[${activeWorkspace.name}] ` : "";
-  const currentPrompt = `${wsPrefix}${PROMPTS[shell]}`;
+  const defaultShell = React.useMemo(() => getDefaultShell(), []);
+  const welcomeText = t("terminal_welcome");
 
-  // Ensure shell is valid for the current platform
-  React.useEffect(() => {
-    const isSupported = availableShells.some((s) => s.value === shell);
-    if (!isSupported) {
-      setShell(getDefaultShell());
-    }
-  }, [availableShells, shell]);
-  const [input, setInput] = React.useState("");
-  const [lines, setLines] = React.useState<Line[]>(() => [
-    makeLine({ kind: "banner", text: t("terminal_welcome") }),
-  ]);
-  const [history, setHistory] = React.useState<string[]>([]);
-  const [histIdx, setHistIdx] = React.useState<number | null>(null);
-  const [busy, setBusy] = React.useState(false);
-  const abortRef = React.useRef<AbortController | null>(null);
+  const [tabs, setTabs] = React.useState<TerminalTab[]>(() =>
+    loadSavedTabs(activeWorkspace?.id, defaultShell, welcomeText),
+  );
+  const [activeTabId, setActiveTabId] = React.useState<string>(
+    () => tabs[0]?.id ?? "",
+  );
+  const [inputByTab, setInputByTab] = React.useState<Record<string, string>>(
+    {},
+  );
+  const [histIdxByTab, setHistIdxByTab] = React.useState<
+    Record<string, number | null>
+  >({});
+  const [busyTabIds, setBusyTabIds] = React.useState<Record<string, boolean>>(
+    {},
+  );
+  const [detectedTasks, setDetectedTasks] = React.useState<QuickTask[]>([]);
+  const [customTasks, setCustomTasks] = React.useState<QuickTask[]>([]);
+  const [addingTask, setAddingTask] = React.useState(false);
+  const [newTaskLabel, setNewTaskLabel] = React.useState("");
+  const [newTaskCommand, setNewTaskCommand] = React.useState("");
+
+  const quickTasks = React.useMemo(
+    () => [...detectedTasks, ...customTasks],
+    [detectedTasks, customTasks],
+  );
+
+  const abortMapRef = React.useRef<Map<string, AbortController>>(new Map());
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const inputRef = React.useRef<HTMLInputElement | null>(null);
+  const tabListRef = React.useRef<HTMLDivElement | null>(null);
 
-  // Abort any in-flight command on unmount so hung processes don't leak.
+  // Restore saved sessions when switching workspaces
+  const prevWsIdRef = React.useRef<string | null | undefined>(
+    activeWorkspace?.id,
+  );
+  const restoredForWsRef = React.useRef<string | null | undefined>(
+    activeWorkspace?.id,
+  );
+  const restoredTabsRef = React.useRef<TerminalTab[] | null>(null);
+
   React.useEffect(() => {
+    if (prevWsIdRef.current === activeWorkspace?.id) return;
+    prevWsIdRef.current = activeWorkspace?.id;
+    for (const ctrl of abortMapRef.current.values()) ctrl.abort();
+    abortMapRef.current.clear();
+    setInputByTab({});
+    setHistIdxByTab({});
+    setBusyTabIds({});
+    const restored = loadSavedTabs(
+      activeWorkspace?.id,
+      defaultShell,
+      welcomeText,
+    );
+    restoredTabsRef.current = restored;
+    setTabs(restored);
+    setActiveTabId(restored[0]?.id ?? "");
+  }, [activeWorkspace?.id, defaultShell, welcomeText]);
+
+  // Persist tabs/history safely to localStorage only after workspace restore commits
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (restoredForWsRef.current !== activeWorkspace?.id) {
+      if (tabs !== restoredTabsRef.current) return;
+      restoredForWsRef.current = activeWorkspace?.id;
+    }
+    try {
+      const compact = tabs.slice(0, 8).map((tab) => ({
+        ...tab,
+        lines: tab.lines.slice(-MAX_PERSISTED_LINES),
+        history: tab.history.slice(-MAX_PERSISTED_HISTORY),
+      }));
+      window.localStorage.setItem(
+        storageKeyForWorkspace(activeWorkspace?.id),
+        JSON.stringify(compact),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [tabs, activeWorkspace?.id]);
+
+  // Abort any in-flight command on unmount
+  React.useEffect(() => {
+    const aborts = abortMapRef.current;
     return () => {
-      abortRef.current?.abort();
+      for (const ctrl of aborts.values()) ctrl.abort();
+      aborts.clear();
     };
   }, []);
+
+  // Discover workspace scripts/commands from the file tree without blind 404 probes
+  React.useEffect(() => {
+    const wsId = activeWorkspace?.id;
+    if (!wsId) {
+      setDetectedTasks([]);
+      setCustomTasks([]);
+      setAddingTask(false);
+      return;
+    }
+    setCustomTasks(loadCustomQuickTasks(wsId));
+    let cancelled = false;
+    void (async () => {
+      try {
+        const treeRes = await fetchTree().catch(() => null);
+        if (cancelled) return;
+        const prefetched = new Map<string, string>();
+        let filePaths: string[];
+        if (Array.isArray(treeRes?.tree)) {
+          filePaths = flattenWorkspaceFilePaths(treeRes.tree);
+        } else {
+          // Compatibility fallback when tree endpoint is omitted in mocked tests
+          filePaths = [];
+          const pkg = await fetchFile("package.json").catch(() => null);
+          if (pkg?.content) {
+            filePaths.push("package.json");
+            prefetched.set("package.json", pkg.content);
+          } else {
+            const [cargo, py] = await Promise.all([
+              fetchFile("Cargo.toml").catch(() => null),
+              fetchFile("pyproject.toml").catch(() => null),
+            ]);
+            if (cargo?.content) {
+              filePaths.push("Cargo.toml");
+              prefetched.set("Cargo.toml", cargo.content);
+            }
+            if (py?.content) {
+              filePaths.push("pyproject.toml");
+              prefetched.set("pyproject.toml", py.content);
+            }
+          }
+        }
+        const tasks = await detectWorkspaceQuickTasks({
+          filePaths,
+          readFile: async (path) => {
+            if (prefetched.has(path)) return prefetched.get(path) ?? null;
+            try {
+              const f = await fetchFile(path);
+              return typeof f?.content === "string" ? f.content : null;
+            } catch {
+              return null;
+            }
+          },
+        });
+        if (!cancelled) setDetectedTasks(tasks);
+      } catch {
+        if (!cancelled) setDetectedTasks([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspace?.id]);
+
+  const handleAddCustomTask = React.useCallback(
+    (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const wsId = activeWorkspace?.id;
+      const command = newTaskCommand.trim();
+      const label = (newTaskLabel.trim() || command.split(/\s+/)[0] || "task").slice(0, 32);
+      if (!wsId || !command) return;
+      const next = [
+        ...customTasks.filter((t) => t.command !== command),
+        { label, command, custom: true },
+      ];
+      setCustomTasks(next);
+      saveCustomQuickTasks(wsId, next);
+      setNewTaskLabel("");
+      setNewTaskCommand("");
+      setAddingTask(false);
+    },
+    [activeWorkspace?.id, customTasks, newTaskCommand, newTaskLabel],
+  );
+
+  const handleRemoveCustomTask = React.useCallback(
+    (command: string) => {
+      const wsId = activeWorkspace?.id;
+      const next = customTasks.filter((t) => t.command !== command);
+      setCustomTasks(next);
+      saveCustomQuickTasks(wsId, next);
+    },
+    [activeWorkspace?.id, customTasks],
+  );
+
+  const activeTab =
+    tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null;
+  const effectiveTabId = activeTab?.id ?? "";
+  const rawShell = activeTab?.shell ?? defaultShell;
+  const shell: Shell = availableShells.some((s) => s.value === rawShell)
+    ? rawShell
+    : defaultShell;
+  const lines = activeTab?.lines ?? [];
+  const history = activeTab?.history ?? [];
+  const input = inputByTab[effectiveTabId] ?? "";
+  const histIdx = histIdxByTab[effectiveTabId] ?? null;
+  const busy = !!busyTabIds[effectiveTabId];
+
+  const wsPrefix = activeWorkspace?.name ? `[${activeWorkspace.name}] ` : "";
+  const currentPrompt = `${wsPrefix}${PROMPTS[shell]}`;
 
   React.useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [lines]);
+  }, [lines.length, effectiveTabId]);
 
-  const append = (...payloads: LinePayload[]) =>
-    setLines((prev) => [...prev, ...payloads.map(makeLine)]);
+  const updateTab = React.useCallback(
+    (tabId: string, updater: (prev: TerminalTab) => TerminalTab) => {
+      setTabs((prev) =>
+        prev.map((tab) => (tab.id === tabId ? updater(tab) : tab)),
+      );
+    },
+    [],
+  );
 
-  const help = () =>
-    append(
+  const appendToTab = React.useCallback(
+    (tabId: string, ...payloads: LinePayload[]) => {
+      const nextLines = payloads.map(makeLine);
+      updateTab(tabId, (tab) => ({
+        ...tab,
+        lines: [...tab.lines, ...nextLines].slice(-500),
+      }));
+    },
+    [updateTab],
+  );
+
+  const stopTab = React.useCallback((tabId: string) => {
+    abortMapRef.current.get(tabId)?.abort();
+  }, []);
+
+  const addNewTab = () => {
+    const maxNum = tabs.reduce((max, tab) => {
+      const match = /#(\d+)$/.exec(tab.title);
+      const n = match ? Number(match[1]) : 0;
+      return n > max ? n : max;
+    }, 0);
+    const next = createTab(Math.max(tabs.length, maxNum) + 1, defaultShell, welcomeText);
+    setTabs((prev) => [...prev, next]);
+    setActiveTabId(next.id);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  const closeTab = (tabId: string) => {
+    if (tabs.length <= 1) return;
+    stopTab(tabId);
+    setTabs((prev) => {
+      const remaining = prev.filter((t) => t.id !== tabId);
+      if (effectiveTabId === tabId && remaining[0]) {
+        setActiveTabId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
+  const helpForTab = (tabId: string) =>
+    appendToTab(
+      tabId,
       { kind: "out", text: t("terminal_help_available") },
       { kind: "out", text: t("terminal_help_cmd_help") },
       { kind: "out", text: t("terminal_help_cmd_echo") },
@@ -92,84 +417,150 @@ export function TerminalPanel() {
       { kind: "out", text: t("terminal_help_sandboxed_desc") },
     );
 
-  const handleCommand = async (raw: string) => {
+  const handleCommand = async (raw: string, targetTabId = effectiveTabId) => {
+    const tab = tabs.find((t) => t.id === targetTabId);
+    if (!tab || busyTabIds[targetTabId]) return;
     const cmd = raw.trim();
     if (!cmd) return;
-    append({ kind: "in", text: cmd, shell });
-    setHistory((h) => [...h, cmd]);
-    setHistIdx(null);
 
-    if (cmd === "clear") {
-      setLines([makeLine({ kind: "banner", text: t("terminal_welcome") })]);
+    const tabShell = availableShells.some((s) => s.value === tab.shell)
+      ? tab.shell
+      : defaultShell;
+
+    appendToTab(targetTabId, { kind: "in", text: cmd, shell: tabShell });
+    updateTab(targetTabId, (prev) => ({
+      ...prev,
+      history: [...prev.history, cmd].slice(-MAX_PERSISTED_HISTORY),
+    }));
+    setHistIdxByTab((prev) => ({ ...prev, [targetTabId]: null }));
+
+    if (cmd === "clear" || cmd === "cls") {
+      updateTab(targetTabId, (prev) => ({
+        ...prev,
+        lines: [makeLine({ kind: "banner", text: welcomeText })],
+      }));
       return;
     }
     if (cmd === "help") {
-      help();
+      helpForTab(targetTabId);
       return;
     }
 
-    if (cmd === "echo" || cmd.startsWith("echo ")) {
-      append({ kind: "out", text: cmd.slice(5) });
-      return;
-    }
-
-    setBusy(true);
+    const requestWsId = activeWorkspace?.id;
+    setBusyTabIds((prev) => ({ ...prev, [targetTabId]: true }));
     const controller = new AbortController();
-    abortRef.current = controller;
+    abortMapRef.current.set(targetTabId, controller);
+
     try {
-      const res = await runTerminal({ command: cmd, shell }, { signal: controller.signal });
+      const res = await runTerminal(
+        { command: cmd, shell: tabShell },
+        { signal: controller.signal },
+      );
+      if (prevWsIdRef.current !== requestWsId) return;
       if (controller.signal.aborted) {
-        append({ kind: "warn", text: t("terminal_stopped") });
+        appendToTab(targetTabId, { kind: "warn", text: t("terminal_stopped") });
       } else if (!res) {
-        append({ kind: "err", text: t("terminal_no_response") });
+        appendToTab(targetTabId, { kind: "err", text: t("terminal_no_response") });
       } else if (res.blocked) {
-        append({
+        appendToTab(targetTabId, {
           kind: "warn",
-          text: t("terminal_blocked_prefix", { reason: res.reason ?? t("terminal_blocked_default") }),
+          text: t("terminal_blocked_prefix", {
+            reason: res.reason ?? t("terminal_blocked_default"),
+          }),
         });
       } else {
-        if (res.stdout) append({ kind: "out", text: res.stdout.replace(/\n$/, "") });
-        if (res.stderr) append({ kind: "err", text: res.stderr.replace(/\n$/, "") });
+        if (res.stdout) {
+          appendToTab(targetTabId, {
+            kind: "out",
+            text: res.stdout.replace(/\n$/, ""),
+          });
+        }
+        if (res.stderr) {
+          appendToTab(targetTabId, {
+            kind: "err",
+            text: res.stderr.replace(/\n$/, ""),
+          });
+        }
         if (!res.stdout && !res.stderr) {
-          append({ kind: "out", text: `(exit ${res.exitCode})` });
+          appendToTab(targetTabId, {
+            kind: "out",
+            text: `(exit ${res.exitCode})`,
+          });
         }
       }
-    } catch (e: any) {
-      if (controller.signal.aborted || e?.name === "AbortError") {
-        append({ kind: "warn", text: t("terminal_stopped") });
+    } catch (e: unknown) {
+      if (prevWsIdRef.current !== requestWsId) return;
+      const aborted =
+        controller.signal.aborted ||
+        (e instanceof Error && e.name === "AbortError");
+      if (aborted) {
+        appendToTab(targetTabId, { kind: "warn", text: t("terminal_stopped") });
       } else {
-        append({
+        const message =
+          e instanceof Error ? e.message : t("terminal_failed_default");
+        appendToTab(targetTabId, {
           kind: "err",
-          text: t("terminal_error_prefix", { message: e?.message ?? t("terminal_failed_default") }),
+          text: t("terminal_error_prefix", { message }),
         });
       }
     } finally {
-      // Guarded clear: a second command may have started (and overwritten
-      // abortRef) before this one settled — only clear our own controller
-      // so Stop keeps working for the live command.
-      if (abortRef.current === controller) abortRef.current = null;
-      setBusy(false);
+      if (abortMapRef.current.get(targetTabId) === controller) {
+        abortMapRef.current.delete(targetTabId);
+      }
+      if (prevWsIdRef.current === requestWsId) {
+        setBusyTabIds((prev) => ({ ...prev, [targetTabId]: false }));
+      }
     }
   };
 
-  const stopRunning = () => {
-    abortRef.current?.abort();
-  };
+  const setActiveInput = (val: string) =>
+    setInputByTab((prev) => ({ ...prev, [effectiveTabId]: val }));
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "c") {
+      if (busy) {
+        e.preventDefault();
+        appendToTab(effectiveTabId, { kind: "warn", text: "^C" });
+        stopTab(effectiveTabId);
+        return;
+      }
+      const sel = window.getSelection()?.toString();
+      if (!sel && input) {
+        e.preventDefault();
+        appendToTab(effectiveTabId, {
+          kind: "in",
+          text: `${input}^C`,
+          shell,
+        });
+        setActiveInput("");
+        return;
+      }
+    }
+
+    if (e.ctrlKey && e.key.toLowerCase() === "l") {
+      e.preventDefault();
+      updateTab(effectiveTabId, (prev) => ({
+        ...prev,
+        lines: [makeLine({ kind: "banner", text: welcomeText })],
+      }));
+      return;
+    }
+
     if (e.key === "Enter") {
       e.preventDefault();
+      if (busy) return;
       const next = input;
-      setInput("");
-      void handleCommand(next);
+      setActiveInput("");
+      void handleCommand(next, effectiveTabId);
       return;
     }
     if (e.key === "ArrowUp") {
       e.preventDefault();
       if (history.length === 0) return;
-      const idx = histIdx === null ? history.length - 1 : Math.max(0, histIdx - 1);
-      setHistIdx(idx);
-      setInput(history[idx]);
+      const idx =
+        histIdx === null ? history.length - 1 : Math.max(0, histIdx - 1);
+      setHistIdxByTab((prev) => ({ ...prev, [effectiveTabId]: idx }));
+      setActiveInput(history[idx]);
       return;
     }
     if (e.key === "ArrowDown") {
@@ -177,28 +568,127 @@ export function TerminalPanel() {
       if (history.length === 0 || histIdx === null) return;
       const idx = histIdx + 1;
       if (idx >= history.length) {
-        setHistIdx(null);
-        setInput("");
+        setHistIdxByTab((prev) => ({ ...prev, [effectiveTabId]: null }));
+        setActiveInput("");
       } else {
-        setHistIdx(idx);
-        setInput(history[idx]);
+        setHistIdxByTab((prev) => ({ ...prev, [effectiveTabId]: idx }));
+        setActiveInput(history[idx]);
       }
     }
   };
 
   return (
-    <div className="flex h-full flex-col bg-background text-foreground">
-      <div className="flex items-center gap-2 px-2 h-8 border-b bg-muted/40">
-        <TerminalIcon className="size-3.5 text-brand" />
-        <span className="text-[11px] font-medium">{t("terminal")}</span>
+    <div
+      className="flex h-full flex-col bg-background text-foreground"
+      onKeyDown={(e) => {
+        if (e.ctrlKey && e.key.toLowerCase() === "c" && busy) {
+          const sel = window.getSelection()?.toString();
+          if (!sel) {
+            e.preventDefault();
+            stopTab(effectiveTabId);
+          }
+        }
+      }}
+    >
+      {/* Header + Multi-tab Sessions */}
+      <div className="flex items-center gap-1.5 px-2 h-8 border-b bg-muted/40 overflow-x-auto no-scrollbar">
+        <TerminalIcon className="size-3.5 shrink-0 text-brand" />
+        <div
+          ref={tabListRef}
+          role="tablist"
+          aria-label={tOr("terminal_tabs", "Terminal tabs", langKey)}
+          className="flex items-center gap-1 min-w-0"
+        >
+          {tabs.map((tab, idx) => {
+            const isTabActive = tab.id === effectiveTabId;
+            const isTabBusy = !!busyTabIds[tab.id];
+            const label = tab.title || `${tab.shell} #${idx + 1}`;
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isTabActive}
+                aria-label={label}
+                tabIndex={isTabActive ? 0 : -1}
+                onClick={() => setActiveTabId(tab.id)}
+                onKeyDown={(e) => {
+                  const focusIdx = (nextIdx: number) => {
+                    const target = tabs[nextIdx];
+                    if (!target) return;
+                    setActiveTabId(target.id);
+                    requestAnimationFrame(() => {
+                      const els = tabListRef.current?.querySelectorAll<HTMLElement>('[role="tab"]');
+                      els?.[nextIdx]?.focus();
+                    });
+                  };
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setActiveTabId(tab.id);
+                  } else if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    focusIdx((idx + 1) % tabs.length);
+                  } else if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    focusIdx((idx - 1 + tabs.length) % tabs.length);
+                  } else if (e.key === "Home") {
+                    e.preventDefault();
+                    focusIdx(0);
+                  } else if (e.key === "End") {
+                    e.preventDefault();
+                    focusIdx(tabs.length - 1);
+                  }
+                }}
+                className={cn(
+                  "group flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-mono cursor-pointer transition-colors outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  isTabActive
+                    ? "bg-background text-foreground border border-border/70"
+                    : "text-muted-foreground hover:text-foreground hover:bg-muted/60",
+                )}
+              >
+                <span className="flex items-center gap-1 truncate max-w-[90px]">
+                  {isTabBusy && (
+                    <span className="size-1.5 rounded-full bg-brand animate-pulse shrink-0" />
+                  )}
+                  <span className="truncate">{label}</span>
+                </span>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(tab.id);
+                    }}
+                    aria-label={tOr("terminal_close_tab", "Close terminal tab", langKey)}
+                    className="opacity-60 hover:opacity-100"
+                  >
+                    <X className="size-2.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="size-5 shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={addNewTab}
+            aria-label={tOr("terminal_new_tab", "New terminal tab", langKey)}
+            title={tOr("terminal_new_tab", "New terminal tab", langKey)}
+          >
+            <Plus className="size-3" />
+          </Button>
+        </div>
+
         <Badge
           variant="outline"
-          className="text-[9px] font-normal px-1.5 py-0 h-4 text-muted-foreground border-border/50 bg-background/50 select-none"
+          className="hidden sm:inline-flex text-[9px] font-normal px-1.5 py-0 h-4 text-muted-foreground border-border/50 bg-background/50 select-none shrink-0"
           title={t("terminal_non_interactive_tooltip")}
         >
           {t("terminal_non_interactive")}
         </Badge>
-        <div className="ms-auto flex items-center gap-1">
+
+        <div className="ms-auto flex items-center gap-1 shrink-0">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -212,7 +702,7 @@ export function TerminalPanel() {
                 <ChevronDown className="size-3 opacity-60" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-44">
+            <DropdownMenuContent align="end" className="w-48">
               <DropdownMenuLabel className="text-[10px] text-muted-foreground uppercase tracking-wider font-semibold py-1">
                 {t("terminal_available_shells")}
               </DropdownMenuLabel>
@@ -220,15 +710,22 @@ export function TerminalPanel() {
               {availableShells.map((s) => (
                 <DropdownMenuItem
                   key={s.value}
-                  onClick={() => setShell(s.value)}
+                  onClick={() =>
+                    updateTab(effectiveTabId, (tab) => ({
+                      ...tab,
+                      shell: s.value,
+                    }))
+                  }
                   className={cn(
                     "flex items-center justify-between text-xs cursor-pointer py-1.5",
-                    shell === s.value && "text-brand font-medium"
+                    shell === s.value && "text-brand font-medium",
                   )}
                 >
                   <div className="flex flex-col">
                     <span className="font-mono text-xs">{s.value}</span>
-                    <span className="text-[10px] text-muted-foreground font-sans">{s.label}</span>
+                    <span className="text-[10px] text-muted-foreground font-sans">
+                      {s.label}
+                    </span>
                   </div>
                   {shell === s.value && <Check className="size-3.5 text-brand" />}
                 </DropdownMenuItem>
@@ -241,7 +738,7 @@ export function TerminalPanel() {
               size="sm"
               variant="destructive"
               className="h-6 gap-1 px-2 text-[11px]"
-              onClick={stopRunning}
+              onClick={() => stopTab(effectiveTabId)}
               aria-label={t("terminal_stop")}
               title={t("terminal_stop")}
             >
@@ -252,7 +749,12 @@ export function TerminalPanel() {
             size="icon"
             variant="ghost"
             className="size-6 text-muted-foreground hover:text-foreground"
-            onClick={() => setLines([makeLine({ kind: "banner", text: t("terminal_welcome") })])}
+            onClick={() =>
+              updateTab(effectiveTabId, (tab) => ({
+                ...tab,
+                lines: [makeLine({ kind: "banner", text: welcomeText })],
+              }))
+            }
             aria-label={t("terminal_clear")}
             title={t("terminal_clear")}
           >
@@ -261,8 +763,97 @@ export function TerminalPanel() {
         </div>
       </div>
 
+      {/* Quick Task Runner Pills (auto-detected per stack + user-customizable) */}
+      {activeWorkspace?.id && (
+        <div className="flex flex-col border-b bg-muted/20">
+          <div className="flex items-center gap-1 px-2 py-1 overflow-x-auto no-scrollbar">
+            <span className="text-[10px] text-muted-foreground shrink-0 me-1">
+              {tOr("terminal_tasks", "Tasks:", langKey)}
+            </span>
+            {quickTasks.map((task) => (
+              <span
+                key={`${task.custom ? "custom" : "auto"}:${task.command}`}
+                className="inline-flex items-center shrink-0 rounded border border-border/60 bg-background/80 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleCommand(task.command, effectiveTabId)}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono text-[10px] text-foreground/85 hover:bg-accent disabled:opacity-40"
+                  title={task.command}
+                >
+                  <Play className="size-2.5 text-muted-foreground" />
+                  <span>{task.label}</span>
+                </button>
+                {task.custom && (
+                  <button
+                    type="button"
+                    aria-label={`Remove task ${task.label}`}
+                    onClick={() => handleRemoveCustomTask(task.command)}
+                    className="px-1 py-0.5 text-muted-foreground hover:text-destructive hover:bg-accent/60"
+                    title="Remove custom task"
+                  >
+                    <X className="size-2.5" />
+                  </button>
+                )}
+              </span>
+            ))}
+            <button
+              type="button"
+              aria-label="Add custom task"
+              onClick={() => setAddingTask((v) => !v)}
+              className="inline-flex items-center gap-0.5 rounded border border-dashed border-border/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:text-foreground hover:bg-accent shrink-0"
+              title="Add custom task button"
+            >
+              <Plus className="size-2.5" />
+              {quickTasks.length === 0 && <span>Add task</span>}
+            </button>
+          </div>
+          {addingTask && (
+            <form
+              onSubmit={handleAddCustomTask}
+              className="flex items-center gap-1.5 px-2 pb-1.5 text-[11px]"
+            >
+              <input
+                type="text"
+                aria-label="Custom task label"
+                value={newTaskLabel}
+                onChange={(e) => setNewTaskLabel(e.target.value)}
+                placeholder="Label (e.g. run)"
+                className="h-6 w-28 rounded border bg-background px-1.5 text-[11px] focus:outline-none focus:ring-1 focus:ring-ring"
+              />
+              <input
+                type="text"
+                aria-label="Custom task command"
+                value={newTaskCommand}
+                onChange={(e) => setNewTaskCommand(e.target.value)}
+                placeholder="Command (e.g. python app.py)"
+                className="h-6 flex-1 min-w-0 rounded border bg-background px-1.5 font-mono text-[11px] focus:outline-none focus:ring-1 focus:ring-ring"
+              />
+              <Button type="submit" size="sm" variant="secondary" className="h-6 px-2 text-[10px]">
+                Save
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-[10px]"
+                onClick={() => setAddingTask(false)}
+              >
+                Cancel
+              </Button>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* Output Log */}
       <div
         ref={scrollRef}
+        onClick={() => {
+          const sel = window.getSelection()?.toString();
+          if (!sel) inputRef.current?.focus();
+        }}
         className="terminal-lines flex-1 min-h-0 overflow-y-auto px-3 py-2 font-mono text-[12px] leading-relaxed"
         role="log"
       >
@@ -271,17 +862,29 @@ export function TerminalPanel() {
         ))}
       </div>
 
+      {/* Command Prompt Input */}
       <div className="flex items-center gap-2 border-t bg-muted/40 px-3 py-1.5">
-        <span className="font-mono text-[12px] text-brand shrink-0">{currentPrompt}</span>
+        <span className="font-mono text-[12px] text-brand shrink-0">
+          {currentPrompt}
+        </span>
         <input
+          ref={inputRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => setActiveInput(e.target.value)}
           onKeyDown={onKeyDown}
-          disabled={busy}
+          readOnly={busy}
           spellCheck={false}
           autoComplete="off"
-          className="flex-1 bg-transparent font-mono text-[12px] text-zinc-900 dark:text-zinc-100 outline-none placeholder:text-zinc-500 disabled:opacity-60"
-          placeholder={busy ? t("terminal_running") : `${wsPrefix}${t("terminal_placeholder")}`}
+          className="flex-1 bg-transparent font-mono text-[12px] text-zinc-900 dark:text-zinc-100 outline-none placeholder:text-zinc-500"
+          placeholder={
+            busy
+              ? tOr(
+                  "terminal_running_ctrl_c",
+                  "Running… (Ctrl+C or Stop to cancel)",
+                  langKey,
+                )
+              : `${wsPrefix}${t("terminal_placeholder")}`
+          }
           aria-label={t("terminal_input_aria")}
         />
         <CornerDownLeft className="size-3 text-zinc-500" />
@@ -290,7 +893,8 @@ export function TerminalPanel() {
   );
 }
 
-function LineView({ line, prompt }: { line: Line; prompt: string }) {  if (line.kind === "banner") {
+function LineView({ line, prompt }: { line: Line; prompt: string }) {
+  if (line.kind === "banner") {
     return <div className="text-brand/90 italic">{line.text}</div>;
   }
   if (line.kind === "in") {
@@ -302,20 +906,27 @@ function LineView({ line, prompt }: { line: Line; prompt: string }) {  if (line.
     );
   }
   if (line.kind === "err") {
-    return <div className="text-red-400 whitespace-pre-wrap">{line.text}</div>;
+    return (
+      <div className="text-red-400 whitespace-pre-wrap">
+        <AnsiText text={line.text} />
+      </div>
+    );
   }
   if (line.kind === "warn") {
     return (
       <div className="flex items-start gap-1.5 text-amber-400 whitespace-pre-wrap">
         <AlertTriangle className="size-3 shrink-0 mt-0.5" />
-        <span>{line.text}</span>
+        <span>
+          <AnsiText text={line.text} />
+        </span>
       </div>
     );
   }
-  return <div className={cn("text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap")}>{line.text}</div>;
+  return (
+    <div className="text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap">
+      <AnsiText text={line.text} />
+    </div>
+  );
 }
 
-// Memoized: line objects are append-only stable identities and `prompt`
-// only changes with shell/workspace, so parent re-renders (e.g. every
-// panel-resize frame) skip all existing rows instead of reconciling them.
 const MemoLineView = React.memo(LineView);

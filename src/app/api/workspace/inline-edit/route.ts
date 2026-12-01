@@ -6,34 +6,50 @@ import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { parseJson, apiError, unauthorized, ok, withErrorHandler } from "@/app/api/_lib/helpers";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import { db } from "@/lib/db";
-import { decrypt } from "@/lib/encryption";
 import { PROVIDERS, getProvider } from "@/lib/ai/providers";
+import { ProviderAuthError, resolveProviderAuth } from "@/lib/ai/provider-auth";
 import { parseModelsColumn } from "@/lib/provider-models";
+import { noNulBytes, providerIdSchema } from "@/lib/validation";
+import { MAX_FILE_BYTES } from "@/lib/workspace";
 import type { ProviderId } from "@/lib/types";
 import {
   buildProviderHeaders,
   refreshRequestId,
   isResponsesRequired,
-  isZenProvider,
+  probeShouldFailoverProtocol,
   markResponsesRequired,
   clearResponsesRequired,
   buildResponsesRequestBody,
   resolveProviderUrls,
-  resolveProviderBaseUrl,
-  ZEN_PROTOCOL_FAILOVER_STATUSES,
+  describeProviderError,
   INLINE_EDIT_MAX_OUTPUT_TOKENS,
 } from "@/lib/ai/provider-payloads";
 import { parseNonStreamingResponse } from "@/lib/ai/tool-call-parser";
 
 export const dynamic = "force-dynamic";
 
+class InlineEditHttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status = 502, code = "INLINE_EDIT_FAILED") {
+    super(message);
+    this.name = "InlineEditHttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 const inlineEditSchema = z.object({
-  path: z.string().trim().min(1).max(300),
+  path: z.string().trim().min(1).max(300).refine(noNulBytes, { message: "Invalid path." }),
   instruction: z.string().trim().min(1).max(2000),
-  code: z.string(),
-  fullContent: z.string().optional(),
+  code: z.string().max(100_000),
+  fullContent: z.string().max(MAX_FILE_BYTES).optional(),
   startLine: z.number().optional(),
   endLine: z.number().optional(),
+  provider: providerIdSchema.optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  conversationId: z.string().trim().min(1).max(64).optional(),
 });
 
 function getLanguageFromPath(filePath: string): string {
@@ -80,57 +96,111 @@ function cleanCodeOutput(raw: string): string {
   return cleaned;
 }
 
+function firstEnabledModelId(modelsJson?: string | null): string | undefined {
+  if (!modelsJson) return undefined;
+  return parseModelsColumn(modelsJson).find((m) => m.enabled)?.id;
+}
+
+async function selectConfiguredTarget(
+  userId: string,
+  opts: { provider?: ProviderId; model?: string; conversationId?: string },
+): Promise<{ provider: ProviderId; modelHint?: string }> {
+  if (opts.provider) {
+    return { provider: opts.provider, modelHint: opts.model };
+  }
+
+  if (opts.conversationId) {
+    const conv = await db.conversation.findUnique({
+      where: { id: opts.conversationId },
+      select: { userId: true, provider: true, model: true },
+    });
+    if (conv && conv.userId === userId && conv.provider) {
+      return {
+        provider: conv.provider as ProviderId,
+        modelHint: opts.model ?? conv.model,
+      };
+    }
+  }
+
+  const [activeKeys, recentConversations] = await Promise.all([
+    db.providerKey.findMany({
+      where: { userId, isActive: true },
+      orderBy: { updatedAt: "desc" },
+      select: { provider: true },
+    }),
+    db.conversation.findMany({
+      where: { userId },
+      orderBy: { updatedAt: "desc" },
+      take: 5,
+      select: { provider: true, model: true },
+    }),
+  ]);
+
+  const activeSet = new Set(activeKeys.map((k) => k.provider));
+  for (const conv of recentConversations) {
+    if (!conv.provider) continue;
+    const info = getProvider(conv.provider as ProviderId) ?? PROVIDERS[conv.provider as ProviderId];
+    if (activeSet.has(conv.provider) || info?.requiresKey === false) {
+      return {
+        provider: conv.provider as ProviderId,
+        modelHint: opts.model ?? conv.model,
+      };
+    }
+  }
+
+  if (activeKeys[0]?.provider) {
+    return {
+      provider: activeKeys[0].provider as ProviderId,
+      modelHint: opts.model,
+    };
+  }
+
+  throw new InlineEditHttpError(
+    "No active AI provider configured. Connect a provider in Settings -> Providers.",
+    400,
+    "NO_PROVIDER",
+  );
+}
+
 async function performAiInlineEdit(
   userId: string,
   filePath: string,
   instruction: string,
   code: string,
-  fullContent?: string,
-  startLine?: number,
-  endLine?: number,
-): Promise<string | null> {
-  const keyRows = await db.providerKey.findMany({
-    where: { userId, isActive: true },
-  });
-  if (!keyRows.length) return null;
-
-  const preferredOrder: ProviderId[] = [
-    "anthropic",
-    "openai",
-    "openrouter",
-    "groq",
-    "gemini",
-    "nvidia",
-    "mistral",
-    "together",
-    "puter",
-    "zen",
-    "zen-go",
-    "custom",
-  ];
-
-  const row =
-    preferredOrder
-      .map((p) => keyRows.find((k) => k.provider === p))
-      .find((k) => k !== undefined) || keyRows[0];
-
-  if (!row?.encryptedKey) return null;
-
-  let apiKey: string;
-  try {
-    apiKey = decrypt(row.encryptedKey);
-  } catch {
-    return null;
+  opts: {
+    fullContent?: string;
+    startLine?: number;
+    endLine?: number;
+    provider?: ProviderId;
+    model?: string;
+    conversationId?: string;
+  },
+): Promise<string> {
+  const target = await selectConfiguredTarget(userId, opts);
+  const auth = await resolveProviderAuth(userId, target.provider, { throwOnError: true });
+  if (!auth) {
+    throw new InlineEditHttpError("Failed to resolve provider credentials.", 401, "NO_API_KEY");
   }
 
-  const providerId = row.provider as ProviderId;
+  const providerId = auth.provider;
   const info = getProvider(providerId) ?? PROVIDERS[providerId];
-  const baseUrl = resolveProviderBaseUrl(providerId, row.baseUrl);
-  if (!baseUrl && providerId !== "anthropic") return null;
+  const baseUrl = auth.baseUrl;
+  if (!baseUrl) {
+    throw new InlineEditHttpError(`No base URL configured for ${info?.name ?? providerId}.`, 400, "MISSING_BASE_URL");
+  }
 
-  const parsedModels = parseModelsColumn(row.models);
-  const model = parsedModels.find((m) => m.enabled)?.id || info?.models?.[0]?.id;
-  if (!model) return null;
+  const hinted = target.modelHint?.trim();
+  const model =
+    (hinted && hinted !== "auto" ? hinted : undefined) ||
+    firstEnabledModelId(auth.modelsJson) ||
+    info?.models?.[0]?.id;
+  if (!model) {
+    throw new InlineEditHttpError(
+      `No enabled model configured for ${info?.name ?? providerId}. Fetch or enable a model in Settings -> Providers.`,
+      400,
+      "NO_MODEL",
+    );
+  }
 
   const lang = getLanguageFromPath(filePath);
   const systemPrompt = `You are an expert AI code editor. Modify the user's provided code snippet according to their instruction.
@@ -140,6 +210,7 @@ Rules:
 - Do NOT include any explanations, preambles, or conversational commentary.
 - Preserve existing style, indentation, and formatting.`;
 
+  const { fullContent, startLine, endLine } = opts;
   const userPrompt = `File: ${filePath}
 Language: ${lang}
 ${startLine && endLine ? `Lines: ${startLine}-${endLine}\n` : ""}${fullContent && fullContent !== code ? `Context snippet:\n${fullContent.slice(0, 1500)}\n\n` : ""}Instruction: ${instruction}
@@ -147,75 +218,63 @@ ${startLine && endLine ? `Lines: ${startLine}-${endLine}\n` : ""}${fullContent &
 Target Code to Modify:
 ${code}`;
 
-  try {
-    if (providerId === "anthropic") {
-      const url = (baseUrl || "https://api.anthropic.com/v1").replace(/\/+$/, "") + "/messages";
-      // SSRF: user-editable baseUrl — fetchWithSsrf validates every redirect hop.
-      const res = await fetchWithSsrf(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": apiKey,
-          "anthropic-version": "2023-06-01",
-        },
-        body: JSON.stringify({
-          model,
-          system: systemPrompt,
-          messages: [{ role: "user", content: userPrompt }],
-          max_tokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
-          temperature: 0.2,
-        }),
-        signal: AbortSignal.timeout(30000),
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
-      const text = data?.content?.find((c) => c.type === "text")?.text;
-      return text !== undefined ? cleanCodeOutput(text) : null;
-    } else {
-      const useResponses = isResponsesRequired(providerId, baseUrl, model);
-      const { completionsUrl, responsesUrl } = resolveProviderUrls(baseUrl);
-      const url = useResponses ? responsesUrl : completionsUrl;
-      // SSRF: user-editable baseUrl — fetchWithSsrf validates every redirect hop.
-      const headers = buildProviderHeaders({
-        providerId,
-        baseUrl,
-        apiKey,
-        // Stable per-user affinity for one-shots (avoids random session per request).
-        sessionId: `inline-${userId}`,
-        acceptStream: false,
-      });
-      const freshHeaders = () => refreshRequestId({ ...headers });
-      const body = useResponses
-        ? buildResponsesRequestBody({
-            model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            temperature: 0.2,
-            maxTokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
-            stream: false,
-          })
-        : {
-            model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            temperature: 0.2,
-            max_tokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
-          };
-      let res = await fetchWithSsrf(url, {
-        method: "POST",
-        headers: freshHeaders(),
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(30000),
-      });
-      const isZen = isZenProvider(providerId, baseUrl);
-      if (!useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(res.status) && isZen) {
-        markResponsesRequired(baseUrl, model);
-        const fallbackUrl = resolveProviderUrls(baseUrl).responsesUrl;
-        const fallbackBody = buildResponsesRequestBody({
+  if (providerId === "anthropic") {
+    const url = `${baseUrl.replace(/\/+$/, "")}/messages`;
+    // SSRF: user-editable baseUrl — fetchWithSsrf validates every redirect hop.
+    const res = await fetchWithSsrf(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": auth.apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        system: systemPrompt,
+        messages: [{ role: "user", content: userPrompt }],
+        max_tokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
+        temperature: 0.2,
+      }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      const detail = describeProviderError(res.status, errBody, providerId);
+      throw new InlineEditHttpError(
+        detail.message || `Anthropic inline edit failed (HTTP ${res.status}).`,
+        res.status >= 400 && res.status < 500 ? res.status : 502,
+        "UPSTREAM_ERROR",
+      );
+    }
+    const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
+    const text = data?.content?.find((c) => c.type === "text")?.text;
+    if (text === undefined) {
+      throw new InlineEditHttpError("Anthropic returned an empty inline edit response.", 502, "EMPTY_RESPONSE");
+    }
+    return cleanCodeOutput(text);
+  }
+
+  let activeBaseUrl = baseUrl;
+  let activeApiKey = auth.apiKey;
+  const useResponses = isResponsesRequired(providerId, activeBaseUrl, model);
+  const { completionsUrl, responsesUrl } = resolveProviderUrls(activeBaseUrl);
+  const url = useResponses ? responsesUrl : completionsUrl;
+
+  const makeHeaders = (bUrl: string, key: string) =>
+    buildProviderHeaders({
+      providerId,
+      baseUrl: bUrl,
+      apiKey: key,
+      sessionId: `inline-${userId}`,
+      acceptStream: false,
+      initiator: "agent",
+    });
+
+  let headers = makeHeaders(activeBaseUrl, activeApiKey);
+  const freshHeaders = () => refreshRequestId({ ...headers });
+  const buildBody = (responsesMode: boolean) =>
+    responsesMode
+      ? buildResponsesRequestBody({
           model,
           messages: [
             { role: "system", content: systemPrompt },
@@ -224,41 +283,80 @@ ${code}`;
           temperature: 0.2,
           maxTokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
           stream: false,
-        });
-        res = await fetchWithSsrf(fallbackUrl, {
-          method: "POST",
-          headers: freshHeaders(),
-          body: JSON.stringify(fallbackBody),
-          signal: AbortSignal.timeout(30000),
-        });
-      } else if (useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(res.status) && isZen) {
-        clearResponsesRequired(baseUrl, model);
-        const fallbackUrl = resolveProviderUrls(baseUrl).completionsUrl;
-        res = await fetchWithSsrf(fallbackUrl, {
-          method: "POST",
-          headers: freshHeaders(),
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: "system", content: systemPrompt },
-              { role: "user", content: userPrompt },
-            ],
-            temperature: 0.2,
-            max_tokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
-          }),
-          signal: AbortSignal.timeout(30000),
-        });
-      }
-      if (!res.ok) return null;
-      const fullBody = await res.text();
-      const parsed = parseNonStreamingResponse(fullBody);
-      const text = parsed?.content;
-      return text !== undefined ? cleanCodeOutput(text) : null;
+          providerId,
+        })
+      : {
+          model,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          temperature: 0.2,
+          max_tokens: INLINE_EDIT_MAX_OUTPUT_TOKENS,
+        };
+
+  let res = await fetchWithSsrf(url, {
+    method: "POST",
+    headers: freshHeaders(),
+    body: JSON.stringify(buildBody(useResponses)),
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  if (res.status === 401 && auth.refreshAuth) {
+    const refreshed = await auth.refreshAuth().catch(() => null);
+    if (refreshed) {
+      activeBaseUrl = refreshed.baseUrl;
+      activeApiKey = refreshed.apiKey;
+      headers = makeHeaders(activeBaseUrl, activeApiKey);
+      const retryUrls = resolveProviderUrls(activeBaseUrl);
+      res = await fetchWithSsrf(useResponses ? retryUrls.responsesUrl : retryUrls.completionsUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        body: JSON.stringify(buildBody(useResponses)),
+        signal: AbortSignal.timeout(30_000),
+      });
     }
-  } catch (err) {
-    console.warn("[inline-edit] AI generation failed, using fallback:", err instanceof Error ? err.message : err);
-    return null;
   }
+
+  if (await probeShouldFailoverProtocol(res, providerId, activeBaseUrl)) {
+    if (!useResponses) {
+      markResponsesRequired(activeBaseUrl, model);
+      const fallbackUrl = resolveProviderUrls(activeBaseUrl).responsesUrl;
+      res = await fetchWithSsrf(fallbackUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        body: JSON.stringify(buildBody(true)),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } else {
+      clearResponsesRequired(activeBaseUrl, model);
+      const fallbackUrl = resolveProviderUrls(activeBaseUrl).completionsUrl;
+      res = await fetchWithSsrf(fallbackUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        body: JSON.stringify(buildBody(false)),
+        signal: AbortSignal.timeout(30_000),
+      });
+    }
+  }
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => "");
+    const detail = describeProviderError(res.status, errBody, providerId);
+    throw new InlineEditHttpError(
+      detail.message || `Inline edit provider request failed (HTTP ${res.status}).`,
+      res.status >= 400 && res.status < 500 ? res.status : 502,
+      "UPSTREAM_ERROR",
+    );
+  }
+
+  const fullBody = await res.text();
+  const parsed = parseNonStreamingResponse(fullBody);
+  const text = parsed?.content;
+  if (text === undefined) {
+    throw new InlineEditHttpError("Provider returned an empty inline edit response.", 502, "EMPTY_RESPONSE");
+  }
+  return cleanCodeOutput(text);
 }
 
 export const POST = withErrorHandler(async (req: NextRequest): Promise<Response> => {
@@ -280,26 +378,27 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
     });
   }
 
-  const { path: filePath, instruction, code, fullContent, startLine, endLine } = parsed.data;
+  const {
+    path: filePath,
+    instruction,
+    code,
+    fullContent,
+    startLine,
+    endLine,
+    provider,
+    model,
+    conversationId,
+  } = parsed.data;
 
   try {
-    let modifiedCode: string | null = await performAiInlineEdit(
-      user.id,
-      filePath,
-      instruction,
-      code,
+    const modifiedCode = await performAiInlineEdit(user.id, filePath, instruction, code, {
       fullContent,
       startLine,
       endLine,
-    );
-
-    if (modifiedCode === null) {
-      if (instruction.toLowerCase().includes("comment") || instruction.toLowerCase().includes("jsdoc")) {
-        modifiedCode = `/**\n * ${instruction}\n */\n` + code;
-      } else {
-        modifiedCode = code;
-      }
-    }
+      provider: provider as ProviderId | undefined,
+      model,
+      conversationId,
+    });
 
     return ok({
       ok: true,
@@ -311,7 +410,14 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
       endLine,
     });
   } catch (e) {
+    if (e instanceof InlineEditHttpError || e instanceof ProviderAuthError) {
+      return apiError(e.message, e.status, { code: e.code });
+    }
+    if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      return apiError("Inline edit request timed out.", 504, { code: "INLINE_EDIT_TIMEOUT" });
+    }
+    const msg = e instanceof Error ? e.message : "Inline edit generation failed.";
     console.error("[inline-edit] generation failed:", e);
-    return apiError("Inline edit generation failed.", 500);
+    return apiError(msg, 502, { code: "INLINE_EDIT_FAILED" });
   }
 });
