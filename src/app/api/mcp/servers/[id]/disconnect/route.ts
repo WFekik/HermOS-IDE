@@ -3,6 +3,7 @@ import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { disconnectMcpClient } from "@/lib/mcp/manager";
+import { bumpIntegrationsVersion } from "@/lib/integrations-cache";
 import {
   withErrorHandler,
   toMcpServerDTO,
@@ -37,6 +38,7 @@ export const POST = withErrorHandler(
       },
     });
 
+    bumpIntegrationsVersion(user.id);
     return ok({ server: toMcpServerDTO(updated) });
   },
 );

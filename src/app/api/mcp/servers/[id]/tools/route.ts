@@ -1,10 +1,6 @@
-// TODO(experimental/unwired): Kept intentionally — per-server tool-listing
-// endpoint is implemented but the MCP settings UI currently lists tools inline
-// via the servers collection. Retained for future per-server detail view.
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { db } from "@/lib/db";
-import { inferToolsForServer } from "@/lib/mcp/manager";
 import {
   withErrorHandler,
   ok,
@@ -31,9 +27,6 @@ export const GET = withErrorHandler(
       } catch {
         tools = [];
       }
-    }
-    if (!tools.length && row.status === "connected") {
-      tools = inferToolsForServer(row.name);
     }
     return ok({ tools });
   },

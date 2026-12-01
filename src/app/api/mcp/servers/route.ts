@@ -5,6 +5,8 @@ import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { seedIfNeeded } from "@/lib/seed";
 import { encrypt } from "@/lib/encryption";
+import { disconnectMcpClient } from "@/lib/mcp/manager";
+import { bumpIntegrationsVersion } from "@/lib/integrations-cache";
 import {
   withErrorHandler,
   parseJson,
@@ -53,6 +55,9 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
       env: storedEnv,
       url: url ?? null,
       headers: storedHeaders,
+      status: "disconnected",
+      lastError: null,
+      tools: JSON.stringify([]),
     },
     create: {
       userId: user.id,
@@ -66,5 +71,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
       status: "disconnected",
     },
   });
+  await disconnectMcpClient(upserted.id);
+  bumpIntegrationsVersion(user.id);
   return ok({ server: toMcpServerDTO(upserted) });
 });

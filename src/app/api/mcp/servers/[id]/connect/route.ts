@@ -2,9 +2,10 @@ import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
-import { connectMcpClient } from "@/lib/mcp/manager";
-import { commandsDisabledMessage } from "@/lib/workspace";
+import { connectMcpClient, resolveMcpArgs } from "@/lib/mcp/manager";
+import { commandsDisabledMessage, getActiveWorkspace } from "@/lib/workspace";
 import { tryDecryptJson } from "@/lib/encryption";
+import { bumpIntegrationsVersion } from "@/lib/integrations-cache";
 import {
   withErrorHandler,
   toMcpServerDTO,
@@ -44,20 +45,24 @@ export const POST = withErrorHandler(
     let lastError: string | null = null;
 
     try {
-      // Establish real client connection
+      const workspaceCwd = (await getActiveWorkspace(user.id).catch(() => undefined))?.rootDir;
+      const decryptedEnv = tryDecryptJson<Record<string, string>>(row.env);
+      const resolvedArgs = resolveMcpArgs(row.args as string | null, decryptedEnv, workspaceCwd);
       tools = await connectMcpClient({
         id: row.id,
         name: row.name,
+        userId: user.id,
         transport: row.transport as "stdio" | "sse" | "streamable-http",
         command: row.command || undefined,
-        args: row.args ? JSON.parse(row.args as string) : undefined,
-        env: tryDecryptJson(row.env),
+        args: resolvedArgs,
+        env: decryptedEnv,
         url: row.url || undefined,
         headers: tryDecryptJson(row.headers),
+        cwd: workspaceCwd || undefined,
       });
-    } catch (e: any) {
+    } catch (e: unknown) {
       status = "error";
-      lastError = e?.message || String(e);
+      lastError = e instanceof Error ? e.message : String(e);
       tools = [];
     }
 
@@ -69,6 +74,12 @@ export const POST = withErrorHandler(
         tools: JSON.stringify(tools),
       },
     });
-    return ok({ server: toMcpServerDTO(updated), tools });
+    bumpIntegrationsVersion(user.id);
+    return ok({
+      ok: status === "connected",
+      server: toMcpServerDTO(updated),
+      tools,
+      error: lastError,
+    });
   },
 );

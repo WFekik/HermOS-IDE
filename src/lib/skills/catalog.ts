@@ -1,0 +1,246 @@
+export interface SkillCatalogEntry {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  author: string;
+  category: string;
+  sourceUrl: string;
+  rawUrl?: string;
+  tags: string[];
+  allowedTools: string[];
+  builtin?: boolean;
+  skillMarkdown: string;
+}
+
+export const OFFICE_DOCUMENTS_SKILL: SkillCatalogEntry = {
+  id: "hermos/skills/office-documents",
+  name: "office-documents",
+  title: "Native OOXML Office Automation",
+  description:
+    "Inspect structure, clone templates, and surgically edit Word (.docx), Excel (.xlsx/.xlsm), and PowerPoint (.pptx) files natively without ad-hoc Python scripts.",
+  author: "hermos",
+  category: "Productivity",
+  sourceUrl: "builtin://office-documents",
+  tags: ["office", "docx", "xlsx", "pptx", "ooxml"],
+  allowedTools: [
+    "office_inspect",
+    "office_edit_docx",
+    "office_edit_xlsx",
+    "office_edit_pptx",
+    "read_doc",
+    "glob",
+  ],
+  builtin: true,
+  skillMarkdown: [
+    "---",
+    "name: office-documents",
+    "description: Inspect structure, clone templates, and surgically edit Word (.docx), Excel (.xlsx/.xlsm), and PowerPoint (.pptx) files natively without ad-hoc Python scripts.",
+    "version: 1.0.0",
+    "allowed-tools: office_inspect office_edit_docx office_edit_xlsx office_edit_pptx read_doc glob",
+    "---",
+    "",
+    "# Native OOXML Office Workflow",
+    "",
+    "Use HermOS native Office tools directly. Avoid writing ad-hoc Python scripts (`python-docx`/`openpyxl`) when native OOXML tools handle the task.",
+    "",
+    "## 1. Inspect Structure First (`office_inspect`)",
+    "- Always run `office_inspect` on an existing file before editing so you never guess indices or layout.",
+    "- **DOCX**: read exact 0-based `index` (paragraphs), `tableIndex`, `bodyIndex`, `cellDetails` (`rowIndex`, `colIndex`, `rawCellIndex`, `colSpan`, `rowSpan`, `vMerge`), `headerText`/`footerText`, and `pageSetup`.",
+    "- **XLSX/XLSM**: read sheet `name`/`index`, `merges`, `colWidthsPx`, `charts`, `images`, `cells` (with `formula`, `evaluatedValue`, `style`), and `diagnostics.formulaErrors`.",
+    "- **PPTX**: read 1-based `slideIndex`, 0-based `elementIndex`, percentage `frame` coordinates, and `diagnostics` (`outOfBounds`, `overlaps`, `smallText`).",
+    "",
+    "## 2. Clone Existing Templates Cleanly (`copy_from`)",
+    "- When creating a deliverable from a reference template, pass `copy_from` to `office_edit_docx` / `office_edit_xlsx` / `office_edit_pptx` instead of rebuilding from scratch.",
+    "- Template cloning preserves styles, themes, media, headers/footers, macros (`.xlsm`), and strips orphaned relationships automatically.",
+    "",
+    "## 3. Surgical Edits by Format",
+    "- **DOCX (`office_edit_docx`)**:",
+    "  - Use `replace_text` (`scope: \"all\" | \"body\" | \"headers_footers\"`) to substitute placeholders across body, tables, headers, and footers while preserving per-run formatting.",
+    "  - Use `clone_table_row` to repeat styled template rows cleanly, `merge_table_cells` for horizontal/vertical spans, `update_table` (`setCells` with `bold`, `italic`, `fontFamily`, `fontSizePt`, `color`, `fill`, `align`, `vAlign`, `borders`), `insert_image` (with `tableIndex`/`rowIndex`/`colIndex` for inside a cell, or `anchor`), and `copy_block` / `anchor` for relative section placement.",
+    "- **XLSX (`office_edit_xlsx`)**:",
+    "  - Use `set_cells`, `apply_style` (style every cell in a merge range so outer borders render cleanly), `merge_cells`, `insert_rows`/`delete_rows` (formula-safe), `add_chart` (`col`/`bar`/`line`/`scatter`/`pie` with series ranges and title), and `add_image`.",
+    "- **PPTX (`office_edit_pptx`)**:",
+    "  - Use 1-based `slideIndex`, 0-based `elementIndex`, percentage coordinates (`leftPct`, `topPct`, `widthPct`, `heightPct`), and keep slide text legible (>=10pt) with zero overlaps.",
+    "",
+    "## 4. Verify Result",
+    "- Re-run `office_inspect` after edits to verify `formulaErrors` is empty, merged spans and table indices are intact, and slide diagnostics report zero overlaps/outOfBounds.",
+  ].join("\n"),
+};
+
+export const BUILTIN_SKILLS: SkillCatalogEntry[] = [OFFICE_DOCUMENTS_SKILL];
+
+export function listBuiltinSkills(): SkillCatalogEntry[] {
+  return BUILTIN_SKILLS.slice();
+}
+
+export function getBuiltinSkill(idOrName: string): SkillCatalogEntry | undefined {
+  const needle = idOrName.trim().toLowerCase();
+  if (!needle) return undefined;
+  return BUILTIN_SKILLS.find(
+    (s) => s.name.toLowerCase() === needle || s.id.toLowerCase() === needle,
+  );
+}
+
+export const CURATED_SKILLS_CATALOG: SkillCatalogEntry[] = [
+  OFFICE_DOCUMENTS_SKILL,
+  {
+    id: "anthropics/skills/skill-creator",
+    name: "skill-creator",
+    title: "Skill Creator (Anthropic)",
+    description: "Design, structure, and validate agentskills.io SKILL.md bundles cleanly.",
+    author: "anthropics",
+    category: "Meta & Authoring",
+    sourceUrl: "https://github.com/anthropics/skills/tree/main/skills/skill-creator",
+    rawUrl: "https://raw.githubusercontent.com/anthropics/skills/main/skills/skill-creator/SKILL.md",
+    tags: ["agentskills", "authoring", "markdown"],
+    allowedTools: ["read_file", "write_file", "edit_file"],
+    skillMarkdown: [
+      "---",
+      "name: skill-creator",
+      "description: Design, structure, and validate agentskills.io SKILL.md bundles cleanly.",
+      "version: 1.0.0",
+      "allowed-tools: read_file write_file edit_file",
+      "---",
+      "",
+      "# Skill Creator",
+      "",
+      "When creating a new skill in `.agents/skills/<slug>/SKILL.md`:",
+      "1. Use concise YAML frontmatter (`name`, `description`, `version`, `allowed-tools`).",
+      "2. Keep instructions actionable, deterministic, and scoped to the task domain.",
+      "3. Place large reference docs under `references/` and helper scripts under `scripts/`.",
+      "4. Verify zero secrets or hardcoded credentials appear in any bundled file.",
+    ].join("\n"),
+  },
+  {
+    id: "vercel-labs/agent-skills/react-best-practices",
+    name: "react-best-practices",
+    title: "React & Next.js Best Practices (Vercel)",
+    description: "Eliminate waterfalls, minimize client bundles, and optimize React Server Components.",
+    author: "vercel-labs",
+    category: "Frontend",
+    sourceUrl: "https://github.com/vercel-labs/agent-skills/tree/main/skills/react-best-practices",
+    rawUrl: "https://raw.githubusercontent.com/vercel-labs/agent-skills/main/skills/react-best-practices/SKILL.md",
+    tags: ["react", "nextjs", "performance"],
+    allowedTools: ["read_file", "search_files", "edit_file"],
+    skillMarkdown: [
+      "---",
+      "name: react-best-practices",
+      "description: Eliminate waterfalls, minimize client bundles, and optimize React Server Components.",
+      "version: 1.0.0",
+      "allowed-tools: read_file search_files edit_file",
+      "---",
+      "",
+      "# React & Next.js Performance Checklist",
+      "",
+      "1. **Avoid sequential request waterfalls**: start independent async fetches concurrently with `Promise.all`.",
+      "2. **Minimize `'use client'` boundaries**: keep data fetching and heavy dependencies in Server Components.",
+      "3. **Bundle discipline**: dynamically import large client widgets (`next/dynamic`) and avoid barrel re-export bloat.",
+      "4. **Re-render control**: derive values during render instead of mirroring props into `useEffect` state.",
+    ].join("\n"),
+  },
+  {
+    id: "anthropics/skills/webapp-testing",
+    name: "webapp-testing",
+    title: "Web App Testing (Anthropic)",
+    description: "End-to-end verification playbook for forms, network state, console errors, and Playwright specs.",
+    author: "anthropics",
+    category: "Testing",
+    sourceUrl: "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
+    rawUrl: "https://raw.githubusercontent.com/anthropics/skills/main/skills/webapp-testing/SKILL.md",
+    tags: ["testing", "playwright", "e2e"],
+    allowedTools: ["read_file", "run_command", "write_file"],
+    skillMarkdown: [
+      "---",
+      "name: webapp-testing",
+      "description: End-to-end verification playbook for forms, network state, console errors, and Playwright specs.",
+      "version: 1.0.0",
+      "allowed-tools: read_file run_command write_file",
+      "---",
+      "",
+      "# Web Application Testing Protocol",
+      "",
+      "1. Wait for hydration and network quiescence before asserting DOM state.",
+      "2. Assert zero uncaught `pageerror` or HTTP 5xx API responses during interactions.",
+      "3. Test both happy-path submissions and invalid/empty error handling.",
+      "4. Clean up test fixtures or run against isolated temporary storage.",
+    ].join("\n"),
+  },
+  {
+    id: "hermos/skills/security-code-review",
+    name: "security-code-review",
+    title: "Security & Boundary Review",
+    description: "Audit API routes, SSRF guards, path confinement, secret masking, and subprocess env scrubbing.",
+    author: "hermos-community",
+    category: "Security",
+    sourceUrl: "https://github.com/modelcontextprotocol/servers",
+    tags: ["security", "ssrf", "owasp"],
+    allowedTools: ["read_file", "search_files"],
+    skillMarkdown: [
+      "---",
+      "name: security-code-review",
+      "description: Audit API routes, SSRF guards, path confinement, secret masking, and subprocess env scrubbing.",
+      "version: 1.0.0",
+      "allowed-tools: read_file search_files",
+      "---",
+      "",
+      "# Security & Boundary Review",
+      "",
+      "Check every route and runtime helper for:",
+      "1. **Auth & ownership**: `requireUser()` + ownership filter (`userId === user.id`).",
+      "2. **SSRF & redirects**: external fetches route through `fetchWithSsrf` / `assertUrlAllowed`.",
+      "3. **Path traversal**: resolve relative paths with `path.resolve` and verify prefix + `realpathSync` containment.",
+      "4. **Secrets**: encrypt at rest with `encrypt()`, never return plaintext secrets in DTOs (`maskRecord`), and scrub subprocess `env`.",
+    ].join("\n"),
+  },
+  {
+    id: "hermos/skills/prisma-migration-safe",
+    name: "prisma-migration-safe",
+    title: "Safe Prisma & SQLite Queries",
+    description: "Prevent N+1 queries, SQLite lock contention, and unsafe raw SQL interpolation.",
+    author: "hermos-community",
+    category: "Database",
+    sourceUrl: "https://github.com/prisma/prisma",
+    tags: ["prisma", "sqlite", "database"],
+    allowedTools: ["read_file", "edit_file", "run_command"],
+    skillMarkdown: [
+      "---",
+      "name: prisma-migration-safe",
+      "description: Prevent N+1 queries, SQLite lock contention, and unsafe raw SQL interpolation.",
+      "version: 1.0.0",
+      "allowed-tools: read_file edit_file run_command",
+      "---",
+      "",
+      "# Safe Prisma & SQLite Practices",
+      "",
+      "1. Prefer parameterized Prisma queries or tagged `$queryRaw`; never use `$queryRawUnsafe` with user strings.",
+      "2. Use `select` / `include` to avoid over-fetching large encrypted blobs.",
+      "3. Batch independent updates inside `db.$transaction` rather than sequential loops.",
+    ].join("\n"),
+  },
+  {
+    id: "hermos/skills/mcp-integration-guide",
+    name: "mcp-integration-guide",
+    title: "MCP Server Authoring & Debugging",
+    description: "Build, test, and troubleshoot stdio, SSE, and Streamable HTTP Model Context Protocol servers.",
+    author: "hermos-community",
+    category: "MCP & Agents",
+    sourceUrl: "https://github.com/modelcontextprotocol/typescript-sdk",
+    tags: ["mcp", "stdio", "streamable-http"],
+    allowedTools: ["read_file", "write_file", "run_command"],
+    skillMarkdown: [
+      "---",
+      "name: mcp-integration-guide",
+      "description: Build, test, and troubleshoot stdio, SSE, and Streamable HTTP Model Context Protocol servers.",
+      "version: 1.0.0",
+      "allowed-tools: read_file write_file run_command",
+      "---",
+      "",
+      "# MCP Server Authoring Guide",
+      "",
+      "1. Never log non-JSON text to `stdout` in stdio MCP servers; write diagnostics to `stderr`.",
+      "2. Define strict Zod `inputSchema` objects with clear parameter descriptions.",
+      "3. Prefer Streamable HTTP (`streamable-http`) for new remote servers, keeping SSE compatibility when required.",
+    ].join("\n"),
+  },
+];
