@@ -20,6 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import AdmZip from "adm-zip";
+import { getStoreReleaseNotes } from "./release-notes.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,16 +44,29 @@ export function validateConfig(env = process.env) {
     };
   }
 
-  const tenantId = env.MSSTORE_TENANT_ID;
-  const clientId = env.MSSTORE_CLIENT_ID;
-  const clientSecret = env.MSSTORE_CLIENT_SECRET;
-  const productId = env.MSSTORE_PRODUCT_ID;
+  const readVar = (name) => {
+    const raw = typeof env[name] === "string" ? env[name].trim() : "";
+    if (!raw || /^\$\([^)]+\)$/.test(raw)) return "";
+    return raw;
+  };
 
-  if (!tenantId || !clientId || !clientSecret || !productId) {
+  const tenantId = readVar("MSSTORE_TENANT_ID");
+  const clientId = readVar("MSSTORE_CLIENT_ID");
+  const clientSecret = readVar("MSSTORE_CLIENT_SECRET");
+  const productId = readVar("MSSTORE_PRODUCT_ID");
+
+  const missing = [
+    !tenantId && "MSSTORE_TENANT_ID",
+    !clientId && "MSSTORE_CLIENT_ID",
+    !clientSecret && "MSSTORE_CLIENT_SECRET",
+    !productId && "MSSTORE_PRODUCT_ID",
+  ].filter(Boolean);
+
+  if (missing.length > 0) {
     return {
       valid: false,
       skip: true,
-      reason: "Missing MSSTORE_* credentials (TENANT_ID, CLIENT_ID, CLIENT_SECRET, or PRODUCT_ID)",
+      reason: `Missing MSSTORE_* credentials (${missing.join(", ")})`,
     };
   }
 
@@ -77,13 +91,15 @@ export function resolveMsixPath(version) {
 }
 
 // The Dev Center API speaks camelCase; tolerate PascalCase echoes defensively.
-function pick(obj, key) {
+function findKey(obj, key) {
   if (!obj || typeof obj !== "object") return undefined;
   const lower = key.toLowerCase();
-  for (const k of Object.keys(obj)) {
-    if (k.toLowerCase() === lower) return obj[k];
-  }
-  return undefined;
+  return Object.keys(obj).find((k) => k.toLowerCase() === lower);
+}
+
+function pick(obj, key) {
+  const actual = findKey(obj, key);
+  return actual !== undefined ? obj[actual] : undefined;
 }
 
 /**
@@ -103,6 +119,42 @@ export function replacePackages(submission, fileName) {
   }
   packages.push({ fileName, fileStatus: "PendingUpload" });
   return packages;
+}
+
+/**
+ * Populate Partner Center "What's new in this version" (`baseListing.releaseNotes`)
+ * on existing Store apps. Skipped on the very first publication (Partner Center
+ * rejects non-empty releaseNotes on initial submissions) or when notes are empty.
+ */
+export function applyReleaseNotes(
+  submission,
+  releaseNotes,
+  { isFirstSubmission = false } = {},
+) {
+  const text = String(releaseNotes || "").trim();
+  if (isFirstSubmission || !text) return false;
+
+  const listings = pick(submission, "listings");
+  if (!listings || typeof listings !== "object" || Array.isArray(listings)) {
+    return false;
+  }
+
+  const locales = Object.keys(listings);
+  if (locales.length === 0) return false;
+
+  const englishLocales = locales.filter((loc) => /^en(?:[-_]|$)/i.test(loc));
+  const targets = englishLocales.length > 0 ? englishLocales : locales;
+
+  let updated = false;
+  for (const locale of targets) {
+    const entry = listings[locale];
+    const baseListing = pick(entry, "baseListing");
+    if (!baseListing || typeof baseListing !== "object") continue;
+    const notesKey = findKey(baseListing, "releaseNotes") ?? "releaseNotes";
+    baseListing[notesKey] = text;
+    updated = true;
+  }
+  return updated;
 }
 
 export function buildZipBundle(msixPath, outPath) {
@@ -241,8 +293,15 @@ async function main() {
   }
 
   replacePackages(submission, msixName);
+  const storeNotes = getStoreReleaseNotes(tag);
+  const notesApplied = applyReleaseNotes(submission, storeNotes, {
+    isFirstSubmission: !lastPublishedId,
+  });
   await devCenterApi(token, "PUT", `/applications/${appId}/submissions/${submissionId}`, submission);
-  console.log(`[msstore] Draft ${submissionId} updated with package ${msixName}.`);
+  console.log(
+    `[msstore] Draft ${submissionId} updated with package ${msixName}` +
+      (notesApplied ? ` and release notes (${storeNotes.length} chars).` : "."),
+  );
 
   buildZipBundle(msixPath, bundlePath);
   console.log(`[msstore] Uploading package bundle (${(fs.statSync(bundlePath).size / 1024 / 1024).toFixed(1)} MB)...`);

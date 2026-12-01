@@ -1,0 +1,274 @@
+// Shared release notes definitions for GitHub Releases and Microsoft Store submissions.
+// Single source of truth: GitHub uses full Markdown via getReleaseBody(tag), while
+// Partner Center ("What's new in this version") receives plain-text highlights capped at 1,500 chars.
+
+const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
+
+export function getReleaseBody(tag) {
+  if (tag === "v1.1.6" || tag === "1.1.6") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, and integrated browser control.
+
+#### Highlights
+- **Native Office OOXML Engine & Offline Skill**: Upgraded DOCX, XLSX, and PPTX editing with template cloning, row cloning, cell merging, table-cell images, header/footer text replacement, native spreadsheet charts, and the offline \`office-documents\` skill.
+- **Realtime Browser & Unified Permission**: Consolidated browser actions into a single session-scoped \`browser.use\` permission and added HiDPI canvas streaming with a realtime visible agent cursor overlay.
+- **Local/Offline Resilience & Leaner Agent Core**: Added keyless local provider endpoints, offline catalog fallbacks, tighter system guidance, calibrated turn reasoning, and TypeScript/LSP workspace services.
+- **UI & Prompt Fixes**: Fixed \`ask_question\` scrolling and sticky Submit Answer actions, unified dock panel fullscreen controls, and streamlined Store update detection and automated Microsoft Store release notes.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
+  if (tag === "v1.1.5" || tag === "1.1.5") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, MCP support, and office document generation.
+
+#### Highlights
+- **Microsoft Store Distribution**: Windows is now distributed exclusively through the Microsoft Store — silently updated, signed by Microsoft, no SmartScreen warnings. Existing installer users are guided to the Store listing directly from the in-app update button, keeping their workspace data across the move.
+- **Automated Store Publishing**: Release tags now submit the MSIX package to Partner Center automatically via the Store submission API (draft recreation, package upload, commit, and validation polling).
+- **Conversation Auto-Naming Fix**: Models echoing the naming instructions (or their reasoning) no longer leak prompt text like "a short, high-level topic title…" into the sidebar; affected conversations self-repair on the next naming pass.
+- **Chat Image Rendering**: Workspace images read by the agent (screenshots, diagrams, icons) render inline in the chat as bounded thumbnails with full-size view, served through the confined workspace file API.
+- **Diff View Horizontal Scrolling**: Long diff lines scroll horizontally instead of wrapping, with a sticky line-number gutter that stays pinned during scroll.
+- **Data Continuity Under Package Identity**: The MSIX manifest opts out of AppData virtualization so the Store build reads and writes the same data directory as previous installs.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
+  if (tag === "v1.1.4" || tag === "1.1.4") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, MCP support, and office document generation.
+
+#### Highlights
+- **Office Studio Document Hub**: Fixed the blank black canvas bug when opening workspaces with documents by adding the Document Hub & Workspace Browser with interactive document cards and automatic active-document selection.
+- **Per-Conversation Artifacts**: Scoped artifact panel state per conversation with containment validation and real on-disk metadata discovery.
+- **Provider Enhancements**: Added OpenCode Go and keyless local model providers (Ollama, LM Studio); server-authoritative context window tracking on settings save.
+- **Background Command Wake-Up**: Long-running background commands wake idle agents automatically on completion, stamping running tool cards by execution id.
+- **Checkpoints & Undo**: Confinement-checked checkpoint restores inside artifact directories with innermost boundary protections.
+- **Security Hardening**: Strict loopback port allowlist, fast-fail DNS error propagation, and path containment validation across workspace file APIs.
+
+#### Downloads & Verification
+Verify installers against SHA256SUMS. Auto-update integrity is covered by minisign signatures.`;
+  }
+  if (tag === "v1.1.3" || tag === "1.1.3") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution and MCP support.
+
+#### Highlights
+- **Subagent Permissions**: Real-time permission event streaming, non-blocking prompts, and server-authoritative review windows for background workers.
+- **Transcript Undo & Rollback**: Safe synchronization between transcript undo and background workers, pausing file operations during restore and rolling back orphaned subagents.
+- **Background Command Wake-Up**: Long-running agent commands keep executing in the background while the agent answers; when a command finishes, its output is posted to the conversation and the idle agent is woken automatically, with the running tool card stamped to its final state by command exec id.
+- **Honest Tool-Call Labels**: Background-running commands read as "Running…" with a live spinner, and failed commands can never be mislabeled as executed.
+- **Lean Directory Listing & Search**: \`list_directory\` returns a flat, 300-entry-capped listing with truncation metadata; heavy build/cache directories (\`.next-build\`, \`coverage\`, \`node_modules\`, \`target\`, …) are capped in workspace trees and skipped by workspace grep and the file watcher, keeping large workspaces responsive.
+- **Worker Execution Limits**: Scaled iteration ceiling to 300 cycles for long-running refactoring and autonomous loops.
+- **Permission Write Serialization**: Concurrency-safe permission updates via per-user write queues and version validation.
+- **Prompt Defense**: Tool-call parsing isolates model reasoning blocks from executable tool invocations.
+- **Modernized About Tab**: Cleaned version metadata, removed hardcoded channel indicators, and streamlined external links.
+
+#### Downloads & Verification
+Verify installers against SHA256SUMS. Auto-update integrity is covered by minisign signatures.`;
+  }
+  if (tag === "v1.1.2" || tag === "1.1.2") {
+    return `### HermOS IDE ${tag} — Updates That Actually Apply & Fluid Panel Resizing
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### ⚡ What's New in ${tag}
+- **⚡ Jank-Free Panel Resizing**: Completely eliminated divider drag lag by removing root state re-renders, suppressing all CSS transitions and animations during active drag, isolating layout with CSS containment, and memoizing sidebar, chat, and panel components.
+- **🛡️ WebView2 Cache Immunity**: Navigates the application window to version-tagged document URLs (\`/?v=X.Y.Z\`) and enforces \`Cache-Control: no-store\` so updates apply instantly without Chromium serving stale cached HTML or JavaScript bundles.
+- **🧹 Clean Install & Uninstall**: NSIS pre-install purges obsolete static chunks from prior versions, and post-uninstall completely wipes the \`_up_\` bundle directory.
+- **🔧 No More "Error Opening File for Writing"**: The installer refused to replace files while the app was running. Auto-update now verifies every locked file is free BEFORE the installer spawns — and the installer itself asks you to close the app (Retry/Cancel) instead of failing mid-copy.
+- **🚪 Quit-First Guidance, No Reinstall Needed**: If files are still in use, you get the exact locked filenames plus a one-click Quit button. Close fully (all windows), retry — an uninstall was never required.
+- **🔍 Lock Detection That Holds Up**: Pre-install probe covers the triple-suffixed sidecar binary, retries past transient antivirus/indexer holds, and tells apart real locks from disk-full errors. Orphaned sidecars are cleaned up; a second open window vetoes the kill so nothing dies silently.
+- **🌍 Fully Translated**: Every new string in all 9 languages (English, Spanish, French, German, Chinese, Japanese, Arabic RTL, Russian, Portuguese).
+- **✅ Verified End-to-End**: 1748 tests passed (102 files), typecheck clean, cargo check clean, production build green (Azure test gate).
+
+#### 📦 Downloads & Verification
+Verify installers against SHA256SUMS. Auto-update integrity is covered by minisign signatures. Download the installer for your platform below.`;
+  }
+  if (tag === "v1.1.1" || tag === "1.1.1") {
+    return `### HermOS IDE ${tag} — Smarter Chat, Honest Agent & Full Arabic UX
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### ⚡ What's New in ${tag}
+- **💬 Agent Turns That Collapse**: Completed runs fold into a "Worked for 3m 52s · 9 steps" row — the final answer stays visible, scrolling stays cheap (collapsed turns unmount).
+- **🗺️ Message Navigator**: A dot rail on the chat edge jumps between your messages with hover previews.
+- **🌳 Trees That Stay Vertical**: The agent is instructed to emit fenced tree blocks; the renderer rescues smeared blobs, unwraps misplaced fences, and preserves indentation end to end.
+- **🌍 Agent Speaks Your Language**: Replies follow your prompt's language (Arabic, Russian, Chinese, Japanese, French, German, Spanish, Portuguese) with UI-language fallback — no more English-by-default.
+- **🛡️ Reliability Fixes**: Parallel runs get titled (no more "New conversation" everywhere), Stop actually kills the server process, renames validate + offer Replace, deletes close their tabs, binary files can't be clobbered.
+- **🌍 Fully Translated**: Every new string in all 9 languages (English, Spanish, French, German, Chinese, Japanese, Arabic RTL, Russian, Portuguese) — including the new Problems tab, turn headers, and navigator.
+- **🔒 Release Integrity**: Every release now ships SHA256SUMS + sbom.json alongside the minisign signatures.
+- **✅ Verified End-to-End**: typecheck clean, eslint clean, full test suite green, production build green (Azure test gate).
+
+#### 📦 Downloads & Verification
+Verify installers against SHA256SUMS. Auto-update integrity is covered by minisign signatures. Download the installer for your platform below.`;
+  }
+  if (tag === "v1.1.0" || tag === "1.1.0") {
+    return `### HermOS IDE ${tag} — Instant Startup, Reliable Undo & BYOK Providers
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### ⚡ What's New in ${tag}
+- **🚀 Instant Startup**: Window paints immediately with a splash while the backend boots in the background (cached port, no slow system sweeps, warmup after first paint).
+- **🛠️ Cold-Boot Fix**: Stripped Windows verbatim-path prefixes from the spawned server path (Node's loader fatals on them), excluded CI droppings from the bundle, and the launcher now logs the exact bundle path on failure.
+- **🔄 Update Reliability**: Fixed Windows \`_up\` folder-lock failures (sidecar runs outside the install dir, verified shutdown, retried installs) plus a persistent titlebar update button with progress — no more vanishing toasts.
+- **↩️ Undo You Can Trust**: Undo failures, duplicates and silent partial restores fixed (truth-propagating restore, per-conversation lock, transcript tombstones); new Confirm Undo dialog lists every file with inverted +/− stats and the server re-verifies before applying.
+- **🔌 Custom Providers (BYOK) End-to-End**: Add any OpenAI-compatible endpoint and it saves, lists models, and appears in the chat model picker; transient fetch failures can no longer wipe stored models.
+- **🎨 Theme & Diff Polish**: Jank-free live color/font dragging (rAF preview + debounced persist), pro editor-style diffs with syntax colors, vertical tree rendering for agent output.
+- **🌍 Fully Translated**: Every new string in all 9 languages (English, Spanish, French, German, Chinese, Japanese, Arabic RTL, Russian, Portuguese).
+- **✅ Verified End-to-End**: typecheck clean, eslint clean, full test suite green, cargo check clean, production build green (Azure test gate).
+
+#### 📦 Downloads & Verification
+All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
+  }
+  if (tag === "v1.0.9" || tag === "1.0.9") {
+    return `### HermOS IDE ${tag} — Hardening, Performance Caps & Visual Polish
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### 🔒 What's New in ${tag}
+- **🛡️ Workspace Confinement**: Strict workspace-name validation at creation, traversal-safe resolution for existing workspaces, safeUserId-scoped storage roots, and absolute-path rootDir checks.
+- **🔐 API & SSRF Hardening**: Fail-closed loopback binding in production, anon-keyed rate limiting, dynamic SSRF policy evaluation, TTL-bounded reasoning memory, and UUID todo IDs with server-side caps.
+- **⚡ Performance Caps**: Bounded transcripts with pagination, capped command output with backpressure-safe progress, 32-wide tree stat limiting, grep time/byte budgets, cached provider data, and visibility-aware background polling.
+- **🎨 Visual & Accessibility**: Phone layout support, theme-token consistency, logical-property RTL, tree/minimap keyboard support, themed toasts, and light/dark crash screens with bounded retry.
+- **🔌 Skills & Agent Freedom**: Fixed Skills panel data feed, script file creation unblocked, and unfiltered directory listings across tree, grep, glob, and list_directory.
+- **✅ Verified End-to-End**: typecheck clean, eslint clean, 1617 tests passed (91 files), cargo check clean, production build green (Azure test gate).
+
+#### 📦 Downloads & Verification
+All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
+  }
+  if (tag === "v1.0.8" || tag === "1.0.8") {
+    return `### HermOS IDE ${tag} — Security Hardening & Agent Reliability
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### 🔒 What's New in ${tag}
+- **🛡️ Provider Fetch SSRF Hardening**: Per-hop URL validation with redirect cap, cross-origin credential stripping, and safe method handling on redirects — applied to provider chat, model listing, title generation, inline edit, background refresh, and plugin API fetch paths.
+- **🔐 Outside-Workspace Command Gate**: Explicit one-shot user approval with full audit trail; interactive terminal stays workspace-confined.
+- **🤖 Agent Reliability**: Sequential tool execution, loop detection with bounded cost, symlink-aware path sandbox, and newest-first image budget with text-only fallback.
+- **🌍 9-Language UI**: English, Spanish, French, German, Chinese, Japanese, Arabic (RTL), Russian, and Portuguese with lazy loading and translated settings.
+- **🔌 Provider Updates**: OpenCode Zen Responses bridge, capability-driven vision detection, and honest connectivity checks.
+- **✅ Verified End-to-End**: typecheck clean, eslint clean, 1623 tests passed (91 files), cargo check clean, production build green (Azure test gate).
+
+#### 📦 Downloads & Verification
+All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
+  }
+  if (tag === "v1.0.7" || tag === "1.0.7") {
+    return `### HermOS IDE ${tag} — Office Studio & Appearance Themes
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### 📊 What's New in ${tag}
+- **📊 Native Office Studio (Kimi & GLM Studio)**: Generate executive \`.pptx\` decks, \`.docx\` documents, and styled \`.pdf\` reports right from chat — 8 slide layouts (title, bullets, cards, split, image-split, table, timeline, quote), 6 executive themes (Navy, Emerald, Charcoal, Crimson, Nordic, Cyber Midnight), KPI cards, callouts, metrics, and tables, with companion manifests and a dedicated Studio tab.
+- **🤖 Slide-by-Slide Agent Workflow**: New agent tools — \`init_presentation\`, \`add_presentation_slide\`, \`update_presentation_slide\` — so the agent builds decks carefully one slide at a time with live Studio updates, backed by isomorphic layout resolvers and permission entries.
+- **🎨 Appearance Theme & Color Customization**: Full theming system (hex validation, WCAG contrast, derived surfaces, presets) with a new Appearance section in Settings, applied app-wide via CSS variables and globalized accent tokens across chat, composer, panels, and workspace views.
+- **✨ Office Studio Polish**: Eliminated topbar overlap, full table-data rendering, dynamic inspector, workspace-scoped background polling that never clobbers your selection, and correct document matching across restarts.
+- **🌐 Browser Preview Hardening**: SSRF checks on every redirect hop, sandboxed CSP from a single source of truth, relative-URL rewriting (incl. \`srcset\` and inline styles), 5 MB response cap, and neutralized \`meta-refresh\` / attacker \`<base>\` vectors.
+- **🛡️ Workspace Confinement Fixes**: Office image embedding resolves through \`safePath\` (workspace-relative images work, traversal/absolute-path reads blocked), generation respects custom from-folder workspace roots, and the document list is rate-limited with capped scans for steady polling performance.
+- **💻 Windows Update Reliability**: Test code-signing is paused until the official open-source certificate lands (it was invalidating updater signatures), so Windows installers ship with pristine build signatures and in-app updates verify cleanly again.
+- **⚡ Performance & Reliability**: Package-import optimization, batch cache eviction, cached workspace-root resolution, updater failure toasts (no more stuck spinners), and Dependabot lockstep hardening for SQLite/Tauri stability.
+- **✅ Verified End-to-End**: typecheck clean, eslint clean, 1551 tests passed (90 files), 47 perf tests passed, production build green.
+
+#### 📦 Downloads & Verification
+All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
+  }
+  return `### HermOS IDE ${tag} — Local-First AI Agent Desktop IDE
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### 🚀 What's New in ${tag}
+- **🔐 Automated Authenticode Code Signing**: Integrated automated SignPath signing in the multi-platform release pipeline, producing verified, trusted Windows installer binaries.
+- **🛡️ SSRF & Loopback Security Perimeter**: Enforced strict port allowlisting on loopback interfaces (\`80, 443, 1234, 2242, 3000, 5000, 5173, 8000, 8080, 8081, 11434\`), shielding local databases (Redis, Postgres), SSH, and Docker daemon endpoints from SSRF.
+- **⚡ Command Execution Hardening**: Switched Windows browser opener to direct \`rundll32 url.dll,FileProtocolHandler\` invocation to eliminate shell expansion risks, and added sanitization for plugin CLI parameters.
+- **🔒 AES-256-GCM Cryptographic Storage**: Enforced 16-byte authentication tags and 12-byte IV verification on AES-256-GCM decryption, with transparent encryption at rest for MCP server secrets and credentials.
+- **🛡️ Agent Prompt-Injection Defense**: Configured \`web.fetch\` to \`ask\` mode by default, preventing autonomous agents from exfiltrating data via outbound network requests without explicit approval.
+- **🌊 Resilient Stream Lifecycle & Diagnostics**: Fixed module-level animation frame flush timer cancellation across multi-consumer views, and upgraded silent catch blocks to structured diagnostic warnings.
+- **📦 Dependabot Lockstep Hardening**: Pinned Dependabot target branch to \`main\` and added version protection rules to preserve SQLite and Tauri crate stability.
+
+#### 📦 Downloads & Verification
+All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
+}
+
+function stripMarkdown(text) {
+  return String(text || "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/^#{1,6}\s+.*$/gm, "")
+    .trim();
+}
+
+/**
+ * Convert a GitHub release markdown body into concise plain text compliant with
+ * Microsoft Partner Center's `baseListing.releaseNotes` ("What's new") field (<= 1500 chars).
+ */
+export function formatStoreReleaseNotes(
+  markdownBody,
+  maxLength = MSSTORE_RELEASE_NOTES_MAX_CHARS,
+) {
+  const raw = String(markdownBody || "").replace(/\r\n/g, "\n").trim();
+  if (!raw) return "";
+
+  const lines = raw.split("\n");
+  const picked = [];
+  let inSection = false;
+  let sawHighlightHeading = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      if (/downloads\s*&?\s*verification/i.test(trimmed)) {
+        if (inSection) break;
+        continue;
+      }
+      if (/highlights|what's new/i.test(trimmed)) {
+        inSection = true;
+        sawHighlightHeading = true;
+        continue;
+      }
+      if (inSection) break;
+      continue;
+    }
+    if (inSection) {
+      picked.push(trimmed);
+    }
+  }
+
+  const bodyLines = (sawHighlightHeading ? picked : lines)
+    .map((l) => stripMarkdown(l))
+    .filter((l, idx, arr) => l !== "" || (idx > 0 && arr[idx - 1] !== ""));
+
+  const normalized = bodyLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (normalized.length <= maxLength) {
+    return normalized;
+  }
+
+  const fitLines = [];
+  let total = 0;
+  for (const line of normalized.split("\n")) {
+    const sep = fitLines.length > 0 ? 1 : 0;
+    if (total + sep + line.length <= maxLength) {
+      fitLines.push(line);
+      total += sep + line.length;
+    } else {
+      break;
+    }
+  }
+  if (fitLines.length > 0) {
+    return fitLines.join("\n").trim();
+  }
+
+  return `${normalized.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+}
+
+export function getStoreReleaseNotes(tag, maxLength = MSSTORE_RELEASE_NOTES_MAX_CHARS) {
+  return formatStoreReleaseNotes(getReleaseBody(tag), maxLength);
+}
