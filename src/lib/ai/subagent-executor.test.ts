@@ -1,0 +1,154 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import {
+  buildReport,
+  toOpenAIMessages,
+  readChunkWithIdleTimeout,
+} from "./subagent-executor";
+import {
+  createSession,
+  deleteSession,
+  streamSubagentPartial,
+  clearSubagentPartial,
+  getSession,
+  type SubagentSession,
+} from "./subagent-session";
+
+describe("subagent-executor reliability & multimodal outputs", () => {
+  const createdIds: string[] = [];
+
+  afterEach(() => {
+    vi.useRealTimers();
+    for (const id of createdIds) {
+      deleteSession("user-sa-test", id);
+    }
+    createdIds.length = 0;
+  });
+
+  it("buildReport preserves verified findings across all turns (not clipped to last 6 turns / 12 calls)", () => {
+    const messages: SubagentSession["messages"] = [
+      { role: "user", content: "Audit the full codebase" },
+    ];
+    for (let i = 0; i < 15; i++) {
+      const id = `tc-${i}`;
+      messages.push({
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id, name: "read_file", arguments: JSON.stringify({ path: `src/file-${i}.ts` }) }],
+      });
+      messages.push({
+        role: "tool",
+        toolCallId: id,
+        content: JSON.stringify({ content: `export const v${i} = ${i};` }),
+      });
+    }
+    messages.push({
+      role: "assistant",
+      content: "Audited all 15 files cleanly.",
+    });
+
+    const session: SubagentSession = {
+      id: "sa-report-all",
+      parentConversationId: "conv-1",
+      userId: "user-sa-test",
+      name: "Auditor",
+      task: "Audit",
+      systemPrompt: "Sys",
+      allowedTools: ["read_file"],
+      status: "completing",
+      messages,
+      progressLog: [],
+      revives: 0,
+      agentMode: "agent",
+      createdAt: Date.now(),
+      provider: "openai",
+      model: "gpt-4o",
+    };
+
+    const { hasFinalAnswer, report } = buildReport(session);
+    expect(hasFinalAnswer).toBe(true);
+    expect(report.findings).toHaveLength(15);
+    expect(report.findings[0]?.file).toBe("src/file-0.ts");
+    expect(report.findings[14]?.file).toBe("src/file-14.ts");
+  });
+
+  it("toOpenAIMessages attaches browser_screenshot image_url parts after tool results for vision models", () => {
+    const imgMap = new Map<string, string>([
+      ["tc-shot", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="],
+    ]);
+    const msgs: SubagentSession["messages"] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "inspect page" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "tc-shot", name: "browser_screenshot", arguments: "{}" },
+          { id: "tc-read", name: "read_file", arguments: '{"path":"a.ts"}' },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-shot",
+        content: '{"ok":true,"screenshotCaptured":true}',
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-read",
+        content: "const x = 1;",
+      },
+    ];
+
+    const visionPayload = toOpenAIMessages(msgs, undefined, false, imgMap, true);
+    expect(visionPayload.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "tool", "user"]);
+    const lastUser = visionPayload[visionPayload.length - 1];
+    expect(Array.isArray(lastUser.content)).toBe(true);
+    const parts = lastUser.content as Array<{ type: string; image_url?: { url: string } }>;
+    expect(parts.some((p) => p.type === "image_url" && p.image_url?.url.startsWith("data:image/png;base64,"))).toBe(true);
+
+    const textOnlyPayload = toOpenAIMessages(msgs, undefined, false, imgMap, false);
+    expect(textOnlyPayload.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "tool"]);
+  });
+
+  it("readChunkWithIdleTimeout rejects on idle timeout and on AbortSignal", async () => {
+    vi.useFakeTimers();
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start() {
+        /* never enqueues or closes */
+      },
+    });
+    const reader1 = stalledStream.getReader();
+    const p1 = expect(readChunkWithIdleTimeout(reader1, 5_000)).rejects.toThrow(/Stream idle timeout/i);
+    await vi.advanceTimersByTimeAsync(5_001);
+    await p1;
+
+    const ac = new AbortController();
+    const stalledStream2 = new ReadableStream<Uint8Array>({
+      start() {},
+    });
+    const reader2 = stalledStream2.getReader();
+    const p2 = expect(readChunkWithIdleTimeout(reader2, 300_000, ac.signal)).rejects.toThrow(/aborted/i);
+    ac.abort();
+    await p2;
+  });
+
+  it("streamSubagentPartial stores and clears active toolCalls summary", () => {
+    const session = createSession("user-sa-test", "conv-partial", {
+      name: "Worker",
+      task: "work",
+      systemPrompt: "sys",
+      allowedTools: ["read_file"],
+      provider: "openai",
+      model: "gpt-4o",
+    });
+    createdIds.push(session.id);
+
+    streamSubagentPartial(session.id, "Checking files", "thinking...", [
+      { id: "tc-1", name: "read_file", status: "streaming" },
+    ]);
+    const live = getSession("user-sa-test", session.id);
+    expect(live?.partial?.toolCalls).toEqual([{ id: "tc-1", name: "read_file", status: "streaming" }]);
+
+    clearSubagentPartial(session.id);
+    expect(getSession("user-sa-test", session.id)?.partial).toBeUndefined();
+  });
+});

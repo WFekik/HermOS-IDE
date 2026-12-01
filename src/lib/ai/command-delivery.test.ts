@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { initCommandDelivery, resetCommandDeliveryForTest } from "./command-delivery";
+import {
+  initCommandDelivery,
+  resetCommandDeliveryForTest,
+  reconcileRunningCommandToolCalls,
+  reconcileDeadBackgroundCommands,
+} from "./command-delivery";
 import * as workspace from "@/lib/workspace";
 import * as subagentQueue from "@/lib/ai/subagent-queue";
 import * as subagentDelivery from "@/lib/ai/subagent-delivery";
@@ -226,5 +231,146 @@ describe("command-delivery — background tool wake-up architecture", () => {
     expect(mockCreateMessage).not.toHaveBeenCalled();
     expect(ackSpy).not.toHaveBeenCalled();
     expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  it("reconcileRunningCommandToolCalls scans earlier assistant messages and preserves commandId", async () => {
+    vi.spyOn(db.message, "findMany").mockResolvedValueOnce([
+      {
+        id: "asst-newer",
+        role: "assistant",
+        toolCalls: JSON.stringify([{ id: "tc-new", name: "read_file", status: "done" }]),
+      },
+      {
+        id: "asst-older",
+        role: "assistant",
+        toolCalls: JSON.stringify([
+          {
+            id: "tc-bg",
+            name: "run_command",
+            status: "running",
+            result: { status: "running", running: true, commandId: "u1:conv1:exec_old", command: "npm run dev" },
+          },
+        ]),
+      },
+    ] as any);
+    const mockUpdate = vi.spyOn(db.message, "update").mockResolvedValueOnce({} as any);
+
+    const updated = await reconcileRunningCommandToolCalls("conv1", {
+      commandId: "u1:conv1:exec_old",
+      execId: "exec_old",
+      command: "npm run dev",
+      status: "stopped",
+      exitCode: null,
+      stdout: "Server ready",
+      stderr: "",
+    });
+
+    expect(updated).toBe(true);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    const written = JSON.parse(
+      (mockUpdate.mock.calls[0][0] as { data: { toolCalls: string } }).data.toolCalls,
+    ) as Array<Record<string, unknown>>;
+    expect(written[0].status).toBe("done");
+    expect(written[0].result).toMatchObject({
+      status: "stopped",
+      running: false,
+      commandId: "u1:conv1:exec_old",
+      stdout: "Server ready",
+      exitCode: null,
+    });
+  });
+
+  it("reconcileDeadBackgroundCommands skips live commands and settles dead/reaped commands", async () => {
+    vi.spyOn(db.message, "findMany").mockResolvedValueOnce([
+      {
+        id: "asst-1",
+        role: "assistant",
+        toolCalls: JSON.stringify([
+          {
+            id: "tc-live",
+            name: "run_command",
+            status: "running",
+            result: { status: "running", running: true, commandId: "u1:conv1:exec_live", command: "vite" },
+          },
+          {
+            id: "tc-dead",
+            name: "run_command",
+            status: "done",
+            result: { status: "running", running: true, commandId: "u1:conv1:exec_dead", command: "node worker.js" },
+          },
+        ]),
+      },
+    ] as any);
+    vi.spyOn(workspace, "listUserBackgroundCommands").mockReturnValueOnce({
+      running: [
+        {
+          commandId: "u1:conv1:exec_live",
+          execId: "exec_live",
+          conversationId: "conv1",
+          command: "vite",
+          startedAt: 100,
+          elapsedMs: 500,
+          status: "running",
+        },
+      ],
+      recentCompleted: [
+        {
+          commandId: "u1:conv1:exec_dead",
+          execId: "exec_dead",
+          conversationId: "conv1",
+          command: "node worker.js",
+          startedAt: 50,
+          elapsedMs: 250,
+          status: "failed",
+          exitCode: 1,
+          completedAt: 300,
+          stdoutTail: "",
+          stderrTail: "crash",
+        },
+      ],
+      serverBootId: "boot-1",
+    });
+    vi.spyOn(workspace, "isBackgroundCommandAlive").mockImplementation(
+      (_uid, _cid, id) => id === "u1:conv1:exec_live" || id === "exec_live",
+    );
+    const mockUpdate = vi.spyOn(db.message, "update").mockResolvedValueOnce({} as any);
+
+    const items = await reconcileDeadBackgroundCommands("u1", "conv1");
+
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      commandId: "u1:conv1:exec_dead",
+      status: "failed",
+      exitCode: 1,
+      stderrTail: "crash",
+    });
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    const written = JSON.parse(
+      (mockUpdate.mock.calls[0][0] as { data: { toolCalls: string } }).data.toolCalls,
+    ) as Array<Record<string, unknown>>;
+    expect((written[0].result as { status: string }).status).toBe("running");
+    expect(written[1].status).toBe("error");
+    expect((written[1].result as { status: string; running: boolean }).status).toBe("failed");
+    expect((written[1].result as { running: boolean }).running).toBe(false);
+  });
+
+  it("registers global singleton listener once across repeated initCommandDelivery calls and resets cleanly", () => {
+    const unsub = vi.fn();
+    const onSpy = vi
+      .spyOn(workspace, "onBackgroundCommandCompleted")
+      .mockReturnValue(unsub);
+
+    initCommandDelivery();
+    initCommandDelivery();
+    initCommandDelivery();
+    expect(onSpy).toHaveBeenCalledTimes(1);
+    expect((globalThis as { __hermosCommandDelivery?: { initialized: boolean } }).__hermosCommandDelivery?.initialized).toBe(true);
+
+    resetCommandDeliveryForTest();
+    expect(unsub).toHaveBeenCalledTimes(1);
+    expect((globalThis as { __hermosCommandDelivery?: { initialized: boolean } }).__hermosCommandDelivery?.initialized).toBe(false);
+
+    initCommandDelivery();
+    expect(onSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -43,6 +43,7 @@ export type Brand =
   | "allam"
   | "orpheus"
   | "compound"
+  | "github-copilot"
   | "neutral";
 
 /** Deterministic provider-id → brand mapping for every known id/alias. */
@@ -102,6 +103,8 @@ export const BRAND_BY_PROVIDER_ID: Readonly<Record<string, Brand>> = {
   orpheus: "orpheus",
   compound: "compound",
   meta: "meta",
+  "github-copilot": "github-copilot",
+  copilot: "github-copilot",
 };
 
 /** Model-family → brand, ordered so the most specific match wins. */

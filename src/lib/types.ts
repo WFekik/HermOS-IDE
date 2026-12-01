@@ -16,6 +16,7 @@ export type ProviderId =
   | "zen-go"
   | "ollama"
   | "lmstudio"
+  | "github-copilot"
   | "custom"
   | (string & {});
 
@@ -287,8 +288,42 @@ export type ChatStreamEvent =
   /** Instructs the client to perform a UI action (e.g. switch a panel tab).
    *  The server cannot call useAppStore directly (different process/context),
    *  so it signals the client through the SSE stream instead. */
-  | { type: "ui_action"; action: "switch_panel"; panel: string }
-  | { type: "ui_action"; action: "sync_selection" };
+  | { type: "ui_action"; action: "switch_panel"; panel: string; officePath?: string; sessionKey?: string }
+  | { type: "ui_action"; action: "sync_selection" }
+  | { type: "ui_action"; action: "refresh_integrations"; target?: "mcp" | "plugins" | "skills" | "all" }
+  | {
+      type: "browser_activity";
+      active: boolean;
+      source: "agent" | "subagent" | null;
+      tool?: string;
+      url?: string;
+      conversationId?: string;
+      sessionKey?: string;
+    }
+  | {
+      type: "background_command_update";
+      conversationId: string;
+      commandId: string;
+      command: string;
+      status: "completed" | "failed" | "stopped";
+      exitCode?: number | null;
+      stdout?: string;
+      stderr?: string;
+    };
+
+export interface BackgroundCommandStatusItem {
+  commandId: string;
+  execId: string;
+  conversationId: string;
+  command: string;
+  startedAt: number;
+  elapsedMs: number;
+  status: "running" | "completed" | "failed" | "stopped";
+  exitCode?: number | null;
+  completedAt?: number;
+  stdoutTail?: string;
+  stderrTail?: string;
+}
 
 export interface ProviderKeyDTO {
   provider: ProviderId;
@@ -324,6 +359,7 @@ export interface McpTool {
 export interface McpServerDTO {
   id: string;
   name: string;
+  description?: string | null;
   transport: McpTransport;
   command?: string;
   args?: string[];
@@ -366,6 +402,12 @@ export interface PluginDTO {
   source: string;
   enabled: boolean;
   manifest?: Record<string, unknown>;
+  config?: Record<string, unknown> | null;
+  configSchema?: Record<string, unknown> | null;
+  hasSecrets?: boolean;
+  instructions?: string | null;
+  sourceUrl?: string | null;
+  allowedTools?: string[];
   createdAt: string;
 }
 

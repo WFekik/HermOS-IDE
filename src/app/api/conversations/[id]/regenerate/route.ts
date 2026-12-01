@@ -194,7 +194,9 @@ export async function POST(
     async start(controller) {
       let closed = false;
       const emit = (event: ChatStreamEvent) => {
-        resetInactivityTimer();
+        if (event.type !== "stream_heartbeat") {
+          resetInactivityTimer();
+        }
         if (closed) return;
         try {
           controller.enqueue(

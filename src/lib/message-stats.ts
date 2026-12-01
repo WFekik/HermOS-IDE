@@ -59,15 +59,25 @@ export function aggregateMessageStats(
   selectedModel: string,
   providers: readonly MessageStatsProvider[],
 ): MessageStats {
+  const modelsByProvider = new Map<string, ReadonlyArray<MessageStatsModel>>();
+  for (const p of providers) {
+    if (p.models) modelsByProvider.set(p.id, p.models);
+  }
+
   let inSum = 0;
   let outSum = 0;
   let lastPromptTokens = 0;
   let lastPromptTokensEstimated = false;
   let cacheReadsTotal = 0;
   let cacheWritesTotal = 0;
+  let costSum = 0;
+  let anyUnknown = false;
+
   for (const m of messages) {
-    inSum += m.tokensIn ?? 0;
-    outSum += m.tokensOut ?? 0;
+    const mIn = m.tokensIn ?? 0;
+    const mOut = m.tokensOut ?? 0;
+    inSum += mIn;
+    outSum += mOut;
     if (m.promptTokens != null && m.promptTokens > 0) {
       // Most recent measured input is the authoritative context baseline.
       lastPromptTokens = m.promptTokens;
@@ -75,20 +85,15 @@ export function aggregateMessageStats(
     }
     cacheReadsTotal += m.cacheReads ?? 0;
     cacheWritesTotal += m.cacheWrites ?? 0;
-  }
 
-  let costSum = 0;
-  let anyUnknown = false;
-  for (const m of messages) {
     const provider = (m.provider ?? selectedProvider) as string;
     const model = m.model ?? selectedModel;
-    const providerModels = providers.find((p) => p.id === provider)?.models ?? undefined;
-    const rate = getModelRate(provider, model, providerModels);
+    const rate = getModelRate(provider, model, modelsByProvider.get(provider));
     if (!rate) {
-      if ((m.tokensIn ?? 0) > 0 || (m.tokensOut ?? 0) > 0) anyUnknown = true;
-      continue;
+      if (mIn > 0 || mOut > 0) anyUnknown = true;
+    } else {
+      costSum += (mIn * rate.in + mOut * rate.out) / 1_000_000;
     }
-    costSum += ((m.tokensIn ?? 0) * rate.in + (m.tokensOut ?? 0) * rate.out) / 1_000_000;
   }
 
   return {

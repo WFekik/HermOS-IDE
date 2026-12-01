@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useAppStore, type LiveToolCall } from "@/stores/app-store";
+import { useAppStore, DEFAULT_SYSTEM_PROMPT, type LiveToolCall } from "@/stores/app-store";
 import { apiGet, apiPost, apiPatch, apiDelete, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
 import {
@@ -510,6 +510,108 @@ describe("useAppStore Unit Test Suite", () => {
       await useAppStore.getState().recoverQuestionPrompt("conv-target");
       expect(useAppStore.getState().questionPrompt?.id).toBe("q-2");
       expect(useAppStore.getState().questionPrompt?.conversationId).toBe("conv-target");
+    });
+
+    it("preserves question prompt and returns false on transient submit error, then resolves cleanly on retry", async () => {
+      useAppStore.setState({ activeConversationId: "conv-1" });
+      useAppStore.getState().setQuestionPrompt({
+        id: "q-err",
+        toolCallId: "call-err",
+        conversationId: "conv-1",
+        questions: [{ question: "Proceed?", options: ["Yes", "No"] }],
+        createdAt: Date.now(),
+      });
+
+      mockApiPost.mockRejectedValueOnce(new ApiRequestError("Server busy", "INTERNAL", 500));
+      const okFirst = await useAppStore.getState().resolveQuestionPrompt("q-err", { selectedOptions: ["Yes"] });
+
+      expect(okFirst).toBe(false);
+      expect(toast.error).toHaveBeenCalled();
+      expect(useAppStore.getState().questionPrompt?.id).toBe("q-err");
+      expect(useAppStore.getState().questionPromptsByConversation["conv-1"]?.id).toBe("q-err");
+
+      mockApiPost.mockResolvedValueOnce({ ok: true });
+      const okRetry = await useAppStore.getState().resolveQuestionPrompt("q-err", { selectedOptions: ["Yes"] });
+
+      expect(okRetry).toBe(true);
+      expect(useAppStore.getState().questionPrompt).toBeNull();
+      expect(useAppStore.getState().questionPromptsByConversation["conv-1"]).toBeUndefined();
+    });
+
+    it("prevents stale recoverQuestionPrompt from resurrecting an already-answered prompt and supports multi-conversation recovery", async () => {
+      // Conversation 1 already has an active prompt, and user resolves it while recovery for conv-1 is in flight
+      useAppStore.setState({ activeConversationId: "conv-1" });
+      useAppStore.getState().setQuestionPrompt({
+        id: "q-race",
+        toolCallId: "call-race",
+        conversationId: "conv-1",
+        questions: [{ question: "Race check?", options: ["A", "B"] }],
+        createdAt: Date.now(),
+      });
+
+      let resolveGet!: (val: { pending: Array<Record<string, unknown>> }) => void;
+      mockApiGet.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveGet = res;
+          }),
+      );
+
+      // Simulate recovery starting when conv-1 was temporarily cleared or before resolve settles
+      useAppStore.getState().setQuestionPrompt(null, "conv-1");
+      const recoverPromise = useAppStore.getState().recoverQuestionPrompt("conv-1");
+
+      // Re-set and resolve while GET is still in flight
+      useAppStore.getState().setQuestionPrompt({
+        id: "q-race",
+        toolCallId: "call-race",
+        conversationId: "conv-1",
+        questions: [{ question: "Race check?", options: ["A", "B"] }],
+        createdAt: Date.now(),
+      });
+      mockApiPost.mockResolvedValueOnce({ ok: true });
+      await useAppStore.getState().resolveQuestionPrompt("q-race", { selectedOptions: ["A"] });
+
+      // Stale GET returns the already-answered question — must NOT resurrect it
+      resolveGet({
+        pending: [
+          {
+            id: "q-race",
+            toolCallId: "call-race",
+            conversationId: "conv-1",
+            questions: [{ question: "Race check?", options: ["A", "B"] }],
+            createdAt: Date.now(),
+          },
+        ],
+      });
+      await recoverPromise;
+
+      expect(useAppStore.getState().questionPromptsByConversation["conv-1"]).toBeUndefined();
+      expect(useAppStore.getState().questionPrompt).toBeNull();
+
+      // Multi-conversation: active prompt in conv-1 must NOT block recovering conv-2
+      useAppStore.getState().setQuestionPrompt({
+        id: "q-c1",
+        toolCallId: "call-c1",
+        conversationId: "conv-1",
+        questions: [{ question: "Q1?", options: ["Yes"] }],
+        createdAt: Date.now(),
+      });
+      mockApiGet.mockResolvedValueOnce({
+        pending: [
+          {
+            id: "q-c2",
+            toolCallId: "call-c2",
+            conversationId: "conv-2",
+            questions: [{ question: "Q2?", options: ["No"] }],
+            createdAt: Date.now(),
+          },
+        ],
+      });
+
+      await useAppStore.getState().recoverQuestionPrompt("conv-2");
+      expect(useAppStore.getState().questionPromptsByConversation["conv-2"]?.id).toBe("q-c2");
+      expect(useAppStore.getState().questionPrompt?.id).toBe("q-c1");
     });
 
     it("manages checkpoints and subagents lifecycle", async () => {
@@ -1612,52 +1714,173 @@ describe("useAppStore Unit Test Suite", () => {
         openFiles: ["src/index.ts"],
         activeFileTab: "src/index.ts",
         rightPanelTab: "files",
+        activeOfficePath: null,
+        officeRefreshNonce: 0,
       });
 
       useAppStore.getState().openFileTab("presentation.pptx");
       const state1 = useAppStore.getState();
       expect(state1.rightPanelTab).toBe("office");
+      expect(state1.rightPanelOpen).toBe(true);
+      expect(state1.activeOfficePath).toBe("presentation.pptx");
+      expect(state1.officeRefreshNonce).toBe(1);
       expect(state1.openFiles).not.toContain("presentation.pptx");
       expect(state1.activeFileTab).toBe("src/index.ts");
 
       useAppStore.getState().openFileTab("docs/summary.docx");
       const state2 = useAppStore.getState();
       expect(state2.rightPanelTab).toBe("office");
+      expect(state2.activeOfficePath).toBe("docs/summary.docx");
+      expect(state2.officeRefreshNonce).toBe(2);
       expect(state2.openFiles).not.toContain("docs/summary.docx");
 
       useAppStore.getState().openFileTab("report.pdf");
       const state3 = useAppStore.getState();
       expect(state3.rightPanelTab).toBe("office");
+      expect(state3.activeOfficePath).toBe("report.pdf");
+      expect(state3.officeRefreshNonce).toBe(3);
       expect(state3.openFiles).not.toContain("report.pdf");
     });
 
-    it("allows updating slide content and theme on activeOfficeDoc", () => {
+    it("tracks activeOfficePath and increments officeRefreshNonce via triggerOfficeRefresh", () => {
+      useAppStore.setState({ activeOfficePath: null, officeRefreshNonce: 10 });
+
+      useAppStore.getState().setActiveOfficePath("decks/q4-review.pptx");
+      expect(useAppStore.getState().activeOfficePath).toBe("decks/q4-review.pptx");
+      expect(useAppStore.getState().officeRefreshNonce).toBe(10);
+
+      useAppStore.getState().triggerOfficeRefresh();
+      expect(useAppStore.getState().officeRefreshNonce).toBe(11);
+
+      useAppStore.getState().setActiveOfficePath(null);
+      expect(useAppStore.getState().activeOfficePath).toBeNull();
+    });
+  });
+
+  describe("Background Command Message Reconciliation", () => {
+    it("reconciles running tool calls in messages and messagesByConversation on stopBackgroundCommand and reconcileBackgroundCommandUpdate", async () => {
+      const convId = "conv-bg-sync";
+      const msgWithRunningCards = {
+        id: "msg-bg-1",
+        role: "assistant" as const,
+        content: "",
+        createdAt: new Date(1000).toISOString(),
+        liveToolCalls: [
+          {
+            id: "tc-bg-1",
+            name: "run_command",
+            args: JSON.stringify({ command: "npm run dev" }),
+            parsedArgs: { command: "npm run dev" },
+            status: "done" as const,
+            ok: true,
+            result: {
+              status: "running",
+              running: true,
+              commandId: "conv-bg-sync:cmd_1",
+              command: "npm run dev",
+            },
+          },
+          {
+            id: "tc-bg-2",
+            name: "run_command",
+            args: JSON.stringify({ command: "sleep 30" }),
+            parsedArgs: { command: "sleep 30" },
+            status: "running" as const,
+          },
+        ],
+      };
+
       useAppStore.setState({
-        activeOfficeDoc: {
-          version: 1,
-          path: "pitch.pptx",
-          type: "presentation",
-          title: "Pitch Deck",
-          theme: "executive",
-          slides: [
-            { title: "Intro", bullets: ["Point 1"] },
-            { title: "Metrics", bullets: ["99.9% Uptime"] },
+        activeConversationId: convId,
+        messages: [msgWithRunningCards],
+        messagesByConversation: { [convId]: [msgWithRunningCards] },
+        backgroundCommands: {
+          running: [
+            {
+              commandId: "conv-bg-sync:cmd_1",
+              execId: "exec-1",
+              conversationId: convId,
+              command: "npm run dev",
+              startedAt: 1000,
+              elapsedMs: 200,
+              status: "running",
+            },
+            {
+              commandId: "conv-bg-sync:cmd_2",
+              execId: "exec-2",
+              conversationId: convId,
+              command: "sleep 30",
+              startedAt: 1050,
+              elapsedMs: 150,
+              status: "running",
+            },
           ],
-          updatedAt: 1000,
+          recentCompleted: [],
+          hydrated: true,
+          serverBootId: "boot-1",
         },
       });
 
-      useAppStore.getState().updateActiveOfficeSlide(1, {
-        title: "Updated Metrics",
-        bullets: ["99.99% High Availability", "140+ tokens/sec"],
+      mockApiPost.mockResolvedValueOnce({
+        ok: true,
+        stoppedCount: 1,
+        running: [
+          {
+            commandId: "conv-bg-sync:cmd_2",
+            execId: "exec-2",
+            conversationId: convId,
+            command: "sleep 30",
+            startedAt: 1050,
+            elapsedMs: 300,
+            status: "running",
+          },
+        ],
+        recentCompleted: [
+          {
+            commandId: "conv-bg-sync:cmd_1",
+            execId: "exec-1",
+            conversationId: convId,
+            command: "npm run dev",
+            startedAt: 1000,
+            elapsedMs: 300,
+            status: "stopped",
+            exitCode: 143,
+            completedAt: 1300,
+          },
+        ],
+        serverBootId: "boot-1",
       });
 
-      const updated = useAppStore.getState().activeOfficeDoc;
-      expect(updated?.slides?.[1].title).toBe("Updated Metrics");
-      expect(updated?.slides?.[1].bullets?.length).toBe(2);
+      const stopped = await useAppStore.getState().stopBackgroundCommand("conv-bg-sync:cmd_1", convId);
+      expect(stopped).toBe(true);
 
-      useAppStore.getState().setActiveOfficeTheme("emerald");
-      expect(useAppStore.getState().activeOfficeDoc?.theme).toBe("emerald");
+      const tc1AfterStop = useAppStore.getState().messages[0].liveToolCalls?.[0];
+      expect(tc1AfterStop?.status).toBe("done");
+      expect((tc1AfterStop?.result as { running?: boolean; status?: string; exitCode?: number })?.running).toBe(false);
+      expect((tc1AfterStop?.result as { status?: string })?.status).toBe("stopped");
+      expect((tc1AfterStop?.result as { exitCode?: number })?.exitCode).toBe(143);
+      expect(
+        (useAppStore.getState().messagesByConversation[convId]?.[0].liveToolCalls?.[0]?.result as { running?: boolean })
+          ?.running,
+      ).toBe(false);
+
+      // Reconcile the second still-running card (status === "running", no commandId on tc yet) via SSE update
+      useAppStore.getState().reconcileBackgroundCommandUpdate({
+        commandId: "conv-bg-sync:cmd_2",
+        execId: "exec-2",
+        conversationId: convId,
+        command: "sleep 30",
+        startedAt: 1050,
+        elapsedMs: 500,
+        status: "stopped",
+        exitCode: 143,
+        completedAt: 1550,
+      });
+
+      const tc2AfterSse = useAppStore.getState().messages[0].liveToolCalls?.[1];
+      expect(tc2AfterSse?.status).toBe("done");
+      expect((tc2AfterSse?.result as { status?: string; running?: boolean })?.status).toBe("stopped");
+      expect((tc2AfterSse?.result as { running?: boolean })?.running).toBe(false);
     });
   });
 
@@ -1716,6 +1939,396 @@ describe("useAppStore Unit Test Suite", () => {
       expect(msgs[1].id).toBe("summary-msg-1");
       expect(msgs[2].id).toBe("asst-streaming-1");
       expect(new Date(msgs[2].createdAt).getTime()).toBeGreaterThan(new Date(msgs[1].createdAt).getTime());
+    });
+  });
+
+  describe("Browser Layout Focus, Error Propagation, Coalesced Git & Subagent Reducer", () => {
+    it("syncs browserActivity with browserAgentActive and manages focusBrowserPanel / restoreChatLayout / toggleChatCollapsed", () => {
+      useAppStore.setState({
+        activeConversationId: "conv-1",
+        sidebarCollapsed: false,
+        browserAgentActive: false,
+        browserActivity: { active: false, source: null, tool: null, url: null, conversationId: null },
+        chatLayoutMode: "normal",
+        preBrowserLayout: null,
+        userPinnedChatLayout: false,
+        chatPeekOpen: false,
+      });
+
+      const store = useAppStore.getState();
+      store.setBrowserActivity({ active: true, source: "subagent", tool: "browser_open", url: "http://localhost:3000", conversationId: "conv-1" });
+      expect(useAppStore.getState().browserAgentActive).toBe(true);
+      expect(useAppStore.getState().browserActivity.source).toBe("subagent");
+
+      store.focusBrowserPanel({ mode: "compact", currentLayout: [25, 50, 25] });
+      expect(useAppStore.getState().rightPanelOpen).toBe(true);
+      expect(useAppStore.getState().rightPanelTab).toBe("browser");
+      expect(useAppStore.getState().chatLayoutMode).toBe("compact");
+      expect(useAppStore.getState().preBrowserLayout).toEqual({
+        sidebarCollapsed: false,
+        layout: [25, 50, 25],
+      });
+
+      store.toggleChatCollapsed({ currentLayout: [25, 50, 25] });
+      expect(useAppStore.getState().chatLayoutMode).toBe("collapsed");
+      expect(useAppStore.getState().userPinnedChatLayout).toBe(true);
+
+      store.restoreChatLayout();
+      expect(useAppStore.getState().chatLayoutMode).toBe("normal");
+      expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+      expect(useAppStore.getState().preBrowserLayout).toBeNull();
+      // While browserActivity is active, restoring chat pins layout so next tool call won't fight user
+      expect(useAppStore.getState().userPinnedChatLayout).toBe(true);
+
+      store.setRightPanelOpen(false);
+      expect(useAppStore.getState().rightPanelOpen).toBe(false);
+      expect(useAppStore.getState().browserAutoFocusDismissed).toBe(true);
+
+      store.setBrowserActivity(null);
+      expect(useAppStore.getState().browserAgentActive).toBe(false);
+      expect(useAppStore.getState().browserActivity.source).toBeNull();
+    });
+
+    it("refreshes skills from /api/skills and handles updateMcpServer / configurePlugin", async () => {
+      mockApiGet.mockResolvedValueOnce({
+        skills: [{ id: "sk-1", name: "my-skill", type: "skill", version: "1.0.0", source: "local", enabled: true, createdAt: "" }],
+      });
+      await useAppStore.getState().refreshSkills();
+      expect(mockApiGet).toHaveBeenCalledWith("/api/skills");
+      expect(useAppStore.getState().skills).toHaveLength(1);
+
+      useAppStore.setState({
+        mcpServers: [{ id: "mcp-1", name: "fs", transport: "stdio", status: "disconnected", createdAt: "" }],
+        plugins: [{ id: "pl-1", name: "p", type: "plugin", version: "1.0.0", source: "local", enabled: true, createdAt: "" }],
+      });
+      mockApiPatch.mockResolvedValueOnce({
+        server: { id: "mcp-1", name: "fs-2", transport: "stdio", status: "connected", createdAt: "" },
+      });
+      const updatedServer = await useAppStore.getState().updateMcpServer("mcp-1", { name: "fs-2" });
+      expect(updatedServer?.name).toBe("fs-2");
+      expect(useAppStore.getState().mcpServers[0].name).toBe("fs-2");
+
+      mockApiPatch.mockResolvedValueOnce({
+        plugin: { id: "pl-1", name: "p", type: "plugin", version: "1.0.0", source: "local", enabled: true, createdAt: "", config: { token: "***" } } as any,
+      });
+      const updatedPlugin = await useAppStore.getState().configurePlugin("pl-1", { token: "secret" });
+      expect(updatedPlugin).not.toBeNull();
+    });
+
+    it("surfaces errors with toast and returns false instead of swallowing rejections", async () => {
+      useAppStore.setState({
+        conversations: [{ id: "c1", title: "One", mode: "agent", pinned: false } as any],
+        mcpServers: [{ id: "m1", name: "M", transport: "stdio", status: "disconnected", createdAt: "" }],
+        plugins: [{ id: "p1", name: "P", type: "plugin", version: "1.0.0", source: "local", enabled: true, createdAt: "" }],
+      });
+      mockApiPatch.mockRejectedValue(new ApiRequestError("Rename denied", undefined, 403));
+      mockApiDelete.mockRejectedValue(new ApiRequestError("Delete denied", undefined, 403));
+      mockApiPost.mockRejectedValue(new ApiRequestError("Connect failed", undefined, 500));
+
+      expect(await useAppStore.getState().renameConversation("c1", "Two")).toBe(false);
+      expect(await useAppStore.getState().togglePin("c1")).toBe(false);
+      expect(await useAppStore.getState().deleteConversation("c1")).toBe(false);
+      expect(await useAppStore.getState().connectMcpServer("m1")).toBe(false);
+      expect(useAppStore.getState().mcpServers[0].status).toBe("error");
+      expect(await useAppStore.getState().deleteMcpServer("m1")).toBe(false);
+      expect(await useAppStore.getState().togglePlugin("p1", false)).toBe(false);
+      expect(await useAppStore.getState().deletePlugin("p1")).toBe(false);
+      expect(toast.error).toHaveBeenCalledTimes(7);
+    });
+
+    it("coalesces concurrent refreshGitStatus calls into at most one follow-up fetch", async () => {
+      let resolveFirst!: (v: unknown) => void;
+      mockApiGet
+        .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }) as any)
+        .mockResolvedValueOnce({ isRepo: true, status: { branch: "main", ahead: 1, behind: 0 } });
+
+      const p1 = useAppStore.getState().refreshGitStatus();
+      const p2 = useAppStore.getState().refreshGitStatus();
+      const p3 = useAppStore.getState().refreshGitStatus();
+
+      resolveFirst({ isRepo: true, status: { branch: "main", ahead: 0, behind: 0 } });
+      await Promise.all([p1, p2, p3]);
+
+      expect(mockApiGet).toHaveBeenCalledTimes(2);
+      expect(useAppStore.getState().gitStatus?.ahead).toBe(1);
+    });
+
+    it("applies normalized snapshot, partial, and terminal clear via applySubagentStreamEvent", () => {
+      const store = useAppStore.getState();
+      store.applySubagentStreamEvent({
+        type: "snapshot",
+        conversationId: "conv-sa",
+        subagents: [
+          {
+            id: "sa-1",
+            conversationId: "conv-sa",
+            name: "Worker",
+            task: "Audit",
+            status: "running",
+            createdAt: "2026-11-24T20:00:00.000Z",
+            updatedAt: "2026-11-24T20:00:00.000Z",
+          },
+        ],
+      });
+      expect(useAppStore.getState().subagentsById["sa-1"]?.status).toBe("running");
+
+      store.applySubagentStreamEvent({
+        type: "partial",
+        conversationId: "conv-sa",
+        sessionId: "sa-1",
+        partial: {
+          content: "Scanning...",
+          toolCalls: [{ id: "tc-1", name: "read_file", status: "running" }],
+        },
+      });
+      expect(useAppStore.getState().subagentPartialsById["sa-1"]?.toolCalls).toHaveLength(1);
+      expect(useAppStore.getState().subagentsById["sa-1"]?.partial?.content).toBe("Scanning...");
+
+      store.applySubagentStreamEvent({
+        type: "update",
+        conversationId: "conv-sa",
+        subagents: [
+          {
+            id: "sa-1",
+            conversationId: "conv-sa",
+            name: "Worker",
+            task: "Audit",
+            status: "completed",
+            createdAt: "2026-11-24T20:00:00.000Z",
+            updatedAt: "2026-11-24T20:01:00.000Z",
+          },
+        ],
+      });
+      expect(useAppStore.getState().subagentPartialsById["sa-1"]).toBeUndefined();
+    });
+
+    it("leaves DEFAULT_SYSTEM_PROMPT empty, persists custom instructions, and strips legacy default", async () => {
+      expect(DEFAULT_SYSTEM_PROMPT).toBe("");
+      const storeMap = new Map<string, string>();
+      vi.stubGlobal("window", {
+        localStorage: {
+          getItem: (k: string) => storeMap.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            storeMap.set(k, v);
+          },
+          removeItem: (k: string) => {
+            storeMap.delete(k);
+          },
+        },
+      });
+      try {
+        useAppStore.setState({
+          activeConversationId: "conv-sp",
+          conversations: [
+            {
+              id: "conv-sp",
+              title: "Test",
+              provider: "openai",
+              model: "gpt-4o",
+              mode: "agent",
+              systemPrompt:
+                "You are HermOS, a highly realistic, strict, and powerful agentic IDE assistant. Be concise, precise, and correct. Avoid hallucinations, mock/placeholder code, stubs, and AI slop. Use modern stacks (Next.js, React, Vite, Node.js) for building new projects instead of basic HTML/JS/CSS. If the user makes incorrect assumptions, point them out and offer honest, correct paths forward.",
+              pinned: false,
+              createdAt: "2026-11-28T00:00:00.000Z",
+              updatedAt: "2026-11-28T00:00:00.000Z",
+            },
+          ],
+        });
+
+        useAppStore.getState().syncSelectionFromActive();
+        expect(useAppStore.getState().systemPrompt).toBe("");
+
+        mockApiPatch.mockResolvedValueOnce({ conversation: { id: "conv-sp" } } as any);
+        useAppStore.getState().setSystemPrompt("Always reply using Python 3.12 and plain CSS.");
+        expect(useAppStore.getState().systemPrompt).toBe("Always reply using Python 3.12 and plain CSS.");
+        expect(storeMap.get("hermos:system-prompt")).toBe(
+          "Always reply using Python 3.12 and plain CSS.",
+        );
+        expect(mockApiPatch).toHaveBeenCalledWith("/api/conversations/conv-sp", {
+          systemPrompt: "Always reply using Python 3.12 and plain CSS.",
+        });
+
+        useAppStore.setState({ systemPrompt: "" });
+        useAppStore.getState().hydrateAppearance();
+        expect(useAppStore.getState().systemPrompt).toBe("Always reply using Python 3.12 and plain CSS.");
+
+        mockApiPatch.mockResolvedValueOnce({ conversation: { id: "conv-sp" } } as any);
+        useAppStore.getState().setSystemPrompt("");
+        expect(useAppStore.getState().systemPrompt).toBe("");
+        expect(storeMap.get("hermos:system-prompt")).toBe("");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("scopes project vs conversation dock tabs across switchWorkspace and selectConversation", async () => {
+      const { createDockTabForPanel, LAUNCHER_TAB_ID } = await import("@/lib/dock-tabs");
+      useAppStore.setState({
+        workspaces: [
+          { id: "ws-1", name: "ws1", rootDir: "/ws1", isActive: true, createdAt: "2026-11-28T00:00:00.000Z" },
+          { id: "ws-2", name: "ws2", rootDir: "/ws2", isActive: false, createdAt: "2026-11-28T00:00:00.000Z" },
+        ],
+        activeWorkspace: { id: "ws-1", name: "ws1", rootDir: "/ws1", isDefault: true },
+        selectedProjectId: "ws-1",
+        activeConversationId: "conv-1",
+        rightPanelTab: "files",
+        openDockTabs: [createDockTabForPanel("files")],
+        activeDockTabId: "panel:files",
+        dockProjectTabsByProject: {},
+        dockActiveProjectTabByProject: {},
+        dockConvTabsByConversation: {},
+        dockActiveConvTabByConversation: {},
+      });
+
+      // Open project-scoped Terminal + file tab, plus conversation-scoped Browser tab
+      useAppStore.getState().setRightPanelTab("terminal");
+      useAppStore.getState().openFileDockTab("src/app.ts");
+      const browserTabId = useAppStore.getState().openNewBrowserTab("https://example.com");
+      expect(useAppStore.getState().activeDockTabId).toBe(browserTabId);
+
+      // Office files route to the shared Office panel dock tab
+      useAppStore.getState().openFileDockTab("reports/q4.xlsx");
+      expect(useAppStore.getState().rightPanelTab).toBe("office");
+      expect(useAppStore.getState().activeDockTabId).toBe("panel:office");
+
+      // Switch workspace -> ws-2 gets clean project tabs while keeping conv-1's browser tab
+      mockApiPost.mockResolvedValueOnce({
+        workspace: { id: "ws-2", name: "ws2", rootDir: "/ws2", isDefault: false },
+      } as any);
+      mockApiGet.mockResolvedValue({ files: [], tree: [] } as any);
+      await useAppStore.getState().switchWorkspace("ws-2", undefined, { skipAutoSelectConversation: true });
+
+      const afterWs2 = useAppStore.getState();
+      expect(afterWs2.openDockTabs.some((t) => t.filePath === "src/app.ts")).toBe(false);
+      expect(afterWs2.openDockTabs.some((t) => t.id === browserTabId)).toBe(true);
+
+      // Switch back to ws-1 -> project tabs (terminal + src/app.ts + office) restore cleanly
+      mockApiPost.mockResolvedValueOnce({
+        workspace: { id: "ws-1", name: "ws1", rootDir: "/ws1", isDefault: true },
+      } as any);
+      await useAppStore.getState().switchWorkspace("ws-1", undefined, { skipAutoSelectConversation: true });
+      const afterWs1 = useAppStore.getState();
+      expect(afterWs1.openDockTabs.some((t) => t.id === "panel:terminal")).toBe(true);
+      expect(afterWs1.openDockTabs.some((t) => t.filePath === "src/app.ts")).toBe(true);
+
+      // Switch conversation -> conv-2 gets empty conv tabs while keeping ws-1 project tabs
+      mockApiGet.mockResolvedValueOnce({
+        conversation: { id: "conv-2", title: "Two", provider: "openai", model: "gpt-4o", mode: "agent" },
+        messages: [],
+      } as any);
+      await useAppStore.getState().selectConversation("conv-2");
+      const afterConv2 = useAppStore.getState();
+      expect(afterConv2.openDockTabs.some((t) => t.id === browserTabId)).toBe(false);
+      expect(afterConv2.openDockTabs.some((t) => t.id === "panel:terminal")).toBe(true);
+
+      // Switch back to conv-1 -> browserTabId restores; closing all tabs falls back to LAUNCHER_TAB_ID
+      mockApiGet.mockResolvedValueOnce({
+        conversation: { id: "conv-1", title: "One", provider: "openai", model: "gpt-4o", mode: "agent" },
+        messages: [],
+      } as any);
+      await useAppStore.getState().selectConversation("conv-1");
+      expect(useAppStore.getState().openDockTabs.some((t) => t.id === browserTabId)).toBe(true);
+
+      for (const tab of [...useAppStore.getState().openDockTabs]) {
+        useAppStore.getState().closeDockTab(tab.id);
+      }
+      expect(useAppStore.getState().openDockTabs).toEqual([]);
+      expect(useAppStore.getState().activeDockTabId).toBe(LAUNCHER_TAB_ID);
+
+      // Deleting conv-1 cleans its persisted dock map entries
+      mockApiDelete.mockResolvedValueOnce({ ok: true } as any);
+      await useAppStore.getState().deleteConversation("conv-1");
+      expect(useAppStore.getState().dockConvTabsByConversation["conv-1"]).toBeUndefined();
+      expect(useAppStore.getState().dockActiveConvTabByConversation["conv-1"]).toBeUndefined();
+    });
+
+    it("cleans openFiles, dirtyFileTabs, activeFileTab, and split state when closing a file Dock tab", async () => {
+      const { LAUNCHER_TAB_ID } = await import("@/lib/dock-tabs");
+      useAppStore.setState({
+        openFiles: [],
+        activeFileTab: null,
+        dirtyFileTabs: [],
+        splitEditorOpen: false,
+        splitEditorFile: null,
+        openDockTabs: [],
+        activeDockTabId: LAUNCHER_TAB_ID,
+      });
+
+      useAppStore.getState().openFileDockTab("src/a.ts");
+      useAppStore.getState().openFileDockTab("src/b.ts");
+      useAppStore.getState().setFileTabDirty("src/a.ts", true);
+      useAppStore.getState().setSplitEditorOpen(true);
+      useAppStore.getState().setSplitEditorFile("src/b.ts");
+
+      useAppStore.getState().closeDockTab("file:src/b.ts");
+      let state = useAppStore.getState();
+      expect(state.openFiles).toEqual(["src/a.ts"]);
+      expect(state.splitEditorOpen).toBe(false);
+      expect(state.splitEditorFile).toBeNull();
+
+      useAppStore.getState().closeDockTab("file:src/a.ts");
+      state = useAppStore.getState();
+      expect(state.openFiles).toEqual([]);
+      expect(state.dirtyFileTabs).toEqual([]);
+      expect(state.activeFileTab).toBeNull();
+    });
+
+    it("prunes conversation-scoped dock tabs and repairs activeDockTabId on deleteConversation and bulkDeleteConversations", async () => {
+      const { createDockTabForPanel, createBrowserDockTab, LAUNCHER_TAB_ID } = await import("@/lib/dock-tabs");
+      const projTab = createDockTabForPanel("files");
+      const convTab = createBrowserDockTab({ sessionKey: "conv:conv-del", url: "https://example.com" });
+
+      useAppStore.setState({
+        conversations: [{ id: "conv-del", title: "Delete Me" } as any],
+        activeConversationId: "conv-del",
+        openDockTabs: [projTab, convTab],
+        activeDockTabId: convTab.id,
+        rightPanelTab: "browser",
+      });
+      mockApiDelete.mockResolvedValueOnce({ ok: true } as any);
+      await useAppStore.getState().deleteConversation("conv-del");
+
+      let st = useAppStore.getState();
+      expect(st.openDockTabs.map((t) => t.id)).toEqual([projTab.id]);
+      expect(st.activeDockTabId).toBe(projTab.id);
+
+      // Bulk delete cleans active conversation's dock tabs, subagents, and browserActivity
+      const convOnlyTab = createBrowserDockTab({ sessionKey: "conv:conv-bulk-1", url: "https://a.test" });
+      useAppStore.setState({
+        conversations: [{ id: "conv-bulk-1", title: "Bulk 1" } as any],
+        activeConversationId: "conv-bulk-1",
+        openDockTabs: [convOnlyTab],
+        activeDockTabId: convOnlyTab.id,
+        subagents: [{ id: "sa-1" } as any],
+        subagentsById: { "sa-1": { id: "sa-1" } as any },
+        subagentPartialsById: { "sa-1": { text: "partial" } as any },
+        browserAgentActive: true,
+        browserActivity: {
+          active: true,
+          source: "agent",
+          tool: "browser_open",
+          url: "https://a.test",
+          conversationId: "conv-bulk-1",
+          sessionKey: "conv:conv-bulk-1",
+          parentConversationId: null,
+        },
+      });
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(JSON.stringify({ deleted: 1 }), { status: 200, headers: { "content-type": "application/json" } }),
+      );
+      mockApiGet.mockResolvedValueOnce({ conversations: [] } as any);
+      try {
+        await useAppStore.getState().bulkDeleteConversations(["conv-bulk-1"]);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+      st = useAppStore.getState();
+      expect(st.openDockTabs).toEqual([]);
+      expect(st.activeDockTabId).toBe(LAUNCHER_TAB_ID);
+      expect(st.subagents).toEqual([]);
+      expect(st.subagentsById).toEqual({});
+      expect(st.subagentPartialsById).toEqual({});
+      expect(st.browserActivity.active).toBe(false);
     });
   });
 });

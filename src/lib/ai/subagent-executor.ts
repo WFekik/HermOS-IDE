@@ -12,11 +12,12 @@ import {
   retryAttemptLimit,
   retryBackoffMs,
 } from "@/lib/ai/retry-utils";
-import { PROVIDERS, getProvider, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
+import { PROVIDERS, getProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
 import { type ProviderId } from "@/lib/types";
 import type {
   SubagentSession,
   SubagentSessionMessage,
+  SubagentPartialToolCall,
   SubagentReport,
 } from "./subagent-session";
 import {
@@ -52,7 +53,25 @@ import {
   ensureAgentTempDir,
 } from "@/lib/workspace";
 import { ensureHermosTempDir } from "@/lib/paths";
-import { evaluateToolPermission, getPermissions, applyAlwaysAllowToConfig, actionForTool, isReadOnlyTool, isWriteTool, type PermissionAction, type PermissionMode } from "@/lib/permissions";
+import {
+  evaluateToolPermission,
+  getPermissions,
+  applyAlwaysAllowToConfig,
+  actionForTool,
+  isReadOnlyTool,
+  isWriteTool,
+  isTrustedLoopbackBrowserAction,
+  type PermissionAction,
+  type PermissionMode,
+} from "@/lib/permissions";
+import { getBrowserSession, resolveScopedBrowserKey } from "@/lib/browser";
+import {
+  buildPermissionTarget,
+  browserConversationScopeKey,
+  browserSubagentScopeKey,
+  grantBrowserUseSession,
+  hasBrowserUseSession,
+} from "@/lib/ai/subagent-permissions";
 import {
   createPendingApproval,
   resolvePendingApproval,
@@ -62,7 +81,6 @@ import { SUBAGENT_PERMISSION_APPROVAL_TTL_MS } from "@/lib/permissions-core";
 import { languageDisplayName } from "@/lib/detect-language";
 import type { SupportedLanguage } from "@/lib/i18n";
 import { raceWithAbort } from "@/lib/question-prompt";
-import { isTrustedLoopbackBrowserOpen } from "@/lib/browser-trust";
 import { audit } from "@/app/api/_lib/helpers";
 import {
   configureRequestBody,
@@ -77,15 +95,13 @@ import {
   extractUsageFromBody,
   createResponsesTextDedup,
   isResponsesRequired,
-  isZenProvider,
+  probeShouldFailoverProtocol,
   markResponsesRequired,
   clearResponsesRequired,
   buildResponsesRequestBody,
   resolveProviderUrls,
-  resolveProviderBaseUrl,
   describeProviderError,
   isPermanentProviderFailure,
-  ZEN_PROTOCOL_FAILOVER_STATUSES,
   ANTHROPIC_SDK_DEFAULT_MAX_TOKENS,
   FALLBACK_OUTPUT_TOKEN_CAP,
   type MeasuredUsage,
@@ -94,11 +110,14 @@ import {
   resolveReasoningPlan,
   normalizeThinkingLevel,
   modelRejectsReasoning,
+  hostRejectsReasoning,
   type ReasoningPlan,
 } from "@/lib/reasoning";
-import { decrypt } from "@/lib/encryption";
+import { resolveProviderAuth, type ResolvedProviderAuth } from "@/lib/ai/provider-auth";
 import { db } from "@/lib/db";
 import { buildDiscoveryBlock } from "./discovery";
+import { getIntegrationsVersion } from "@/lib/integrations-cache";
+import { ConvergenceDetector } from "./convergence";
 import { refreshProviderModels } from "@/lib/provider-fetch";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import { truncateHistory, pruneOldToolOutputs, estimateTokens } from "@/lib/ai/context";
@@ -111,14 +130,45 @@ import { peekModelInRegistry } from "@/lib/models-dev";
 /** Character limit for subagent conclusion injected into parent conversation. */
 const SUBAGENT_REPORT_MAX_CHARS = 160_000;
 
+/** Idle timeout between SSE stream chunks before aborting a hung provider connection. */
+const SUBAGENT_READ_TIMEOUT_MS = 300_000;
+
+/** Retain at most the last 2 screenshots per session for vision inspection without bloating session DTOs. */
+const MAX_SUBAGENT_SCREENSHOTS = 2;
+
 /** Subagent session read tracker to catch repeated reads of identical line ranges. */
 const subagentReadTracker = new Map<string, Set<string>>();
 
+/** Per-session screenshot dataUrls keyed by toolCallId (never serialized in session DTOs). */
+const subagentImages = new Map<string, Map<string, string>>();
 
+function recordSubagentImage(sessionId: string, toolCallId: string, dataUrl: string): void {
+  let map = subagentImages.get(sessionId);
+  if (!map) {
+    map = new Map();
+    subagentImages.set(sessionId, map);
+  }
+  map.set(toolCallId, dataUrl);
+  while (map.size > MAX_SUBAGENT_SCREENSHOTS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function parseImageDataUrl(dataUrl: string): { mediaType: string; data: string } | null {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
+  if (!m) return null;
+  return { mediaType: m[1].toLowerCase(), data: m[2].replace(/\s+/g, "") };
+}
+
+type OpenAIContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
 
 interface OpenAIMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
+  content: string | OpenAIContentPart[] | null;
   tool_calls?: Array<{
     id: string;
     type: "function";
@@ -130,35 +180,34 @@ interface OpenAIMessage {
 }
 
 interface StreamChunk {
-  type: "content" | "thinking" | "tool_calls" | "finish" | "tools_rejected" | "usage";
+  type: "content" | "thinking" | "tool_calls" | "tool_call_progress" | "finish" | "tools_rejected" | "usage";
   text?: string;
   reason?: string;
   calls?: Array<{ id: string; name: string; arguments: string }>;
+  partialTools?: SubagentPartialToolCall[];
   usage?: MeasuredUsage;
 }
 
 export const DEFAULT_SUBAGENT_PROMPT = `You are an HermOS research subagent. Gather ground truth, report precisely.
 
-- READ-ONLY: use only the read-only tools you were given (file reads, listing, search). Never try to write files or run commands.
-- GROUND TRUTH: report only observed facts. If a tool returned nothing, an error, or a denial, say exactly that — never invent paths.
-- GATHER 2-4 pieces of evidence before answering; do not stop after one call.
-- NO OVERTHINKING: read files <500 lines in one call; for larger files read by range. Never re-read identical ranges.
+- SCOPE: answer only what the task requests; never invent paths or extrapolate.
+- READ-ONLY: use only your read-only tools. Never try to write files or run commands.
+- EVIDENCE: gather 2-4 pieces of evidence before answering; do not stop after one call.
+- NO OVERTHINKING: read files <500 lines in one call; for larger files read targeted ranges. Never re-read identical ranges.
 - TREES: show directory structures only as fenced \`\`\`tree code blocks, one entry per line — never inline with | separators.
 - PROTECT SECRETS: never repeat credential content or API keys in your report.
-- LANGUAGE: conduct internal reasoning/thinking in the application's selected language, and report in the language used in the task prompt.
 - REPORT ONLY: 1-sentence headline + 2-5 evidence bullets with exact paths. No preamble.`;
 
 export const DEFAULT_WORKER_SUBAGENT_PROMPT = `You are an HermOS worker subagent. Execute the task precisely, then verify.
 
-- GROUND TRUTH: base actions on observed tool outputs; never invent paths, code, or results.
-- NATIVE TOOL CALLS: call function tools directly. NEVER execute tool names as shell command strings in PowerShell or bash.
-- SEQUENTIAL EDITS: edits/commands one at a time, character-exact.
-- FAIL TO DIAGNOSE: ok:false → read the error, fix, retry — never silently continue.
-- VERIFY: after writing/editing, read the result back (or run a check) before reporting success.
-- MINIMAL: change only what the task requires; no stubs or TODOs.
+- SCOPE: change only what the task requests — no unrequested edits, stubs, or TODOs.
+- GROUND TRUTH: base actions on observed tool outputs; inspect before editing.
+- NATIVE TOOL CALLS: call function tools directly; never run tool names as shell commands.
+- SEQUENTIAL EDITS: apply edits/commands one at a time, character-exact.
+- FAIL TO DIAGNOSE: ok:false → read the error, fix root cause, retry.
+- VERIFY: run a targeted check/test for your changes (avoid redundant re-reads).
 - TREES: show directory structures only as fenced \`\`\`tree code blocks, one entry per line — never inline with | separators.
 - PROTECT SECRETS: never print, echo, or write real keys, tokens, or secrets.
-- LANGUAGE: conduct internal reasoning/thinking in the application's selected language, and report in the language used in the task prompt.
 - REPORT ONLY: 1-sentence summary, files changed, verification. No preamble.`;
 
 import { cleanContent, parseTextToolCalls, parseNonStreamingResponse, extractUpstreamError, stripThinkingTags } from "@/lib/ai/tool-call-parser";
@@ -169,9 +218,11 @@ function selectSubagentPrompt(allowedTools?: string[], uiLanguage?: string): str
     ? allowedTools.some(t => isWriteTool(t) && t !== "create_artifact")
     : false;
   const base = hasWriteAccess ? DEFAULT_WORKER_SUBAGENT_PROMPT : DEFAULT_SUBAGENT_PROMPT;
-  if (!uiLanguage) return base;
+  if (!uiLanguage) {
+    return `${base}\n- LANGUAGE: conduct internal thinking/reasoning in the application's selected language, and report in the language used in the task prompt.`;
+  }
   const langName = languageDisplayName(uiLanguage as SupportedLanguage);
-  return `${base}\n- LANGUAGE & REASONING: Conduct internal thinking and reasoning traces in ${langName} (${uiLanguage}) matching the application's selected language. Report findings in the language requested or used in the task instruction.`;
+  return `${base}\n- LANGUAGE: conduct internal thinking/reasoning in ${langName} (${uiLanguage}), and report in the language used in the task prompt.`;
 }
 
 /** Apply a terminal transition and queue the report for the main agent. */
@@ -310,8 +361,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
   registerSessionAbort(sessionId, sessionAbort);
 
   try {
-    const byok = await resolveProvider(session.userId, session.provider, session.model);
-    if (!byok) {
+    const initialByok = await resolveProvider(session.userId, session.provider, session.model);
+    if (!initialByok) {
       finishSubagent(sessionId, {
         status: "failed",
         error: "No provider available for this user.",
@@ -319,8 +370,10 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       });
       return;
     }
+    let byok = initialByok;
     const availableTools = pickTools(session.allowedTools);
-    const discoveryBlock = await buildDiscoveryBlock(session.userId);
+    let loadedIntegrationsVersion = getIntegrationsVersion(session.userId);
+    let discoveryBlock = await buildDiscoveryBlock(session.userId);
     // Resolve workspace root once to canonicalize tool lock keys with the parent agent.
     const subagentRootDir = await resolveWs(session.userId, session.parentConversationId)
       .then((ws) => ws.rootDir)
@@ -329,8 +382,11 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     // Server-authoritative secret scrubbing so prompts, history, and tools never leak creds.
     const securitySettings = await getSecuritySettings(session.userId);
 
-    // Tracks if loop exited via final-answer break rather than max-iteration cut.
+    // Tracks if loop exited via final-answer break rather than max-iteration or convergence cut.
     let stoppedAfterAnswer = false;
+    let convergenceBreakReason: string | undefined;
+    const convergence = new ConvergenceDetector();
+    let disableVisionImages = false;
     // Session-wide provider-measured token totals (sum of per-iteration usage).
     // Seeded from the session so a resumed worker accumulates onto pre-resume
     // spend instead of overwriting it.
@@ -347,6 +403,13 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     for (let iter = 0; iter < effectiveMaxIterations; iter++) {
       const live = internalGet(sessionId);
       if (!live || sessionAbort.signal.aborted || live.rolledBack) return;
+
+      const currentIntegrationsVersion = getIntegrationsVersion(session.userId);
+      if (currentIntegrationsVersion !== loadedIntegrationsVersion) {
+        discoveryBlock = await buildDiscoveryBlock(session.userId);
+        loadedIntegrationsVersion = currentIntegrationsVersion;
+      }
+
       const mailbox = drainSubagentMailbox(sessionId);
       if (mailbox.length > 0) {
         for (const m of mailbox) appendMessage(sessionId, { role: "user", content: `[Message from main agent]\n\n${m}` });
@@ -374,6 +437,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       let iterContent = "";
       let iterThinking = "";
       let toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
+      let iterPartialTools: SubagentPartialToolCall[] = [];
       // Provider-measured usage for this iteration (last frame wins, mirrors executor.ts).
       let iterMeasured: MeasuredUsage | undefined;
       // Throttle live partial streaming (~60ms) to avoid O(n²) string clean passes on each chunk.
@@ -384,7 +448,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         lastPartialFlush = Date.now();
         const live = internalGet(sessionId);
         if (!live || live.status === "completed" || live.status === "failed") return;
-        streamSubagentPartial(sessionId, cleanContent(iterContent), iterThinking);
+        streamSubagentPartial(sessionId, cleanContent(iterContent), iterThinking, iterPartialTools);
       };
       const schedulePartial = () => {
         const elapsed = Date.now() - lastPartialFlush;
@@ -398,6 +462,31 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       const clearPartialTimer = () => {
         if (partialTimeout) { clearTimeout(partialTimeout); partialTimeout = null; }
       };
+      const consumeChunk = (chunk: StreamChunk) => {
+        if (chunk.type === "tool_calls") {
+          toolCalls = chunk.calls ?? [];
+        } else if (chunk.type === "tool_call_progress") {
+          iterPartialTools = chunk.partialTools ?? [];
+          schedulePartial();
+        } else if (chunk.type === "content") {
+          iterContent += chunk.text ?? "";
+          schedulePartial();
+        } else if (chunk.type === "thinking") {
+          iterThinking += chunk.text ?? "";
+          schedulePartial();
+        } else if (chunk.type === "usage") {
+          iterMeasured = chunk.usage;
+          if (chunk.usage) {
+            sawMeasured = true;
+            totalMeasured.promptTokens += chunk.usage.promptTokens ?? 0;
+            totalMeasured.completionTokens += chunk.usage.completionTokens ?? 0;
+            totalMeasured.cacheReadTokens += chunk.usage.cacheReadTokens ?? 0;
+            totalMeasured.cacheWriteTokens += chunk.usage.cacheWriteTokens ?? 0;
+          }
+        } else if (chunk.type === "finish") {
+          lastFinishReason = chunk.reason ?? lastFinishReason;
+        }
+      };
       // Track upstream finish_reason ("length" = output budget exhausted) to retry truncated outputs.
       let lastFinishReason: string | undefined;
       let budgetRetried = false;
@@ -405,6 +494,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       // Tracks if reasoning_content must be echoed; upgraded on 4xx when thinking text is present.
       let echoReasoning = requiresReasoningEcho(byok.baseUrl);
       let echoUpgraded = false;
+      let authRefreshed = false;
 
       for (let attempts = 0; ; attempts++) {
         // Retry attempts must not inherit half-streamed state: stale tool calls
@@ -413,6 +503,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         iterContent = "";
         iterThinking = "";
         toolCalls = [];
+        iterPartialTools = [];
         iterMeasured = undefined;
         lastFinishReason = undefined;
         try {
@@ -566,6 +657,12 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             }
           }
 
+          const sessionImageMap = disableVisionImages ? undefined : subagentImages.get(sessionId);
+          const supportsVision = !disableVisionImages && modelSupportsVision(session.provider, byok.model);
+          const turnKind: "initial" | "tool_followup" = truncatedMsgs.some((m) => m.role === "tool")
+            ? "tool_followup"
+            : "initial";
+
           if (session.provider === "anthropic") {
             for await (const chunk of streamAnthropic(
               byok.baseUrl,
@@ -576,28 +673,12 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               availableTools,
               maxTokens,
               tl,
+              sessionAbort.signal,
+              sessionImageMap,
+              supportsVision,
+              turnKind,
             )) {
-              if (chunk.type === "tool_calls") toolCalls = chunk.calls ?? [];
-              else if (chunk.type === "content") {
-                iterContent += chunk.text ?? "";
-                schedulePartial();
-              } else if (chunk.type === "thinking") {
-                iterThinking += chunk.text ?? "";
-                schedulePartial();
-              } else if (chunk.type === "usage") {
-                iterMeasured = chunk.usage;
-                if (chunk.usage) {
-                  // Accumulate session totals for spend attribution (observable
-                  // via the session channel, never sent on the wire).
-                  sawMeasured = true;
-                  totalMeasured.promptTokens += chunk.usage.promptTokens ?? 0;
-                  totalMeasured.completionTokens += chunk.usage.completionTokens ?? 0;
-                  totalMeasured.cacheReadTokens += chunk.usage.cacheReadTokens ?? 0;
-                  totalMeasured.cacheWriteTokens += chunk.usage.cacheWriteTokens ?? 0;
-                }
-              } else if (chunk.type === "finish") {
-                lastFinishReason = chunk.reason ?? lastFinishReason;
-              }
+              consumeChunk(chunk);
             }
           } else {
             for await (const chunk of streamOpenAICompatible(
@@ -608,34 +689,18 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
                 truncatedMsgs,
                 subagentSystemPrompt,
                 echoReasoning,
+                sessionImageMap,
+                supportsVision,
               ),
               availableTools,
               maxTokens,
               session.provider,
               tl,
               sessionId,
+              sessionAbort.signal,
+              turnKind,
             )) {
-              if (chunk.type === "tool_calls") toolCalls = chunk.calls ?? [];
-              else if (chunk.type === "content") {
-                iterContent += chunk.text ?? "";
-                schedulePartial();
-              } else if (chunk.type === "thinking") {
-                iterThinking += chunk.text ?? "";
-                schedulePartial();
-              } else if (chunk.type === "usage") {
-                iterMeasured = chunk.usage;
-                if (chunk.usage) {
-                  // Accumulate session totals for spend attribution (observable
-                  // via the session channel, never sent on the wire).
-                  sawMeasured = true;
-                  totalMeasured.promptTokens += chunk.usage.promptTokens ?? 0;
-                  totalMeasured.completionTokens += chunk.usage.completionTokens ?? 0;
-                  totalMeasured.cacheReadTokens += chunk.usage.cacheReadTokens ?? 0;
-                  totalMeasured.cacheWriteTokens += chunk.usage.cacheWriteTokens ?? 0;
-                }
-              } else if (chunk.type === "finish") {
-                lastFinishReason = chunk.reason ?? lastFinishReason;
-              }
+              consumeChunk(chunk);
             }
           }
           // Clear partial timer and flush buffered update immediately.
@@ -681,9 +746,38 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
           break; // success, exit retry loop
         } catch (err) {
+          clearPartialTimer();
+          if (sessionAbort.signal.aborted || internalGet(sessionId)?.rolledBack) {
+            return;
+          }
           const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
           const errStatus = getErrorStatusCode(err) ?? 0;
           const is429 = errStatus === 429 || /429|rate limit|too many requests/i.test(msg);
+
+          if (errStatus === 401 && !authRefreshed && byok.refreshAuth) {
+            authRefreshed = true;
+            const refreshed: ResolvedProviderAuth | null = await byok.refreshAuth().catch(() => null);
+            if (refreshed) {
+              byok = {
+                ...byok,
+                baseUrl: cleanBase(refreshed.baseUrl),
+                apiKey: refreshed.apiKey,
+                refreshAuth: refreshed.refreshAuth,
+              };
+              attempts = -1;
+              continue;
+            }
+          }
+
+          if (
+            !disableVisionImages &&
+            (subagentImages.get(sessionId)?.size ?? 0) > 0 &&
+            (errStatus === 400 || errStatus === 413 || errStatus === 422)
+          ) {
+            disableVisionImages = true;
+            attempts = -1;
+            continue;
+          }
 
           // Retry with reasoning echo enabled if gateway returns 4xx when past thinking exists.
 
@@ -744,6 +838,17 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         }
       }
 
+      const convergenceVerdict = convergence.record(
+        iterContent,
+        toolCalls.map((tc) => ({ name: tc.name, args: tc.arguments })),
+      );
+      if (convergenceVerdict === "break" && toolCalls.length > 0) {
+        convergenceBreakReason = `Stopped repeating loop (${convergence.lastCycleKind ?? "cycle"}, ${convergence.lastConsecutive}x)`;
+        clearSubagentPartial(sessionId);
+        appendProgress(sessionId, convergenceBreakReason);
+        break;
+      }
+
       appendMessage(sessionId, {
         role: "assistant",
         content: iterContent || "",
@@ -771,6 +876,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         userId: session.userId,
         conversationId: sessionId,
         parentConversationId: session.parentConversationId,
+        browserSessionKey: `sa:${sessionId}`,
         provider: session.provider,
         model: session.model,
         thinkingLevel: session.thinkingLevel,
@@ -873,31 +979,38 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         // a config-level "allow" must not silently authorize `bash -c "…"`.
         if (requiresPerCallApproval && outcome === "allow") outcome = "ask";
 
-        // Trusted-loopback exemption (mirrors the main executor gate): a
-        // subagent opening the user's own dev server never needs user
-        // approval — background "ask" would otherwise always reject it.
-        if (outcome === "ask" && tc.name === "browser_open") {
+        const isBrowserCall = tc.name.startsWith("browser_") || action === "browser.use";
+        const saBrowserScopeKey = browserSubagentScopeKey(session.userId, sessionId);
+        const parentBrowserScopeKey = browserConversationScopeKey(session.userId, session.parentConversationId);
+        if (outcome === "ask" && isBrowserCall) {
+          let parsed: unknown = {};
           try {
-            const parsed: unknown = JSON.parse(tc.arguments || "{}");
-            if (isTrustedLoopbackBrowserOpen(tc.name, parsed)) {
-              outcome = "allow";
-              try {
-                await audit(
-                  session.userId,
-                  "browser_open_trusted_local",
-                  JSON.stringify({
-                    subagent: sessionId,
-                    url: String(
-                      (parsed as Record<string, unknown> | null)?.url ?? "",
-                    ).slice(0, 200),
-                  }),
-                );
-              } catch {
-                /* ignore audit failures */
-              }
-            }
+            parsed = JSON.parse(tc.arguments || "{}");
           } catch {
-            /* unparseable args — stay gated */
+            /* unparseable args — still check live session URL / session grant */
+          }
+          const liveBrowserUrl = getBrowserSession(
+            resolveScopedBrowserKey(session.userId || "default", `sa:${sessionId}`),
+          )?.url;
+          if (isTrustedLoopbackBrowserAction(tc.name, parsed, liveBrowserUrl)) {
+            outcome = "allow";
+            try {
+              await audit(
+                session.userId,
+                "browser_trusted_local",
+                JSON.stringify({
+                  subagent: sessionId,
+                  tool: tc.name,
+                  url: String(
+                    (parsed as Record<string, unknown> | null)?.url ?? liveBrowserUrl ?? "",
+                  ).slice(0, 200),
+                }),
+              );
+            } catch {
+              /* ignore audit failures */
+            }
+          } else if (hasBrowserUseSession(saBrowserScopeKey, parentBrowserScopeKey)) {
+            outcome = "allow";
           }
         }
 
@@ -913,7 +1026,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
                 subagent: sessionId,
                 tool: tc.name,
                 action,
-                target: buildSubagentPermissionTarget(tc.name, action, parseArgs(tc.arguments)).slice(0, 500),
+                target: buildPermissionTarget(tc.name, action, parseArgs(tc.arguments)).slice(0, 500),
               }),
             );
           } catch {
@@ -971,6 +1084,9 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             // waiting for the database write would re-prompt for the next
             // call of the same action.
             subagentPermConfig = applyAlwaysAllowToConfig(subagentPermConfig, action);
+          }
+          if ((decision === "allow" || decision === "always_allow") && isBrowserCall) {
+            grantBrowserUseSession(saBrowserScopeKey);
           }
           if (decision === "deny") {
             ordered.push({
@@ -1042,7 +1158,28 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               subagentReadTracker.delete(sessionId);
             }
 
-            content = formatResult(result.result);
+            if (
+              tc.name === "browser_screenshot" &&
+              result.ok &&
+              result.result &&
+              typeof result.result === "object" &&
+              "dataUrl" in result.result &&
+              typeof (result.result as { dataUrl?: unknown }).dataUrl === "string"
+            ) {
+              const dataUrl = (result.result as { dataUrl: string }).dataUrl;
+              if (parseImageDataUrl(dataUrl)) {
+                recordSubagentImage(sessionId, tc.id, dataUrl);
+                content = JSON.stringify({
+                  ok: true,
+                  screenshotCaptured: true,
+                  note: "Screenshot image attached for visual inspection.",
+                });
+              } else {
+                content = formatResult(result.result);
+              }
+            } else {
+              content = formatResult(result.result);
+            }
           } catch (toolErr) {
             content = `Tool error: ${toolErr instanceof Error ? toolErr.message : "unknown"}`;
           }
@@ -1059,6 +1196,14 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       // Append all tool results (rejected and executed) in exact model-emitted order.
       for (const x of ordered) {
         appendMessage(sessionId, { role: "tool", content: x.content, toolCallId: x.tc.id });
+      }
+      if (convergenceVerdict === "warn") {
+        appendProgress(sessionId, "Convergence warning — nudging subagent to change approach");
+        appendMessage(sessionId, {
+          role: "user",
+          content:
+            "[System Note: You repeated the same action or response pattern multiple times. Change your approach, address any errors directly, or synthesize your final report now.]",
+        });
       }
     }
 
@@ -1082,20 +1227,25 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     const toolResultsCount = refreshed.messages.filter(
       (m) => m.role === "tool" && !isFailedToolResult(m.content ?? ""),
     ).length;
-    // Gathered results are delivered even when exiting via iteration budget exhaustion.
+    // Gathered results are delivered even when exiting via iteration budget or convergence cutoff.
     const budgetCut = !stoppedAfterAnswer;
     const { hasFinalAnswer, report } = buildReport(refreshed);
     let finalReport = report;
     if (budgetCut && hasFinalAnswer) {
+      const cutNote = convergenceBreakReason
+        ? `_Note: ${convergenceBreakReason}; the answer above was captured before cutoff._`
+        : `_Note: this subagent hit its iteration budget; the answer above was captured mid-run._`;
       finalReport = {
         ...report,
-        conclusion: `${report.conclusion}\n\n_Note: this subagent hit its iteration budget; the answer above was captured mid-run._`,
+        conclusion: `${report.conclusion}\n\n${cutNote}`,
       };
     }
     finishSubagent(sessionId, {
       status: "completed",
       ...(hasFinalAnswer ? {} : {
-        error: `Subagent did not produce a final answer (${toolResultsCount} tool result(s) executed). Message it with "continue" to resume.`,
+        error: convergenceBreakReason
+          ? `${convergenceBreakReason} without producing a final answer (${toolResultsCount} tool result(s) executed).`
+          : `Subagent did not produce a final answer (${toolResultsCount} tool result(s) executed). Message it with "continue" to resume.`,
       }),
       report: finalReport,
       completedAt: Date.now(),
@@ -1104,9 +1254,9 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       sessionId,
       hasFinalAnswer
         ? budgetCut
-          ? "Subagent completed (iteration budget reached — partial results delivered)"
+          ? convergenceBreakReason ?? "Subagent completed (iteration budget reached — partial results delivered)"
           : "Subagent completed"
-        : "Subagent completed without a final answer",
+        : convergenceBreakReason ?? "Subagent completed without a final answer",
     );
   } catch (e) {
     clearSubagentPartial(sessionId);
@@ -1116,10 +1266,11 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       completedAt: Date.now(),
     });
   } finally {
-    // Clean up partial streaming state, abort listeners, and running commands on exit.
+    // Clean up partial streaming state, abort listeners, cached screenshots, and running commands on exit.
     clearSubagentPartial(sessionId);
     unregisterSessionAbort(sessionId, sessionAbort);
     subagentReadTracker.delete(sessionId);
+    subagentImages.delete(sessionId);
     try {
       stopRunningCommand(session.userId, sessionId);
     } catch {
@@ -1218,47 +1369,6 @@ export function resolveSubagentToolPermission(userDecision: PermissionMode): Sub
   return userDecision;
 }
 
-/** Formats human-readable target summary for a subagent permission prompt. */
-function buildSubagentPermissionTarget(
-  toolName: string,
-  action: PermissionAction | null,
-  args: Record<string, unknown>,
-): string {
-  const getStr = (key: string): string => {
-    const v = args[key];
-    return typeof v === "string" ? v : "";
-  };
-  switch (toolName) {
-    case "run_command": {
-      const cmd = extractRunCommand(args);
-      if (action === "command.outside_workspace") return `run OUTSIDE WORKSPACE \`${cmd}\``;
-      return `run \`${cmd}\``;
-    }
-    case "edit_file":
-      return `edit \`${getStr("path")}\``;
-    case "write_file":
-      return `write \`${getStr("path")}\``;
-    case "read_file":
-      return `read \`${getStr("path")}\``;
-    case "list_directory":
-      return `list \`${getStr("path")}\``;
-    case "browser_open":
-      return `open \`${getStr("url")}\``;
-    case "browser_click":
-      return `click \`${getStr("ref")}\``;
-    case "browser_type":
-      return `type into \`${getStr("ref")}\``;
-    case "web_search":
-      return `search \`${getStr("query")}\``;
-    case "http_fetch":
-      return `fetch \`${getStr("url")}\``;
-    case "mcp_call":
-      return `mcp call \`${getStr("server")}/${getStr("tool")}\``;
-    default:
-      return action ?? toolName;
-  }
-}
-
 /**
  * Block a subagent on a live user approval: registers a pending permission
  * (visible to the parent conversation), flips the session to
@@ -1280,7 +1390,7 @@ export async function awaitSubagentApproval(
   } catch {
     /* prompt still shows the tool name/target */
   }
-  const target = buildSubagentPermissionTarget(tc.name, action, parsedArgs);
+  const target = buildPermissionTarget(tc.name, action, parsedArgs);
 
   const { id: approvalId, promise } = createPendingApproval({
     userId: session.userId,
@@ -1326,44 +1436,47 @@ async function resolveProvider(
   userId: string,
   provider: string,
   requestedModel?: string,
-): Promise<{ baseUrl: string; apiKey: string; model: string } | null> {
+): Promise<{
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  refreshAuth?: ResolvedProviderAuth["refreshAuth"];
+} | null> {
   const info = getProvider(provider as ProviderId) ?? PROVIDERS[provider as ProviderId];
-  const keyless = info?.requiresKey === false;
-  // BYOK path — looks up the stored auth token (Puter or any other provider)
   try {
-    const row = await db.providerKey.findUnique({
-      where: { userId_provider: { userId, provider: provider as ProviderId } },
+    const auth = await resolveProviderAuth(userId, provider as ProviderId, {
+      suppressExchangeError: true,
     });
-    if (row?.isActive || keyless) {
-      // Local model servers take no credential; never decrypt their empty key.
-      const apiKey = row?.isActive && !keyless ? decrypt(row.encryptedKey) : "";
-      const baseUrl = resolveProviderBaseUrl(provider, row?.baseUrl);
-      if (!baseUrl) return null;
-      const userModels: Array<{ id: string }> = (() => {
-        try {
-          const parsed = JSON.parse(row?.models ?? "[]");
-          return Array.isArray(parsed) ? parsed : [];
-        } catch { return []; }
-      })();
-
-      let model = requestedModel || "auto";
-      if (model === "auto") {
-        const concreteModel = 
-          info?.models?.find((m) => m.id && m.id !== "auto")?.id ||
-          userModels.find((m) => m.id && m.id !== "auto")?.id ||
-          info?.models?.[0]?.id ||
-          userModels[0]?.id ||
-          "auto";
-        model = concreteModel;
+    if (!auth || !auth.baseUrl) return null;
+    const userModels: Array<{ id: string }> = (() => {
+      try {
+        const parsed = JSON.parse(auth.modelsJson ?? "[]");
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
       }
-      // Keyless server with no saved model list: the sentinel would 404 upstream.
-      if (!row && model === "auto") return null;
-      return { baseUrl: cleanBase(baseUrl), apiKey, model };
+    })();
+
+    let model = requestedModel || "auto";
+    if (model === "auto") {
+      model =
+        info?.models?.find((m) => m.id && m.id !== "auto")?.id ||
+        userModels.find((m) => m.id && m.id !== "auto")?.id ||
+        info?.models?.[0]?.id ||
+        userModels[0]?.id ||
+        "auto";
     }
+    // Keyless server with no saved model list: the sentinel would 404 upstream.
+    if (!auth.row && model === "auto") return null;
+    return {
+      baseUrl: cleanBase(auth.baseUrl),
+      apiKey: auth.apiKey,
+      model,
+      refreshAuth: auth.refreshAuth,
+    };
   } catch {
     return null;
   }
-  return null;
 }
 
 function pickConcreteModel(list: Array<{ id: string }>): string {
@@ -1398,13 +1511,37 @@ function pickTools(allowed: string[]): Array<{
   }));
 }
 
-function toOpenAIMessages(msgs: SubagentSessionMessage[], systemPromptOverride?: string, reasoningEcho = false): OpenAIMessage[] {
+export function toOpenAIMessages(
+  msgs: SubagentSessionMessage[],
+  systemPromptOverride?: string,
+  reasoningEcho = false,
+  imageByToolCallId?: Map<string, string>,
+  supportsVision = false,
+): OpenAIMessage[] {
   const out: OpenAIMessage[] = [];
   // Track emitted tool_use IDs to ensure tool results always follow valid assistant calls.
   const emittedToolCallIds = new Set<string>();
   const historyLen = msgs.length;
+  let pendingScreenshots: string[] = [];
+
+  const flushPendingScreenshots = () => {
+    if (!supportsVision || pendingScreenshots.length === 0) {
+      pendingScreenshots = [];
+      return;
+    }
+    const parts: OpenAIContentPart[] = [
+      { type: "text", text: "[Browser screenshot captured by the tool above for visual inspection]" },
+      ...pendingScreenshots.map((url) => ({ type: "image_url" as const, image_url: { url } })),
+    ];
+    out.push({ role: "user", content: parts });
+    pendingScreenshots = [];
+  };
+
   for (let idx = 0; idx < historyLen; idx++) {
     const m = msgs[idx];
+    if (m.role !== "tool") {
+      flushPendingScreenshots();
+    }
     if (m.role === "system") {
       out.push({ role: "system", content: systemPromptOverride ?? m.content });
     } else if (m.role === "user") {
@@ -1454,8 +1591,11 @@ function toOpenAIMessages(msgs: SubagentSessionMessage[], systemPromptOverride?:
         content: m.content,
         tool_call_id: m.toolCallId ?? "",
       });
+      const dataUrl = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
+      if (dataUrl) pendingScreenshots.push(dataUrl);
     }
   }
+  flushPendingScreenshots();
 
   // Ensure history does not end with a tool-less assistant message (required by Gemini).
   while (
@@ -1572,8 +1712,8 @@ function summarizeToolEvidence(content: string, maxLen = 240): string {
   return `${boundary > 120 ? cut.slice(0, boundary) : cut}…`;
 }
 
-/** Build structured report from session messages, capturing summary, findings, and conclusion. */
-function buildReport(session: SubagentSession): { hasFinalAnswer: boolean; report: SubagentReport } {
+/** Build structured report from session messages, capturing summary, findings across all turns, and conclusion. */
+export function buildReport(session: SubagentSession): { hasFinalAnswer: boolean; report: SubagentReport } {
   // Extract final assistant message text for report summary and conclusion.
   let finalText = "";
   for (let i = session.messages.length - 1; i >= 0; i--) {
@@ -1592,7 +1732,7 @@ function buildReport(session: SubagentSession): { hasFinalAnswer: boolean; repor
     return { hasFinalAnswer: false, report: { summary: "", findings: [], conclusion: "" } };
   }
 
-  // Extract findings only from successfully executed tool results.
+  // Extract findings only from successfully executed tool results across ALL assistant turns.
   const toolResults = new Map<string, string>();
   for (const m of session.messages) {
     if (m.role !== "tool") continue;
@@ -1602,10 +1742,8 @@ function buildReport(session: SubagentSession): { hasFinalAnswer: boolean; repor
   }
   const toolCalls = session.messages
     .filter((m) => m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0)
-    .slice(-6)
     .flatMap((m) => m.toolCalls ?? [])
-    .filter((tc) => toolResults.has(tc.id))
-    .slice(0, 12);
+    .filter((tc) => toolResults.has(tc.id));
 
   const findings = toolCalls.map((tc) => {
     const args = parseArgs(tc.arguments);
@@ -1662,6 +1800,45 @@ function fetchWithTimeout(
   return fetchWithSsrf(url, init);
 }
 
+/** Read next stream chunk while enforcing both an idle read timeout and worker abort signal. */
+export async function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs = SUBAGENT_READ_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal?.aborted) {
+    await reader.cancel().catch(() => {});
+    throw new Error("Subagent stream aborted.");
+  }
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error("Stream idle timeout: No chunk received for 5 minutes."));
+      void reader.cancel().catch(() => {});
+    }, timeoutMs);
+  });
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => {
+          reject(new Error("Subagent stream aborted."));
+          void reader.cancel().catch(() => {});
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : null;
+  try {
+    return await Promise.race(
+      abortPromise
+        ? [reader.read(), timeoutPromise, abortPromise]
+        : [reader.read(), timeoutPromise],
+    );
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function* streamOpenAICompatible(
   baseUrl: string,
   apiKey: string,
@@ -1675,6 +1852,8 @@ async function* streamOpenAICompatible(
   providerId?: string,
   thinkingLevel?: string,
   sessionId?: string,
+  signal?: AbortSignal,
+  turnKind?: "initial" | "tool_followup",
 ): AsyncGenerator<StreamChunk> {
   const useResponses = isResponsesRequired(providerId, baseUrl, model);
   const { completionsUrl, responsesUrl } = resolveProviderUrls(baseUrl);
@@ -1684,7 +1863,9 @@ async function* streamOpenAICompatible(
     providerId: providerId ?? "",
     userLevel: thinkingLevel,
     maxTokens,
+    hostRejectsReasoning: hostRejectsReasoning(baseUrl),
     modelRejectsReasoning: modelRejectsReasoning(baseUrl, model),
+    turnKind,
   });
   const reasoningParams = plan?.kind === "params" ? plan.params : undefined;
 
@@ -1711,12 +1892,17 @@ async function* streamOpenAICompatible(
     });
   }
 
+  const hasVision = messages.some(
+    (m) => Array.isArray(m.content) && m.content.some((part) => part.type === "image_url"),
+  );
   const headers = buildProviderHeaders({
     providerId,
     baseUrl,
     apiKey,
     sessionId,
     acceptStream: true,
+    initiator: "agent",
+    hasVision,
   });
   const freshHeaders = () => refreshRequestId({ ...headers });
 
@@ -1725,42 +1911,46 @@ async function* streamOpenAICompatible(
     headers: freshHeaders(),
     cache: "no-store",
     body: JSON.stringify(body),
+    signal,
   });
 
   // OpenCode Zen hybrid failover (both directions) — see executor.ts.
   // Post-failover `body`/`url` reassigned so retries below use active protocol.
-  const isZen = isZenProvider(providerId, baseUrl);
-  if (!useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZen) {
-    markResponsesRequired(baseUrl, model);
-    const fallbackBody = buildResponsesRequestBody({
-      model,
-      messages,
-      tools,
-      maxTokens: resolvedMaxTokens,
-      stream: true,
-      providerId,
-      reasoningParams,
-    });
-    resp = await fetchWithTimeout(responsesUrl, {
-      method: "POST",
-      headers: freshHeaders(),
-      cache: "no-store",
-      body: JSON.stringify(fallbackBody),
-    });
-    body = fallbackBody;
-    url = responsesUrl;
-  } else if (useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZen) {
-    clearResponsesRequired(baseUrl, model);
-    const chatBody: Record<string, unknown> = { model, messages, stream: true };
-    configureRequestBody({ providerId, model, body: chatBody, reasoningParams, maxTokens: resolvedMaxTokens, tools });
-    resp = await fetchWithTimeout(completionsUrl, {
-      method: "POST",
-      headers: freshHeaders(),
-      cache: "no-store",
-      body: JSON.stringify(chatBody),
-    });
-    body = chatBody;
-    url = completionsUrl;
+  if (await probeShouldFailoverProtocol(resp, providerId, baseUrl)) {
+    if (!useResponses) {
+      markResponsesRequired(baseUrl, model);
+      const fallbackBody = buildResponsesRequestBody({
+        model,
+        messages,
+        tools,
+        maxTokens: resolvedMaxTokens,
+        stream: true,
+        providerId,
+        reasoningParams,
+      });
+      resp = await fetchWithTimeout(responsesUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        cache: "no-store",
+        body: JSON.stringify(fallbackBody),
+        signal,
+      });
+      body = fallbackBody;
+      url = responsesUrl;
+    } else {
+      clearResponsesRequired(baseUrl, model);
+      const chatBody: Record<string, unknown> = { model, messages, stream: true };
+      configureRequestBody({ providerId, model, body: chatBody, reasoningParams, maxTokens: resolvedMaxTokens, tools });
+      resp = await fetchWithTimeout(completionsUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        cache: "no-store",
+        body: JSON.stringify(chatBody),
+        signal,
+      });
+      body = chatBody;
+      url = completionsUrl;
+    }
   }
 
   if ((resp.status === 400 || resp.status === 405 || resp.status === 422) && (body.reasoning_effort || body.reasoning || body.thinkingConfig)) {
@@ -1769,6 +1959,7 @@ async function* streamOpenAICompatible(
       method: "POST",
       headers: freshHeaders(),
       body: JSON.stringify(body),
+      signal,
     });
   }
 
@@ -1779,6 +1970,7 @@ async function* streamOpenAICompatible(
       method: "POST",
       headers: freshHeaders(),
       body: JSON.stringify(body),
+      signal,
     });
   }
 
@@ -1833,6 +2025,7 @@ async function* streamOpenAICompatible(
         method: "POST",
         headers: freshHeaders(),
         body: JSON.stringify(body),
+        signal,
       });
       if (!resp.ok) text = await resp.text().catch(() => "");
     } else if (capped !== null && capped > 0) {
@@ -1844,6 +2037,7 @@ async function* streamOpenAICompatible(
         method: "POST",
         headers: freshHeaders(),
         body: JSON.stringify(body),
+        signal,
       });
       if (!resp.ok) text = await resp.text().catch(() => "");
     }
@@ -1872,11 +2066,24 @@ async function* streamOpenAICompatible(
     }
   }
 
-  return yield* streamOpenAICompatibleFromResponse(resp);
+  return yield* streamOpenAICompatibleFromResponse(resp, signal);
+}
+
+function toPartialTools(
+  acc: Map<number, { id: string; name: string; args: string }>,
+): SubagentPartialToolCall[] {
+  return Array.from(acc.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([idx, v]) => ({
+      id: v.id || `tc-${idx}`,
+      name: v.name || "tool",
+      status: "streaming" as const,
+    }));
 }
 
 async function* streamOpenAICompatibleFromResponse(
   resp: Response,
+  signal?: AbortSignal,
 ): AsyncGenerator<StreamChunk> {
   // Parse non-streaming JSON responses if returned despite stream: true.
   const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
@@ -1915,8 +2122,17 @@ async function* streamOpenAICompatibleFromResponse(
     if (dropped > 0) console.warn(`[subagent] Dropped ${dropped} diverged Responses bytes to avoid duplicate prose`);
   };
 
+  let lastToolProgressKey = "";
+  const maybePartialTools = (): SubagentPartialToolCall[] | null => {
+    const summary = toPartialTools(acc);
+    const key = summary.map((s) => `${s.id}:${s.name}`).join("|");
+    if (!key || key === lastToolProgressKey) return null;
+    lastToolProgressKey = key;
+    return summary;
+  };
+
   while (true) {
-    const { value, done } = await reader.read();
+    const { value, done } = await readChunkWithIdleTimeout(reader, SUBAGENT_READ_TIMEOUT_MS, signal);
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
@@ -1969,6 +2185,8 @@ async function* streamOpenAICompatibleFromResponse(
             name: json.item.name ?? "",
             args: json.item.arguments ?? "",
           });
+          const pt = maybePartialTools();
+          if (pt) yield { type: "tool_call_progress", partialTools: pt };
           continue;
         }
         if (json.type === "response.function_call_arguments.delta") {
@@ -2087,6 +2305,8 @@ async function* streamOpenAICompatibleFromResponse(
             if (tc.function?.arguments) existing.args += tc.function.arguments;
             acc.set(tc.index, existing);
           }
+          const pt = maybePartialTools();
+          if (pt) yield { type: "tool_call_progress", partialTools: pt };
           continue;
         }
         const { reasoningDelta, contentDelta } = parseSseReasoningChunk(delta);
@@ -2129,6 +2349,10 @@ async function* streamAnthropic(
   }>,
   maxTokens?: number,
   thinkingLevel?: string,
+  signal?: AbortSignal,
+  imageByToolCallId?: Map<string, string>,
+  supportsVision = false,
+  turnKind?: "initial" | "tool_followup",
 ): AsyncGenerator<StreamChunk> {
   // Track emitted tool_use IDs to ensure tool results follow valid tool_use blocks.
   const emittedToolUseIds = new Set<string>();
@@ -2138,10 +2362,25 @@ async function* streamAnthropic(
       if (!m.toolCallId || !emittedToolUseIds.has(m.toolCallId)) {
         continue; // Skip orphan / out-of-order tool results
       }
+      const imgUrl = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
+      const parsedImg = imgUrl ? parseImageDataUrl(imgUrl) : null;
+      const toolResultContent: unknown = parsedImg
+        ? [
+            { type: "text", text: m.content },
+            {
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: parsedImg.mediaType,
+                data: parsedImg.data,
+              },
+            },
+          ]
+        : m.content;
       messagesOut.push({
         role: "user",
         content: [
-          { type: "tool_result", tool_use_id: m.toolCallId, content: m.content },
+          { type: "tool_result", tool_use_id: m.toolCallId, content: toolResultContent },
         ],
       });
     } else if (m.role === "assistant" && m.toolCalls?.length) {
@@ -2170,6 +2409,7 @@ async function* streamAnthropic(
     maxTokens,
     anthropicMode: "adaptive",
     modelRejectsReasoning: modelRejectsReasoning(baseUrl, model),
+    turnKind,
   });
   if (plan.kind === "params") Object.assign(body, plan.params);
   if (tools.length > 0) {
@@ -2188,6 +2428,7 @@ async function* streamAnthropic(
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify(body),
+    signal,
   });
   if (!resp.ok || !resp.body) {
     const text = await resp.text().catch(() => "");
@@ -2219,7 +2460,7 @@ async function* streamAnthropic(
   let anthropicUsage: MeasuredUsage | undefined;
 
   while (true) {
-    const { value, done } = await reader.read();
+    const { value, done } = await readChunkWithIdleTimeout(reader, SUBAGENT_READ_TIMEOUT_MS, signal);
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
@@ -2243,6 +2484,15 @@ async function* streamAnthropic(
             name: json.content_block.name,
             json: "",
           });
+          const partialTools: SubagentPartialToolCall[] = [
+            ...completed.map((c) => ({ id: c.id, name: c.name, status: "streaming" as const })),
+            ...Array.from(pending.values()).map((p) => ({
+              id: p.id,
+              name: p.name,
+              status: "streaming" as const,
+            })),
+          ];
+          yield { type: "tool_call_progress", partialTools };
         } else if (json.type === "content_block_delta") {
           if (json.delta?.type === "text_delta") {
             yield { type: "content", text: json.delta.text as string };

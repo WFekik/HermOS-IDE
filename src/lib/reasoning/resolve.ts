@@ -27,6 +27,8 @@ export interface ResolveReasoningInput {
   anthropicMode?: "adaptive" | "extended";
   /** Force-omit all reasoning parameters during retry-after-rejection attempts. */
   stripReasoning?: boolean;
+  /** Turn phase hint used to calibrate `"default"` on reasoning-capable models without altering explicit user levels. */
+  turnKind?: "initial" | "tool_followup";
 }
 
 function none(scheme: string, level: ThinkingLevel, note?: string): ReasoningPlan {
@@ -73,9 +75,6 @@ export function resolveReasoningPlan(input: ResolveReasoningInput): ReasoningPla
     return none(schemeId, normalizeThinkingLevel(input.userLevel), "reasoning parameters stripped after rejection");
   }
 
-  // Provider default → omit reasoning parameters entirely.
-  if (level === "default") return none(schemeId, "default");
-
   // Skip reasoning parameters if this custom host previously rejected them.
   if (input.hostRejectsReasoning && schemeId === "custom_effort") {
     return none(schemeId, "default", "host previously rejected reasoning parameters");
@@ -91,6 +90,35 @@ export function resolveReasoningPlan(input: ResolveReasoningInput): ReasoningPla
     caps: input.caps,
     anthropicMode: input.anthropicMode,
   };
+
+  // Provider default: omit reasoning params unless calibrating routine tool follow-ups
+  // or tight output budgets on models with verified reasoning capabilities.
+  if (level === "default") {
+    const hasVerifiedCaps = Boolean(
+      input.caps?.defaultEnabled ||
+      input.caps?.mandatory ||
+      (input.caps?.supportedEfforts && input.caps.supportedEfforts.length > 0),
+    );
+    const tightBudget = input.maxTokens !== undefined && input.maxTokens > 0 && input.maxTokens <= 2048;
+    if (
+      hasVerifiedCaps &&
+      (input.turnKind === "tool_followup" || tightBudget) &&
+      (schemeId !== "custom_effort" || Boolean(input.caps?.supportedEfforts?.length))
+    ) {
+      const target: ThinkingLevel = tightBudget ? "minimal" : "low";
+      const calibrated = clampToSupported(scheme, input.caps, target);
+      if (calibrated !== "default" && calibrated !== "off") {
+        return emitParams(
+          scheme,
+          calibrated,
+          ctx,
+          input,
+          `default calibrated to ${calibrated} (${tightBudget ? "tight budget" : "tool_followup"})`,
+        );
+      }
+    }
+    return none(schemeId, "default");
+  }
 
   // "off" — disable reasoning where the scheme allows it.
   if (level === "off") {

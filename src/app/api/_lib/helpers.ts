@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { safeJsonParse } from "@/lib/utils";
 import { normalizeThinkingLevel } from "@/lib/reasoning";
 import { isAgentRunning } from "@/lib/agent-abort";
-import { tryDecryptJson, maskRecord } from "@/lib/encryption";
+import { tryDecryptJson, maskRecord, maskKey } from "@/lib/encryption";
 import type {
   AgentPresetDTO,
   ConversationDTO,
@@ -478,9 +478,63 @@ export function toPluginDTO(r: {
   source: string;
   enabled: boolean;
   manifest: string | null;
+  config?: string | null;
   createdAt: Date;
 }): PluginDTO {
   const manifest = r.manifest ? safeJsonParse<Record<string, unknown>>(r.manifest) : undefined;
+  const rawConfigSchema = manifest?.configSchema;
+  let configSchema: Record<string, unknown> | null = null;
+  const secretKeys = new Set<string>();
+
+  if (Array.isArray(rawConfigSchema)) {
+    const map: Record<string, unknown> = {};
+    for (const item of rawConfigSchema) {
+      if (item && typeof item === "object" && typeof (item as { key?: unknown }).key === "string") {
+        const field = item as { key: string; secret?: boolean };
+        map[field.key] = item;
+        if (field.secret === true || (field.secret !== false && /key|secret|token|password|auth/i.test(field.key))) {
+          secretKeys.add(field.key);
+        }
+      }
+    }
+    configSchema = Object.keys(map).length > 0 ? map : null;
+  } else if (rawConfigSchema && typeof rawConfigSchema === "object") {
+    configSchema = rawConfigSchema as Record<string, unknown>;
+    for (const [k, v] of Object.entries(configSchema)) {
+      const entry = v && typeof v === "object" ? (v as { secret?: boolean }) : undefined;
+      if (entry?.secret === true || (entry?.secret !== false && /key|secret|token|password|auth/i.test(k))) {
+        secretKeys.add(k);
+      }
+    }
+  }
+
+  const rawConfig = r.config ? tryDecryptJson<Record<string, unknown>>(r.config) : undefined;
+  let config: Record<string, unknown> | null = null;
+  let hasSecrets = false;
+
+  if (rawConfig && typeof rawConfig === "object") {
+    const masked: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawConfig)) {
+      const isSecret =
+        secretKeys.has(k) || /key|secret|token|password|auth/i.test(k);
+      if (isSecret && typeof v === "string" && v.length > 0) {
+        hasSecrets = true;
+        masked[k] = maskKey(v);
+      } else {
+        masked[k] = v;
+      }
+    }
+    config = masked;
+  }
+
+  const instructions =
+    typeof manifest?.instructions === "string" ? manifest.instructions : null;
+  const sourceUrl =
+    typeof manifest?.sourceUrl === "string" ? manifest.sourceUrl : null;
+  const allowedTools = Array.isArray(manifest?.allowedTools)
+    ? manifest.allowedTools.filter((v): v is string => typeof v === "string")
+    : undefined;
+
   return {
     id: r.id,
     name: r.name,
@@ -490,6 +544,12 @@ export function toPluginDTO(r: {
     source: r.source,
     enabled: r.enabled,
     manifest,
+    config,
+    configSchema,
+    hasSecrets,
+    instructions,
+    sourceUrl,
+    allowedTools,
     createdAt: r.createdAt.toISOString(),
   };
 }

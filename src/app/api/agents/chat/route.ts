@@ -137,7 +137,9 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
         closed = true;
       }
       const emit = (event: ChatStreamEvent) => {
-        resetInactivityTimer();
+        if (event.type !== "stream_heartbeat") {
+          resetInactivityTimer();
+        }
         if (closed) return;
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));

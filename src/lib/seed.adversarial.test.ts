@@ -73,6 +73,7 @@ vi.mock("@/lib/db", () => {
           plugins.set(key, create);
           return create;
         }),
+        deleteMany: vi.fn(async () => ({ count: 0 })),
       },
       mcpServer: {
         upsert: vi.fn(async ({ where, create, update }: any) => {
@@ -87,6 +88,7 @@ vi.mock("@/lib/db", () => {
           mcpServers.set(key, create);
           return create;
         }),
+        deleteMany: vi.fn(async () => ({ count: 0 })),
       },
     },
   };
@@ -167,11 +169,20 @@ describe("Adversarial Seed Stress Suite", () => {
   });
 
   describe("seedIfNeeded Fault Tolerance", () => {
-    it("runs seeding successfully without throwing", async () => {
+    it("runs seeding successfully without throwing and preserves user-configured preset provider/model", async () => {
+      presets.set("Architect", {
+        name: "Architect",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+      });
       const { seedIfNeeded } = await import("@/lib/seed");
       await expect(seedIfNeeded()).resolves.toBeUndefined();
       expect(users.has(DEFAULT_LOCAL_USER_EMAIL)).toBe(true);
       expect(presets.size).toBeGreaterThan(0);
+      expect(presets.get("Architect").provider).toBe("anthropic");
+      expect(presets.get("Architect").model).toBe("claude-sonnet-4-5");
+      expect(plugins.size).toBe(0);
+      expect(mcpServers.size).toBe(0);
     });
 
     it("catches internal DB errors gracefully without crashing the caller", async () => {

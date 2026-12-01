@@ -341,6 +341,62 @@ describe("resolveReasoningPlan — provider schemes", () => {
     expect(resolveReasoningPlan({ providerId: "openai", userLevel: "disabled" }).level).toBe("off");
     expect(resolveReasoningPlan({ providerId: "openai", userLevel: "default" }).kind).toBe("none");
   });
+
+  it("calibrates default reasoning on routine tool_followup or tight budgets only when model caps confirm effort control", () => {
+    const caps: ModelReasoningCapabilities = {
+      defaultEnabled: true,
+      supportedEfforts: ["minimal", "low", "medium", "high"],
+    };
+    const followup = resolveReasoningPlan({
+      providerId: "openrouter",
+      userLevel: "default",
+      caps,
+      turnKind: "tool_followup",
+    });
+    expect(followup).toMatchObject({
+      kind: "params",
+      level: "low",
+      params: { reasoning: { effort: "low", exclude: false } },
+    });
+
+    const tight = resolveReasoningPlan({
+      providerId: "openai",
+      userLevel: "default",
+      caps,
+      maxTokens: 2048,
+      turnKind: "initial",
+    });
+    expect(tight).toMatchObject({
+      kind: "params",
+      level: "minimal",
+      params: { reasoning_effort: "minimal" },
+    });
+
+    // Explicit user level is preserved on tool_followup.
+    const explicit = resolveReasoningPlan({
+      providerId: "openai",
+      userLevel: "high",
+      caps,
+      turnKind: "tool_followup",
+    });
+    expect(explicit).toMatchObject({
+      kind: "params",
+      level: "high",
+      params: { reasoning_effort: "high" },
+    });
+
+    // Unknown model caps or rejected models never emit calibrated params.
+    expect(resolveReasoningPlan({ providerId: "openai", userLevel: "default", turnKind: "tool_followup" }).kind).toBe("none");
+    expect(
+      resolveReasoningPlan({
+        providerId: "openai",
+        userLevel: "default",
+        caps,
+        turnKind: "tool_followup",
+        modelRejectsReasoning: true,
+      }).kind,
+    ).toBe("none");
+  });
 });
 
 describe("getReasoningLevels", () => {
@@ -401,6 +457,12 @@ describe("getReasoningLevels", () => {
 
   it("puter returns full openai_effort levels (OpenAI-compatible gateway)", () => {
     const levels = getReasoningLevels({ providerId: "puter" });
+    expect(levels.map((l) => l.value)).toEqual(["off", "default", "minimal", "low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("github-copilot uses custom_effort scheme cleanly", () => {
+    expect(resolveSchemeId("github-copilot")).toBe("custom_effort");
+    const levels = getReasoningLevels({ providerId: "github-copilot" });
     expect(levels.map((l) => l.value)).toEqual(["off", "default", "minimal", "low", "medium", "high", "xhigh", "max"]);
   });
 });

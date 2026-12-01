@@ -127,9 +127,11 @@ Design principles:
 Workflow: understand needs (type, audience, tone) → outline structure → generate with the appropriate tool → confirm output path.
 Ask clarifying questions if the request is vague. After generating, offer to refine.`,
     tools: [
-      "generate_ppt",
-      "generate_doc",
-      "generate_pdf",
+      "glob",
+      "office_inspect",
+      "office_edit_docx",
+      "office_edit_pptx",
+      "office_edit_xlsx",
       "read_doc",
       "write_file",
       "read_file",
@@ -138,105 +140,18 @@ Ask clarifying questions if the request is vague. After generating, offer to ref
   },
 ];
 
-// BUILTIN_PLUGINS removed: Code Lens / Git Insight / Path IntelliSense were fake
-// seeded plugins advertising editor features that don't exist (nothing consumes
-// kind/contributes). Deleted for public launch. Previously contained 3 entries.
-const BUILTIN_PLUGINS: Array<{
-  name: string;
-  description: string;
-  type: "plugin";
-  version: string;
-  source: string;
-  manifest: Record<string, unknown>;
-}> = [];
-
-const BUILTIN_SKILLS: Array<{
-  name: string;
-  description: string;
-  type: "skill";
-  version: string;
-  source: string;
-  manifest: Record<string, unknown>;
-}> = [
-  {
-    name: "web-search",
-    description: "Search the web and summarize the top results for a query.",
-    type: "skill",
-    version: "1.0.0",
-    source: "builtin",
-    manifest: { tools: [{ name: "web_search", description: "Search the web and summarize results." }] },
-  },
-  {
-    name: "code-formatter",
-    description: "Format code in place using project conventions.",
-    type: "skill",
-    version: "1.0.0",
-    source: "builtin",
-    manifest: { tools: [{ name: "write_file", description: "Format code in place using project conventions." }] },
-  },
-  {
-    name: "git-helper",
-    description: "Generate conventional-commit messages and PR descriptions.",
-    type: "skill",
-    version: "1.0.0",
-    source: "builtin",
-    manifest: { tools: [{ name: "run_command", description: "Generate conventional-commit messages and PR descriptions." }] },
-  },
-  {
-    name: "doc-summarizer",
-    description: "Summarize a README or doc into a TL;DR + outline.",
-    type: "skill",
-    version: "1.0.0",
-    source: "builtin",
-    manifest: { tools: [{ name: "read_file", description: "Summarize a README or doc into a TL;DR + outline." }] },
-  },
-  {
-    name: "test-generator",
-    description: "Generate unit tests for a selected function or module.",
-    type: "skill",
-    version: "1.0.0",
-    source: "builtin",
-    manifest: { tools: [{ name: "write_file", description: "Generate unit tests for a selected function or module." }] },
-  },
-  {
-    name: "security-scanner",
-    description: "Scan code for common vulnerabilities and unsafe patterns.",
-    type: "skill",
-    version: "1.0.0",
-    source: "builtin",
-    manifest: { tools: [{ name: "read_file", description: "Scan code for common vulnerabilities and unsafe patterns." }] },
-  },
+// Fake BUILTIN_SKILLS and canned SAMPLE_MCP_SERVERS removed: real SKILL.md skills
+// and MCP servers come from workspace/user installs and the live registry stores.
+const LEGACY_BUILTIN_SKILL_NAMES = [
+  "web-search",
+  "code-formatter",
+  "git-helper",
+  "doc-summarizer",
+  "test-generator",
+  "security-scanner",
 ];
 
-const SAMPLE_MCP_SERVERS: Array<{
-  name: string;
-  transport: "stdio";
-  command: string;
-  args: string[];
-  description: string;
-}> = [
-  {
-    name: "filesystem",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
-    description: "Sample filesystem MCP server (canned tools).",
-  },
-  {
-    name: "github",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-github"],
-    description: "Sample GitHub MCP server (canned tools).",
-  },
-  {
-    name: "fetch",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-fetch"],
-    description: "Sample fetch MCP server (canned tools).",
-  },
-];
+const LEGACY_SAMPLE_MCP_NAMES = ["filesystem", "github", "fetch"];
 
 /** Idempotently seed built-in AgentPreset rows (userId=null, isBuiltin=true). */
 async function seedBuiltinPresets(): Promise<void> {
@@ -248,8 +163,6 @@ async function seedBuiltinPresets(): Promise<void> {
           description: p.description,
           icon: p.icon,
           systemPrompt: p.systemPrompt,
-          provider: "puter",
-          model: "default",
           tools: JSON.stringify(p.tools),
           temperature: p.temperature,
         },
@@ -275,44 +188,26 @@ async function seedBuiltinPresets(): Promise<void> {
 
 async function seedBuiltinPluginsAndSkills(): Promise<void> {
   try {
-    // Built-in plugins/skills are global, stored under a synthetic system user.
     const systemUser = await ensureSystemUser();
-    // One-time cleanup: remove fake plugins from DBs seeded before the public
-    // launch fix. These rows have kind:"editor-decoration" manifests and no
-    // tools, so discovery filters them now, but they still appear in the
-    // Plugins panel without this purge.
     try {
       await db.plugin.deleteMany({
         where: {
-          name: { in: ["Code Lens", "Git Insight", "Path IntelliSense"] },
-          source: "builtin",
+          OR: [
+            {
+              name: { in: ["Code Lens", "Git Insight", "Path IntelliSense"] },
+              source: "builtin",
+            },
+            {
+              userId: systemUser,
+              type: "skill",
+              source: "builtin",
+              name: { in: LEGACY_BUILTIN_SKILL_NAMES },
+            },
+          ],
         },
       });
     } catch {
       /* table may not exist yet on first provision */
-    }
-    for (const p of [...BUILTIN_PLUGINS, ...BUILTIN_SKILLS]) {
-      await db.plugin.upsert({
-        where: { userId_name: { userId: systemUser, name: p.name } },
-        update: {
-          description: p.description,
-          type: p.type,
-          version: p.version,
-          source: p.source,
-          manifest: JSON.stringify(p.manifest),
-          enabled: true,
-        },
-        create: {
-          userId: systemUser,
-          name: p.name,
-          description: p.description,
-          type: p.type,
-          version: p.version,
-          source: p.source,
-          manifest: JSON.stringify(p.manifest),
-          enabled: true,
-        },
-      });
     }
   } catch (e) {
     console.error("[seed] seedBuiltinPluginsAndSkills failed:", e);
@@ -371,25 +266,20 @@ async function ensureSystemUser(): Promise<string> {
 
 async function seedSampleMcpServers(): Promise<void> {
   try {
-    // Sample MCP servers are global, stored under the synthetic system user.
     const systemUser = await ensureSystemUser();
-    for (const s of SAMPLE_MCP_SERVERS) {
-      await db.mcpServer.upsert({
-        where: { userId_name: { userId: systemUser, name: s.name } },
-        update: {
-          transport: s.transport,
-          command: s.command,
-          args: JSON.stringify(s.args),
-        },
-        create: {
+    try {
+      await db.mcpServer.deleteMany({
+        where: {
           userId: systemUser,
-          name: s.name,
-          transport: s.transport,
-          command: s.command,
-          args: JSON.stringify(s.args),
+          name: { in: LEGACY_SAMPLE_MCP_NAMES },
           status: "disconnected",
+          env: null,
+          headers: null,
+          tools: null,
         },
       });
+    } catch {
+      /* table may not exist yet on first provision */
     }
   } catch (e) {
     console.error("[seed] seedSampleMcpServers failed:", e);

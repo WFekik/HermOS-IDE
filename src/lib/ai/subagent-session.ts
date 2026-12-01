@@ -40,10 +40,18 @@ export interface SubagentSessionMessage {
   };
 }
 
+/** Live streaming tool-call summary carried in `SubagentPartial`. */
+export interface SubagentPartialToolCall {
+  id: string;
+  name: string;
+  status?: "streaming" | "running" | "completed" | "error";
+}
+
 /** Live token-streamed partial turn before durable commit via `appendMessage`. */
 export interface SubagentPartial {
   content: string;
   thinking?: string;
+  toolCalls?: SubagentPartialToolCall[];
 }
 
 export interface SubagentSession {
@@ -350,10 +358,19 @@ function publishPartial(sessionId: string, userId: string, conversationId: strin
  * cleaned (tool-call blocks already stripped) so the panel shows flowing prose
  * instead of raw DSML artifacts mid-generation.
  */
-export function streamSubagentPartial(id: string, content: string, thinking?: string): void {
+export function streamSubagentPartial(
+  id: string,
+  content: string,
+  thinking?: string,
+  toolCalls?: SubagentPartialToolCall[],
+): void {
   const s = registry.get(id);
   if (!s) return;
-  s.partial = { content, thinking: thinking?.trim() ? thinking : undefined };
+  s.partial = {
+    content,
+    thinking: thinking?.trim() ? thinking : undefined,
+    ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+  };
   publishPartial(id, s.userId, s.parentConversationId);
 }
 

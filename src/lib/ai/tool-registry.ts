@@ -37,6 +37,8 @@ export type ToolCtx = {
   agentMode?: "agent" | "chat" | "architect";
   /** UI language of the invoking agent for subagent localized thinking and reporting. */
   uiLanguage?: string;
+  /** Optional isolated browser session key scope (e.g. `conv:<id>` or `sa:<subagentId>`). */
+  browserSessionKey?: string;
 };
 
 export type ToolResult = { ok: boolean; result: unknown };

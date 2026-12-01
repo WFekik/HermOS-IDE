@@ -27,9 +27,10 @@ export const KNOWN_TOOL_NAMES = new Set<string>([
   // Misc
   "mcp_call",
   // Office / docs
-  "generate_ppt",
-  "generate_doc",
-  "generate_pdf",
+  "office_inspect",
+  "office_edit_docx",
+  "office_edit_pptx",
+  "office_edit_xlsx",
   "read_doc",
   // Sub-agents
   "spawn_subagent",

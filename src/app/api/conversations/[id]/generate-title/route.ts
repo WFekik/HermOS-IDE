@@ -2,21 +2,18 @@ import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
-import { PROVIDERS, getProvider, isKeylessProvider, DEFAULT_PROVIDER } from "@/lib/ai/providers";
-import { decrypt } from "@/lib/encryption";
+import { PROVIDERS, getProvider, DEFAULT_PROVIDER } from "@/lib/ai/providers";
+import { resolveProviderAuth, type ResolvedProviderAuth } from "@/lib/ai/provider-auth";
 import type { ProviderId } from "@/lib/types";
 import {
   buildProviderHeaders,
   refreshRequestId,
   isResponsesRequired,
-  isZenProvider,
+  probeShouldFailoverProtocol,
   markResponsesRequired,
   clearResponsesRequired,
   buildResponsesRequestBody,
   resolveProviderUrls,
-  resolveProviderBaseUrl,
-  ZEN_PROTOCOL_FAILOVER_STATUSES,
-  TITLE_MAX_OUTPUT_TOKENS,
 } from "@/lib/ai/provider-payloads";
 import { parseNonStreamingResponse } from "@/lib/ai/tool-call-parser";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
@@ -60,6 +57,7 @@ async function generateTitle(
   preview: string,
   providerId?: string,
   sessionId?: string,
+  refreshAuth?: ResolvedProviderAuth["refreshAuth"],
 ): Promise<string> {
   const prompt = `Analyze the conversation excerpt below and generate a short, high-level topic title (3 to 5 words).
 Rules:
@@ -114,13 +112,18 @@ ${preview}`;
 
   const messages = [{ role: "user", content: prompt }];
 
-  const headers = buildProviderHeaders({
-    providerId,
-    baseUrl,
-    apiKey,
-    sessionId,
-    acceptStream: false,
-  });
+  const buildHeadersFor = (currentBaseUrl: string, currentKey: string) =>
+    buildProviderHeaders({
+      providerId,
+      baseUrl: currentBaseUrl,
+      apiKey: currentKey,
+      sessionId,
+      acceptStream: false,
+      initiator: "agent",
+    });
+
+  let activeBaseUrl = baseUrl;
+  let headers = buildHeadersFor(activeBaseUrl, apiKey);
   const freshHeaders = () => refreshRequestId({ ...headers });
 
   const body = useResponses
@@ -145,32 +148,50 @@ ${preview}`;
     signal: AbortSignal.timeout(10000),
   });
 
-  const isZen = isZenProvider(providerId, baseUrl);
-  if (!useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(res.status) && isZen) {
-    markResponsesRequired(baseUrl, model);
-    const fallbackUrl = resolveProviderUrls(baseUrl).responsesUrl;
-    const fallbackBody = buildResponsesRequestBody({
-      model,
-      messages,
-      maxTokens: TITLE_PROMPT_BUDGET,
-      temperature: 0.3,
-      stream: false,
-    });
-    res = await fetchWithSsrf(fallbackUrl, {
-      method: "POST",
-      headers: freshHeaders(),
-      body: JSON.stringify(fallbackBody),
-      signal: AbortSignal.timeout(10000),
-    });
-  } else if (useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(res.status) && isZen) {
-    clearResponsesRequired(baseUrl, model);
-    const fallbackUrl = resolveProviderUrls(baseUrl).completionsUrl;
-    res = await fetchWithSsrf(fallbackUrl, {
-      method: "POST",
-      headers: freshHeaders(),
-      body: JSON.stringify({ model, messages, max_tokens: TITLE_PROMPT_BUDGET, temperature: 0.3 }),
-      signal: AbortSignal.timeout(10000),
-    });
+  if (res.status === 401 && refreshAuth) {
+    const refreshed = await refreshAuth().catch(() => null);
+    if (refreshed) {
+      activeBaseUrl = refreshed.baseUrl;
+      headers = buildHeadersFor(activeBaseUrl, refreshed.apiKey);
+      const refreshedUrls = resolveProviderUrls(activeBaseUrl);
+      const retryUrl = useResponses ? refreshedUrls.responsesUrl : refreshedUrls.completionsUrl;
+      res = await fetchWithSsrf(retryUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+      });
+    }
+  }
+
+  if (await probeShouldFailoverProtocol(res, providerId, activeBaseUrl)) {
+    if (!useResponses) {
+      markResponsesRequired(activeBaseUrl, model);
+      const fallbackUrl = resolveProviderUrls(activeBaseUrl).responsesUrl;
+      const fallbackBody = buildResponsesRequestBody({
+        model,
+        messages,
+        maxTokens: TITLE_PROMPT_BUDGET,
+        temperature: 0.3,
+        stream: false,
+        providerId,
+      });
+      res = await fetchWithSsrf(fallbackUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        body: JSON.stringify(fallbackBody),
+        signal: AbortSignal.timeout(10000),
+      });
+    } else {
+      clearResponsesRequired(activeBaseUrl, model);
+      const fallbackUrl = resolveProviderUrls(activeBaseUrl).completionsUrl;
+      res = await fetchWithSsrf(fallbackUrl, {
+        method: "POST",
+        headers: freshHeaders(),
+        body: JSON.stringify({ model, messages, max_tokens: TITLE_PROMPT_BUDGET, temperature: 0.3 }),
+        signal: AbortSignal.timeout(10000),
+      });
+    }
   }
 
   if (!res.ok) {
@@ -251,7 +272,11 @@ export const POST = withErrorHandler(
     });
 
     let effectiveProvider = (lastMsgWithModel?.provider || conv.provider || "") as ProviderId;
-    if (!effectiveProvider || effectiveProvider === "free" || !PROVIDERS[effectiveProvider]) {
+    const knownEffective =
+      effectiveProvider && effectiveProvider !== "free"
+        ? (getProvider(effectiveProvider) ?? PROVIDERS[effectiveProvider])
+        : undefined;
+    if (!knownEffective) {
       const activeKey = await db.providerKey.findFirst({
         where: { userId: user.id, isActive: true },
         orderBy: { updatedAt: "desc" },
@@ -259,20 +284,20 @@ export const POST = withErrorHandler(
       effectiveProvider = (activeKey?.provider || DEFAULT_PROVIDER) as ProviderId;
     }
 
-    const keyless = isKeylessProvider(effectiveProvider);
-    const row = effectiveProvider
-      ? await db.providerKey.findUnique({
-          where: { userId_provider: { userId: user.id, provider: effectiveProvider } },
-        })
-      : null;
+    const auth = await resolveProviderAuth(user.id, effectiveProvider, {
+      suppressExchangeError: true,
+    }).catch((err) => {
+      console.warn("[generate-title] Failed to resolve provider auth:", err instanceof Error ? err.message : err);
+      return null;
+    });
 
-    const baseUrl = resolveProviderBaseUrl(effectiveProvider, row?.baseUrl);
+    const baseUrl = auth?.baseUrl ?? "";
 
     let effectiveModel = (lastMsgWithModel?.model || conv.model || "").trim();
     if (!effectiveModel || effectiveModel === "auto") {
-      if (row?.models) {
+      if (auth?.modelsJson) {
         try {
-          const parsed = JSON.parse(row.models);
+          const parsed = JSON.parse(auth.modelsJson);
           if (Array.isArray(parsed)) {
             const firstActive = parsed.find((m: any) => m && m.enabled !== false && typeof m.id === "string");
             if (firstActive?.id) effectiveModel = firstActive.id;
@@ -289,39 +314,7 @@ export const POST = withErrorHandler(
       }
     }
 
-    let apiKey = "";
-    if (keyless) {
-      if (row?.encryptedKey) {
-        try {
-          apiKey = decrypt(row.encryptedKey);
-        } catch {
-          apiKey = "";
-        }
-      }
-    } else {
-      if (!row || !row.isActive || !row.encryptedKey) {
-        if (!conv.title || conv.title.trim().toLowerCase() === "new conversation") {
-          await db.conversation.update({
-            where: { id },
-            data: {
-              title: fallbackTitle,
-              ...(effectiveProvider && conv.provider !== effectiveProvider ? { provider: effectiveProvider } : {}),
-              ...(effectiveModel && conv.model !== effectiveModel ? { model: effectiveModel } : {}),
-            },
-          });
-          return ok({ title: fallbackTitle });
-        }
-        return ok({ title: conv.title });
-      }
-      try {
-        apiKey = decrypt(row.encryptedKey);
-      } catch (err) {
-        console.warn("[generate-title] Failed to decrypt API key:", err instanceof Error ? err.message : err);
-        return ok({ title: conv.title });
-      }
-    }
-
-    if (!effectiveModel || !baseUrl) {
+    if (!auth || !effectiveModel || !baseUrl) {
       if (!conv.title || conv.title.trim().toLowerCase() === "new conversation") {
         await db.conversation.update({
           where: { id },
@@ -338,7 +331,7 @@ export const POST = withErrorHandler(
 
     let title = "";
     try {
-      title = await generateTitle(baseUrl, apiKey, effectiveModel, preview, effectiveProvider, id);
+      title = await generateTitle(baseUrl, auth.apiKey, effectiveModel, preview, effectiveProvider, id, auth.refreshAuth);
     } catch (err) {
       console.warn("[generate-title] LLM generation failed, falling back:", err instanceof Error ? err.message : err);
     }

@@ -4,7 +4,17 @@ import * as path from "path";
 import { pruneOldToolOutputs, isContextOverflow, truncateHistory, pruneForOverflow, estimateTokens, estimateMessageTokens, resolveEffectiveMaxInputBudget, selectCompactionTail, COMPACTION_TRIGGER_RATIO, resolvePreserveRecentBudget, buildCompactionPrompt, DEFAULT_CONTEXT_CONFIG, isCompactionMarker, type ContextConfig } from "./context";
 import { fitPayloadToBudget, recoverGroqTpmRateLimit } from "./token-budget";
 import { buildDiscoveryBlock } from "./discovery";
-import { decrypt } from "@/lib/encryption";
+import { ConvergenceDetector } from "./convergence";
+export { ConvergenceDetector };
+import {
+  resolveProviderAuth,
+  resolveProviderAuthFromPlaintext,
+  type ResolvedProviderAuth,
+} from "@/lib/ai/provider-auth";
+import { getIntegrationsVersion } from "@/lib/integrations-cache";
+import { runPluginHooks } from "@/lib/plugins/plugin-runtime";
+import { getBrowserSession, resolveScopedBrowserKey } from "@/lib/browser";
+import { loadSkillInstructions } from "@/lib/skills/loader";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
 import { PROVIDERS, resolveModel, getProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
@@ -27,11 +37,11 @@ import {
   applyAlwaysAllowToConfig,
   actionForTool,
   isWriteTool,
+  isTrustedLoopbackBrowserAction,
   type PermissionAction,
   type PermissionMode,
 } from "@/lib/permissions";
 import { ensureHermosTempDir } from "@/lib/paths";
-import { isTrustedLoopbackBrowserOpen } from "@/lib/browser-trust";
 import {
   createPendingApproval,
   cancelPendingForConversation,
@@ -72,9 +82,22 @@ import {
 } from "@/lib/ai/subagent-queue";
 import { getSession } from "@/lib/ai/subagent-session";
 import {
+  buildPermissionTarget,
+  browserConversationScopeKey,
+  grantBrowserUseSession,
+  hasBrowserUseSession,
+  clearBrowserUseSessionForConversation,
+} from "@/lib/ai/subagent-permissions";
+import {
   takeQueuedUserTurns,
   clearQueuedUserTurns,
 } from "@/lib/ai/user-queue";
+import {
+  applyBackgroundCommandUpdateToToolCalls,
+  reconcileRunningCommandToolCalls,
+  reconcileDeadBackgroundCommands,
+  type BackgroundCommandReconcileUpdate,
+} from "@/lib/ai/command-delivery";
 import { truncateToolOutput } from "@/lib/truncate";
 import {
   extractUpstreamError,
@@ -97,7 +120,7 @@ import {
   getBodyMaxTokens,
   setBodyMaxTokens,
   isResponsesRequired,
-  isZenProvider,
+  probeShouldFailoverProtocol,
   markResponsesRequired,
   clearResponsesRequired,
   buildResponsesRequestBody,
@@ -106,7 +129,6 @@ import {
   resolveProviderBaseUrl,
   describeProviderError,
   isPermanentProviderFailure,
-  ZEN_PROTOCOL_FAILOVER_STATUSES,
   ANTHROPIC_SDK_DEFAULT_MAX_TOKENS,
   FALLBACK_OUTPUT_TOKEN_CAP,
   PROVIDER_PING_MAX_OUTPUT_TOKENS,
@@ -141,6 +163,7 @@ import {
   type ThinkingLevel,
 } from "@/lib/reasoning";
 import type {
+  BackgroundCommandStatusItem,
   ChatRequest,
   ChatStreamEvent,
   ProviderId,
@@ -198,10 +221,11 @@ import {
   clearToolsRejectedCache,
 } from "@/lib/ai/tools-rejected";
 
-/** Clear per-conversation in-memory caches (tools-rejected flag, read tracker). */
+/** Clear per-conversation in-memory caches (tools-rejected flag, read tracker, browser session grants). */
 export function clearConversationCache(conversationId: string): void {
   clearToolsRejectedCache(conversationId);
   sessionReadTracker.delete(conversationId);
+  clearBrowserUseSessionForConversation(conversationId);
 }
 
 /** Helper: resolve attachment IDs from the DB and return file info + bytes. */
@@ -381,260 +405,12 @@ const sessionReadTracker = new Map<string, Set<string>>();
  *     correction instructing the model to change approach
  *   - 5 consecutive → "break" — caller force-terminates with a diagnostic
  */
-export class ConvergenceDetector {
-  private history: string[] = [];
-  private toolSignatures: string[] = [];
-  private pollOnlyStreak = 0;
-  public lastConsecutive = 0;
-  /** Which loop kind triggered the last break: 2/3/4-cycle, generic rotation, prose repetition, or subagent polling. */
-  public lastCycleKind: "two" | "three" | "four" | "rotation" | "prose" | "poll" | null = null;
-
-  private normalize(text: string): string {
-    return text.trim().toLowerCase().replace(/\s+/g, " ");
-  }
-
-  /** True when the last 8 tool signatures form an ABABABAB 2-cycle (A≠B). */
-  private hasTwoCycle(): boolean {
-    const s = this.toolSignatures;
-    const len = s.length;
-    if (len < 8) return false;
-    const a = s[len - 1];
-    const b = s[len - 2];
-    if (a === b) return false;
-    for (let i = 0; i < 8; i += 2) {
-      if (s[len - 1 - i] !== a || s[len - 2 - i] !== b) return false;
-    }
-    return true;
-  }
-
-  /** True when the last 9 tool signatures form an ABCABCABC 3-cycle (not all equal). */
-  private hasThreeCycle(): boolean {
-    const s = this.toolSignatures;
-    const len = s.length;
-    if (len < 9) return false;
-    const a = s[len - 1];
-    const b = s[len - 2];
-    const c = s[len - 3];
-    if (a === b && b === c) return false;
-    for (let i = 0; i < 9; i += 3) {
-      if (s[len - 1 - i] !== a || s[len - 2 - i] !== b || s[len - 3 - i] !== c) return false;
-    }
-    return true;
-  }
-
-  /** True when the last 8 tool signatures form an ABCDABCD 4-cycle (period 4, not all equal). */
-  private hasFourCycle(): boolean {
-    const s = this.toolSignatures;
-    const len = s.length;
-    if (len < 8) return false;
-    // Require at least two distinct signatures so AAAA… (identical tools)
-    // stays on the prose ladder instead of tripping the rotation detector.
-    const window = s.slice(len - 8);
-    if (new Set(window).size < 2) return false;
-    for (let i = 0; i < 8; i++) {
-      if (s[len - 1 - i] !== s[len - 1 - (i % 4)]) return false;
-    }
-    return true;
-  }
-
-  /**
-   * Generic rotation check: true when the last 12 signatures consist of
-   * repeats of some period 2..5 (e.g. ABCDEABCDEAB is caught as period 5).
-   * Requires at least two distinct values so identical-tool runs stay on the
-   * prose ladder. Bounds cost for ≥4-cycle loops that differ every turn and
-   * would otherwise reset the prose counter forever.
-   */
-  private hasRotationCycle(): number | null {
-    const s = this.toolSignatures;
-    const len = s.length;
-    if (len < 10) return null;
-    const windowLen = Math.min(len, 12);
-    const window = s.slice(len - windowLen);
-    if (new Set(window).size < 2) return null;
-    for (let period = 2; period <= 5; period++) {
-      if (windowLen < period * 2) continue;
-      // Only test windows that hold at least two full repeats.
-      const checkLen = Math.floor(windowLen / period) * period;
-      const tail = window.slice(window.length - checkLen);
-      let ok = true;
-      for (let i = 0; i < tail.length; i++) {
-        if (tail[i] !== tail[i % period]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) return period;
-    }
-    return null;
-  }
-
-  private toolSignature(toolCalls?: Array<{ name?: string; toolName?: string; args?: unknown }>): string {
-    if (!toolCalls || toolCalls.length === 0) return "no_tools";
-    // Status checks report on other work; they are not progress themselves.
-    // Excluding them keeps legitimate "wait for the subagent" polls from
-    // looking like an edit/poll rotation. Poll-only iterations are bounded
-    // separately (see record()).
-    const progressCalls = toolCalls.filter((t) => (t.name || t.toolName || "") !== "get_subagent");
-    if (progressCalls.length === 0) return "no_tools";
-    return progressCalls
-      .map((t) => {
-        const name = t.name || t.toolName || "";
-        let a = t.args;
-        if (typeof a === "string") {
-          try {
-            a = JSON.parse(a);
-          } catch {
-            /* ignore */
-          }
-        }
-        let op = "";
-        const aObj = a && typeof a === "object" ? (a as Record<string, unknown>) : null;
-        if (aObj) {
-          if (Array.isArray(aObj.edits)) {
-            op = aObj.edits
-              .map((e: unknown) => {
-                const ed = e && typeof e === "object" ? (e as Record<string, unknown>) : {};
-                return `${ed.find ?? ed.old_string ?? ""}=>${ed.replace ?? ed.new_string ?? ""}`;
-              })
-              .join(";");
-          } else if (aObj.TargetContent !== undefined || aObj.ReplacementContent !== undefined) {
-            op = `${aObj.StartLine ?? ""}:${aObj.TargetContent ?? ""}=>${aObj.ReplacementContent ?? ""}`;
-          } else if (aObj.find !== undefined || aObj.replace !== undefined) {
-            op = `${aObj.find ?? ""}=>${aObj.replace ?? ""}`;
-          } else if (aObj.command !== undefined || aObj.CommandLine !== undefined) {
-            op = String(aObj.command ?? aObj.CommandLine ?? "");
-          } else if (aObj.content !== undefined || aObj.CodeContent !== undefined) {
-            const c = String(aObj.content ?? aObj.CodeContent ?? "");
-            op = `len:${c.length}:${c.slice(0, 50)}`;
-          } else {
-            try {
-              op = JSON.stringify(aObj);
-            } catch {
-              op = "";
-            }
-          }
-        }
-        // Cap op length to avoid large strings from JSON.stringify on complex args.
-        if (op.length > 200) op = op.slice(0, 200);
-        const p = String(aObj?.path || aObj?.TargetFile || aObj?.file || aObj?.filePath || "");
-        return `${name}:${p}:${op}`;
-      })
-      .join("|");
-  }
-
-  /**
-   * Record this iteration's text output and tool calls.
-   * Differing tools reset the prose counter (genuine progress); identical
-   * tools / no tools accumulate toward warn (3) / break (5). Tool-signature
-   * cycles (ABAB…, ABCABC…, ABCDABCD…, generic period 2..5 rotations) break
-   * regardless of prose. Cycle breaks report the signature-window length via
-   * lastConsecutive (8/9/12) and lastCycleKind; prose breaks report the
-   * repetition count with lastCycleKind "prose".
-   */
-  record(iterText: string, toolCalls?: Array<{ name?: string; toolName?: string; args?: unknown }>): "ok" | "warn" | "break" {
-    const normalized = this.normalize(iterText);
-    const toolSig = this.toolSignature(toolCalls);
-
-    const hasTools = Boolean(toolCalls && toolCalls.length > 0);
-    const pollOnly =
-      hasTools &&
-      (toolCalls ?? []).every((t) => (t.name || t.toolName || "") === "get_subagent");
-
-    // A pure status-check turn is a wait, not a loop. Let the model wait a
-    // few iterations for a near-finished subagent, then end the turn cleanly
-    // — background reports wake the conversation when they land.
-    if (pollOnly) {
-      this.pollOnlyStreak++;
-      if (this.pollOnlyStreak >= 5) {
-        this.lastConsecutive = this.pollOnlyStreak;
-        this.lastCycleKind = "poll";
-        return "break";
-      }
-      return "ok";
-    }
-    this.pollOnlyStreak = 0;
-
-    const lastToolSig = this.toolSignatures[this.toolSignatures.length - 1];
-
-    this.toolSignatures.push(toolSig);
-    // Cap to last 20 to prevent unbounded growth in long agent runs.
-    if (this.toolSignatures.length > 20) this.toolSignatures.splice(0, this.toolSignatures.length - 20);
-
-    // Alternating / rotating tool cycles bypass single-turn checks — break
-    // even when prose differs (covers ABAB…, ABCABC…, ABCDABCD… and longer
-    // rotations via the generic check).
-    if (this.hasTwoCycle()) {
-      this.lastConsecutive = 8;
-      this.lastCycleKind = "two";
-      return "break";
-    }
-    if (this.hasThreeCycle()) {
-      this.lastConsecutive = 9;
-      this.lastCycleKind = "three";
-      return "break";
-    }
-    if (this.hasFourCycle()) {
-      this.lastConsecutive = 8;
-      this.lastCycleKind = "four";
-      return "break";
-    }
-    const rotationPeriod = this.hasRotationCycle();
-    if (rotationPeriod !== null) {
-      this.lastConsecutive = Math.min(this.toolSignatures.length, 12);
-      this.lastCycleKind = "rotation";
-      return "break";
-    }
-
-    // Differing productive tools = genuine progress: reset the prose counter
-    // so "same preamble, different edit" never false-positives.
-    if (hasTools && toolSig !== "no_tools" && toolSig !== lastToolSig) {
-      this.history = [];
-      this.lastConsecutive = 0;
-      this.lastCycleKind = null;
-      return "ok";
-    }
-
-    // Skip empty iterations (tool-only turns with no prose) for text counting.
-    if (!normalized) {
-      return "ok";
-    }
-
-    this.history.push(normalized);
-    // Cap history as well — only trailing repetitions matter.
-    if (this.history.length > 30) this.history.splice(0, this.history.length - 30);
-
-    // Count consecutive trailing repetitions of the current text fingerprint.
-    let consecutive = 0;
-    const current = this.history[this.history.length - 1];
-    for (let i = this.history.length - 1; i >= 0; i--) {
-      if (this.history[i] === current) consecutive++;
-      else break;
-    }
-    this.lastConsecutive = consecutive;
-
-    // Tight ladder (3 → 5) bounds cost on true loops: identical prose with
-    // identical / no tools escalates quickly.
-    if (consecutive >= 5) {
-      this.lastCycleKind = "prose";
-      return "break";
-    }
-    if (consecutive >= 3) return "warn";
-    return "ok";
-  }
-
-  reset(): void {
-    this.history = [];
-    this.toolSignatures = [];
-    this.pollOnlyStreak = 0;
-    this.lastConsecutive = 0;
-    this.lastCycleKind = null;
-  }
-}
+// ConvergenceDetector is imported and re-exported from ./convergence.
 /**
  * The IDE's baseline rules live in `system-prompt.ts` (shared with the
  * text-fallback variant and unit-tested there).
  */
-const NATIVE_SYSTEM_PROMPT = `You are HermOS, an elite coding agent in the HermOS IDE. Complete tasks end-to-end: investigate, implement, verify, report.
+const NATIVE_SYSTEM_PROMPT = `You are HermOS, an AI engineering agent in HermOS IDE. Execute the user's request cleanly and accurately.
 
 ${BASE_SYSTEM_RULES}
 
@@ -653,7 +429,7 @@ function buildTextFallbackSystemPrompt(enabledTools: string[], mode: AgentMode):
       : mode === "chat"
         ? "(tool usage is disabled in Chat mode)"
         : PUBLIC_BUILTIN_TOOLS.map((t) => t.name).join(", ");
-  return `You are HermOS, an elite coding agent in the HermOS IDE. Complete tasks end-to-end: investigate, implement, verify, report.
+  return `You are HermOS, an AI engineering agent in HermOS IDE. Execute the user's request cleanly and accurately.
 
 ${BASE_SYSTEM_RULES}
 
@@ -666,11 +442,6 @@ Example:
 User: which files are in this project?
 Assistant: {"tool":"list_directory","args":{"path":"."}}`;
 }
-
-// Default export kept for callers that don't pick a variant (e.g. agent-preset
-// overrides that previously referenced DEFAULT_SYSTEM_PROMPT). Resolves to the
-// native variant — the executor selects the right one per iteration.
-const DEFAULT_SYSTEM_PROMPT = NATIVE_SYSTEM_PROMPT;
 
 export interface ExecuteOptions {
   user: { id: string };
@@ -841,8 +612,19 @@ function toOpenAIMessagesWithTools(
   imageData?: ResolvedImageData,
   supportsVision?: boolean,
   reasoningEcho = false,
+  toolImages?: ResolvedImageData,
 ): OpenAIMessage[] {
   const out: OpenAIMessage[] = [{ role: "system", content: systemPrompt }];
+  let pendingToolImages: Array<{ toolCallId: string; mediaType: string; base64: string }> = [];
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    const blocks: OpenAIContentBlock[] = pendingToolImages.flatMap((img) => [
+      { type: "text" as const, text: `[Browser screenshot from tool ${img.toolCallId}:]` },
+      { type: "image_url" as const, image_url: { url: `data:${img.mediaType};base64,${img.base64}` } },
+    ]);
+    out.push({ role: "user", content: blocks });
+    pendingToolImages = [];
+  };
   
   // Track tool call IDs that have a corresponding `tool` result message in `history`.
   // If an assistant message contains toolCalls whose results are NOT in history (e.g. cancelled/orphaned),
@@ -879,8 +661,19 @@ function toOpenAIMessagesWithTools(
         content: m.content,
         tool_call_id: m.toolCallId ?? "",
       });
+      if (supportsVision && toolImages && m.toolCallId) {
+        const shot = toolImages.get(m.toolCallId);
+        if (shot) {
+          pendingToolImages.push({
+            toolCallId: m.toolCallId,
+            mediaType: shot.mediaType,
+            base64: shot.base64,
+          });
+        }
+      }
       continue;
     }
+    flushToolImages();
     if (m.role === "assistant") {
       const hasThinking = !!(m.thinking && m.thinking.trim());
       // DeepSeek-family APIs (incl. Puter's gateway) require the model's
@@ -982,6 +775,7 @@ function toOpenAIMessagesWithTools(
     out.push({ role: m.role as OpenAIMessage["role"], content: m.content });
   }
 
+  flushToolImages();
   // Ensure output does not end with an assistant message without tool calls.
   // Google Gemini strictly requires that requests must end with a user or tool turn.
   while (
@@ -1605,7 +1399,17 @@ export type AnthropicContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean };
+  | {
+      type: "tool_result";
+      tool_use_id: string;
+      content:
+        | string
+        | Array<
+            | { type: "text"; text: string }
+            | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
+          >;
+      is_error?: boolean;
+    };
 
 export interface AnthropicMessage {
   role: "user" | "assistant";
@@ -1730,6 +1534,25 @@ class BufferedToolCallStream {
  * in the ProviderKey.models column so it disappears from the model selector
  * on next refresh. Best-effort — errors are silently swallowed.
  */
+const DEAD_MODEL_404_COUNTS = new Map<string, number>();
+const MAX_DEAD_MODEL_404_ENTRIES = 500;
+
+function isExplicitMissingModelError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase();
+  const body = (typeof (err as { responseBody?: unknown })?.responseBody === "string"
+    ? String((err as { responseBody?: string }).responseBody)
+    : "").toLowerCase();
+  const combined = `${msg} ${body}`;
+  return (
+    combined.includes("model_not_found") ||
+    combined.includes("model not found") ||
+    combined.includes("does not exist") ||
+    combined.includes("unknown model") ||
+    combined.includes("not a valid model") ||
+    combined.includes("no such model")
+  );
+}
+
 async function disableDeadModel(
   userId: string,
   provider: string,
@@ -1766,6 +1589,7 @@ export async function* streamOpenAICompatible(
   maxTokens?: number,
   providerId?: string,
   sessionId?: string,
+  opts?: { initiator?: "user" | "agent"; hasVision?: boolean },
 ): AsyncGenerator<StreamChunk> {
   const useResponses = isResponsesRequired(providerId, baseUrl, model);
   const { completionsUrl, responsesUrl } = resolveProviderUrls(baseUrl);
@@ -1820,6 +1644,8 @@ export async function* streamOpenAICompatible(
     apiKey,
     sessionId,
     acceptStream: true,
+    initiator: opts?.initiator,
+    hasVision: opts?.hasVision,
   });
   // Each HTTP POST mints a fresh x-opencode-request id (Zen observability);
   // reusing the same headers object would duplicate request ids across retries.
@@ -1840,47 +1666,46 @@ export async function* streamOpenAICompatible(
   // brittle model-name match so the request still succeeds.
   // Post-failover `body`/`url` are reassigned so every retry ladder below
   // operates on the active protocol, not the stale original.
-  const isZen = isZenProvider(providerId, baseUrl);
-  if (!useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZen) {
-    console.warn(`[executor] ${model} returned ${resp.status} on ${url}, attempting failover to /responses protocol`);
-    markResponsesRequired(baseUrl, model);
-    const fallbackBody = buildResponsesRequestBody({
-      model,
-      messages,
-      tools,
-      maxTokens,
-      temperature,
-      stream: true,
-      providerId,
-      reasoningParams,
-      extraBody,
-    });
-    body = fallbackBody;
-    url = responsesUrl;
-    resp = await safeProviderFetch(url, {
-      method: "POST",
-      headers: freshHeaders(),
-      cache: "no-store",
-      body: JSON.stringify(body),
-      signal,
-    });
-  } else if (useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZen) {
-    // Reverse failover: a hardcoded muse/spark match or stale memo hit a gateway
-    // that actually serves this model via /chat/completions. Clear the memo and retry once.
-    console.warn(`[executor] ${model} returned ${resp.status} on ${url}, falling back to /chat/completions`);
-    clearResponsesRequired(baseUrl, model);
-    const chatBody: Record<string, unknown> = { model, messages, stream: true };
-    if (temperature !== undefined) chatBody.temperature = temperature;
-    configureRequestBody({ providerId, model, body: chatBody, reasoningParams, extraBody, maxTokens, tools });
-    body = chatBody;
-    url = completionsUrl;
-    resp = await safeProviderFetch(url, {
-      method: "POST",
-      headers: freshHeaders(),
-      cache: "no-store",
-      body: JSON.stringify(body),
-      signal,
-    });
+  if (await probeShouldFailoverProtocol(resp, providerId, baseUrl)) {
+    if (!useResponses) {
+      console.warn(`[executor] ${model} returned ${resp.status} on ${url}, attempting failover to /responses protocol`);
+      markResponsesRequired(baseUrl, model);
+      const fallbackBody = buildResponsesRequestBody({
+        model,
+        messages,
+        tools,
+        maxTokens,
+        temperature,
+        stream: true,
+        providerId,
+        reasoningParams,
+        extraBody,
+      });
+      body = fallbackBody;
+      url = responsesUrl;
+      resp = await safeProviderFetch(url, {
+        method: "POST",
+        headers: freshHeaders(),
+        cache: "no-store",
+        body: JSON.stringify(body),
+        signal,
+      });
+    } else {
+      console.warn(`[executor] ${model} returned ${resp.status} on ${url}, falling back to /chat/completions`);
+      clearResponsesRequired(baseUrl, model);
+      const chatBody: Record<string, unknown> = { model, messages, stream: true };
+      if (temperature !== undefined) chatBody.temperature = temperature;
+      configureRequestBody({ providerId, model, body: chatBody, reasoningParams, extraBody, maxTokens, tools });
+      body = chatBody;
+      url = completionsUrl;
+      resp = await safeProviderFetch(url, {
+        method: "POST",
+        headers: freshHeaders(),
+        cache: "no-store",
+        body: JSON.stringify(body),
+        signal,
+      });
+    }
   }
 
   // Automatic retry fallback if the provider endpoint rejected reasoning parameters with 400/405/422.
@@ -2172,23 +1997,8 @@ export async function* streamOpenAICompatible(
     if (dropped > 0) console.warn(`[executor] Dropped ${dropped} diverged Responses bytes to avoid duplicate prose`);
   };
 
-  const READ_TIMEOUT_MS = 300_000;
-
   while (true) {
-    let timeoutId: NodeJS.Timeout | undefined;
-    const readPromise = reader.read();
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => {
-        reject(new Error("Stream idle timeout: No chunk received for 5 minutes."));
-      }, READ_TIMEOUT_MS);
-    });
-
-    let res: ReadableStreamReadResult<Uint8Array>;
-    try {
-      res = await Promise.race([readPromise, timeoutPromise]);
-    } finally {
-      if (timeoutId) clearTimeout(timeoutId);
-    }
+    const res = await readChunkWithIdleTimeout(reader, EXECUTOR_READ_TIMEOUT_MS, signal);
 
     const { value, done } = res;
     if (done) break;
@@ -2549,11 +2359,47 @@ export async function* streamOpenAICompatible(
   if (openaiUsage) yield { type: "usage", usage: openaiUsage };
 }
 
+const EXECUTOR_READ_TIMEOUT_MS = 300_000;
+
+async function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal?.aborted) {
+    await reader.cancel().catch(() => {});
+    throw new Error("Aborted");
+  }
+  let timeoutId: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      reject(new Error("Stream idle timeout: No chunk received for 5 minutes."));
+      void reader.cancel().catch(() => {});
+    }, timeoutMs);
+    if (signal) {
+      onAbort = () => {
+        if (timeoutId) clearTimeout(timeoutId);
+        reject(new Error("Aborted"));
+        void reader.cancel().catch(() => {});
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([reader.read(), timeoutPromise]);
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Converts LoadedMessage history to strict alternating Anthropic messages with tool_use and tool_result blocks. */
 function toAnthropicMessages(
   history: LoadedMessage[],
   imageData?: ResolvedImageData,
   supportsVision?: boolean,
+  toolImages?: ResolvedImageData,
 ): AnthropicMessage[] {
   const out: AnthropicMessage[] = [];
 
@@ -2572,13 +2418,19 @@ function toAnthropicMessages(
       if (!m.toolCallId || !emittedToolUseIds.has(m.toolCallId)) {
         continue; // Skip orphan, pre-order, or unmatched tool result
       }
+      const shot = supportsVision && toolImages && m.toolCallId ? toolImages.get(m.toolCallId) : undefined;
       out.push({
         role: "user",
         content: [
           {
             type: "tool_result",
             tool_use_id: m.toolCallId ?? "",
-            content: m.content,
+            content: shot
+              ? [
+                  { type: "text", text: m.content },
+                  { type: "image", source: { type: "base64", media_type: shot.mediaType, data: shot.base64 } },
+                ]
+              : m.content,
           },
         ],
       });
@@ -2737,10 +2589,14 @@ async function* streamAnthropic(
   maxTokens?: number,
   plan?: ReasoningPlan,
   imageData?: ResolvedImageData,
+  toolImages?: ResolvedImageData,
 ): AsyncGenerator<StreamChunk> {
-  const url = baseUrl.replace(/\/$/, "") + "/messages";
+  const normalizedBase = baseUrl.replace(/\/$/, "");
+  const url = normalizedBase.endsWith("/v1")
+    ? `${normalizedBase}/messages`
+    : `${normalizedBase}/v1/messages`;
   const supportsVision = modelSupportsVision("anthropic", model);
-  const messages = toAnthropicMessages(history, imageData, supportsVision);
+  const messages = toAnthropicMessages(history, imageData, supportsVision, toolImages);
   const body: Record<string, unknown> = {
     model,
     system: [
@@ -2850,7 +2706,7 @@ async function* streamAnthropic(
   let anthropicUsage: MeasuredUsage | undefined;
 
   while (true) {
-    const { value, done } = await reader.read();
+    const { value, done } = await readChunkWithIdleTimeout(reader, EXECUTOR_READ_TIMEOUT_MS, signal);
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
@@ -2910,31 +2766,7 @@ async function* streamAnthropic(
   }
 }
 
-async function resolveByok(
-  userId: string,
-  provider: ProviderId,
-): Promise<{ apiKey: string; baseUrl: string } | null> {
-  const info = getProvider(provider) ?? PROVIDERS[provider];
-  const keyless = info?.requiresKey === false;
-  const row = await db.providerKey.findUnique({
-    where: { userId_provider: { userId, provider } },
-  });
-  const baseUrl = resolveProviderBaseUrl(provider, row?.baseUrl);
-  if (!row || !row.isActive) {
-    // Local model servers need no credential: fall back to the registry
-    // endpoint so the provider is usable without saving anything.
-    if (keyless && baseUrl) return { apiKey: "", baseUrl };
-    return null;
-  }
-  if (keyless) return { apiKey: "", baseUrl };
-  let apiKey: string;
-  try {
-    apiKey = decrypt(row.encryptedKey);
-  } catch {
-    return null;
-  }
-  return { apiKey, baseUrl };
-}
+// Credentials resolve through resolveProviderAuth() in provider-auth.ts.
 
 /** Reads user per-model thinking-level config and reasoning capabilities. */
 async function getModelReasoningState(
@@ -3097,75 +2929,16 @@ export async function getModelContextWindow(
   return undefined;
 }
 
-/** Formats human-readable target summary for a pending permission prompt. */
-function buildPermissionTarget(
-  toolName: string,
-  action: PermissionAction | null,
-  args: Record<string, unknown>,
-): string {
-  const getStr = (key: string): string => {
-    const v = args[key];
-    return typeof v === "string" ? v : "";
-  };
-  const firstCommand = (): string => extractRunCommand(args);
-  switch (toolName) {
-    case "run_command": {
-      const cmd = firstCommand();
-      // Outside-workspace prompts must be unmistakable: prefix so the
-      // permission card cannot be mistaken for an in-workspace run.
-      if (action === "command.outside_workspace") return `run OUTSIDE WORKSPACE \`${cmd}\``;
-      return `run \`${cmd}\``;
-    }
-    case "edit_file":
-      return `edit \`${getStr("path")}\``;
-    case "write_file":
-      return `write \`${getStr("path")}\``;
-    case "read_file":
-      return `read \`${getStr("path")}\``;
-    case "list_directory":
-      return `list \`${getStr("path")}\``;
-    case "browser_open":
-      return `open \`${getStr("url")}\``;
-    case "browser_click":
-      return `click \`${getStr("ref")}\``;
-    case "browser_type":
-      return `type into \`${getStr("ref")}\``;
-    case "web_search":
-      return `search \`${getStr("query")}\``;
-    case "http_fetch":
-      return `fetch \`${getStr("url")}\``;
-    case "mcp_call":
-      return `mcp call \`${getStr("server")}/${getStr("tool")}\``;
-    default:
-      return action ?? toolName;
-  }
-}
-
 // Sequential tool execution per iteration with per-resource locks across concurrent loops.
 
-const VALID_PROVIDERS: ReadonlySet<string> = new Set([
-  "puter",
-  "openrouter",
-  "openai",
-  "anthropic",
-  "groq",
-  "mistral",
-  "together",
-  "gemini",
-  "custom",
-]);
-
-/**
- * Builds mention context from @file, @skill, @mcp, and @agent tokens,
- * returning context blocks and optional system prompt overrides.
- */
 export async function buildMentionContext(
   userId: string,
   mentions: ParsedMention[],
-): Promise<{ contextBlock: string; systemPromptOverride?: string }> {
+): Promise<{ contextBlock: string; systemPromptOverride?: string; temperatureOverride?: number }> {
   if (!mentions.length) return { contextBlock: "" };
   const parts: string[] = [];
   let systemPromptOverride: string | undefined;
+  let temperatureOverride: number | undefined;
 
   let ws = await getActiveWorkspace(userId);
   if (!ws) {
@@ -3220,10 +2993,17 @@ export async function buildMentionContext(
           parts.push(
             `[Skill/Plugin "${dbSkill?.name || m.id}" is ENABLED and active]:\n${dbSkill?.description ? `Description: ${dbSkill.description}\n` : ""}\nProvided tools:\n${toolsContext}`
           );
-        } else if (dbSkill) {
-          parts.push(`[Skill "${dbSkill.name}" is ENABLED. Description: ${dbSkill.description || "Active skill"}]`);
         } else {
-          parts.push(`[Skill: ${m.id} is available for agent use.]`);
+          const loadedSkill = await loadSkillInstructions(userId, cleanSkill, rootDir).catch(() => null);
+          if (loadedSkill) {
+            parts.push(
+              `[Skill "${loadedSkill.name}" Instructions]:\n${loadedSkill.instructions}`,
+            );
+          } else if (dbSkill) {
+            parts.push(`[Skill "${dbSkill.name}" is ENABLED. Description: ${dbSkill.description || "Active skill"}]`);
+          } else {
+            parts.push(`[Skill: ${m.id} is available for agent use.]`);
+          }
         }
       } catch (e: any) {
         parts.push(`[Skill: ${m.id} is available. Note loading plugin tools: ${e?.message || String(e)}]`);
@@ -3272,6 +3052,9 @@ export async function buildMentionContext(
           // The preset's prompt goes into the SYSTEM prompt (as the user's
           // instructions) — repeating it here would pay for it twice.
           systemPromptOverride = preset.systemPrompt;
+          if (typeof preset.temperature === "number") {
+            temperatureOverride = preset.temperature;
+          }
           parts.push(`[Agent preset activated: "${preset.name}" (${preset.description})]`);
         } else {
           parts.push(`[Agent preset: "${m.id}" — not found. Available presets: ${allPresets.map((p) => p.name).join(", ")}]`);
@@ -3282,7 +3065,7 @@ export async function buildMentionContext(
     }
   }
 
-  return { contextBlock: parts.join("\n\n"), systemPromptOverride };
+  return { contextBlock: parts.join("\n\n"), systemPromptOverride, temperatureOverride };
 }
 
 /** Handles slash commands (/clear, /compact, /agent, /model, /help) with early confirmation response. */
@@ -3488,15 +3271,15 @@ async function handleCommand(opts: {
     }
     case "model": {
       const arg = command.args.trim();
-      const mm = /^([a-zA-Z]+)\/(.+)$/.exec(arg);
+      const mm = /^([a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)?)\/(.+)$/.exec(arg);
       if (!mm) {
         confirmation =
-          "Usage: `/model <provider>/<model>`  (e.g. `/model free/glm-5.2`)";
+          "Usage: `/model <provider>/<model>`  (e.g. `/model github-copilot/gpt-4o`)";
         break;
       }
       const provider = mm[1].toLowerCase() as ProviderId;
       const model = mm[2].trim();
-      if (!VALID_PROVIDERS.has(provider)) {
+      if (!(getProvider(provider) ?? PROVIDERS[provider as keyof typeof PROVIDERS])) {
         confirmation = `Unknown provider: \`${provider}\`.`;
         break;
       }
@@ -3583,96 +3366,89 @@ async function summarizeTranscript(opts: {
   let summaryText = "";
   if (!promptOverBudget) {
     try {
+    let auth = await resolveProviderAuth(userId, provider as ProviderId).catch(() => null);
     if (provider === "anthropic") {
-      const pkRow = await db.providerKey.findUnique({
-        where: { userId_provider: { userId, provider: provider as any } },
-      });
-      if (pkRow?.encryptedKey) {
-        let apiKey: string | undefined;
-        try {
-          apiKey = decrypt(pkRow.encryptedKey);
-        } catch (err) {
-          console.warn("[summarize] Failed to decrypt Anthropic API key:", err);
-        }
-        if (apiKey) {
-          const baseUrl = pkRow.baseUrl ?? "https://api.anthropic.com";
-          const reg = await peekModelInRegistry(model, provider, { core: true });
-          if (reg?.maxOutput) {
-            const resp = await safeProviderFetch(`${baseUrl.replace(/\/$/, "")}/v1/messages`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
-              body: JSON.stringify({ model, max_tokens: reg.maxOutput, messages: [{ role: "user", content: prompt }] }),
-              signal: AbortSignal.timeout(120000),
-            });
-            if (resp.ok) { const j = await resp.json() as any; summaryText = j?.content?.[0]?.text ?? ""; }
-            else { console.warn(`[summarize] request failed: ${resp.status} ${resp.statusText} — ${(await resp.text()).slice(0, 300)}`); }
-          }
-        }
-      }
-    } else {
-      // OpenAI-compatible (free tier, OpenRouter, OpenAI, Groq, etc.)
-      // getProvider() synthesizes named customs (requiresKey: true) so
-      // compaction summarize works for saved custom endpoints too.
-      const providerInfo = getProvider(provider as ProviderId) ?? PROVIDERS[provider as keyof typeof PROVIDERS];
-      const pkRow = await db.providerKey.findUnique({
-        where: { userId_provider: { userId, provider: provider as any } },
-      }).catch(() => null);
-      let apiKey: string | null = providerInfo?.requiresKey ? null : "not-needed";
-      if (pkRow?.encryptedKey) {
-        try {
-          apiKey = decrypt(pkRow.encryptedKey);
-        } catch (err) {
-          console.warn(`[summarize] Failed to decrypt API key for ${provider}:`, err);
-          apiKey = null;
-        }
-      }
-      const baseUrl = resolveProviderBaseUrl(provider, pkRow?.baseUrl);
-      if (apiKey !== null && baseUrl) {
+      if (auth?.apiKey) {
+        const base = auth.baseUrl.replace(/\/$/, "");
+        const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
         const reg = await peekModelInRegistry(model, provider, { core: true });
-        const useResponses = isResponsesRequired(provider, baseUrl, model);
-        const { completionsUrl, responsesUrl } = resolveProviderUrls(baseUrl);
-        const url = useResponses ? responsesUrl : completionsUrl;
-        const body: Record<string, unknown> = useResponses
-          ? buildResponsesRequestBody({
-              model,
-              stream: false,
-              messages: [
-                { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
-                { role: "user", content: prompt },
-              ],
-              maxTokens: reg?.maxOutput,
-              providerId: provider,
-            })
-          : {
-              model,
-              stream: false,
-              messages: [
-                { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
-                { role: "user", content: prompt },
-              ],
-              ...(reg?.maxOutput ? { max_tokens: reg.maxOutput } : {}),
-            };
-        const summarizeHeaders = () =>
-          refreshRequestId({
-            ...buildProviderHeaders({
-              providerId: provider,
-              baseUrl,
-              apiKey: apiKey !== "not-needed" ? apiKey : undefined,
-              // Stable per-user affinity for one-shot summarize (not random per call).
-              sessionId: `summarize-${userId}`,
-              acceptStream: false,
-            }),
-          });
-        let resp = await safeProviderFetch(url, {
+        const maxTokens = reg?.maxOutput ?? ANTHROPIC_SDK_DEFAULT_MAX_TOKENS;
+        const resp = await safeProviderFetch(url, {
           method: "POST",
-          headers: summarizeHeaders(),
-          body: JSON.stringify(body),
+          headers: { "Content-Type": "application/json", "x-api-key": auth.apiKey, "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({ model, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] }),
           signal: AbortSignal.timeout(120000),
         });
-        const isZenSumm = isZenProvider(provider, baseUrl);
-        if (!useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZenSumm) {
-          markResponsesRequired(baseUrl, model);
-          resp = await safeProviderFetch(responsesUrl, {
+        if (resp.ok) {
+          const j = await resp.json() as any;
+          summaryText = j?.content?.[0]?.text ?? "";
+        } else {
+          console.warn(`[summarize] request failed: ${resp.status} ${resp.statusText} — ${(await resp.text()).slice(0, 300)}`);
+        }
+      }
+    } else if (auth?.baseUrl) {
+      const reg = await peekModelInRegistry(model, provider, { core: true });
+      const buildSummaryHeaders = (curAuth: ResolvedProviderAuth) =>
+        refreshRequestId({
+          ...buildProviderHeaders({
+            providerId: provider,
+            baseUrl: curAuth.baseUrl,
+            apiKey: curAuth.apiKey || undefined,
+            sessionId: `summarize-${userId}`,
+            acceptStream: false,
+            initiator: "agent",
+          }),
+        });
+      let activeBaseUrl = auth.baseUrl;
+      const useResponses = isResponsesRequired(provider, activeBaseUrl, model);
+      const { completionsUrl, responsesUrl } = resolveProviderUrls(activeBaseUrl);
+      const url = useResponses ? responsesUrl : completionsUrl;
+      const body: Record<string, unknown> = useResponses
+        ? buildResponsesRequestBody({
+            model,
+            stream: false,
+            messages: [
+              { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
+              { role: "user", content: prompt },
+            ],
+            maxTokens: reg?.maxOutput,
+            providerId: provider,
+          })
+        : {
+            model,
+            stream: false,
+            messages: [
+              { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
+              { role: "user", content: prompt },
+            ],
+            ...(reg?.maxOutput ? { max_tokens: reg.maxOutput } : {}),
+          };
+      const summarizeHeaders = () => buildSummaryHeaders(auth!);
+      let resp = await safeProviderFetch(url, {
+        method: "POST",
+        headers: summarizeHeaders(),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(120000),
+      });
+      if (resp.status === 401 && auth.refreshAuth) {
+        const refreshed = await auth.refreshAuth().catch(() => null);
+        if (refreshed) {
+          auth = refreshed;
+          activeBaseUrl = refreshed.baseUrl;
+          const refreshedUrls = resolveProviderUrls(activeBaseUrl);
+          resp = await safeProviderFetch(useResponses ? refreshedUrls.responsesUrl : refreshedUrls.completionsUrl, {
+            method: "POST",
+            headers: summarizeHeaders(),
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(120000),
+          });
+        }
+      }
+      if (await probeShouldFailoverProtocol(resp, provider, activeBaseUrl)) {
+        const currentUrls = resolveProviderUrls(activeBaseUrl);
+        if (!useResponses) {
+          markResponsesRequired(activeBaseUrl, model);
+          resp = await safeProviderFetch(currentUrls.responsesUrl, {
             method: "POST",
             headers: summarizeHeaders(),
             body: JSON.stringify(buildResponsesRequestBody({
@@ -3687,9 +3463,9 @@ async function summarizeTranscript(opts: {
             })),
             signal: AbortSignal.timeout(120000),
           });
-        } else if (useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZenSumm) {
-          clearResponsesRequired(baseUrl, model);
-          resp = await safeProviderFetch(completionsUrl, {
+        } else {
+          clearResponsesRequired(activeBaseUrl, model);
+          resp = await safeProviderFetch(currentUrls.completionsUrl, {
             method: "POST",
             headers: summarizeHeaders(),
             body: JSON.stringify({
@@ -3704,13 +3480,13 @@ async function summarizeTranscript(opts: {
             signal: AbortSignal.timeout(120000),
           });
         }
-        if (resp.ok) {
-          const fullBody = await resp.text();
-          const parsed = parseNonStreamingResponse(fullBody);
-          summaryText = parsed?.content ?? "";
-        } else {
-          console.warn(`[summarize] request failed: ${resp.status} ${resp.statusText} — ${(await resp.text()).slice(0, 300)}`);
-        }
+      }
+      if (resp.ok) {
+        const fullBody = await resp.text();
+        const parsed = parseNonStreamingResponse(fullBody);
+        summaryText = parsed?.content ?? "";
+      } else {
+        console.warn(`[summarize] request failed: ${resp.status} ${resp.statusText} — ${(await resp.text()).slice(0, 300)}`);
       }
     }
   } catch { /* silent — heuristic fallback below */ }
@@ -3729,20 +3505,6 @@ async function summarizeTranscript(opts: {
 // It validates the URL at every redirect hop, strips auth headers on cross-origin redirects,
 // and correctly converts POST→GET on 301/302/303 per RFC 7231.
 const safeProviderFetch = fetchWithSsrf;
-
-/** Append a brief verification hint to tool results for write operations. */
-function appendVerificationHint(toolName: string, ok: boolean, content: string): string {
-  if (!ok) return content;
-  switch (toolName) {
-    case "write_file":
-      return content + "\n[Verify: read the file or run build/lint to confirm correctness.]";
-    case "edit_file":
-    case "multi_edit":
-      return content + "\n[Verify: read the file to confirm the edit landed correctly.]";
-    default:
-      return content;
-  }
-}
 
 /** Find tool calls that returned ok:false and were not subsequently retried. */
 function findUnresolvedFailures(
@@ -3780,15 +3542,116 @@ function findUnresolvedFailures(
   }).slice(0, 5); // Cap at 5 to avoid token bloat
 }
 
-/** Builds completion integrity nudge prompt listing unresolved tool failures across iterations. */
+const CODE_EDIT_TOOLS: ReadonlySet<string> = new Set([
+  "write_file",
+  "edit_file",
+  "multi_edit",
+]);
+
+function normalizeEditPathForVerify(p: unknown): string {
+  return String(p ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .toLowerCase();
+}
+
+function findUnverifiedWorkspaceEdits(
+  allToolCalls: ToolCall[],
+  excludedIds?: ReadonlySet<string>,
+): { unverifiedPaths: string[]; lspErrors: string[] } {
+  const lastEditByPath = new Map<string, { displayPath: string; idx: number }>();
+
+  for (let i = 0; i < allToolCalls.length; i++) {
+    const tc = allToolCalls[i];
+    if (excludedIds && excludedIds.has(tc.id)) continue;
+    if (tc.status !== "done" || !CODE_EDIT_TOOLS.has(tc.name)) continue;
+    const resObj = tc.result && typeof tc.result === "object" ? (tc.result as Record<string, unknown>) : null;
+    if (resObj?.isArtifact === true) continue;
+    const rawPath = String(tc.args?.path ?? resObj?.path ?? "").trim();
+    const norm = normalizeEditPathForVerify(rawPath);
+    if (!norm) continue;
+    lastEditByPath.set(norm, { displayPath: rawPath, idx: i });
+  }
+
+  if (lastEditByPath.size === 0) {
+    return { unverifiedPaths: [], lspErrors: [] };
+  }
+
+  const unverifiedPaths: string[] = [];
+  const lspErrors: string[] = [];
+  const seenErrorKeys = new Set<string>();
+
+  for (const [normPath, edit] of lastEditByPath.entries()) {
+    let verifiedAfterEdit = false;
+    for (let j = edit.idx + 1; j < allToolCalls.length; j++) {
+      const later = allToolCalls[j];
+      if (later.status !== "done") continue;
+      if (later.name === "run_command") {
+        verifiedAfterEdit = true;
+      } else if (later.name === "lsp_diagnostics") {
+        const diagScope = normalizeEditPathForVerify(later.args?.path);
+        if (!diagScope || diagScope === normPath) {
+          verifiedAfterEdit = true;
+          const resObj =
+            later.result && typeof later.result === "object"
+              ? (later.result as { diagnostics?: Array<{ path?: string; line?: number; severity?: string; message?: string }> })
+              : null;
+          if (Array.isArray(resObj?.diagnostics)) {
+            for (const d of resObj.diagnostics) {
+              if (d?.severity !== "error") continue;
+              const dPath = normalizeEditPathForVerify(d.path);
+              if (dPath && dPath !== normPath && diagScope !== normPath) continue;
+              const lineStr = typeof d.line === "number" ? `:${d.line}` : "";
+              const entry = `${d.path ?? edit.displayPath}${lineStr}: ${String(d.message ?? "error").slice(0, 140)}`;
+              if (!seenErrorKeys.has(entry) && lspErrors.length < 5) {
+                seenErrorKeys.add(entry);
+                lspErrors.push(entry);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!verifiedAfterEdit && unverifiedPaths.length < 5) {
+      unverifiedPaths.push(edit.displayPath);
+    }
+  }
+
+  return { unverifiedPaths, lspErrors };
+}
+
+/** Builds completion integrity nudge listing unresolved tool failures and unverified edits. */
 export function buildCompletionIntegrityNudge(
   allToolCalls: ToolCall[],
   deniedToolCallIds?: ReadonlySet<string>,
 ): string | null {
   const unresolvedFailures = findUnresolvedFailures(allToolCalls, deniedToolCallIds);
-  if (unresolvedFailures.length === 0) return null;
-  const failList = unresolvedFailures.map((f) => `- ${f.tool}(${f.path || "N/A"}): ${f.error}`).join("\n");
-  return `[System] Tool failures from earlier steps were not retried:\n${failList}\nAddress them or acknowledge them before completing.`;
+  const { unverifiedPaths, lspErrors } = findUnverifiedWorkspaceEdits(allToolCalls, deniedToolCallIds);
+  if (unresolvedFailures.length === 0 && unverifiedPaths.length === 0 && lspErrors.length === 0) {
+    return null;
+  }
+
+  const sections: string[] = [];
+  if (unresolvedFailures.length > 0) {
+    const failList = unresolvedFailures.map((f) => `- ${f.tool}(${f.path || "N/A"}): ${f.error}`).join("\n");
+    sections.push(
+      `[System] Tool failures from earlier steps were not retried:\n${failList}\nAddress them or acknowledge them before completing.`,
+    );
+  }
+  if (lspErrors.length > 0) {
+    const errList = lspErrors.map((e) => `- ${e}`).join("\n");
+    sections.push(
+      `[System] Post-edit diagnostics reported errors in modified files:\n${errList}\nFix these errors and re-run lsp_diagnostics or tests before completing.`,
+    );
+  }
+  if (unverifiedPaths.length > 0) {
+    const editList = unverifiedPaths.map((p) => `- ${p}`).join("\n");
+    sections.push(
+      `[System] Modified files have not been verified after the last edit:\n${editList}\nRun lsp_diagnostics or build/lint/typecheck/tests via run_command before completing.`,
+    );
+  }
+  return sections.join("\n\n");
 }
 
 /** Persists queued subagent completion reports as user-role messages in conversation history. */
@@ -3930,14 +3793,17 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     const mentions = parseMentions(req.message);
     let augmentedMessage = req.message;
     let systemPromptOverride: string | undefined;
+    let mentionTemperature: number | undefined;
     if (mentions.length > 0) {
-      const { contextBlock, systemPromptOverride: sp } =
+      const { contextBlock, systemPromptOverride: sp, temperatureOverride } =
         await buildMentionContext(user.id, mentions);
       if (sp) systemPromptOverride = sp;
+      if (typeof temperatureOverride === "number") mentionTemperature = temperatureOverride;
       if (contextBlock) {
         augmentedMessage = contextBlock + "\n\n" + req.message;
       }
     }
+    const effectiveTemperature = req.temperature ?? mentionTemperature;
 
     // Resolve and inline attachments
     let resolvedAtts: ResolvedAttachment[] = [];
@@ -4081,7 +3947,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           ? req.enabledTools
           : PUBLIC_BUILTIN_TOOLS.map((t) => t.name);
       toolSection =
-        "\n\n## Mode: Agent\nFull autonomous execution. Read, edit, and create files, and run commands. Verify changes after making them.";
+        "\n\n## Mode: Agent\nFull execution access. Inspect first, edit cleanly, and verify your changes.";
     }
 
     const isSimpleGreeting = /^(hi|hello|hey|greetings|good morning|good afternoon|good evening|howdy|sup|hi there|hello there)[.!\s]*$/i.test(req.message.trim());
@@ -4096,13 +3962,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       req.capabilities && req.capabilities.length > 0
         ? `\n\n## Runtime capabilities\n${req.capabilities.map((c) => `- ${c}`).join("\n")}`
         : "";
-    const discoveryBlock = await buildDiscoveryBlock(user.id);
-
-    // Build environment block so the agent knows its working directory,
-    // platform, and shell (like OpenCode's "Build Environment" section).
-    let envBlock = "";
+    let activeWs: Awaited<ReturnType<typeof getActiveWorkspace>> = null;
     try {
-      let activeWs = null;
       if (req.conversationId) {
         const conv = await db.conversation.findUnique({
           where: { id: req.conversationId },
@@ -4115,6 +3976,21 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       if (!activeWs) {
         activeWs = (await getActiveWorkspace(user.id)) || (await ensureDefaultWorkspace(user.id));
       }
+    } catch {
+      activeWs = null;
+    }
+
+    const runtimeAllowedMcpIds = Array.isArray(req.mcpServerIds) ? [...req.mcpServerIds] : undefined;
+    let loadedIntegrationsVersion = getIntegrationsVersion(user.id);
+    let discoveryBlock = await buildDiscoveryBlock(user.id, {
+      allowedMcpServerIds: runtimeAllowedMcpIds,
+      workspaceDir: activeWs?.rootDir,
+    });
+
+    // Build environment block so the agent knows its working directory,
+    // platform, and shell (like OpenCode's "Build Environment" section).
+    let envBlock = "";
+    try {
       if (activeWs) {
         const platform =
           req.capabilities?.find((c) => c.startsWith("os:"))?.slice(3) ||
@@ -4160,11 +4036,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     });
     const originalRequest = firstUserMsg?.content ?? "";
 
-    // Inject the original user request as a mission reminder so long
-    // conversations don't drift. This is similar to OpenCode's approach.
-    const missionBlock = originalRequest
-      ? `\n\n## Original Request (Mission)\n${originalRequest.slice(0, 2000)}`
-      : "";
+    // Inject the original user request only on multi-turn runs so turn 1 doesn't duplicate req.message.
+    const missionBlock =
+      originalRequest && originalRequest !== req.message
+        ? `\n\n## Original Request (Mission)\n${originalRequest.slice(0, 2000)}`
+        : "";
 
     // Response language dynamically follows the user's prompt (detected from message
     // text, UI language as fallback). Internal thinking and reasoning traces are conducted
@@ -4263,6 +4139,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     let emptyRetried = false;
     let emptyBarePromptTried = false;
     let thinkingOnlyNudged = false;
+    let forceLowThinking = false;
     // Completion-integrity nag (unresolved tool failures): injected into the
     // prompt before the model streams, so no duplicate "final answer" is
     // produced. Recomputed per iteration; never persisted.
@@ -4326,6 +4203,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     // final answer; when any exist and nothing else is pending, the finally
     // fires a wake so the client's sentinel synthesizes them.
     let drainedAfterAnswer = 0;
+    let drainedBgAfterAnswer = 0;
+    let drainCompletedBgCommandIntoLoop: (() => Promise<number>) | null = null;
 
     // Queued turn ids this run actually answered (recorded when the terminal
     // point breaks with the pending marker cleared). Reported in the `done`
@@ -4428,8 +4307,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       // Model capability lookups are constant within a run (provider/model
       // cannot change mid-run) — resolved once, reused by every iteration.
       let cachedReasoningState: Awaited<ReturnType<typeof getModelReasoningState>> | null = null;
-      let cachedByok: Awaited<ReturnType<typeof resolveByok>> | null = null;
+      let cachedByok: ResolvedProviderAuth | null = null;
       let cachedMaxOutput: number | undefined;
+      const resolvedMaxTokensByModel = new Map<string, number | undefined>();
+      const refreshedModelsForProvider = new Set<string>();
+      const screenshotImages: ResolvedImageData = new Map();
+      let screenshotImagesDisabled = false;
       const getRunModelContextWindow = async (): Promise<number | undefined> => {
         if (cachedContextWindow === undefined) {
           cachedContextWindow = (await getModelContextWindow(user.id, req.provider, req.model)) ?? 0;
@@ -4609,10 +4492,120 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         typeof req.maxIterations === "number" && req.maxIterations > 0
           ? req.maxIterations
           : MAX_ITERATIONS;
+      void runPluginHooks(
+        user.id,
+        "onTurnStart",
+        { conversationId: conversation.id, mode, model: req.model, provider: req.provider },
+        { cwd: activeWs?.rootDir },
+      ).catch(() => {});
+
       const convergenceDetector = new ConvergenceDetector();
+      const syncInMemoryToolCalls = (update: BackgroundCommandReconcileUpdate): void => {
+        applyBackgroundCommandUpdateToToolCalls(
+          allToolCalls as unknown as Array<Record<string, unknown>>,
+          update,
+        );
+      };
+      drainCompletedBgCommandIntoLoop = async (): Promise<number> => {
+        let drainedCount = 0;
+        const seenExecs = new Set<string>();
+        while (true) {
+          const completedCmd = getCompletedCommand(user.id, conversation.id);
+          if (!completedCmd) break;
+          const dedupKey = completedCmd.execId || `${completedCmd.command}:${completedCmd.completedAt}`;
+          if (seenExecs.has(dedupKey)) break;
+          seenExecs.add(dedupKey);
+          acknowledgeCompletedCommand(user.id, conversation.id, completedCmd.execId);
+          const cmdOk = completedCmd.exitCode === 0;
+          const status: "completed" | "failed" = cmdOk ? "completed" : "failed";
+          const commandId = `${user.id}:${conversation.id}:${completedCmd.execId}`;
+          const reconcileUpdate: BackgroundCommandReconcileUpdate = {
+            commandId,
+            execId: completedCmd.execId,
+            command: completedCmd.command,
+            status,
+            exitCode: completedCmd.exitCode ?? -1,
+            stdout: completedCmd.stdout,
+            stderr: completedCmd.stderr,
+          };
+          syncInMemoryToolCalls(reconcileUpdate);
+          await reconcileRunningCommandToolCalls(conversation.id, reconcileUpdate).catch(() => false);
+          emit({
+            type: "background_command_update",
+            conversationId: conversation.id,
+            commandId,
+            command: completedCmd.command,
+            status,
+            exitCode: completedCmd.exitCode ?? -1,
+            stdout: completedCmd.stdout.slice(-2000),
+            stderr: completedCmd.stderr.slice(-2000),
+          });
+          const resultContent = `[Background command completed: "${completedCmd.command}" (${cmdOk ? "completed" : "FAILED"}, exitCode=${completedCmd.exitCode ?? -1})]\n\n--- STDOUT ---\n${completedCmd.stdout}\n${completedCmd.stderr.trim() ? `--- STDERR ---\n${completedCmd.stderr}\n` : ""}`;
+          try {
+            const truncated = (await truncateToolOutput(resultContent, user.id)).content;
+            const row = await db.message.create({
+              data: {
+                conversationId: conversation.id,
+                role: "user",
+                content: truncated,
+              },
+            });
+            if (cachedRows.length > 0 && !cachedRows.some((c) => c.id === row.id)) {
+              cachedRows.push(toCachedRow(row));
+            }
+          } catch {
+            /* ignore persist errors */
+          }
+          drainedCount += 1;
+        }
+        return drainedCount;
+      };
+      const reconcileDeadBgCommandsAndEmit = async (): Promise<void> => {
+        try {
+          const items = await reconcileDeadBackgroundCommands(user.id, conversation.id);
+          for (const item of items) {
+            const terminalStatus = item.status === "running" ? "stopped" : item.status;
+            syncInMemoryToolCalls({
+              commandId: item.commandId,
+              execId: item.execId,
+              command: item.command,
+              status: terminalStatus,
+              exitCode: item.exitCode ?? null,
+              stdout: item.stdoutTail,
+              stderr: item.stderrTail,
+            });
+            emit({
+              type: "background_command_update",
+              conversationId: conversation.id,
+              commandId: item.commandId,
+              command: item.command,
+              status: terminalStatus,
+              exitCode: item.exitCode ?? null,
+              stdout: item.stdoutTail,
+              stderr: item.stderrTail,
+            });
+          }
+        } catch {
+          /* best-effort dead command reconciliation */
+        }
+      };
+
       for (let iter = 0; iter < effectiveMaxIterations; iter++) {
         if (signal?.aborted) {
           break;
+        }
+        await drainCompletedBgCommandIntoLoop();
+        if (iter === 0) {
+          await reconcileDeadBgCommandsAndEmit();
+        }
+        const curIntegrationsVersion = getIntegrationsVersion(user.id);
+        if (curIntegrationsVersion !== loadedIntegrationsVersion) {
+          loadedIntegrationsVersion = curIntegrationsVersion;
+          discoveryBlock = await buildDiscoveryBlock(user.id, {
+            allowedMcpServerIds: runtimeAllowedMcpIds,
+            workspaceDir: activeWs?.rootDir,
+          });
+          systemPrompt = recompose(baseSystemPrompt, emptyBarePromptTried);
         }
         // Auto-compact is limited to at most once per iteration (preventing loops
         // within a single turn), but can trigger in multiple distinct iterations.
@@ -4757,25 +4750,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         // protection window). Token estimates come from the memoized cache.
         let { messages: prunedHistory } = pruneOldToolOutputs(history, ctxConfig, tokenOf);
 
-        // Inject think-tag instruction only when the resolved reasoning plan
-        // will emit reasoning parameters (per the plan resolved below).
-        // Provider-level blanket injection is removed: it inflated the prompt
-        // for models that handle reasoning natively (e.g. MiniMax M3 uses
-        // the `reasoning_content` field, not text tags).
         const reasoningState =
           cachedReasoningState ?? (cachedReasoningState = await getModelReasoningState(user.id, req.provider, req.model));
         const rawUserLevel = (req.thinkingLevel as string | undefined) ?? reasoningState.userLevel;
         let anthropicMode: "adaptive" | "extended" = "adaptive";
         let reasoningPlan: ReasoningPlan | undefined;
-        const thinkPlan = resolveReasoningPlan({
-          providerId: req.provider,
-          userLevel: rawUserLevel,
-          caps: reasoningState.caps,
-          anthropicMode,
-        });
-const thinkInstruction = thinkPlan.kind === "params"
-          ? "\n\nCRITICAL: If you perform internal Chain-of-Thought reasoning or self-talk, enclose it strictly inside <think>...</think> tags before providing your final response prose."
-          : "";
         // Completion-integrity nag: fires BEFORE the model streams, so the
         // iteration that would otherwise finish already has the failure list
         // in its prompt (post-hoc injection re-answered after an
@@ -4783,8 +4762,8 @@ const thinkInstruction = thinkPlan.kind === "params"
         const integrityNudge = buildCompletionIntegrityNudge(allToolCalls, deniedToolCallIds);
         const iterSystemPrompt = scrubPromptString(
           integrityNudge
-            ? `${systemPrompt + thinkInstruction}\n\n${integrityNudge}`
-            : systemPrompt + thinkInstruction,
+            ? `${systemPrompt}\n\n${integrityNudge}`
+            : systemPrompt,
           securitySettings,
         ) ?? "";
 
@@ -4879,8 +4858,16 @@ const thinkInstruction = thinkPlan.kind === "params"
           imageData = await resolveHistoryImages(truncatedHistory, user.id, conversation.id);
         }
 
+        const activeToolImages =
+          isVisionModel && !screenshotImagesDisabled && screenshotImages.size > 0
+            ? screenshotImages
+            : undefined;
+
+        if (cachedByok?.expiresAt && Date.now() >= cachedByok.expiresAt - 120_000) {
+          cachedByok = null;
+        }
         // Build provider-specific message history and resolve reasoning-echo requirements.
-        const byok = cachedByok ?? (cachedByok = await resolveByok(user.id, req.provider).catch(() => null));
+        let byok = cachedByok ?? (cachedByok = await resolveProviderAuth(user.id, req.provider).catch(() => null));
         // Determines if reasoning_content must be echoed back on assistant messages.
         let echoReasoning =
           requiresReasoningEcho(byok?.baseUrl) ||
@@ -4896,6 +4883,7 @@ const thinkInstruction = thinkPlan.kind === "params"
             imageData,
             isVisionModel,
             echoReasoning,
+            activeToolImages,
           );
         }
         const tokensIn = estimateTokens(
@@ -4995,10 +4983,15 @@ const thinkInstruction = thinkPlan.kind === "params"
           }
         };
 
+        let authRefreshed = false;
         // Retry transient errors (network, 5xx, 429) with exponential backoff.
         for (let streamAttempt = 0; ; streamAttempt++) {
           // Snapshot segment count to roll back UI segments on retry failure.
           const segCountBefore = segments.length;
+          const iterToolImages =
+            isVisionModel && !screenshotImagesDisabled && screenshotImages.size > 0
+              ? screenshotImages
+              : undefined;
           iterContent = "";
           iterThinking = "";
           prevCleanedLen = 0;
@@ -5046,14 +5039,19 @@ const thinkInstruction = thinkPlan.kind === "params"
               streamSucceeded = true;
               throw new Error("__NO_MODEL__");
             }
-            let maxTokens = await getModelMaxOutput(
-              user.id,
-              req.provider,
-              apiModel,
-            );
-            if (maxTokens === undefined) {
-              await refreshProviderModels(user.id, req.provider as any);
-              maxTokens = await getModelMaxOutput(user.id, req.provider, apiModel);
+            let maxTokens: number | undefined;
+            if (resolvedMaxTokensByModel.has(apiModel)) {
+              maxTokens = resolvedMaxTokensByModel.get(apiModel);
+            } else {
+              maxTokens = apiModel === req.model
+                ? modelMaxOutput
+                : await getModelMaxOutput(user.id, req.provider, apiModel);
+              if (maxTokens === undefined && !refreshedModelsForProvider.has(req.provider)) {
+                refreshedModelsForProvider.add(req.provider);
+                await refreshProviderModels(user.id, req.provider as any).catch(() => {});
+                maxTokens = await getModelMaxOutput(user.id, req.provider, apiModel);
+              }
+              resolvedMaxTokensByModel.set(apiModel, maxTokens);
             }
             // No invented fallback for unknown models: OpenAI-compatible
             // providers (openai, openrouter, groq, …) treat
@@ -5087,15 +5085,20 @@ const thinkInstruction = thinkPlan.kind === "params"
               apiModel !== req.model
                 ? await getModelReasoningState(user.id, req.provider, apiModel)
                 : reasoningState;
+            const turnKind =
+              iter > 0 && truncatedHistory.some((m) => m.role === "tool")
+                ? "tool_followup"
+                : "initial";
             reasoningPlan = resolveReasoningPlan({
               providerId: req.provider,
-              userLevel: req.thinkingLevel ?? planReasoningState.userLevel,
+              userLevel: forceLowThinking ? "low" : (req.thinkingLevel ?? planReasoningState.userLevel),
               caps: planReasoningState.caps,
               maxTokens: maxTokens ?? undefined,
               anthropicMode,
               stripReasoning: forceDisableThinking,
               hostRejectsReasoning: hostRejectsReasoning(byok?.baseUrl),
               modelRejectsReasoning: modelRejectsReasoning(byok?.baseUrl, apiModel),
+              turnKind,
             });
             if (req.provider === "anthropic") {
               for await (const chunk of streamAnthropic(
@@ -5104,12 +5107,13 @@ const thinkInstruction = thinkPlan.kind === "params"
                 apiModel,
                 iterSystemPrompt,
                 truncatedHistory,
-                req.temperature,
+                effectiveTemperature,
                 signal,
                 anthropicTools,
                 maxTokens,
                 reasoningPlan,
                 imageData,
+                iterToolImages,
               )) {
                 if (chunk.type === "tools_rejected") {
                   toolsRejected = true;
@@ -5183,18 +5187,25 @@ const thinkInstruction = thinkPlan.kind === "params"
                 }
               }
             } else {
+              const hasVisionPayload = Boolean(
+                isVisionModel && ((imageData && imageData.size > 0) || (iterToolImages && iterToolImages.size > 0)),
+              );
               for await (const chunk of streamOpenAICompatible(
                 byok.baseUrl,
                 byok.apiKey,
                 apiModel,
                 messagesForModel as OpenAIMessage[],
-                req.temperature,
+                effectiveTemperature,
                 signal,
                 reasoningPlan,
                 openaiTools,
                 maxTokens,
                 req.provider,
                 conversation.id,
+                {
+                  initiator: iter === 0 ? "user" : "agent",
+                  hasVision: hasVisionPayload,
+                },
               )) {
                 if (chunk.type === "tools_rejected") {
                   toolsRejected = true;
@@ -5413,6 +5424,8 @@ const thinkInstruction = thinkPlan.kind === "params"
             }
 
             streamSucceeded = true;
+            DEAD_MODEL_404_COUNTS.delete(`${user.id}:${req.provider}:${usedApiModel ?? req.model}`);
+            DEAD_MODEL_404_COUNTS.delete(`${user.id}:${req.provider}:${req.model}`);
             break;
           } catch (err) {
             lastStreamError = err;
@@ -5448,6 +5461,16 @@ const thinkInstruction = thinkPlan.kind === "params"
             }
             // Retry with reasoning echo enabled if gateway returns 4xx when past thinking exists.
             const errStatus = getErrorStatusCode(err);
+            if (errStatus === 401 && !authRefreshed && byok?.refreshAuth) {
+              const refreshed: ResolvedProviderAuth | null = await byok.refreshAuth().catch(() => null);
+              if (refreshed) {
+                cachedByok = refreshed;
+                byok = refreshed;
+                authRefreshed = true;
+                streamAttempt--;
+                continue;
+              }
+            }
             if (
               !echoReasoning &&
               echoUpgradedThisIteration === false &&
@@ -5467,6 +5490,7 @@ const thinkInstruction = thinkPlan.kind === "params"
                 imageData,
                 isVisionModel,
                 true,
+                iterToolImages,
               );
               streamAttempt--; // do not consume the stream-attempt budget
               continue;
@@ -5533,6 +5557,7 @@ const thinkInstruction = thinkPlan.kind === "params"
                   imageData,
                   isVisionModel,
                   true,
+                  iterToolImages,
                 );
                 console.warn("[executor] Statusless upstream error — probing with reasoning-content echo:", err);
                 streamAttempt--; // do not consume a transient streamAttempt counter
@@ -5550,9 +5575,13 @@ const thinkInstruction = thinkPlan.kind === "params"
             // Clearing `imageData` covers the Anthropic path (which builds from
             // truncatedHistory+imageData each attempt); rebuilding
             // `messagesForModel` covers the OpenAI-compatible path (built once).
-            if (imageData && imageData.size > 0 && (status === 400 || status === 413 || status === 415 || status === 422)) {
+            if (
+              ((imageData && imageData.size > 0) || (!screenshotImagesDisabled && screenshotImages.size > 0)) &&
+              (status === 400 || status === 413 || status === 415 || status === 422)
+            ) {
               console.warn(`[executor] Upstream rejected image payload (status ${status}) — falling back to text-only representation:`, msg.slice(0, 120));
               imageData = undefined;
+              screenshotImagesDisabled = true;
               messagesForModel = toOpenAIMessagesWithTools(
                 iterSystemPrompt,
                 truncatedHistory,
@@ -5631,8 +5660,20 @@ const thinkInstruction = thinkPlan.kind === "params"
           const status = getErrorStatusCode(lastStreamError);
           if (status === 404) {
             enriched += `\n\nThis model may no longer be available on ${req.provider}. Try refreshing your model list in Settings → Providers, or switch to a different model.`;
-            // Auto-disable the dead model so it disappears from the selector
-            disableDeadModel(user.id, req.provider, req.model).catch(() => {});
+            const targetModelId = usedApiModel ?? req.model;
+            if (targetModelId && targetModelId !== "auto") {
+              const deadKey = `${user.id}:${req.provider}:${targetModelId}`;
+              const count = (DEAD_MODEL_404_COUNTS.get(deadKey) ?? 0) + 1;
+              if (!DEAD_MODEL_404_COUNTS.has(deadKey) && DEAD_MODEL_404_COUNTS.size >= MAX_DEAD_MODEL_404_ENTRIES) {
+                const oldestKey = DEAD_MODEL_404_COUNTS.keys().next().value;
+                if (oldestKey !== undefined) DEAD_MODEL_404_COUNTS.delete(oldestKey);
+              }
+              DEAD_MODEL_404_COUNTS.set(deadKey, count);
+              if (count >= 2 || isExplicitMissingModelError(lastStreamError)) {
+                DEAD_MODEL_404_COUNTS.delete(deadKey);
+                disableDeadModel(user.id, req.provider, targetModelId).catch(() => {});
+              }
+            }
           }
           emit({ type: "error", message: enriched, code: "STREAM_ERROR" });
           break;
@@ -5735,7 +5776,6 @@ const thinkInstruction = thinkPlan.kind === "params"
           if (openaiTools.length > 0 || anthropicTools.length > 0) {
             openaiTools = [];
             anthropicTools = [];
-            setToolsRejected(conversation.id, req.provider, req.model);
             // Also disable thinking — if a model has both issues (tool rejection
             // and empty responses with thinking), we want to eliminate both
             // variables on the retry rather than erroring out.
@@ -5782,7 +5822,6 @@ const thinkInstruction = thinkPlan.kind === "params"
             forceDisableThinking = true;
             openaiTools = [];
             anthropicTools = [];
-            setToolsRejected(conversation.id, req.provider, req.model);
             try {
               await db.message.create({
                 data: {
@@ -5818,6 +5857,7 @@ const thinkInstruction = thinkPlan.kind === "params"
         // edit_file). SKIP this nudge if we got native tool calls (they're
         // always well-formed — no need to nudge).
         if (
+          enabledTools.length > 0 &&
           nativeToolCalls.length === 0 &&
           toolCalls.length === 0 &&
           nudged < 2 &&
@@ -5843,16 +5883,12 @@ const thinkInstruction = thinkPlan.kind === "params"
           } catch {
             /* ignore persist errors */
           }
-          // Append the nudge as a tool-role message — the next iteration's
-          // history will include it, prompting the model to retry using
-          // the canonical ```tool_call fenced format.
           try {
             await db.message.create({
               data: {
                 conversationId: conversation.id,
-                role: "tool",
+                role: "user",
                 content: TOOL_NUDGE_MESSAGE,
-                toolCallId: `${assistantMsg.id}-nudge`,
               },
             });
           } catch {
@@ -5863,18 +5899,11 @@ const thinkInstruction = thinkPlan.kind === "params"
           continue;
         }
 
-        let cleaned =
+        const cleaned =
           collapseDuplicateLines(
             stripToolCallBlocks(iterContent) ||
             (toolCalls.length ? "" : iterContent),
           );
-
-        // Fallback: If the model produced 0 prose tokens (cleaned is empty) and 0 tool calls,
-        // but generated text in iterThinking (e.g. Gemini 3.1 Flash Lite emitting its final response text in reasoning channel),
-        // use iterThinking as the fallback prose content so the response is visible to the user instead of stopping silently.
-        if (!cleaned.trim() && toolCalls.length === 0 && iterThinking.trim()) {
-          cleaned = iterThinking.trim();
-        }
 
         if (cleaned) {
           fullContent += (fullContent ? "\n\n" : "") + cleaned;
@@ -5982,19 +6011,21 @@ const thinkInstruction = thinkPlan.kind === "params"
           }
 
           if (!cleaned.trim() && iterThinking.trim() && !thinkingOnlyNudged && !waitingOnSubagents) {
-            // Budget exhaustion with thinking-only output (see the empty
-            // response ladder above): raise to the documented registry max
-            // and retry before nudging — the model needs headroom to finish
-            // thinking AND answer.
             if (lastFinishReason === "length" && !budgetRetried) {
               const reg = await peekModelInRegistry(usedApiModel ?? req.model, req.provider, { core: true });
               if (reg?.maxOutput !== undefined && (maxTokensUsed === undefined || maxTokensUsed < reg.maxOutput)) {
                 budgetRetried = true;
                 budgetMaxTokens = reg.maxOutput;
+                if (normalizeThinkingLevel(rawUserLevel) === "default") {
+                  forceLowThinking = true;
+                }
                 continue;
               }
             }
             thinkingOnlyNudged = true;
+            if (normalizeThinkingLevel(rawUserLevel) === "default") {
+              forceLowThinking = true;
+            }
             try {
               await db.message.create({
                 data: {
@@ -6007,6 +6038,12 @@ const thinkInstruction = thinkPlan.kind === "params"
               /* ignore persist errors */
             }
             continue;
+          }
+
+          if (!cleaned.trim() && iterThinking.trim()) {
+            const fallbackProse = iterThinking.trim();
+            fullContent += (fullContent ? "\n\n" : "") + fallbackProse;
+            totalTokensOut += estimateTokens(fallbackProse);
           }
 
           // Before breaking, the subagent deferral above already handed any
@@ -6023,6 +6060,9 @@ const thinkInstruction = thinkPlan.kind === "params"
           // continue one more iteration to pick it up and answer it — never
           // break while a queued turn is unanswered. Check the late queue
           // first: a turn queued mid-iteration wins over the drained marker.
+          if ((await drainCompletedBgCommandIntoLoop()) > 0) {
+            continue;
+          }
           const lateQueued = takeQueuedUserTurns(user.id, conversation.id);
           if (lateQueued.length > 0) {
             queuedTurnsPending = [...queuedTurnsPending, ...lateQueued];
@@ -6239,12 +6279,30 @@ const thinkInstruction = thinkPlan.kind === "params"
           }
           const isBrowserTool = entry.toolName.startsWith("browser_");
           if (isBrowserTool) {
-            emit({ type: "ui_action", action: "switch_panel", panel: "browser" });
+            emit({
+              type: "ui_action",
+              action: "switch_panel",
+              panel: "browser",
+              sessionKey: resolveScopedBrowserKey(user.id || "default", `conv:${conversation.id}`),
+            });
           }
+          await runPluginHooks(
+            user.id,
+            "onPreToolUse",
+            {
+              conversationId: conversation.id,
+              toolCallId: entry.toolCallId,
+              toolName: entry.toolName,
+              args: entry.args,
+            },
+            { cwd: toolRootDir },
+          ).catch(() => {});
+
           const t0 = Date.now();
           const r = await runTool(entry.toolName, entry.args, {
             userId: user.id,
             conversationId: conversation.id,
+            browserSessionKey: `conv:${conversation.id}`,
             toolCallId: entry.toolCallId,
             emit,
             provider: req.provider,
@@ -6261,6 +6319,38 @@ const thinkInstruction = thinkPlan.kind === "params"
               emit({ type: "command_output", toolCallId: entry.toolCallId, text, running: true });
             },
           });
+
+          await runPluginHooks(
+            user.id,
+            "onPostToolUse",
+            {
+              conversationId: conversation.id,
+              toolCallId: entry.toolCallId,
+              toolName: entry.toolName,
+              ok: r.ok,
+            },
+            { cwd: toolRootDir },
+          ).catch(() => {});
+
+          if (r.ok && (entry.toolName === "install_mcp_server" || entry.toolName === "create_skill")) {
+            if (
+              entry.toolName === "install_mcp_server" &&
+              runtimeAllowedMcpIds &&
+              typeof r.result === "object" &&
+              r.result !== null &&
+              typeof (r.result as { serverId?: unknown }).serverId === "string"
+            ) {
+              const installedId = (r.result as { serverId: string }).serverId;
+              if (!runtimeAllowedMcpIds.includes(installedId)) {
+                runtimeAllowedMcpIds.push(installedId);
+              }
+            }
+            emit({
+              type: "ui_action",
+              action: "refresh_integrations",
+              target: entry.toolName === "install_mcp_server" ? "mcp" : "skills",
+            });
+          }
 
           // Duplicate Read Interceptor: catch repeated reads of the exact
           // same line range. Full-file reads carry no range fields; range
@@ -6398,25 +6488,34 @@ const thinkInstruction = thinkPlan.kind === "params"
           // when evaluation says "ask": explicit user deny rules and
           // architect-mode deny ("deny") are never overridden, and the SSRF
           // policy inside browserOpen still applies.
+          const isBrowserCall = tc.toolName.startsWith("browser_") || action === "browser.use";
+          const browserScopeKey = browserConversationScopeKey(user.id, conversation.id);
+          const liveBrowserUrl = isBrowserCall
+            ? getBrowserSession(
+                resolveScopedBrowserKey(user.id || "default", `conv:${conversation.id}`),
+              )?.url
+            : undefined;
           if (
-            tc.toolName === "browser_open" &&
             permissionMode === "ask" &&
-            isTrustedLoopbackBrowserOpen(tc.toolName, tc.args)
+            isTrustedLoopbackBrowserAction(tc.toolName, tc.args, liveBrowserUrl)
           ) {
             permissionMode = "allow";
             try {
               await audit(
                 user.id,
-                "browser_open_trusted_local",
+                "browser_trusted_local",
                 JSON.stringify({
+                  tool: tc.toolName,
                   url: String(
-                    (tc.args as Record<string, unknown> | null)?.url ?? "",
+                    (tc.args as Record<string, unknown> | null)?.url ?? liveBrowserUrl ?? "",
                   ).slice(0, 200),
                 }),
               );
             } catch {
               /* ignore audit failures */
             }
+          } else if (permissionMode === "ask" && isBrowserCall && hasBrowserUseSession(browserScopeKey)) {
+            permissionMode = "allow";
           }
 
           const entry: ToolEntry = {
@@ -6525,6 +6624,9 @@ const thinkInstruction = thinkPlan.kind === "params"
               // call of the same action.
               toolPermConfig = applyAlwaysAllowToConfig(toolPermConfig, action);
             }
+            if ((decision === "allow" || decision === "always_allow") && isBrowserCall) {
+              grantBrowserUseSession(browserScopeKey);
+            }
             if (decision === "deny") {
               entry.allowed = false;
               entry.denyReason = "Permission denied by the user.";
@@ -6599,6 +6701,25 @@ const thinkInstruction = thinkPlan.kind === "params"
               thought_signature: entry.thought_signature,
               thoughtSignature: entry.thoughtSignature,
             });
+            if (
+              toolName === "command_stop" &&
+              result.ok &&
+              typeof result.result === "object" &&
+              result.result !== null
+            ) {
+              const stopItem = (result.result as { item?: BackgroundCommandStatusItem }).item;
+              if (stopItem) {
+                syncInMemoryToolCalls({
+                  commandId: stopItem.commandId,
+                  execId: stopItem.execId,
+                  command: stopItem.command,
+                  status: "stopped",
+                  exitCode: stopItem.exitCode ?? null,
+                  stdout: stopItem.stdoutTail,
+                  stderr: stopItem.stderrTail,
+                });
+              }
+            }
 
             segments.push({
               kind: "tool_call",
@@ -6671,13 +6792,37 @@ const thinkInstruction = thinkPlan.kind === "params"
               resultContent = JSON.stringify(result.result);
             } else if (toolName === "get_subagent") {
               resultContent = JSON.stringify(result.result);
+            } else if (
+              toolName === "browser_screenshot" &&
+              typeof result.result === "object" &&
+              result.result !== null &&
+              typeof (result.result as { dataUrl?: unknown }).dataUrl === "string"
+            ) {
+              const dataUrl = (result.result as { dataUrl: string }).dataUrl;
+              const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
+              if (m) {
+                const mediaType = m[1];
+                const base64 = m[2];
+                const approxKb = Math.round((base64.length * 0.75) / 1024);
+                let attached = false;
+                if (base64.length * 0.75 <= 5 * 1024 * 1024) {
+                  if (screenshotImages.size >= 2) {
+                    const oldestKey = screenshotImages.keys().next().value;
+                    if (oldestKey) screenshotImages.delete(oldestKey);
+                  }
+                  screenshotImages.set(toolCallId, { mediaType, base64 });
+                  attached = true;
+                }
+                resultContent = `Captured browser screenshot (${mediaType}, ~${approxKb} KB).${isVisionModel && attached ? " Attached inline as image for visual inspection." : ""}`;
+              } else {
+                resultContent = JSON.stringify(result.result);
+              }
             } else {
               resultContent = JSON.stringify(result.result);
             }
             // Cap what the model sees (not what's stored/audited).
             // The SSE event already sent the full result to the frontend.
-            const rawModelResultContent = (await truncateToolOutput(resultContent, user.id)).content;
-            const modelResultContent = appendVerificationHint(toolName, result.ok, rawModelResultContent);
+            const modelResultContent = (await truncateToolOutput(resultContent, user.id)).content;
             await db.message.create({
               data: {
                 conversationId: conversation.id,
@@ -6844,27 +6989,8 @@ const thinkInstruction = thinkPlan.kind === "params"
         }
       }
 
-      // If a `run_command` was started in the background and has finished,
-      // inject its output as a tool result so the LLM sees it next iteration.
-      const completedCmd = getCompletedCommand(user.id, conversation.id);
-      if (completedCmd) {
-        acknowledgeCompletedCommand(user.id, conversation.id);
-        const cmdToolCallId = `bg-cmd-${Date.now()}`;
-        const cmdOk = !completedCmd.exitCode || completedCmd.exitCode === 0;
-        const resultContent = `Command: ${completedCmd.command} (${cmdOk ? "completed" : "FAILED"})\nExit code: ${completedCmd.exitCode ?? "?"}\n\n--- STDOUT ---\n${completedCmd.stdout}\n${completedCmd.stderr.trim() ? `--- STDERR ---\n${completedCmd.stderr}\n` : ""}`;
-        try {
-          await db.message.create({
-            data: {
-              conversationId: conversation.id,
-              role: "tool",
-              content: `<tool_result tool="command_completed" ok="${cmdOk}">${(await truncateToolOutput(resultContent, user.id)).content}</tool_result>`,
-              toolCallId: cmdToolCallId,
-            },
-          });
-        } catch {
-          /* ignore persist errors */
-        }
-      }
+      drainedBgAfterAnswer += await drainCompletedBgCommandIntoLoop();
+      await reconcileDeadBgCommandsAndEmit();
 
       // Final persist of the assistant message.
       // Grounded Context: when the provider reported usage on at least one
@@ -6974,6 +7100,16 @@ const thinkInstruction = thinkPlan.kind === "params"
       } catch {
         /* drain failures are handled per-entry inside the helper */
       }
+      // Also drain any background commands that finished while `isRunActive` was
+      // still true (between the final loop check and unregisterActiveRun) so
+      // they are persisted, reconciled, and wake-scheduled cleanly.
+      try {
+        if (drainCompletedBgCommandIntoLoop) {
+          drainedBgAfterAnswer += await drainCompletedBgCommandIntoLoop();
+        }
+      } catch {
+        /* ignore teardown drain failures */
+      }
       // Recheck deferred entries now that the gate is down: reports that
       // completed mid-run and never reached the queue are posted here, and
       // the entry's own completion fires the wake.
@@ -7005,11 +7141,11 @@ const thinkInstruction = thinkPlan.kind === "params"
       // get synthesized (the deferred-watcher path fires its own wake later).
       // Never wake on an abort — the user explicitly stopped the run; an
       // autoWake sentinel would be a fresh agent turn they didn't ask for.
-      if (drainedAfterAnswer > 0 && !signal?.aborted) {
+      if ((drainedAfterAnswer > 0 || drainedBgAfterAnswer > 0) && !signal?.aborted) {
         const undeliveredNow = getSubagents(user.id, conversation.id).filter(
           (sa) => !isSubagentReportDelivered(user.id, conversation.id, sa.id),
         );
-        if (undeliveredNow.length === 0) {
+        if (drainedBgAfterAnswer > 0 || undeliveredNow.length === 0) {
           try {
             grantAndPublishWake(user.id, conversation.id);
           } catch {
@@ -7066,6 +7202,7 @@ export async function testProvider(
   apiKey?: string,
   baseUrlOverride?: string,
   model?: string,
+  options?: { preResolved?: boolean },
 ): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
   const t0 = Date.now();
   try {
@@ -7074,7 +7211,18 @@ export async function testProvider(
     if (!apiKey && info?.requiresKey !== false) {
       return { ok: false, error: "No API key provided." };
     }
-    const baseUrl = (baseUrlOverride || info?.baseUrl || "").replace(/\/$/, "");
+    let resolvedKey = apiKey;
+    let baseUrl = (baseUrlOverride || info?.baseUrl || "").replace(/\/$/, "");
+    if (provider === "github-copilot" && apiKey && !options?.preResolved) {
+      const copilotAuth = await resolveProviderAuthFromPlaintext(
+        provider,
+        apiKey,
+        baseUrlOverride,
+        { forceRefresh: true },
+      );
+      resolvedKey = copilotAuth.apiKey;
+      baseUrl = copilotAuth.baseUrl.replace(/\/$/, "");
+    }
 
     if (provider === "anthropic") {
       // Resolve dynamically: explicit model, else first live catalog entry.
@@ -7114,7 +7262,7 @@ export async function testProvider(
       const headers = buildProviderHeaders({
         providerId: provider,
         baseUrl,
-        apiKey,
+        apiKey: resolvedKey,
         acceptStream: false,
       });
       const modelsResp = await safeProviderFetch(resolveProviderModelsUrl(provider, baseUrl), {
@@ -7154,7 +7302,7 @@ export async function testProvider(
       const headers = buildProviderHeaders({
         providerId: provider,
         baseUrl,
-        apiKey,
+        apiKey: resolvedKey,
         acceptStream: false,
       });
       const freshTestHeaders = () => refreshRequestId({ ...headers });
@@ -7179,45 +7327,45 @@ export async function testProvider(
         headers: freshTestHeaders(),
         body: JSON.stringify(testBody),
       });
-      const isZen = isZenProvider(provider, baseUrl);
-      if (!useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZen) {
-        markResponsesRequired(baseUrl, testM);
-        const fallbackUrl = resolveProviderUrls(baseUrl).responsesUrl;
-        const fallbackBody = buildResponsesRequestBody({
-          model: testM,
-          messages: [{ role: "user", content: "ping" }],
-          maxTokens: PROVIDER_PING_MAX_OUTPUT_TOKENS,
-          stream: false,
-          providerId: provider,
-        });
-        resp = await safeProviderFetch(fallbackUrl, {
-          method: "POST",
-          headers: freshTestHeaders(),
-          body: JSON.stringify(fallbackBody),
-        });
-      } else if (useResponses && ZEN_PROTOCOL_FAILOVER_STATUSES.has(resp.status) && isZen) {
-        clearResponsesRequired(baseUrl, testM);
-        const fallbackUrl = resolveProviderUrls(baseUrl).completionsUrl;
-        resp = await safeProviderFetch(fallbackUrl, {
-          method: "POST",
-          headers: freshTestHeaders(),
-          body: JSON.stringify({ model: testM, messages: [{ role: "user", content: "ping" }], max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS }),
-        });
+      if (await probeShouldFailoverProtocol(resp, provider, baseUrl)) {
+        if (!useResponses) {
+          markResponsesRequired(baseUrl, testM);
+          const fallbackUrl = resolveProviderUrls(baseUrl).responsesUrl;
+          const fallbackBody = buildResponsesRequestBody({
+            model: testM,
+            messages: [{ role: "user", content: "ping" }],
+            maxTokens: PROVIDER_PING_MAX_OUTPUT_TOKENS,
+            stream: false,
+            providerId: provider,
+          });
+          resp = await safeProviderFetch(fallbackUrl, {
+            method: "POST",
+            headers: freshTestHeaders(),
+            body: JSON.stringify(fallbackBody),
+          });
+        } else {
+          clearResponsesRequired(baseUrl, testM);
+          const fallbackUrl = resolveProviderUrls(baseUrl).completionsUrl;
+          resp = await safeProviderFetch(fallbackUrl, {
+            method: "POST",
+            headers: freshTestHeaders(),
+            body: JSON.stringify({ model: testM, messages: [{ role: "user", content: "ping" }], max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS }),
+          });
+        }
       }
       if (resp.ok) {
         return { ok: true, latencyMs: Date.now() - t0 };
       }
+      const text = await resp.text().catch(() => "");
+      const detail = describeProviderError(resp.status, text, provider);
       if (resp.status === 401 || resp.status === 403) {
-        const text = await resp.text().catch(() => "");
-        const detail = describeProviderError(resp.status, text, provider);
         return {
           ok: false,
           latencyMs: Date.now() - t0,
           error: detail.message || `HTTP ${resp.status}: Invalid API Key. ${text.slice(0, 200)}`,
         };
       }
-      const text = await resp.text().catch(() => "");
-      lastError = `HTTP ${resp.status}: ${text.slice(0, 300)}`;
+      lastError = detail.message || `HTTP ${resp.status}: ${text.slice(0, 300)}`;
     }
 
     return {

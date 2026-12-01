@@ -14,10 +14,10 @@ describe("Tool lock key coverage (cross-loop serialization safety)", () => {
     expect(uncovered).toEqual([]);
   });
 
-  it("classifies command lifecycle tools as stateful serial command category", () => {
+  it("classifies run_command as serial per user while keeping command_stop lock-free to prevent deadlocks", () => {
     const serialKey = toolLockKey("run_command", { command: "npm test" }, ctx);
-    expect(serialKey).toBe(toolLockKey("command_stop", { commandId: "x" }, ctx));
     expect(serialKey).toBe(`cmd:${ctx.userId}`);
+    expect(toolLockKey("command_stop", { commandId: "x" }, ctx)).toBeNull();
   });
 
   it("classifies readers/writers and arbitrary tools as file-system (serialized per path)", () => {
@@ -28,9 +28,10 @@ describe("Tool lock key coverage (cross-loop serialization safety)", () => {
       "multi_edit",
       "grep",
       "read_doc",
-      "generate_ppt",
-      "generate_doc",
-      "generate_pdf",
+      "office_inspect",
+      "office_edit_docx",
+      "office_edit_pptx",
+      "office_edit_xlsx",
       "create_skill",
       "mcp_call",
       "plugin_call",
@@ -58,6 +59,7 @@ describe("Removed tools (no longer in the product)", () => {
     "move_file",
     "copy_file",
     "organize_files",
+    "office_list",
   ];
 
   it("does not expose any removed tool in BUILTIN_TOOLS", () => {
@@ -92,9 +94,9 @@ describe("Tool lock keys (per-path concurrency control)", () => {
       .not.toBe(toolLockKey("edit_file", { path: "src/a.ts" }, { userId: "u2" }));
   });
 
-  it("gives command tools a single serial key per user", () => {
-    expect(toolLockKey("run_command", { command: "npm test" }, ctx))
-      .toBe(toolLockKey("command_stop", { commandId: "x" }, ctx));
+  it("gives run_command a single serial key per user and keeps command_stop non-blocking", () => {
+    expect(toolLockKey("run_command", { command: "npm test" }, ctx)).toBe(`cmd:${ctx.userId}`);
+    expect(toolLockKey("command_stop", { commandId: "x" }, ctx)).toBeNull();
     expect(toolLockKey("run_command", { command: "a" }, { userId: "u1" }))
       .not.toBe(toolLockKey("run_command", { command: "a" }, { userId: "u2" }));
   });
@@ -286,9 +288,9 @@ describe("Empirical Stress-Test: formatZodError & Tool Zod Validation", () => {
     const withoutZodFormat = Object.keys(invalidResults).filter((name) => !invalidResults[name].usesFormatZodError);
 
     expect(withoutZodFormat).toContain("create_artifact");
-    expect(withoutZodFormat).toContain("command_stop");
     expect(withoutZodFormat).toContain("todo_clear");
     // Fixed tools must now use formatZodError (validation enforced):
+    expect(withZodFormat).toContain("command_stop");
     expect(withZodFormat).toContain("browser_screenshot");
     expect(withZodFormat).toContain("browser_extract");
     expect(withZodFormat).toContain("browser_go_back");
@@ -462,6 +464,13 @@ describe("Empirical Stress-Test: Browser Tool Return Value Structures", () => {
       "browser_scroll",
       "browser_press",
       "browser_close",
+      "browser_hover",
+      "browser_select",
+      "browser_wait",
+      "browser_reload",
+      "browser_console",
+      "browser_errors",
+      "browser_download",
     ];
 
     for (const toolName of browserTools) {

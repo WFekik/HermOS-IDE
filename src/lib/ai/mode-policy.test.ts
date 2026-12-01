@@ -21,6 +21,9 @@ describe("modeToolDenyReason", () => {
       "browser_click",
       "browser_type",
       "http_fetch",
+      "office_edit_docx",
+      "office_edit_pptx",
+      "office_edit_xlsx",
     ]) {
       expect(modeToolDenyReason("architect", tool)).toMatch(/Architect mode/);
     }
@@ -32,6 +35,8 @@ describe("modeToolDenyReason", () => {
       "list_directory",
       "grep",
       "web_search",
+      "glob",
+      "office_inspect",
       "create_artifact",
       "spawn_subagent",
       "get_subagent",

@@ -8,12 +8,16 @@ describe("Tool read/write classification", () => {
     expect(isReadOnlyTool("grep")).toBe(true);
     expect(isReadOnlyTool("glob")).toBe(true);
     expect(isReadOnlyTool("list_directory")).toBe(true);
+    expect(isReadOnlyTool("office_inspect")).toBe(true);
     expect(isReadOnlyTool("web_search")).toBe(true);
     // http_fetch is gated as ask mode by default to prevent silent exfiltration
     expect(isReadOnlyTool("http_fetch")).toBe(false);
 
     expect(isReadOnlyTool("edit_file")).toBe(false);
     expect(isReadOnlyTool("write_file")).toBe(false);
+    expect(isReadOnlyTool("office_edit_docx")).toBe(false);
+    expect(isReadOnlyTool("office_edit_pptx")).toBe(false);
+    expect(isReadOnlyTool("office_edit_xlsx")).toBe(false);
     expect(isReadOnlyTool("run_command")).toBe(false);
     expect(isReadOnlyTool("command_stop")).toBe(false);
   });
@@ -22,7 +26,12 @@ describe("Tool read/write classification", () => {
     expect(isWriteTool("write_file")).toBe(true);
     expect(isWriteTool("edit_file")).toBe(true);
     expect(isWriteTool("multi_edit")).toBe(true);
-    expect(isWriteTool("todo_write")).toBe(true);
+    expect(isWriteTool("office_edit_docx")).toBe(true);
+    expect(isWriteTool("office_edit_pptx")).toBe(true);
+    expect(isWriteTool("office_edit_xlsx")).toBe(true);
+    expect(isReadOnlyTool("todo_write")).toBe(true);
+    expect(isWriteTool("todo_write")).toBe(false);
+    expect(isWriteTool("office_inspect")).toBe(false);
     expect(isWriteTool("run_command")).toBe(true);
 
     expect(isWriteTool("read_file")).toBe(false);
@@ -44,6 +53,24 @@ describe("Tool read/write classification", () => {
         continue;
       }
       expect(readOnly && write, `${t.name} classified as both read-only and write`).toBe(false);
+    }
+  });
+
+  it("excludes retired Office template tools and registers real Office tools", () => {
+    const names = new Set(BUILTIN_TOOLS.map((t) => t.name));
+    for (const retired of [
+      "generate_ppt",
+      "init_presentation",
+      "add_presentation_slide",
+      "update_presentation_slide",
+      "generate_doc",
+      "generate_pdf",
+      "office_list",
+    ]) {
+      expect(names.has(retired), `${retired} should be removed`).toBe(false);
+    }
+    for (const realTool of ["office_inspect", "office_edit_docx", "office_edit_pptx", "office_edit_xlsx"]) {
+      expect(names.has(realTool), `${realTool} should be registered`).toBe(true);
     }
   });
 });

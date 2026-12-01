@@ -95,14 +95,14 @@ describe("enqueueSubagentReport / drainSubagentReports", () => {
     expect(drainSubagentReports(USER, CONV)).toHaveLength(1);
   });
 
-  it("caps queued reports at 50 per conversation (newest dropped)", () => {
+  it("caps queued reports at 50 per conversation (oldest evicted)", () => {
     for (let i = 0; i < 55; i++) {
       enqueueSubagentReport(USER, CONV, `sa-cap-${i}`);
     }
     const drained = drainSubagentReports(USER, CONV);
     expect(drained).toHaveLength(50);
-    expect(drained[0].subagentId).toBe("sa-cap-0");
-    expect(drained[49].subagentId).toBe("sa-cap-49");
+    expect(drained[0].subagentId).toBe("sa-cap-5");
+    expect(drained[49].subagentId).toBe("sa-cap-54");
   });
 
   it("keeps queues isolated per user:conversation", () => {

@@ -94,6 +94,54 @@ describe("buildCompletionIntegrityNudge", () => {
     const calls = [failedCall("c1", "run_command", "src/a.ts")];
     expect(buildCompletionIntegrityNudge(calls)).toBe(buildCompletionIntegrityNudge(calls));
   });
+
+  it("nudges when modified workspace files lack post-edit diagnostics or test verification", () => {
+    const calls = [
+      call({ id: "e1", name: "edit_file", args: { path: "src/app.ts" }, status: "done", result: { path: "src/app.ts" } }),
+    ];
+    const nudge = buildCompletionIntegrityNudge(calls);
+    expect(nudge).not.toBeNull();
+    expect(nudge!).toContain("Modified files have not been verified after the last edit");
+    expect(nudge!).toContain("- src/app.ts");
+  });
+
+  it("returns null after modified files are verified by clean lsp_diagnostics or passing run_command", () => {
+    const callsWithDiag = [
+      call({ id: "e1", name: "edit_file", args: { path: "src/app.ts" }, status: "done", result: { path: "src/app.ts" } }),
+      call({ id: "d1", name: "lsp_diagnostics", args: { path: "src/app.ts" }, status: "done", result: { diagnostics: [] } }),
+    ];
+    expect(buildCompletionIntegrityNudge(callsWithDiag)).toBeNull();
+
+    const callsWithCmd = [
+      call({ id: "e1", name: "write_file", args: { path: "src/app.ts" }, status: "done", result: { path: "src/app.ts" } }),
+      call({ id: "r1", name: "run_command", args: { command: "npm test" }, status: "done" }),
+    ];
+    expect(buildCompletionIntegrityNudge(callsWithCmd)).toBeNull();
+  });
+
+  it("nudges when post-edit lsp_diagnostics reports errors on modified files", () => {
+    const calls = [
+      call({ id: "e1", name: "edit_file", args: { path: "src/app.ts" }, status: "done", result: { path: "src/app.ts" } }),
+      call({
+        id: "d1",
+        name: "lsp_diagnostics",
+        args: { path: "src/app.ts" },
+        status: "done",
+        result: { diagnostics: [{ path: "src/app.ts", line: 12, severity: "error", message: "Type 'string' is not assignable" }] },
+      }),
+    ];
+    const nudge = buildCompletionIntegrityNudge(calls);
+    expect(nudge).not.toBeNull();
+    expect(nudge!).toContain("Post-edit diagnostics reported errors");
+    expect(nudge!).toContain("src/app.ts:12");
+  });
+
+  it("does not require post-edit verification for artifact files", () => {
+    const calls = [
+      call({ id: "w1", name: "write_file", args: { path: "artifacts/plan.md" }, status: "done", result: { isArtifact: true, path: "artifacts/plan.md" } }),
+    ];
+    expect(buildCompletionIntegrityNudge(calls)).toBeNull();
+  });
 });
 
 describe("streamOpenAICompatible - Responses API deduplication", () => {
@@ -173,6 +221,42 @@ describe("streamOpenAICompatible - Responses API deduplication", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("passes Copilot initiator and vision headers when configured", async () => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'));
+        controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    try {
+      for await (const _ of streamOpenAICompatible(
+        "https://api.individual.githubcopilot.com",
+        "jwt-tok",
+        "gpt-4o",
+        [{ role: "user", content: "hi" }],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "github-copilot",
+        "sess-1",
+        { initiator: "agent", hasVision: true },
+      )) {
+        // drain
+      }
+      const headers = fetchSpy.mock.calls[0]?.[1]?.headers as Record<string, string>;
+      expect(headers["X-Initiator"]).toBe("agent");
+      expect(headers["Copilot-Vision-Request"]).toBe("true");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe("applyCompactionWindow - Chronological Placement and Context Retention", () => {
@@ -218,5 +302,592 @@ describe("applyCompactionWindow - Chronological Placement and Context Retention"
     expect(result[1].content).toContain("<context_summary");
     expect(result[2].content).toBe("New question 1");
     expect(result[result.length - 1].content).toBe("Answer 2");
+  });
+});
+
+describe("executeChat background command teardown drain & wake", () => {
+  it("drains background command that finished after final loop check, reconciles DB card, and triggers wake", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const workspaceMod = await import("@/lib/workspace");
+    const subagentQueue = await import("@/lib/ai/subagent-queue");
+    const subagentDelivery = await import("@/lib/ai/subagent-delivery");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-td-${Date.now()}`;
+    const convId = `conv-td-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "Test", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Teardown test", mode: "agent" },
+    });
+    await db.message.create({
+      data: {
+        conversationId: convId,
+        role: "assistant",
+        content: "Started dev server",
+        toolCalls: JSON.stringify([
+          {
+            id: "tc-bg-1",
+            name: "run_command",
+            status: "running",
+            result: {
+              status: "running",
+              running: true,
+              commandId: `${uid}:${convId}:exec_td`,
+              command: "npm run build",
+            },
+          },
+        ]),
+      },
+    });
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "openai",
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1",
+      row: {
+        id: "pk-td",
+        userId: uid,
+        provider: "openai",
+        encryptedKey: "enc",
+        baseUrl: null,
+        models: null,
+        isActive: true,
+      } as never,
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/chat/completions") || url.includes("/responses")) {
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"content":"All set."}}]}\n\ndata: [DONE]\n\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    let activeRunDropped = false;
+    let commandConsumed = false;
+    vi.spyOn(workspaceMod, "isBackgroundCommandAlive").mockImplementation(() => !activeRunDropped);
+    vi.spyOn(subagentQueue, "unregisterActiveRun").mockImplementation(() => {
+      activeRunDropped = true;
+    });
+    vi.spyOn(workspaceMod, "getCompletedCommand").mockImplementation(() => {
+      if (activeRunDropped && !commandConsumed) {
+        return {
+          command: "npm run build",
+          stdout: "Build succeeded",
+          stderr: "",
+          exitCode: 0,
+          completedAt: Date.now(),
+          execId: "exec_td",
+        };
+      }
+      return null;
+    });
+    vi.spyOn(workspaceMod, "acknowledgeCompletedCommand").mockImplementation(() => {
+      commandConsumed = true;
+    });
+    subagentDelivery.clearAllWakeGrants(uid, convId);
+
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "Test", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "check status",
+          provider: "openai",
+          model: "gpt-4o",
+        },
+        emit: (e) => events.push(e as { type: string; [k: string]: unknown }),
+      });
+
+      expect(commandConsumed).toBe(true);
+      expect(subagentDelivery.hasPendingWakeGrant(uid, convId)).toBe(true);
+      expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "background_command_update",
+        conversationId: convId,
+        commandId: `${uid}:${convId}:exec_td`,
+        status: "completed",
+        exitCode: 0,
+      }),
+    );
+
+      const msgs = await db.message.findMany({ where: { conversationId: convId } });
+      expect(msgs.some((m) => m.role === "user" && m.content.includes("[Background command completed:"))).toBe(true);
+      const prevAsst = msgs.find((m) => m.role === "assistant" && m.content === "Started dev server");
+      const parsedTcs = JSON.parse(prevAsst!.toolCalls!) as Array<Record<string, unknown>>;
+      expect(parsedTcs[0].status).toBe("done");
+      expect((parsedTcs[0].result as { status: string; running: boolean }).status).toBe("completed");
+      expect((parsedTcs[0].result as { running: boolean }).running).toBe(false);
+    } finally {
+      subagentDelivery.clearAllWakeGrants(uid, convId);
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("testProvider github-copilot pre-resolved & token exchange", () => {
+  it("skips Copilot token re-exchange when preResolved is true and exchanges OAuth token when false", async () => {
+    const { testProvider } = await import("@/lib/ai/executor");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/copilot_internal/v2/token")) {
+        return new Response(
+          JSON.stringify({
+            token: "tid=exchanged-jwt",
+            expires_at: Math.floor(Date.now() / 1000) + 1800,
+            endpoints: { api: "https://api.individual.githubcopilot.com" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "https://api.individual.githubcopilot.com/models") {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    try {
+      const preResolvedRes = await testProvider(
+        "github-copilot",
+        "tid=session-jwt",
+        "https://api.individual.githubcopilot.com",
+        "gpt-4o",
+        { preResolved: true },
+      );
+      expect(preResolvedRes.ok).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0]?.[0])).toBe("https://api.individual.githubcopilot.com/models");
+
+      fetchSpy.mockClear();
+      const rawOAuthRes = await testProvider("github-copilot", "gho_test_oauth_token", undefined, "gpt-4o");
+      expect(rawOAuthRes.ok).toBe(true);
+      expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes("/copilot_internal/v2/token"))).toBe(true);
+      expect(fetchSpy.mock.calls.some((c) => String(c[0]) === "https://api.individual.githubcopilot.com/models")).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("executeChat multimodal retry fallback and cachedByok proactive refresh", () => {
+  it("drops screenshot tool images and Copilot-Vision-Request header after 415 vision rejection and refreshes expiring cachedByok", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const permissionsMod = await import("@/lib/permissions");
+    const toolsMod = await import("@/lib/ai/tools");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    vi.spyOn(permissionsMod, "getPermissions").mockResolvedValue({
+      rules: [{ action: "browser.use", mode: "allow" }],
+      autoAllowReadonly: true,
+    });
+
+    const uid = `u-vis-${Date.now()}`;
+    const convId = `conv-vis-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "Vision", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Vision fallback", mode: "agent" },
+    });
+
+    const resolveSpy = vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "github-copilot",
+      apiKey: "jwt-initial",
+      baseUrl: "https://api.individual.githubcopilot.com",
+      expiresAt: Date.now() + 30_000, // within 120s proactive refresh window
+      row: {
+        id: "pk-vis",
+        userId: uid,
+        provider: "github-copilot",
+        encryptedKey: "enc",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "gpt-4o", enabled: true }]),
+        isActive: true,
+      } as never,
+    });
+
+    const runToolSpy = vi.spyOn(toolsMod, "runTool").mockResolvedValue({
+      ok: true,
+      result: {
+        dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+      },
+    });
+
+    const seenVisionHeaders: Array<string | undefined> = [];
+    const seenToolImagePayloads: boolean[] = [];
+    let chatCall = 0;
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/chat/completions") && !url.includes("/responses")) {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      chatCall++;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenVisionHeaders.push(headers["Copilot-Vision-Request"]);
+      const bodyStr = typeof init?.body === "string" ? init.body : "";
+      seenToolImagePayloads.push(bodyStr.includes("image_url"));
+
+      if (chatCall === 1) {
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-shot-1","type":"function","function":{"name":"browser_screenshot","arguments":"{}"}}]}}]}\n\n',
+              ),
+            );
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (chatCall === 2) {
+        return new Response(JSON.stringify({ error: { message: "image payload rejected" } }), {
+          status: 415,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const sse = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Recovered text-only."}}]}\n\n'));
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "Vision", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "take a screenshot",
+          provider: "github-copilot",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => events.push(e as { type: string; [k: string]: unknown }),
+      });
+
+      expect(chatCall).toBe(3);
+      // Iteration 1 (no image), Iteration 2 attempt 1 (has screenshot image -> 400), Iteration 2 attempt 2 (fallback text-only)
+      expect(seenVisionHeaders).toEqual([undefined, "true", undefined]);
+      expect(seenToolImagePayloads).toEqual([false, true, false]);
+      expect(events.some((e) => e.type === "delta" && e.content === "Recovered text-only.")).toBe(true);
+      // cachedByok had expiresAt within 120s, so iteration 2 proactively re-resolved auth
+      expect(resolveSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      runToolSpy.mockRestore();
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("omits inline image attachment notice when browser_screenshot exceeds 5 MB", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const permissionsMod = await import("@/lib/permissions");
+    const toolsMod = await import("@/lib/ai/tools");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    vi.spyOn(permissionsMod, "getPermissions").mockResolvedValue({
+      rules: [{ action: "browser.use", mode: "allow" }],
+      autoAllowReadonly: true,
+    });
+
+    const uid = `u-bigshot-${Date.now()}`;
+    const convId = `conv-bigshot-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "BigShot", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Big screenshot", mode: "agent" },
+    });
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "openai",
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1",
+      row: {
+        id: "pk-bigshot",
+        userId: uid,
+        provider: "openai",
+        encryptedKey: "enc",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "gpt-4o", enabled: true }]),
+        isActive: true,
+      } as never,
+    });
+
+    const oversizedBase64 = "A".repeat(7_000_000); // ~5.25 MB decoded
+    const runToolSpy = vi.spyOn(toolsMod, "runTool").mockResolvedValue({
+      ok: true,
+      result: {
+        dataUrl: `data:image/png;base64,${oversizedBase64}`,
+      },
+    });
+
+    let callNum = 0;
+    let secondReqBody = "";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/chat/completions") && !url.includes("/responses")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      callNum++;
+      if (callNum === 1) {
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-big-1","type":"function","function":{"name":"browser_screenshot","arguments":"{}"}}]}}]}\n\n',
+              ),
+            );
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      secondReqBody = typeof init?.body === "string" ? init.body : "";
+      const sse = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Done."}}]}\n\n'));
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "BigShot", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "take large screenshot",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: () => {},
+      });
+
+      const msgs = await db.message.findMany({ where: { conversationId: convId, role: "tool" } });
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0]?.content).toContain("Captured browser screenshot (image/png");
+      expect(msgs[0]?.content).not.toContain("Attached inline as image for visual inspection.");
+      expect(secondReqBody).not.toContain("image_url");
+    } finally {
+      runToolSpy.mockRestore();
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("executeChat unified browser.use session approval & thinking-only recovery", () => {
+  it("approves browser.use once via allow decision and skips re-prompting for subsequent browser calls in the session", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const toolsMod = await import("@/lib/ai/tools");
+    const permissionsMod = await import("@/lib/permissions");
+    const promptMod = await import("@/lib/permissions-prompt");
+    const { executeChat, clearConversationCache } = await import("@/lib/ai/executor");
+
+    const uid = `u-brw-${Date.now()}`;
+    const convId = `conv-brw-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "BrowserUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Browser session perm", mode: "agent" },
+    });
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "openai",
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1",
+      row: {
+        id: "pk-brw",
+        userId: uid,
+        provider: "openai",
+        encryptedKey: "enc",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "gpt-4o", enabled: true }]),
+        isActive: true,
+      } as never,
+    });
+    vi.spyOn(permissionsMod, "getPermissions").mockResolvedValue({
+      rules: [{ action: "browser.use", mode: "ask" }],
+      autoAllowReadonly: true,
+    });
+
+    const runToolSpy = vi.spyOn(toolsMod, "runTool").mockResolvedValue({
+      ok: true,
+      result: { snapshot: "@e1 button" },
+    });
+
+    let chatCall = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/chat/completions") && !url.includes("/responses")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      chatCall++;
+      const ssePayload =
+        chatCall === 1
+          ? 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-b1","type":"function","function":{"name":"browser_open","arguments":"{\\"url\\":\\"https://example.com\\"}"}},{"index":1,"id":"tc-b2","type":"function","function":{"name":"browser_click","arguments":"{\\"ref\\":\\"@e1\\"}"}}]}}]}\n\ndata: [DONE]\n\n'
+          : 'data: {"choices":[{"delta":{"content":"Clicked."}}]}\n\ndata: [DONE]\n\n';
+      const sse = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(ssePayload));
+          controller.close();
+        },
+      });
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+
+    const permissionEvents: Array<{ approvalId?: string; action?: string }> = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "BrowserUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "open example.com and click button",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => {
+          if (e.type === "tool_call_permission") {
+            permissionEvents.push({ approvalId: e.approvalId, action: e.action });
+            if (e.approvalId) {
+              promptMod.resolvePendingApproval(uid, e.approvalId, "allow");
+            }
+          }
+        },
+      });
+
+      // One "allow" decision on browser.use covers both browser_open and browser_click.
+      expect(permissionEvents).toHaveLength(1);
+      expect(permissionEvents[0]?.action).toBe("browser.use");
+      expect(runToolSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      clearConversationCache(convId);
+      runToolSpy.mockRestore();
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("nudges once instead of dumping thinking-only output into prose and steps default down to low on retry", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-thk-${Date.now()}`;
+    const convId = `conv-thk-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "ThinkUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Thinking recovery", mode: "chat" },
+    });
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "openai",
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1",
+      row: {
+        id: "pk-thk",
+        userId: uid,
+        provider: "openai",
+        encryptedKey: "enc",
+        baseUrl: null,
+        models: JSON.stringify([
+          {
+            id: "o4-mini",
+            enabled: true,
+            thinkingLevel: "default",
+            reasoning: { supportedEfforts: ["low", "medium", "high"], defaultEnabled: true },
+          },
+        ]),
+        isActive: true,
+      } as never,
+    });
+
+    let callNum = 0;
+    const seenEfforts: Array<unknown> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!url.includes("/chat/completions") && !url.includes("/responses")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      callNum++;
+      const parsedBody = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      seenEfforts.push(parsedBody.reasoning_effort);
+      const ssePayload =
+        callNum === 1
+          ? 'data: {"choices":[{"delta":{"reasoning_content":"Internal planning step..."}}]}\n\ndata: [DONE]\n\n'
+          : 'data: {"choices":[{"delta":{"content":"Clean final answer."}}]}\n\ndata: [DONE]\n\n';
+      const sse = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(ssePayload));
+          controller.close();
+        },
+      });
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+
+    const deltas: string[] = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "ThinkUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "explain briefly",
+          provider: "openai",
+          model: "o4-mini",
+          mode: "chat",
+        },
+        emit: (e) => {
+          if (e.type === "delta" && typeof e.content === "string") deltas.push(e.content);
+        },
+      });
+
+      expect(callNum).toBe(2);
+      expect(seenEfforts).toEqual([undefined, "low"]);
+      expect(deltas.join("")).toBe("Clean final answer.");
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
   });
 });

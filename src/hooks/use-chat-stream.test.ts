@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
-import { useChatStream } from "./use-chat-stream";
+import { useChatStream, useChatStreamActions } from "./use-chat-stream";
 import { useAppStore } from "@/stores/app-store";
 import * as apiClient from "@/lib/api-client";
 import { toast } from "sonner";
@@ -329,6 +329,257 @@ describe("useChatStream — M3 Adversarial Tests", () => {
 
       const assistantMsg = messages.find((m) => m.id === "msg-8");
       expect(assistantMsg?.content).toBe("Synthesizing findings...");
+    });
+
+    it("exposes useChatStreamActions without reactive store state and resets browserActivity on error/stop", async () => {
+      let actions!: ReturnType<typeof useChatStreamActions>;
+      function ActionsHarness() {
+        actions = useChatStreamActions();
+        return null;
+      }
+      renderToString(React.createElement(ActionsHarness));
+      expect(typeof actions.stream).toBe("function");
+      expect(typeof actions.regenerate).toBe("function");
+      expect(typeof actions.stop).toBe("function");
+      expect("isStreaming" in actions).toBe(false);
+
+      const refreshMcpSpy = vi.fn(async () => {});
+      const refreshPluginsSpy = vi.fn(async () => {});
+      const refreshSkillsSpy = vi.fn(async () => {});
+      useAppStore.setState({
+        refreshMcpServers: refreshMcpSpy,
+        refreshPlugins: refreshPluginsSpy,
+        refreshSkills: refreshSkillsSpy,
+      });
+
+      const errorStream = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-b1"}\n\n',
+        'data: {"type":"browser_activity","active":true,"source":"subagent","tool":"browser_open","url":"http://localhost:3000"}\n\n',
+        'data: {"type":"ui_action","action":"refresh_integrations","target":"all"}\n\n',
+        'data: {"type":"error","message":"Boom"}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(errorStream);
+
+      await actions.stream({ conversationId: convId } as any, "check browser");
+
+      expect(refreshMcpSpy).toHaveBeenCalledTimes(1);
+      expect(refreshPluginsSpy).toHaveBeenCalledTimes(1);
+      expect(refreshSkillsSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().browserAgentActive).toBe(false);
+      expect(useAppStore.getState().browserActivity.active).toBe(false);
+
+      useAppStore.getState().setBrowserActivity({
+        active: true,
+        source: "agent",
+        conversationId: convId,
+      });
+      actions.stop(convId);
+      expect(useAppStore.getState().browserAgentActive).toBe(false);
+      expect(useAppStore.getState().browserActivity.active).toBe(false);
+    });
+
+    it("syncs activeOfficePath and officeRefreshNonce on ui_action switch_panel and office tool_call_result", async () => {
+      let actions!: ReturnType<typeof useChatStreamActions>;
+      function ActionsHarness() {
+        actions = useChatStreamActions();
+        return null;
+      }
+      renderToString(React.createElement(ActionsHarness));
+
+      const convId = "conv-office-sync";
+      useAppStore.setState({
+        activeConversationId: convId,
+        activeOfficePath: null,
+        officeRefreshNonce: 0,
+        rightPanelTab: "files",
+        rightPanelOpen: false,
+      });
+
+      const toolSyncStream = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-o1"}\n\n',
+        'data: {"type":"tool_call_start","toolCallId":"tc-office-1","name":"office_edit_docx"}\n\n',
+        'data: {"type":"tool_call_result","toolCallId":"tc-office-1","ok":true,"result":{"ok":true,"path":"docs/roadmap.docx","summary":"Appended paragraph"}}\n\n',
+        'data: {"type":"done","messageId":"msg-o1"}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(toolSyncStream);
+
+      await actions.stream({ conversationId: convId } as any, "edit docx");
+
+      expect(useAppStore.getState().rightPanelTab).toBe("office");
+      expect(useAppStore.getState().rightPanelOpen).toBe(true);
+      expect(useAppStore.getState().activeOfficePath).toBe("docs/roadmap.docx");
+      expect(useAppStore.getState().officeRefreshNonce).toBe(1);
+
+      const uiActionStream = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-o2"}\n\n',
+        'data: {"type":"ui_action","action":"switch_panel","panel":"office","officePath":"decks/launch.pptx"}\n\n',
+        'data: {"type":"done","messageId":"msg-o2"}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(uiActionStream);
+
+      await actions.stream({ conversationId: convId } as any, "show presentation");
+
+      const state = useAppStore.getState();
+      expect(state.rightPanelTab).toBe("office");
+      expect(state.rightPanelOpen).toBe(true);
+      expect(state.activeOfficePath).toBe("decks/launch.pptx");
+      expect(state.officeRefreshNonce).toBe(2);
+    });
+
+    it("reconciles background_command_update SSE events into app store backgroundCommands", async () => {
+      let actions!: ReturnType<typeof useChatStreamActions>;
+      function ActionsHarness() {
+        actions = useChatStreamActions();
+        return null;
+      }
+      renderToString(React.createElement(ActionsHarness));
+
+      const convId = "conv-bg-reconcile";
+      useAppStore.setState({
+        activeConversationId: convId,
+        backgroundCommands: {
+          running: [
+            {
+              commandId: "cmd-bg-1",
+              execId: "cmd-bg-1",
+              conversationId: convId,
+              command: "npm run dev",
+              startedAt: 1000,
+              elapsedMs: 500,
+              status: "running",
+            },
+          ],
+          recentCompleted: [],
+          hydrated: true,
+          serverBootId: "boot-1",
+        },
+      });
+
+      const bgStream = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-bg-1"}\n\n',
+        'data: {"type":"background_command_update","conversationId":"conv-bg-1","commandId":"cmd-bg-1","command":"npm run dev","status":"stopped","exitCode":143}\n\n',
+        'data: {"type":"done","messageId":"msg-bg-1"}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(bgStream);
+
+      await actions.stream({ conversationId: convId } as any, "stop dev server");
+
+      const bg = useAppStore.getState().backgroundCommands;
+      expect(bg.running).toEqual([]);
+      expect(bg.recentCompleted.length).toBe(1);
+      expect(bg.recentCompleted[0].commandId).toBe("cmd-bg-1");
+      expect(bg.recentCompleted[0].status).toBe("stopped");
+      expect(bg.recentCompleted[0].exitCode).toBe(143);
+    });
+
+    it("handles ui_action switch_panel(browser) and browser_activity without stealing terminal/subagent focus", async () => {
+      let actions!: ReturnType<typeof useChatStreamActions>;
+      function ActionsHarness() {
+        actions = useChatStreamActions();
+        return null;
+      }
+      renderToString(React.createElement(ActionsHarness));
+
+      const cid = "conv-anti-steal";
+      useAppStore.setState({
+        activeConversationId: cid,
+        rightPanelOpen: true,
+        rightPanelTab: "terminal",
+      });
+      useAppStore.getState().setRightPanelTab("terminal");
+
+      const streamRes = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-as-1"}\n\n',
+        'data: {"type":"ui_action","action":"switch_panel","panel":"browser","sessionKey":"conv:conv-anti-steal"}\n\n',
+        'data: {"type":"browser_activity","active":true,"source":"subagent","tool":"browser_open","url":"https://example.com","sessionKey":"sa:sub-1","conversationId":"conv-anti-steal"}\n\n',
+        'data: {"type":"browser_activity","active":false,"source":"subagent","sessionKey":"sa:sub-1","conversationId":"conv-anti-steal"}\n\n',
+        'data: {"type":"done","messageId":"msg-as-1","final":true}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(streamRes);
+
+      await actions.stream({ conversationId: cid } as any, "browse without stealing terminal");
+
+      const st = useAppStore.getState();
+      expect(st.rightPanelTab).toBe("terminal");
+      expect(st.activeDockTabId).toBe("panel:terminal");
+      expect(st.openDockTabs.some((t) => t.id === "browser:conv:conv-anti-steal")).toBe(true);
+      const subTab = st.openDockTabs.find((t) => t.id === "browser:sa:sub-1");
+      expect(subTab).toBeDefined();
+      expect(subTab?.url).toBe("https://example.com");
+      expect(subTab?.busy).toBe(false);
+    });
+
+    it("triggers only one officeRefreshNonce per Office tool call when ui_action precedes tool_call_result", async () => {
+      let actions!: ReturnType<typeof useChatStreamActions>;
+      function ActionsHarness() {
+        actions = useChatStreamActions();
+        return null;
+      }
+      renderToString(React.createElement(ActionsHarness));
+
+      const cid = "conv-office-dedup";
+      useAppStore.setState({
+        activeConversationId: cid,
+        activeOfficePath: null,
+        officeRefreshNonce: 0,
+      });
+
+      const streamRes = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-od-1"}\n\n',
+        'data: {"type":"tool_call_start","toolCallId":"tc-od-1","name":"office_edit_docx"}\n\n',
+        'data: {"type":"ui_action","action":"switch_panel","panel":"office","officePath":"docs/one.docx"}\n\n',
+        'data: {"type":"tool_call_result","toolCallId":"tc-od-1","ok":true,"result":{"ok":true,"path":"docs/one.docx"}}\n\n',
+        'data: {"type":"done","messageId":"msg-od-1"}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(streamRes);
+
+      await actions.stream({ conversationId: cid } as any, "edit once");
+      expect(useAppStore.getState().officeRefreshNonce).toBe(1);
+    });
+
+    it("clears busy:false on browser dock tabs in global stop() and stores clean execId on background_command_update", async () => {
+      let actions!: ReturnType<typeof useChatStreamActions>;
+      function ActionsHarness() {
+        actions = useChatStreamActions();
+        return null;
+      }
+      renderToString(React.createElement(ActionsHarness));
+
+      const cid = "conv-global-stop";
+      useAppStore.setState({
+        activeConversationId: cid,
+        openDockTabs: [],
+        backgroundCommands: { running: [], recentCompleted: [], hydrated: true, serverBootId: null },
+      });
+      useAppStore.getState().upsertBrowserDockTab({
+        sessionKey: "conv:conv-global-stop",
+        busy: true,
+        conversationId: cid,
+        autoFocus: false,
+      });
+      useAppStore.getState().setBrowserActivity({
+        active: true,
+        source: "agent",
+        tool: "browser_open",
+        url: "https://example.com",
+        conversationId: cid,
+        sessionKey: "conv:conv-global-stop",
+      });
+
+      actions.stop();
+      const tab = useAppStore.getState().openDockTabs.find((t) => t.id === "browser:conv:conv-global-stop");
+      expect(tab?.busy).toBe(false);
+
+      const bgStream = createMockStreamResponse([
+        'data: {"type":"start","messageId":"msg-bg-clean"}\n\n',
+        'data: {"type":"background_command_update","conversationId":"conv-global-stop","commandId":"u1:conv-global-stop:cmd_clean_99","command":"echo hi","status":"completed","exitCode":0}\n\n',
+        'data: {"type":"done","messageId":"msg-bg-clean"}\n\n',
+      ]);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(bgStream);
+      await actions.stream({ conversationId: cid } as any, "check bg");
+      const bg = useAppStore.getState().backgroundCommands;
+      expect(bg.recentCompleted[0]?.commandId).toBe("u1:conv-global-stop:cmd_clean_99");
+      expect(bg.recentCompleted[0]?.execId).toBe("cmd_clean_99");
     });
   });
 });

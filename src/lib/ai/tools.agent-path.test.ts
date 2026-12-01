@@ -235,7 +235,7 @@ describe("ConvergenceDetector with subagent status polls", () => {
 
     for (let i = 0; i < 5; i++) {
       expect(
-        detector.record("", [{ name: "read_file", args: { path: "src/index.ts" } }]),
+        detector.record("", [{ name: "read_file", args: { path: `src/file-${i}.ts` } }]),
       ).toBe("ok");
       expect(
         detector.record("", [{ name: "get_subagent", args: { id: "sa1" } }]),

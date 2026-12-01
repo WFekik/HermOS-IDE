@@ -16,6 +16,8 @@ describe("resolveBrand", () => {
     expect(resolveBrand("zen")).toBe("opencode");
     expect(resolveBrand("puter")).toBe("puter");
     expect(resolveBrand("modal")).toBe("modal");
+    expect(resolveBrand("github-copilot")).toBe("github-copilot");
+    expect(resolveBrand("copilot")).toBe("github-copilot");
   });
 
   it("is case/whitespace insensitive", () => {

@@ -69,9 +69,9 @@ export function enqueueSubagentReport(
     content: buildSubagentReportContent(userId, conversationId, subagentId),
   });
   if (queue.length > MAX_QUEUED_REPORTS) {
-    queue.pop();
+    queue.shift();
     console.warn(
-      `[subagent-queue] dropped newest queued report for ${key} (cap ${MAX_QUEUED_REPORTS})`,
+      `[subagent-queue] evicted oldest queued report for ${key} (cap ${MAX_QUEUED_REPORTS})`,
     );
   }
 }

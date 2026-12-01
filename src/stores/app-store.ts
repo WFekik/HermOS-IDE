@@ -6,6 +6,7 @@ import { apiGet, apiPost, apiPatch, apiDelete, ApiRequestError } from "@/lib/api
 import type {
   AgentMode,
   AgentPresetDTO,
+  BackgroundCommandStatusItem,
   ConversationDTO,
   McpServerDTO,
   MessageDTO,
@@ -25,6 +26,23 @@ import type { PendingQuestionDTO } from "@/lib/question-prompt";
 import { PERMISSION_APPROVAL_TTL_MS } from "@/lib/permissions-core";
 import { parsePendingApproval } from "@/lib/permission-prompt-events";
 import { isTauri, getWorkspaceRoot } from "@/lib/tauri";
+import {
+  type DockTab,
+  LAUNCHER_TAB_ID,
+  baseFileName,
+  browserDockTabId,
+  createBrowserDockTab,
+  createDockTabForPanel,
+  createFileDockTab,
+  createMediaDockTab,
+  createSubagentDockTab,
+  isMediaFilePath,
+  mergeScopedDockTabs,
+  panelDockTabId,
+  removeDockTab,
+  tabToRightPanelTab,
+  upsertDockTab,
+} from "@/lib/dock-tabs";
 import { parsePartialJson } from "@/lib/utils";
 import { DEFAULT_CONTEXT_CONFIG, type ContextConfig } from "@/lib/ai/context";
 import { DEFAULT_SECURITY_SETTINGS, type SecuritySettings } from "@/lib/security-types";
@@ -34,18 +52,13 @@ import {
   DEFAULT_LIGHT_THEME,
   DEFAULT_DARK_THEME,
 } from "@/lib/color-theme";
-import type {
-  OfficeDocManifest,
-  PptSlide,
-  DocSection,
-  OfficeThemeId,
-} from "@/lib/office/types";
 import {
   type SupportedLanguage,
   DEFAULT_LANGUAGE,
   LANGUAGES,
   applyLanguageDocumentDir,
   t,
+  tOr,
 } from "@/lib/i18n";
 import {
   isValidFontSize,
@@ -78,7 +91,15 @@ function getTabSyncChannel(): BroadcastChannel | null {
   return tabSyncChannel;
 }
 
-export function broadcastTabSync(type: "refresh_conversations" | "refresh_plugins" | "refresh_workspaces"): void {
+export function broadcastTabSync(
+  type:
+    | "refresh_conversations"
+    | "refresh_plugins"
+    | "refresh_skills"
+    | "refresh_mcp"
+    | "refresh_workspaces"
+    | "refresh_integrations",
+): void {
   try {
     getTabSyncChannel()?.postMessage({ type });
   } catch {}
@@ -157,6 +178,178 @@ export function isUndoneMessage(conversationId: string, id: string): boolean {
 
 /** Draft storage key used while no conversation is active at all (fresh boot). */
 const FRESH_DRAFT_KEY = "__fresh__";
+const GLOBAL_DOCK_CONV_KEY = "__global__";
+const OFFICE_FILE_EXT_RE = /\.(pptx|docx|xlsx|xlsm|csv|tsv|pdf)$/i;
+
+function convDockScopeKey(conversationId?: string | null): string {
+  return conversationId && conversationId.trim() ? conversationId : GLOBAL_DOCK_CONV_KEY;
+}
+
+interface DockScopeSnapshot {
+  openDockTabs: DockTab[];
+  activeDockTabId: string | null;
+  selectedProjectId: string | null;
+  activeConversationId: string | null;
+  dockProjectTabsByProject: Record<string, DockTab[]>;
+  dockActiveProjectTabByProject: Record<string, string | null>;
+  dockConvTabsByConversation: Record<string, DockTab[]>;
+  dockActiveConvTabByConversation: Record<string, string | null>;
+}
+
+function persistDockToScopeMaps(
+  s: DockScopeSnapshot,
+  tabsOverride?: DockTab[],
+  activeIdOverride?: string | null,
+) {
+  const tabs = tabsOverride ?? s.openDockTabs;
+  const activeId = activeIdOverride !== undefined ? activeIdOverride : s.activeDockTabId;
+  const activeTab =
+    activeId && activeId !== LAUNCHER_TAB_ID ? tabs.find((t) => t.id === activeId) : undefined;
+  const convKey = convDockScopeKey(s.activeConversationId);
+  const convTabs = tabs.filter((t) => t.scope === "conversation");
+
+  let nextConvActive =
+    activeTab?.scope === "conversation"
+      ? activeTab.id
+      : activeId === LAUNCHER_TAB_ID
+        ? null
+        : (s.dockActiveConvTabByConversation[convKey] ?? null);
+  if (nextConvActive && !convTabs.some((t) => t.id === nextConvActive)) {
+    nextConvActive = null;
+  }
+
+  const dockConvTabsByConversation: Record<string, DockTab[]> = {
+    ...s.dockConvTabsByConversation,
+    [convKey]: convTabs,
+  };
+  const dockActiveConvTabByConversation: Record<string, string | null> = {
+    ...s.dockActiveConvTabByConversation,
+    [convKey]: nextConvActive,
+  };
+
+  let dockProjectTabsByProject = s.dockProjectTabsByProject;
+  let dockActiveProjectTabByProject = s.dockActiveProjectTabByProject;
+  if (s.selectedProjectId) {
+    const projectTabs = tabs.filter((t) => t.scope === "project");
+    let nextProjActive =
+      activeTab?.scope === "project"
+        ? activeTab.id
+        : activeId === LAUNCHER_TAB_ID
+          ? null
+          : (s.dockActiveProjectTabByProject[s.selectedProjectId] ?? null);
+    if (nextProjActive && !projectTabs.some((t) => t.id === nextProjActive)) {
+      nextProjActive = null;
+    }
+    dockProjectTabsByProject = {
+      ...s.dockProjectTabsByProject,
+      [s.selectedProjectId]: projectTabs,
+    };
+    dockActiveProjectTabByProject = {
+      ...s.dockActiveProjectTabByProject,
+      [s.selectedProjectId]: nextProjActive,
+    };
+  }
+
+  return {
+    dockProjectTabsByProject,
+    dockActiveProjectTabByProject,
+    dockConvTabsByConversation,
+    dockActiveConvTabByConversation,
+  };
+}
+
+function pruneConversationDockTabs(
+  s: Pick<AppState, "openDockTabs" | "activeDockTabId" | "rightPanelTab" | "selectedProjectId" | "dockActiveProjectTabByProject">,
+  deletedIds: ReadonlySet<string>,
+  activeDeleted: boolean,
+): Partial<AppState> {
+  const nextTabs = s.openDockTabs.filter((t) => {
+    if (activeDeleted && t.scope === "conversation") return false;
+    if (t.sessionKey?.startsWith("conv:") && deletedIds.has(t.sessionKey.slice(5))) return false;
+    return true;
+  });
+  if (nextTabs.length === s.openDockTabs.length) return {};
+  const stillExists =
+    s.activeDockTabId === LAUNCHER_TAB_ID ||
+    (s.activeDockTabId != null && nextTabs.some((t) => t.id === s.activeDockTabId));
+  const savedProjActive = s.selectedProjectId
+    ? s.dockActiveProjectTabByProject[s.selectedProjectId]
+    : null;
+  const nextActiveId = stillExists
+    ? s.activeDockTabId
+    : savedProjActive && nextTabs.some((t) => t.id === savedProjActive)
+      ? savedProjActive
+      : (nextTabs[0]?.id ?? LAUNCHER_TAB_ID);
+  const nextActiveTab =
+    nextActiveId && nextActiveId !== LAUNCHER_TAB_ID
+      ? nextTabs.find((t) => t.id === nextActiveId)
+      : undefined;
+  return {
+    openDockTabs: nextTabs,
+    activeDockTabId: nextActiveId,
+    ...(nextActiveTab
+      ? { rightPanelTab: tabToRightPanelTab(nextActiveTab, s.rightPanelTab) }
+      : {}),
+  };
+}
+
+function restoreConversationDockState(
+  s: DockScopeSnapshot & { rightPanelTab: RightPanelTab },
+  targetConvId: string,
+  nextTab: RightPanelTab,
+  savedTab?: RightPanelTab,
+) {
+  const projectTabs = s.openDockTabs.filter((t) => t.scope === "project");
+  const convKey = convDockScopeKey(targetConvId);
+  const convTabs = s.dockConvTabsByConversation[convKey] ?? [];
+  let merged = mergeScopedDockTabs(projectTabs, convTabs);
+
+  const convActiveId = s.dockActiveConvTabByConversation[convKey];
+  const projActiveId = s.selectedProjectId ? s.dockActiveProjectTabByProject[s.selectedProjectId] : null;
+  let nextActiveDockId: string | null = null;
+
+  if (convActiveId && merged.some((t) => t.id === convActiveId)) {
+    nextActiveDockId = convActiveId;
+  } else if (savedTab) {
+    const matchId =
+      savedTab === "browser" ? browserDockTabId(`conv:${targetConvId}`) : panelDockTabId(savedTab);
+    const existingMatch =
+      merged.find((t) => t.id === matchId) ??
+      (savedTab === "browser" ? merged.find((t) => t.kind === "browser") : undefined);
+    if (existingMatch) {
+      nextActiveDockId = existingMatch.id;
+    } else {
+      const created =
+        savedTab === "browser"
+          ? createBrowserDockTab({ sessionKey: `conv:${targetConvId}` })
+          : createDockTabForPanel(savedTab);
+      merged = upsertDockTab(merged, created);
+      nextActiveDockId = created.id;
+    }
+  } else if (projActiveId && merged.some((t) => t.id === projActiveId)) {
+    nextActiveDockId = projActiveId;
+  } else if (
+    s.activeDockTabId &&
+    (s.activeDockTabId === LAUNCHER_TAB_ID || merged.some((t) => t.id === s.activeDockTabId))
+  ) {
+    nextActiveDockId = s.activeDockTabId;
+  } else {
+    const fallbackMatch =
+      merged.find((t) => t.id === panelDockTabId(nextTab)) ??
+      (nextTab === "browser" ? merged.find((t) => t.kind === "browser") : undefined);
+    nextActiveDockId = fallbackMatch?.id ?? merged[0]?.id ?? LAUNCHER_TAB_ID;
+  }
+
+  const activeTab =
+    nextActiveDockId && nextActiveDockId !== LAUNCHER_TAB_ID
+      ? merged.find((t) => t.id === nextActiveDockId)
+      : undefined;
+  return {
+    openDockTabs: merged,
+    activeDockTabId: nextActiveDockId,
+    rightPanelTab: activeTab ? tabToRightPanelTab(activeTab, nextTab) : nextTab,
+  };
+}
 
 export function isPendingConversationId(id: string | null | undefined): boolean {
   return !!id && id.startsWith(PENDING_CONVERSATION_PREFIX);
@@ -276,6 +469,144 @@ export interface UIMessage extends MessageDTO {
   streaming?: boolean;
   thinking?: string;
   error?: string;
+}
+
+const BG_SHELL_TOOL_NAMES = new Set(["run_command", "run_terminal", "terminal", "command_run"]);
+
+function extractToolCommandStr(tc: LiveToolCall): string | null {
+  const args = tc.parsedArgs ?? parsePartialJson(tc.args);
+  if (!args || typeof args !== "object") return null;
+  const raw =
+    (args as { command?: unknown; CommandLine?: unknown }).command ??
+    (args as { CommandLine?: unknown }).CommandLine;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+/** Reconcile running/background shell tool calls inside UI messages against server state. */
+export function reconcileMessagesWithBgCommands(
+  messages: UIMessage[],
+  running: BackgroundCommandStatusItem[],
+  recentCompleted: BackgroundCommandStatusItem[],
+  conversationId?: string,
+): UIMessage[] {
+  if (messages.length === 0) return messages;
+  let anyMsgChanged = false;
+  const nextMessages = messages.map((msg) => {
+    const tcs = msg.liveToolCalls;
+    if (!tcs || tcs.length === 0) return msg;
+    const convFilter = conversationId;
+    let anyTcChanged = false;
+    const nextTcs = tcs.map((tc) => {
+      if (!BG_SHELL_TOOL_NAMES.has(tc.name)) return tc;
+      const resObj =
+        tc.result !== undefined && typeof tc.result === "object" && tc.result !== null
+          ? (tc.result as Record<string, unknown>)
+          : null;
+      const isMarkedRunning =
+        tc.status === "running" ||
+        resObj?.running === true ||
+        resObj?.status === "running";
+      if (!isMarkedRunning) return tc;
+
+      const cmdId =
+        typeof resObj?.commandId === "string" && resObj.commandId.length > 0
+          ? resObj.commandId
+          : null;
+      const cmdStr = cmdId ? null : extractToolCommandStr(tc);
+
+      const isStillRunning = cmdId
+        ? running.some((r) => r.commandId === cmdId || r.execId === cmdId)
+        : cmdStr
+          ? running.some((r) => r.command.trim() === cmdStr)
+          : false;
+      if (isStillRunning) return tc;
+
+      const matchedCompleted = cmdId
+        ? recentCompleted.find((c) => c.commandId === cmdId || c.execId === cmdId)
+        : cmdStr
+          ? recentCompleted.find(
+              (c) =>
+                c.command.trim() === cmdStr &&
+                (!convFilter || !c.conversationId || c.conversationId === convFilter),
+            )
+          : undefined;
+
+      if (matchedCompleted) {
+        anyTcChanged = true;
+        return {
+          ...tc,
+          status: matchedCompleted.status === "failed" ? ("error" as const) : ("done" as const),
+          ok: matchedCompleted.status !== "failed",
+          result: {
+            ...(resObj ?? {}),
+            status: matchedCompleted.status,
+            running: false,
+            ...(matchedCompleted.exitCode !== undefined
+              ? { exitCode: matchedCompleted.exitCode }
+              : {}),
+            commandId: matchedCompleted.commandId,
+            ...(matchedCompleted.stdoutTail && !resObj?.stdout
+              ? { stdout: matchedCompleted.stdoutTail }
+              : {}),
+            ...(matchedCompleted.stderrTail && !resObj?.stderr
+              ? { stderr: matchedCompleted.stderrTail }
+              : {}),
+          },
+        };
+      }
+
+      if (tc.status !== "running" && cmdId !== null) {
+        anyTcChanged = true;
+        return {
+          ...tc,
+          result: {
+            ...(resObj ?? {}),
+            status: "stopped",
+            running: false,
+          },
+        };
+      }
+      return tc;
+    });
+    if (!anyTcChanged) return msg;
+    anyMsgChanged = true;
+    return { ...msg, liveToolCalls: nextTcs };
+  });
+  return anyMsgChanged ? nextMessages : messages;
+}
+
+function buildReconciledBgState(
+  s: Pick<AppState, "activeConversationId" | "messages" | "messagesByConversation">,
+  running: BackgroundCommandStatusItem[],
+  recentCompleted: BackgroundCommandStatusItem[],
+  serverBootId: string | null,
+) {
+  const reconciledMessages = reconcileMessagesWithBgCommands(
+    s.messages,
+    running,
+    recentCompleted,
+    s.activeConversationId ?? undefined,
+  );
+  let nextByConv = s.messagesByConversation;
+  for (const [cid, list] of Object.entries(s.messagesByConversation)) {
+    const updated = reconcileMessagesWithBgCommands(list, running, recentCompleted, cid);
+    if (updated !== list) {
+      if (nextByConv === s.messagesByConversation) {
+        nextByConv = { ...s.messagesByConversation };
+      }
+      nextByConv[cid] = updated;
+    }
+  }
+  return {
+    backgroundCommands: {
+      running,
+      recentCompleted,
+      hydrated: true,
+      serverBootId,
+    },
+    ...(reconciledMessages !== s.messages ? { messages: reconciledMessages } : {}),
+    ...(nextByConv !== s.messagesByConversation ? { messagesByConversation: nextByConv } : {}),
+  };
 }
 
 export type RightPanelTab =
@@ -416,6 +747,45 @@ export interface SubagentPendingPermission {
   createdAt: number;
 }
 
+export interface SubagentPartialToolCall {
+  id: string;
+  name: string;
+  arguments?: string;
+  status?: "running" | "done" | "error";
+}
+
+export interface SubagentPartial {
+  content: string;
+  thinking?: string;
+  toolCalls?: SubagentPartialToolCall[];
+}
+
+export type SubagentStreamEvent =
+  | { type: "snapshot" | "update"; conversationId: string; subagents: Subagent[] }
+  | { type: "partial"; conversationId: string; sessionId: string; partial: SubagentPartial | null };
+
+export type ChatLayoutMode = "normal" | "compact" | "collapsed";
+
+export interface BrowserActivityState {
+  active: boolean;
+  source: "agent" | "subagent" | null;
+  tool?: string | null;
+  url?: string | null;
+  conversationId?: string | null;
+  sessionKey?: string | null;
+  parentConversationId?: string | null;
+}
+
+export interface PreBrowserLayoutSnapshot {
+  sidebarCollapsed: boolean;
+  layout: number[];
+}
+
+export interface EditorCursorPosition {
+  line: number;
+  col: number;
+}
+
 export interface Subagent {
   id: string;
   userId?: string;
@@ -427,7 +797,7 @@ export interface Subagent {
   progress?: number | null;
   result?: string | null;
   error?: string | null;
-  partial?: { content: string; thinking?: string } | null;
+  partial?: SubagentPartial | null;
   pendingPermission?: SubagentPendingPermission | null;
   createdAt: string;
   updatedAt: string;
@@ -524,9 +894,44 @@ interface AppState {
     { isStreaming: boolean; streamingMessageId: string | null }
   >;
 
-  /* Right panel */
+  /* Right panel & dynamic dock */
   rightPanelOpen: boolean;
   rightPanelTab: RightPanelTab;
+  openDockTabs: DockTab[];
+  activeDockTabId: string | null;
+  dockProjectTabsByProject: Record<string, DockTab[]>;
+  dockActiveProjectTabByProject: Record<string, string | null>;
+  dockConvTabsByConversation: Record<string, DockTab[]>;
+  dockActiveConvTabByConversation: Record<string, string | null>;
+  openDockTab: (
+    tab: DockTab,
+    opts?: { focus?: boolean; openPanel?: boolean; conversationId?: string | null },
+  ) => void;
+  closeDockTab: (tabId: string) => void;
+  setActiveDockTab: (tabId: string) => void;
+  openNewBrowserTab: (initialUrl?: string) => string;
+  openFileDockTab: (filePath: string) => void;
+  openMediaDockTab: (opts: {
+    key?: string;
+    src: string;
+    title: string;
+    filePath?: string;
+    mimeType?: string;
+    sizeBytes?: number;
+    scope?: "project" | "conversation";
+  }) => string;
+  openSubagentDockTab: (subagentId: string, name?: string | null) => void;
+  openLauncherTab: () => void;
+  upsertBrowserDockTab: (opts: {
+    sessionKey?: string | null;
+    url?: string | null;
+    title?: string | null;
+    busy?: boolean;
+    actorSource?: "user" | "agent" | "subagent" | null;
+    conversationId?: string | null;
+    closed?: boolean;
+    autoFocus?: boolean;
+  }) => void;
   activeArtifactPath: string | null;
   artifactsList: string[];
   artifactsByConversation: Record<string, string[]>;
@@ -564,9 +969,35 @@ interface AppState {
   skills: PluginDTO[];
   agentPresets: AgentPresetDTO[];
 
-  /* Browser */
+  /* Browser & chat layout */
   browserAgentActive: boolean;
+  browserActivity: BrowserActivityState;
+  chatLayoutMode: ChatLayoutMode;
+  preBrowserLayout: PreBrowserLayoutSnapshot | null;
+  userPinnedChatLayout: boolean;
+  browserAutoFocusDismissed: boolean;
+  chatPeekOpen: boolean;
   setBrowserAgentActive: (active: boolean) => void;
+  setBrowserActivity: (activity: BrowserActivityState | Partial<BrowserActivityState> | null) => void;
+  focusBrowserPanel: (opts?: {
+    mode?: Exclude<ChatLayoutMode, "normal">;
+    currentLayout?: number[];
+    collapseSidebar?: boolean;
+    tab?: RightPanelTab;
+    sessionKey?: string | null;
+  }) => void;
+  restoreChatLayout: () => void;
+  toggleChatCollapsed: (opts?: { currentLayout?: number[] }) => void;
+  setChatLayoutMode: (
+    mode: ChatLayoutMode,
+    opts?: { currentLayout?: number[]; pin?: boolean },
+  ) => void;
+  setChatPeekOpen: (open: boolean) => void;
+  setUserPinnedChatLayout: (pinned: boolean) => void;
+
+  /* Active code editor cursor position (for StatusBar indicator) */
+  editorCursor: EditorCursorPosition | null;
+  setEditorCursor: (cursor: EditorCursorPosition | null) => void;
 
   /* Loading flags */
   loadingConversations: boolean;
@@ -686,8 +1117,10 @@ interface AppState {
     toolCallIds?: string[],
   ) => Promise<Checkpoint | null>;
 
-  /** Subagents spawned for the active conversation. */
+  /* Subagents (per active conversation + normalized lookup by id) */
   subagents: Subagent[];
+  subagentsById: Record<string, Subagent>;
+  subagentPartialsById: Record<string, SubagentPartial>;
   subagentsLoading: boolean;
   subagentsError: string | null;
   subagentsConversationId: string | null;
@@ -698,6 +1131,8 @@ interface AppState {
   setSubagents: (conversationId: string, list: Subagent[]) => void;
   /** Store-action replacement for direct setState in subagents panel (HMR-safe). */
   setSubagentsForConversation: (conversationId: string, list: Subagent[]) => void;
+  /** Apply snapshot, update, or partial events from the multiplexed SSE stream. */
+  applySubagentStreamEvent: (evt: SubagentStreamEvent) => void;
   prepareSubagentsStream: (conversationId: string) => void;
   clearSubagentsForPending: () => void;
   createSubagent: (
@@ -713,22 +1148,31 @@ interface AppState {
   /** True while a checkpoint is being created (for the TaskProgress indicator). */
   checkpointCreating: boolean;
 
-  /** State tracking for in-flight Office document generation. */
+  /** State tracking for in-flight Office document generation and active Real View file. */
   officeGenerating: boolean;
   officeLastPath: string | null;
   officeLastType: "presentation" | "document" | "pdf" | null;
-  activeOfficeDoc: OfficeDocManifest | null;
+  activeOfficePath: string | null;
+  officeRefreshNonce: number;
   setOfficeGenerating: (
     generating: boolean,
     opts?: { path?: string; type?: "presentation" | "document" | "pdf" },
   ) => void;
-  setActiveOfficeDoc: (doc: OfficeDocManifest | null) => void;
-  updateActiveOfficeSlide: (slideIndex: number, patch: Partial<PptSlide>) => void;
-  updateActiveOfficeSection: (sectionIndex: number, patch: Partial<DocSection>) => void;
-  updateActiveOfficeDocMeta: (patch: Partial<OfficeDocManifest>) => void;
-  addActiveOfficeSection: (afterIndex?: number) => void;
-  deleteActiveOfficeSection: (sectionIndex: number) => void;
-  setActiveOfficeTheme: (theme: OfficeThemeId) => void;
+  setActiveOfficePath: (path: string | null) => void;
+  triggerOfficeRefresh: () => void;
+
+  /** Live and recently completed workspace background commands (server-reconciled). */
+  backgroundCommands: {
+    running: BackgroundCommandStatusItem[];
+    recentCompleted: BackgroundCommandStatusItem[];
+    hydrated: boolean;
+    serverBootId: string | null;
+  };
+  fetchBackgroundCommands: (conversationId?: string) => Promise<void>;
+  stopBackgroundCommand: (commandId?: string, conversationId?: string) => Promise<boolean>;
+  stopAllBackgroundCommands: (conversationId?: string) => Promise<number>;
+  clearRecentBackgroundCommands: () => Promise<void>;
+  reconcileBackgroundCommandUpdate: (command: BackgroundCommandStatusItem) => void;
 
   /* Editing a sent user message — when set, the composer is in edit mode */
   editingMessageId: string | null;
@@ -762,7 +1206,7 @@ interface AppState {
       selectedOptions?: string[];
       text?: string;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Best-effort recovery of a pending agent question after a page refresh. */
   recoverQuestionPrompt: (conversationId: string) => Promise<void>;
   /** Best-effort recovery of a pending tool permission prompt after a page refresh. */
@@ -845,9 +1289,9 @@ interface AppState {
    * there is nothing to send into.
    */
   ensureRealConversation: (conversationId?: string) => Promise<string | null>;
-  renameConversation: (id: string, title: string) => Promise<void>;
-  togglePin: (id: string) => Promise<void>;
-  deleteConversation: (id: string) => Promise<void>;
+  renameConversation: (id: string, title: string) => Promise<boolean>;
+  togglePin: (id: string) => Promise<boolean>;
+  deleteConversation: (id: string) => Promise<boolean>;
 
   /* streaming mutations */
   appendDelta: (messageId: string, delta: string, conversationId?: string) => void;
@@ -947,14 +1391,19 @@ interface AppState {
 
   /* MCP */
   createMcpServer: (req: CreateMcpServerRequest) => Promise<McpServerDTO | null>;
-  deleteMcpServer: (id: string) => Promise<void>;
-  connectMcpServer: (id: string) => Promise<void>;
+  updateMcpServer: (
+    id: string,
+    patch: Partial<CreateMcpServerRequest> & { description?: string | null },
+  ) => Promise<McpServerDTO | null>;
+  deleteMcpServer: (id: string) => Promise<boolean>;
+  connectMcpServer: (id: string) => Promise<boolean>;
   disconnectMcpServer: (id: string) => Promise<void>;
 
   /* Plugins */
   installPlugin: (p: Partial<PluginDTO> & { name: string }) => Promise<PluginDTO | null>;
-  togglePlugin: (id: string, enabled: boolean) => Promise<void>;
-  deletePlugin: (id: string) => Promise<void>;
+  configurePlugin: (id: string, config: Record<string, unknown>) => Promise<PluginDTO | null>;
+  togglePlugin: (id: string, enabled: boolean) => Promise<boolean>;
+  deletePlugin: (id: string) => Promise<boolean>;
 
   /* BYOK */
   saveProviderKey: (req: SaveKeyRequest) => Promise<void>;
@@ -968,7 +1417,8 @@ interface AppState {
   syncSelectionFromActive: () => void;
 }
 
-const DEFAULT_SYSTEM_PROMPT =
+const DEFAULT_SYSTEM_PROMPT = "";
+const LEGACY_DEFAULT_SYSTEM_PROMPT =
   "You are HermOS, a highly realistic, strict, and powerful agentic IDE assistant. Be concise, precise, and correct. Avoid hallucinations, mock/placeholder code, stubs, and AI slop. Use modern stacks (Next.js, React, Vite, Node.js) for building new projects instead of basic HTML/JS/CSS. If the user makes incorrect assumptions, point them out and offer honest, correct paths forward.";
 
 // Single source lives in @/lib/font (server-safe); re-exported here for compat.
@@ -1023,7 +1473,22 @@ const CONVERSATION_WIDTH_KEY = "hermos:conversation-width";
 const LIGHT_THEME_KEY = "hermos:light-theme";
 const DARK_THEME_KEY = "hermos:dark-theme";
 const CONTEXT_CONFIG_KEY = "hermos:context-config";
+const SYSTEM_PROMPT_KEY = "hermos:system-prompt";
 const MAX_RECENT_COMMANDS = 5;
+
+function normalizeSystemPrompt(value: string | null | undefined): string {
+  if (!value) return "";
+  return value === LEGACY_DEFAULT_SYSTEM_PROMPT ? "" : value;
+}
+
+function loadSystemPrompt(): string {
+  if (typeof window === "undefined") return DEFAULT_SYSTEM_PROMPT;
+  try {
+    return normalizeSystemPrompt(window.localStorage.getItem(SYSTEM_PROMPT_KEY));
+  } catch {
+    return DEFAULT_SYSTEM_PROMPT;
+  }
+}
 
 function loadRecentCommands(): string[] {
   if (typeof window === "undefined") return [];
@@ -1152,10 +1617,29 @@ function loadContextConfig(): ContextConfig {
 const ensureRealConversationInFlight = new Map<string, Promise<string | null>>();
 /** Approval ids with a resolution POST in flight — blocks double-click duplicate submits. */
 const permissionResolutionsInFlight = new Set<string>();
+/** Question ids with a resolution POST in flight — blocks duplicate submits and stale recovery overwrites. */
+const questionResolutionsInFlight = new Set<string>();
+const questionMutationGenByConv = new Map<string, number>();
+
+function bumpQuestionMutationGen(convId?: string | null): void {
+  const key = convId ?? "__global__";
+  questionMutationGenByConv.set(key, (questionMutationGenByConv.get(key) ?? 0) + 1);
+}
+
+function getQuestionMutationGen(convId: string): number {
+  return (
+    (questionMutationGenByConv.get(convId) ?? 0) +
+    (questionMutationGenByConv.get("__global__") ?? 0)
+  );
+}
 let securitySettingsSeq = 0;
 
 /** In-flight conversation snapshot GETs — dedupes rapid switches and parallel refreshes. */
 const conversationSnapshotInFlight = new Map<string, Promise<{ conversation: ConversationDTO }>>();
+
+/** Coalesces concurrent git status refreshes into at most one follow-up fetch. */
+let gitRefreshInFlight: Promise<void> | null = null;
+let gitRefreshQueued = false;
 
 function fetchConversationSnapshot(
   conversationId: string,
@@ -1224,6 +1708,16 @@ function isPromptLive(
   return now - prompt.createdAt < ttl;
 }
 
+/** True while the active conversation is actively streaming or driving the browser. */
+function isConversationLayoutBusy(
+  s: Pick<AppState, "activeConversationId" | "streamingStateByConversation" | "isStreaming" | "browserActivity">,
+): boolean {
+  const streaming = s.activeConversationId
+    ? Boolean(s.streamingStateByConversation[s.activeConversationId]?.isStreaming)
+    : s.isStreaming;
+  return streaming || s.browserActivity.active;
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   currentUser: DEFAULT_LOCAL_USER,
   authLoading: false,
@@ -1245,6 +1739,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   rightPanelOpen: false,
   rightPanelTab: "files",
+  openDockTabs: [createDockTabForPanel("files")],
+  activeDockTabId: panelDockTabId("files"),
+  dockProjectTabsByProject: {},
+  dockActiveProjectTabByProject: {},
+  dockConvTabsByConversation: {},
+  dockActiveConvTabByConversation: {},
   activeArtifactPath: null,
   artifactsList: [],
   artifactsByConversation: {},
@@ -1276,7 +1776,197 @@ export const useAppStore = create<AppState>((set, get) => ({
   agentPresets: [],
 
   browserAgentActive: false,
-  setBrowserAgentActive: (active) => set({ browserAgentActive: active }),
+  browserActivity: {
+    active: false,
+    source: null,
+    tool: null,
+    url: null,
+    conversationId: null,
+    sessionKey: null,
+    parentConversationId: null,
+  },
+  chatLayoutMode: "normal",
+  preBrowserLayout: null,
+  userPinnedChatLayout: false,
+  browserAutoFocusDismissed: false,
+  chatPeekOpen: false,
+  editorCursor: null,
+  setEditorCursor: (cursor) => set({ editorCursor: cursor }),
+  setBrowserAgentActive: (active) =>
+    set((s) => ({
+      browserAgentActive: active,
+      browserActivity: active
+        ? {
+            ...s.browserActivity,
+            active: true,
+            source: s.browserActivity.source ?? "agent",
+          }
+        : {
+            active: false,
+            source: null,
+            tool: null,
+            url: null,
+            conversationId: null,
+            sessionKey: null,
+            parentConversationId: null,
+          },
+    })),
+  setBrowserActivity: (activity) =>
+    set((s) => {
+      if (!activity) {
+        return {
+          browserAgentActive: false,
+          browserActivity: {
+            active: false,
+            source: null,
+            tool: null,
+            url: null,
+            conversationId: null,
+            sessionKey: null,
+            parentConversationId: null,
+          },
+        };
+      }
+      const next: BrowserActivityState = {
+        active: activity.active ?? s.browserActivity.active,
+        source:
+          activity.source !== undefined
+            ? activity.source
+            : activity.active
+              ? (s.browserActivity.source ?? "agent")
+              : null,
+        tool: activity.tool !== undefined ? activity.tool : s.browserActivity.tool ?? null,
+        url: activity.url !== undefined ? activity.url : s.browserActivity.url ?? null,
+        conversationId:
+          activity.conversationId !== undefined
+            ? activity.conversationId
+            : s.browserActivity.conversationId ?? null,
+        sessionKey:
+          activity.sessionKey !== undefined
+            ? activity.sessionKey
+            : s.browserActivity.sessionKey ?? null,
+        parentConversationId:
+          activity.parentConversationId !== undefined
+            ? activity.parentConversationId
+            : s.browserActivity.parentConversationId ?? null,
+      };
+      if (!next.active) {
+        next.source = null;
+        next.tool = null;
+        next.url = null;
+        next.conversationId = null;
+        next.sessionKey = null;
+        next.parentConversationId = null;
+      }
+      return {
+        browserAgentActive: next.active,
+        browserActivity: next,
+      };
+    }),
+  focusBrowserPanel: (opts) =>
+    set((s) => {
+      const targetMode = opts?.mode ?? "compact";
+      const tab = opts?.tab ?? "browser";
+      const snapshot: PreBrowserLayoutSnapshot = s.preBrowserLayout ?? {
+        sidebarCollapsed: s.sidebarCollapsed,
+        layout: opts?.currentLayout ?? [s.sidebarCollapsed ? 4 : 24, 52, 24],
+      };
+      const targetSessionKey =
+        tab === "browser"
+          ? opts?.sessionKey !== undefined
+            ? opts.sessionKey
+            : s.activeConversationId
+              ? `conv:${s.activeConversationId}`
+              : undefined
+          : undefined;
+      const dockTab =
+        tab === "browser"
+          ? createBrowserDockTab({ sessionKey: targetSessionKey })
+          : createDockTabForPanel(tab);
+      const nextDockTabs = upsertDockTab(s.openDockTabs, dockTab);
+      return {
+        preBrowserLayout: snapshot,
+        chatLayoutMode: targetMode,
+        chatPeekOpen: false,
+        browserAutoFocusDismissed: false,
+        rightPanelOpen: true,
+        rightPanelTab: tab,
+        openDockTabs: nextDockTabs,
+        activeDockTabId: dockTab.id,
+        ...persistDockToScopeMaps(s, nextDockTabs, dockTab.id),
+        ...(s.activeConversationId
+          ? {
+              rightPanelTabByConversation: {
+                ...s.rightPanelTabByConversation,
+                [s.activeConversationId]: tab,
+              },
+            }
+          : {}),
+        ...(targetMode === "collapsed" || opts?.collapseSidebar
+          ? { sidebarCollapsed: true }
+          : {}),
+      };
+    }),
+  restoreChatLayout: () =>
+    set((s) => ({
+      chatLayoutMode: "normal",
+      chatPeekOpen: false,
+      userPinnedChatLayout: isConversationLayoutBusy(s),
+      ...(s.preBrowserLayout
+        ? { sidebarCollapsed: s.preBrowserLayout.sidebarCollapsed }
+        : {}),
+      preBrowserLayout: null,
+    })),
+  toggleChatCollapsed: (opts) =>
+    set((s) => {
+      if (s.chatLayoutMode === "collapsed") {
+        return {
+          chatLayoutMode: "normal",
+          chatPeekOpen: false,
+          userPinnedChatLayout: isConversationLayoutBusy(s),
+          ...(s.preBrowserLayout
+            ? { sidebarCollapsed: s.preBrowserLayout.sidebarCollapsed }
+            : {}),
+          preBrowserLayout: null,
+        };
+      }
+      const snapshot: PreBrowserLayoutSnapshot = s.preBrowserLayout ?? {
+        sidebarCollapsed: s.sidebarCollapsed,
+        layout: opts?.currentLayout ?? [s.sidebarCollapsed ? 4 : 24, 52, 24],
+      };
+      return {
+        preBrowserLayout: snapshot,
+        chatLayoutMode: "collapsed",
+        chatPeekOpen: false,
+        userPinnedChatLayout: true,
+        rightPanelOpen: true,
+      };
+    }),
+  setChatLayoutMode: (mode, opts) =>
+    set((s) => {
+      const pinPatch =
+        opts?.pin !== undefined ? { userPinnedChatLayout: opts.pin } : {};
+      if (mode === "normal") {
+        return {
+          chatLayoutMode: "normal",
+          chatPeekOpen: false,
+          preBrowserLayout: null,
+          ...pinPatch,
+        };
+      }
+      const snapshot: PreBrowserLayoutSnapshot = s.preBrowserLayout ?? {
+        sidebarCollapsed: s.sidebarCollapsed,
+        layout: opts?.currentLayout ?? [s.sidebarCollapsed ? 4 : 24, 52, 24],
+      };
+      return {
+        preBrowserLayout: snapshot,
+        chatLayoutMode: mode,
+        chatPeekOpen: mode === "collapsed" ? s.chatPeekOpen : false,
+        ...pinPatch,
+      };
+    }),
+  setChatPeekOpen: (open) => set({ chatPeekOpen: open }),
+  setUserPinnedChatLayout: (pinned) => set({ userPinnedChatLayout: pinned }),
 
   loadingConversations: false,
   loadingMessages: false,
@@ -1343,17 +2033,28 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   /* Subagents (per active conversation) — empty until refreshed */
   subagents: [],
+  subagentsById: {},
+  subagentPartialsById: {},
   subagentsLoading: false,
   subagentsError: null,
   subagentsConversationId: null,
   activeSubagentId: null,
   checkpointCreating: false,
 
-  /* Office generation — idle until the Office panel runs a generation */
+  /* Office generation — idle until the Office panel opens or edits a file */
   officeGenerating: false,
   officeLastPath: null,
   officeLastType: null,
-  activeOfficeDoc: null,
+  activeOfficePath: null,
+  officeRefreshNonce: 0,
+
+  /* Background commands — unhydrated until polled or pushed via SSE */
+  backgroundCommands: {
+    running: [],
+    recentCompleted: [],
+    hydrated: false,
+    serverBootId: null,
+  },
 
   /* Bulk-select */
   bulkSelectMode: false,
@@ -1388,6 +2089,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       contextConfig: loadContextConfig(),
       securitySettings: loadSecuritySettings(),
       recentCommands: loadRecentCommands(),
+      systemPrompt: loadSystemPrompt(),
     });
     applyLanguageDocumentDir(language);
   },
@@ -1450,6 +2152,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           set({ pendingConversations: loadPendingConversations() });
         }
         if (type === "refresh_plugins") void get().refreshPlugins().catch(() => {});
+        if (type === "refresh_skills") void get().refreshSkills().catch(() => {});
+        if (type === "refresh_mcp") void get().refreshMcpServers().catch(() => {});
+        if (type === "refresh_integrations") {
+          void get().refreshMcpServers().catch(() => {});
+          void get().refreshPlugins().catch(() => {});
+          void get().refreshSkills().catch(() => {});
+        }
         if (type === "refresh_workspaces") void get().refreshWorkspaces().catch(() => {});
       };
     }
@@ -1540,14 +2249,36 @@ export const useAppStore = create<AppState>((set, get) => ({
       checkpoints: [],
       // Clear background task states on logout
       subagents: [],
+      subagentsById: {},
+      subagentPartialsById: {},
       subagentsConversationId: null,
       subagentsError: null,
       checkpointCreating: false,
+      browserAgentActive: false,
+      browserActivity: {
+        active: false,
+        source: null,
+        tool: null,
+        url: null,
+        conversationId: null,
+      },
+      chatLayoutMode: "normal",
+      preBrowserLayout: null,
+      userPinnedChatLayout: false,
+      browserAutoFocusDismissed: false,
+      chatPeekOpen: false,
+      editorCursor: null,
       officeGenerating: false,
       officeLastPath: null,
       officeLastType: null,
-      activeOfficeDoc: null,
+      activeOfficePath: null,
       preTurnCheckpointId: null,
+      backgroundCommands: {
+        running: [],
+        recentCompleted: [],
+        hydrated: false,
+        serverBootId: null,
+      },
       // Clear workspaces and git status
       workspaces: [],
       activeWorkspace: null,
@@ -1567,6 +2298,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       artifactsByConversation: {},
       activeArtifactByConversation: {},
       rightPanelTabByConversation: {},
+      openDockTabs: [createDockTabForPanel("files")],
+      activeDockTabId: panelDockTabId("files"),
+      dockProjectTabsByProject: {},
+      dockActiveProjectTabByProject: {},
+      dockConvTabsByConversation: {},
+      dockActiveConvTabByConversation: {},
       activeTodosByConversation: {},
       queuedAnsweredByConversation: {},
       // Drop lazy conversations and unsent drafts from the previous session.
@@ -1676,12 +2413,34 @@ export const useAppStore = create<AppState>((set, get) => ({
             : targetFiles[0]
           : null;
       const targetWorkspace = s.workspaces.find((w) => w.id === workspaceId);
-      set((s) => ({
-        workspaces: s.workspaces.map((w) => ({
+      const persistedDock = persistDockToScopeMaps(s);
+      const hasSavedProjectTabs = Object.prototype.hasOwnProperty.call(
+        persistedDock.dockProjectTabsByProject,
+        workspaceId,
+      );
+      const targetProjectDockTabs = hasSavedProjectTabs
+        ? persistedDock.dockProjectTabsByProject[workspaceId]
+        : [createDockTabForPanel("files")];
+      const currentConvDockTabs = s.openDockTabs.filter((t) => t.scope === "conversation");
+      const mergedDockTabs = mergeScopedDockTabs(targetProjectDockTabs, currentConvDockTabs);
+      const savedProjDockActive = persistedDock.dockActiveProjectTabByProject[workspaceId] ?? null;
+      const nextActiveDockId =
+        savedProjDockActive && mergedDockTabs.some((t) => t.id === savedProjDockActive)
+          ? savedProjDockActive
+          : s.activeDockTabId &&
+              (s.activeDockTabId === LAUNCHER_TAB_ID || mergedDockTabs.some((t) => t.id === s.activeDockTabId))
+            ? s.activeDockTabId
+            : (mergedDockTabs[0]?.id ?? LAUNCHER_TAB_ID);
+      const nextActiveDockTab =
+        nextActiveDockId && nextActiveDockId !== LAUNCHER_TAB_ID
+          ? mergedDockTabs.find((t) => t.id === nextActiveDockId)
+          : undefined;
+      set((cur) => ({
+        workspaces: cur.workspaces.map((w) => ({
           ...w,
           isActive: w.id === workspaceId,
         })),
-        activeWorkspace: targetWorkspace ? { ...targetWorkspace, rootDir } : s.activeWorkspace,
+        activeWorkspace: targetWorkspace ? { ...targetWorkspace, rootDir } : cur.activeWorkspace,
         selectedProjectId: workspaceId,
         openFilesByProject: updatedOpenFilesByProject,
         activeFileTabByProject: updatedActiveFileTabByProject,
@@ -1689,7 +2448,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeFileTab: targetTab,
         gitStatus: null,
         gitStatusError: null,
-        activeOfficeDoc: null,
+        activeOfficePath: null,
+        openDockTabs: mergedDockTabs,
+        activeDockTabId: nextActiveDockId,
+        ...(nextActiveDockTab
+          ? { rightPanelTab: tabToRightPanelTab(nextActiveDockTab, cur.rightPanelTab) }
+          : {}),
+        dockProjectTabsByProject: persistedDock.dockProjectTabsByProject,
+        dockActiveProjectTabByProject: persistedDock.dockActiveProjectTabByProject,
+        dockConvTabsByConversation: persistedDock.dockConvTabsByConversation,
+        dockActiveConvTabByConversation: persistedDock.dockActiveConvTabByConversation,
       }));
       const convs = get().conversations;
       const activeId = get().activeConversationId;
@@ -1782,7 +2550,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           selectedProjectId: s.selectedProjectId === workspaceId ? null : s.selectedProjectId,
           activeFileTabByProject: restTabs,
           openFilesByProject: restFiles,
-          activeOfficeDoc: isActive ? null : s.activeOfficeDoc,
+          activeOfficePath: isActive ? null : s.activeOfficePath,
         };
       });
       if (isActive) {
@@ -1796,38 +2564,60 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshGitStatus: async () => {
-    if (get().gitStatusLoading) return;
-    set({ gitStatusLoading: true });
-    try {
-      const data = await apiGet<{ isRepo: boolean; status: ServerGitStatus | null }>(
-        "/api/git/status",
-      );
-      const status = data?.status ?? null;
-      // Merge isRepo into the status object so the panel can check it.
-      const merged = data?.isRepo
-        ? (status ? { ...status, isRepo: true } : null)
-        : { isRepo: false };
-      set({
-        gitStatus: merged,
-        gitStatusLoading: false,
-        gitStatusError: null,
-      });
-    } catch (e) {
-      // Graceful fallback when git endpoints are unavailable (404/405)
-      if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
-        set({
-          gitStatus: null,
-          gitStatusLoading: false,
-          gitStatusError: "Git unavailable",
-        });
-        return;
-      }
-      set({
-        gitStatus: null,
-        gitStatusLoading: false,
-        gitStatusError: e instanceof ApiRequestError ? e.message : "Failed to load git status",
-      });
+    if (gitRefreshInFlight) {
+      gitRefreshQueued = true;
+      return gitRefreshInFlight;
     }
+
+    const execute = async (): Promise<void> => {
+      set({ gitStatusLoading: true });
+      try {
+        const data = await apiGet<{ isRepo: boolean; status: ServerGitStatus | null }>(
+          "/api/git/status",
+        );
+        const status = data?.status ?? null;
+        // Merge isRepo into the status object so the panel can check it.
+        const merged = data?.isRepo
+          ? (status ? { ...status, isRepo: true } : null)
+          : { isRepo: false };
+        set({
+          gitStatus: merged,
+          gitStatusLoading: false,
+          gitStatusError: null,
+        });
+      } catch (e) {
+        // Graceful fallback when git endpoints are unavailable (404/405)
+        if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
+          set({
+            gitStatus: null,
+            gitStatusLoading: false,
+            gitStatusError: "Git unavailable",
+          });
+        } else {
+          set({
+            gitStatus: null,
+            gitStatusLoading: false,
+            gitStatusError: e instanceof ApiRequestError ? e.message : "Failed to load git status",
+          });
+        }
+      }
+    };
+
+    const run = (async () => {
+      try {
+        await execute();
+        while (gitRefreshQueued) {
+          gitRefreshQueued = false;
+          await execute();
+        }
+      } finally {
+        gitRefreshInFlight = null;
+        gitRefreshQueued = false;
+      }
+    })();
+
+    gitRefreshInFlight = run;
+    return run;
   },
 
   requestOpenFolderDialog: () => set({ openFolderDialogRequested: true }),
@@ -2139,10 +2929,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   refreshSkills: async () => {
     try {
-      // Skills share the /api/plugins collection (rows with type "skill");
-      // there is no /api/skills endpoint. Mirror refreshPlugins filtering.
-      const data = await apiGet<{ plugins: PluginDTO[] }>("/api/plugins");
-      set({ skills: (data?.plugins ?? []).filter((p) => p.type === "skill" && !p.name.startsWith("__")) });
+      const data = await apiGet<{ skills?: PluginDTO[]; plugins?: PluginDTO[] }>("/api/skills");
+      const raw = data?.skills ?? data?.plugins ?? [];
+      set({
+        skills: raw.filter(
+          (p) => (p.type === "skill" || data?.skills !== undefined) && !p.name.startsWith("__"),
+        ),
+      });
     } catch (e) {
       console.error("[store] refreshSkills failed:", e);
     }
@@ -2190,12 +2983,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
     }
 
-    // Stash the unsent draft under the conversation being left so it can be
-    // restored when the user returns to it.
+    // Stash the unsent draft and leaving conversation dock tabs when switching conversations
     if (prevId !== id) {
       set((s) => {
         const drafts = { ...s.composerDrafts, [prevId ?? FRESH_DRAFT_KEY]: prevDraft };
-        return { composerDrafts: drafts };
+        const persistedDock = persistDockToScopeMaps(s);
+        return {
+          composerDrafts: drafts,
+          chatLayoutMode: "normal",
+          chatPeekOpen: false,
+          preBrowserLayout: null,
+          userPinnedChatLayout: false,
+          browserAutoFocusDismissed: false,
+          dockProjectTabsByProject: persistedDock.dockProjectTabsByProject,
+          dockActiveProjectTabByProject: persistedDock.dockActiveProjectTabByProject,
+          dockConvTabsByConversation: persistedDock.dockConvTabsByConversation,
+          dockActiveConvTabByConversation: persistedDock.dockActiveConvTabByConversation,
+        };
       });
       saveComposerDrafts(get().composerDrafts);
     }
@@ -2224,13 +3028,19 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }
       }
-      const savedTab = get().rightPanelTabByConversation[id];
-      const nextTab = savedTab ?? get().rightPanelTab;
+      const curState = get();
+      const savedTab = curState.rightPanelTabByConversation[id];
+      const nextTab = savedTab ?? curState.rightPanelTab;
+      const dockRestored = restoreConversationDockState(curState, id, nextTab, savedTab);
       set({
         activeConversationId: id,
         contextTrimmed: null,
         preTurnCheckpointId: null,
         activeSubagentId: null,
+        subagents: [],
+        subagentsById: {},
+        subagentPartialsById: {},
+        subagentsConversationId: id,
         rateLimitRetry: null,
         editingMessageId: null,
         messages: [],
@@ -2239,7 +3049,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         composerDraft: draft,
         artifactsList: [],
         activeArtifactPath: null,
-        rightPanelTab: nextTab,
+        ...dockRestored,
       });
       return;
     }
@@ -2261,22 +3071,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       editingMessageId: null,
     });
 
-    const cached = get().messagesByConversation[id];
-    const streamingState = get().streamingStateByConversation[id];
-    const convArtifacts = get().artifactsByConversation[id] ?? [];
-    const convActiveArtifact = get().activeArtifactByConversation[id] ?? (convArtifacts[0] ?? null);
-    const savedTab = get().rightPanelTabByConversation[id];
-    const nextTab = savedTab ?? get().rightPanelTab;
+    const curState = get();
+    const cached = curState.messagesByConversation[id];
+    const streamingState = curState.streamingStateByConversation[id];
+    const convArtifacts = curState.artifactsByConversation[id] ?? [];
+    const convActiveArtifact = curState.activeArtifactByConversation[id] ?? (convArtifacts[0] ?? null);
+    const savedTab = curState.rightPanelTabByConversation[id];
+    const nextTab = savedTab ?? curState.rightPanelTab;
+    const dockRestored = restoreConversationDockState(curState, id, nextTab, savedTab);
     set({
       messages: cached ?? [],
       isStreaming: streamingState?.isStreaming ?? false,
       streamingMessageId: streamingState?.streamingMessageId ?? null,
-      composerDraft: get().composerDrafts[id] ?? "",
-      permissionPrompt: get().permissionPromptsByConversation[id] ?? null,
-      questionPrompt: get().questionPromptsByConversation[id] ?? null,
+      composerDraft: curState.composerDrafts[id] ?? "",
+      permissionPrompt: curState.permissionPromptsByConversation[id] ?? null,
+      questionPrompt: curState.questionPromptsByConversation[id] ?? null,
       artifactsList: convArtifacts,
       activeArtifactPath: convActiveArtifact,
-      rightPanelTab: nextTab,
+      ...dockRestored,
     });
     void get().loadConversationArtifacts(id);
 
@@ -2309,11 +3121,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const c = conversations.find((x) => x.id === activeConversationId);
     if (!c) return;
     const tl = get().thinkingLevel ?? "default";
+    const convPrompt = normalizeSystemPrompt(c.systemPrompt);
     set({
       selectedProvider: c.provider,
       selectedModel: c.model,
       composerMode: c.mode,
-      systemPrompt: c.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+      systemPrompt: convPrompt || loadSystemPrompt() || DEFAULT_SYSTEM_PROMPT,
       thinkingLevel: tl,
     });
   },
@@ -2441,7 +3254,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
       }));
       savePendingConversations(get().pendingConversations);
-      return;
+      return true;
     }
     try {
       const res = await apiPatch<{ conversation: ConversationDTO }>(
@@ -2453,15 +3266,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         conversations: s.conversations.map((c) => (c.id === id ? updated : c)),
       }));
       broadcastTabSync("refresh_conversations");
+      return true;
     } catch (e) {
-      console.warn("[HermOS] renameConversation failed:", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to rename conversation";
+      set({ streamError: msg });
+      toast.error(msg);
+      return false;
     }
   },
 
   togglePin: async (id) => {
-    if (isPendingConversationId(id)) return; // nothing persisted to pin
+    if (isPendingConversationId(id)) return false; // nothing persisted to pin
     const conv = get().conversations.find((c) => c.id === id);
-    if (!conv) return;
+    if (!conv) return false;
     try {
       const res = await apiPatch<{ conversation: ConversationDTO }>(
         `/api/conversations/${encodeURIComponent(id)}`,
@@ -2470,8 +3287,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       const updated = res.conversation;
       set((s) => ({ conversations: s.conversations.map((c) => (c.id === id ? updated : c)) }));
       broadcastTabSync("refresh_conversations");
+      return true;
     } catch (e) {
-      console.warn("[HermOS] togglePin failed:", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to update pin state";
+      set({ streamError: msg });
+      toast.error(msg);
+      return false;
     }
   },
 
@@ -2481,16 +3302,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => {
         const isActive = s.activeConversationId === id;
         const { [id]: _d, ...restDrafts } = s.composerDrafts;
+        const { [id]: _dc, ...restDockConv } = s.dockConvTabsByConversation;
+        const { [id]: _dca, ...restDockConvActive } = s.dockActiveConvTabByConversation;
         return {
           pendingConversations: s.pendingConversations.filter((p) => p.id !== id),
           activeConversationId: isActive ? null : s.activeConversationId,
           messages: isActive ? [] : s.messages,
           composerDrafts: restDrafts,
+          dockConvTabsByConversation: restDockConv,
+          dockActiveConvTabByConversation: restDockConvActive,
+          ...pruneConversationDockTabs(s, new Set([id]), isActive),
         };
       });
       savePendingConversations(get().pendingConversations);
       saveComposerDrafts(get().composerDrafts);
-      return;
+      return true;
     }
     try {
       await apiDelete(`/api/conversations/${encodeURIComponent(id)}`);
@@ -2503,9 +3329,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       for (const p of targetPrompts) {
         if (typeof toast?.dismiss === "function") toast.dismiss(`perm-${p.id}`);
       }
-      if (typeof toast?.dismiss === "function") {
-        toast.dismiss(`quest-${id}`);
+      const targetQuest = get().questionPromptsByConversation[id];
+      if (targetQuest && typeof toast?.dismiss === "function") {
+        toast.dismiss(`quest-${targetQuest.id}`);
       }
+      bumpQuestionMutationGen(id);
       set((s) => {
         const { [id]: _m, ...restMessages } = s.messagesByConversation;
         const { [id]: _ss, ...restStreaming } = s.streamingStateByConversation;
@@ -2519,7 +3347,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         const { [id]: _art, ...restArtifacts } = s.artifactsByConversation;
         const { [id]: _aart, ...restActiveArtifacts } = s.activeArtifactByConversation;
         const { [id]: _rpt, ...restRightPanelTabs } = s.rightPanelTabByConversation;
+        const { [id]: _dc, ...restDockConv } = s.dockConvTabsByConversation;
+        const { [id]: _dca, ...restDockConvActive } = s.dockActiveConvTabByConversation;
         const isActive = s.activeConversationId === id;
+        const clearBrowser = isActive || s.browserActivity.conversationId === id;
         return {
           conversations: s.conversations.filter((c) => c.id !== id),
           activeConversationId: isActive ? null : s.activeConversationId,
@@ -2528,11 +3359,30 @@ export const useAppStore = create<AppState>((set, get) => ({
           activeArtifactPath: isActive ? null : s.activeArtifactPath,
           checkpoints: isActive ? [] : s.checkpoints,
           subagents: isActive ? [] : s.subagents,
+          subagentsById: isActive ? {} : s.subagentsById,
+          subagentPartialsById: isActive ? {} : s.subagentPartialsById,
           questionPrompt: isActive ? null : s.questionPrompt,
           permissionPrompt: isActive ? null : s.permissionPrompt,
+          ...(clearBrowser
+            ? {
+                browserAgentActive: false,
+                browserActivity: {
+                  active: false,
+                  source: null,
+                  tool: null,
+                  url: null,
+                  conversationId: null,
+                  sessionKey: null,
+                  parentConversationId: null,
+                },
+              }
+            : {}),
           artifactsByConversation: restArtifacts,
           activeArtifactByConversation: restActiveArtifacts,
           rightPanelTabByConversation: restRightPanelTabs,
+          dockConvTabsByConversation: restDockConv,
+          dockActiveConvTabByConversation: restDockConvActive,
+          ...pruneConversationDockTabs(s, new Set([id]), isActive),
           permissionPromptsByConversation: restPerms,
           permissionPromptQueue: restPermQueue,
           questionPromptsByConversation: restQuests,
@@ -2545,8 +3395,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
       });
       broadcastTabSync("refresh_conversations");
+      return true;
     } catch (e) {
-      console.warn("[HermOS] deleteConversation failed:", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to delete conversation";
+      set({ streamError: msg });
+      toast.error(msg);
+      return false;
     }
   },
 
@@ -3174,15 +4028,337 @@ export const useAppStore = create<AppState>((set, get) => ({
   setStreamError: (e) => set({ streamError: e }),
   setRateLimitRetry: (data) => set({ rateLimitRetry: data }),
 
-  setRightPanelOpen: (v) => set({ rightPanelOpen: v }),
+  setRightPanelOpen: (v) =>
+    set((s) => {
+      if (v) {
+        return { rightPanelOpen: true, browserAutoFocusDismissed: false };
+      }
+      const busyOrBrowser = isConversationLayoutBusy(s) || s.rightPanelTab === "browser";
+      return {
+        rightPanelOpen: false,
+        ...(s.chatLayoutMode !== "normal"
+          ? {
+              chatLayoutMode: "normal" as const,
+              chatPeekOpen: false,
+              ...(s.preBrowserLayout
+                ? { sidebarCollapsed: s.preBrowserLayout.sidebarCollapsed }
+                : {}),
+              preBrowserLayout: null,
+            }
+          : {}),
+        ...(busyOrBrowser
+          ? { browserAutoFocusDismissed: true, userPinnedChatLayout: true }
+          : {}),
+      };
+    }),
   setRightPanelTab: (t) =>
     set((s) => {
-      const patch: Partial<AppState> = { rightPanelTab: t, rightPanelOpen: true };
+      const targetTab =
+        t === "browser"
+          ? createBrowserDockTab({
+              sessionKey: s.activeConversationId ? `conv:${s.activeConversationId}` : undefined,
+            })
+          : createDockTabForPanel(t);
+      const nextTabs = upsertDockTab(s.openDockTabs, targetTab);
+      const patch: Partial<AppState> = {
+        rightPanelTab: t,
+        rightPanelOpen: true,
+        openDockTabs: nextTabs,
+        activeDockTabId: targetTab.id,
+        ...(t === "browser"
+          ? { browserAutoFocusDismissed: false }
+          : isConversationLayoutBusy(s)
+            ? { userPinnedChatLayout: true }
+            : {}),
+        ...persistDockToScopeMaps(s, nextTabs, targetTab.id),
+      };
       if (s.activeConversationId) {
         patch.rightPanelTabByConversation = {
           ...s.rightPanelTabByConversation,
           [s.activeConversationId]: t,
         };
+      }
+      return patch;
+    }),
+  openDockTab: (tab, opts) =>
+    set((s) => {
+      const focus = opts?.focus !== false;
+      const openPanel = opts?.openPanel ?? focus;
+      const targetConvId =
+        opts?.conversationId !== undefined ? opts.conversationId : s.activeConversationId;
+      const isBackgroundConv =
+        tab.scope === "conversation" && targetConvId && targetConvId !== s.activeConversationId;
+
+      if (isBackgroundConv) {
+        const convKey = convDockScopeKey(targetConvId);
+        const existingConvTabs = s.dockConvTabsByConversation[convKey] ?? [];
+        const nextConvTabs = upsertDockTab(existingConvTabs, tab);
+        return {
+          dockConvTabsByConversation: {
+            ...s.dockConvTabsByConversation,
+            [convKey]: nextConvTabs,
+          },
+          ...(focus
+            ? {
+                dockActiveConvTabByConversation: {
+                  ...s.dockActiveConvTabByConversation,
+                  [convKey]: tab.id,
+                },
+              }
+            : {}),
+        };
+      }
+
+      const nextTabs = upsertDockTab(s.openDockTabs, tab);
+      const nextActiveId = focus ? tab.id : s.activeDockTabId;
+      const nextRightTab = focus ? tabToRightPanelTab(tab, s.rightPanelTab) : s.rightPanelTab;
+      const patch: Partial<AppState> = {
+        openDockTabs: nextTabs,
+        activeDockTabId: nextActiveId,
+        rightPanelTab: nextRightTab,
+        ...(openPanel ? { rightPanelOpen: true } : {}),
+        ...persistDockToScopeMaps(s, nextTabs, nextActiveId),
+      };
+      if (focus && s.activeConversationId) {
+        patch.rightPanelTabByConversation = {
+          ...s.rightPanelTabByConversation,
+          [s.activeConversationId]: nextRightTab,
+        };
+      }
+      return patch;
+    }),
+  closeDockTab: (tabId) =>
+    set((s) => {
+      const closingTab = s.openDockTabs.find((t) => t.id === tabId);
+      const { tabs: nextTabs, nextActiveId } = removeDockTab(
+        s.openDockTabs,
+        s.activeDockTabId,
+        tabId,
+      );
+      const activeTab =
+        nextActiveId && nextActiveId !== LAUNCHER_TAB_ID
+          ? nextTabs.find((t) => t.id === nextActiveId)
+          : undefined;
+      const nextRightTab = activeTab ? tabToRightPanelTab(activeTab, s.rightPanelTab) : s.rightPanelTab;
+      const closedFile = closingTab?.kind === "file" ? closingTab.filePath : undefined;
+      const nextOpenFiles = closedFile ? s.openFiles.filter((p) => p !== closedFile) : s.openFiles;
+      const nextDirtyFiles = closedFile
+        ? s.dirtyFileTabs.filter((p) => p !== closedFile)
+        : s.dirtyFileTabs;
+      const nextActiveFileTab =
+        activeTab?.kind === "file" && activeTab.filePath
+          ? activeTab.filePath
+          : closedFile && s.activeFileTab === closedFile
+            ? (nextOpenFiles[0] ?? null)
+            : s.activeFileTab;
+      const nextSplitOpen = closedFile && s.splitEditorFile === closedFile ? false : s.splitEditorOpen;
+      const nextSplitFile = closedFile && s.splitEditorFile === closedFile ? null : s.splitEditorFile;
+      const closingBrowser = closingTab?.kind === "browser";
+      return {
+        openDockTabs: nextTabs,
+        activeDockTabId: nextActiveId,
+        rightPanelTab: nextRightTab,
+        openFiles: nextOpenFiles,
+        dirtyFileTabs: nextDirtyFiles,
+        activeFileTab: nextActiveFileTab,
+        splitEditorOpen: nextSplitOpen,
+        splitEditorFile: nextSplitFile,
+        ...(closingBrowser && isConversationLayoutBusy(s)
+          ? { browserAutoFocusDismissed: true, userPinnedChatLayout: true }
+          : {}),
+        ...(activeTab?.kind === "subagent" && activeTab.subagentId
+          ? { activeSubagentId: activeTab.subagentId }
+          : {}),
+        ...persistDockToScopeMaps(s, nextTabs, nextActiveId),
+      };
+    }),
+  setActiveDockTab: (tabId) =>
+    set((s) => {
+      if (tabId === LAUNCHER_TAB_ID) {
+        return {
+          activeDockTabId: LAUNCHER_TAB_ID,
+          rightPanelOpen: true,
+          ...(isConversationLayoutBusy(s) ? { userPinnedChatLayout: true } : {}),
+        };
+      }
+      const tab = s.openDockTabs.find((t) => t.id === tabId);
+      if (!tab) return {};
+      const nextRightTab = tabToRightPanelTab(tab, s.rightPanelTab);
+      const patch: Partial<AppState> = {
+        activeDockTabId: tab.id,
+        rightPanelTab: nextRightTab,
+        rightPanelOpen: true,
+        ...(tab.kind === "browser"
+          ? { browserAutoFocusDismissed: false }
+          : isConversationLayoutBusy(s)
+            ? { userPinnedChatLayout: true }
+            : {}),
+        ...persistDockToScopeMaps(s, s.openDockTabs, tab.id),
+      };
+      if (s.activeConversationId) {
+        patch.rightPanelTabByConversation = {
+          ...s.rightPanelTabByConversation,
+          [s.activeConversationId]: nextRightTab,
+        };
+      }
+      if (tab.kind === "subagent" && tab.subagentId) {
+        patch.activeSubagentId = tab.subagentId;
+      }
+      if (tab.kind === "file" && tab.filePath) {
+        patch.activeFileTab = tab.filePath;
+        if (!s.openFiles.includes(tab.filePath)) {
+          patch.openFiles = [...s.openFiles, tab.filePath];
+        }
+      }
+      return patch;
+    }),
+  openNewBrowserTab: (initialUrl) => {
+    const suffix =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().slice(0, 8)
+        : Math.random().toString(36).slice(2, 10);
+    const sessionKey = `tab-${suffix}`;
+    const cleanUrl = initialUrl?.trim() || undefined;
+    const tab = createBrowserDockTab({
+      sessionKey,
+      initialUrl: cleanUrl,
+      url: cleanUrl,
+      actorSource: "user",
+    });
+    get().openDockTab(tab, { focus: true, openPanel: true });
+    return tab.id;
+  },
+  openMediaDockTab: (opts) => {
+    const tab = createMediaDockTab(opts);
+    get().openDockTab(tab, { focus: true, openPanel: true });
+    return tab.id;
+  },
+  openFileDockTab: (filePath) => {
+    if (OFFICE_FILE_EXT_RE.test(filePath)) {
+      get().openFileTab(filePath);
+      return;
+    }
+    if (isMediaFilePath(filePath)) {
+      get().openMediaDockTab({
+        key: `file:${filePath}`,
+        src: `/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`,
+        title: baseFileName(filePath),
+        filePath,
+        scope: "project",
+      });
+      return;
+    }
+    const tab = createFileDockTab(filePath);
+    get().openFileTab(filePath);
+    get().openDockTab(tab, { focus: true, openPanel: true });
+  },
+  openSubagentDockTab: (subagentId, name) => {
+    const tab = createSubagentDockTab(subagentId, name);
+    set({ activeSubagentId: subagentId });
+    get().openDockTab(tab, { focus: true, openPanel: true });
+  },
+  openLauncherTab: () => set({ activeDockTabId: LAUNCHER_TAB_ID, rightPanelOpen: true }),
+  upsertBrowserDockTab: (opts) =>
+    set((s) => {
+      const targetConvId =
+        opts.conversationId !== undefined ? opts.conversationId : s.activeConversationId;
+      const isCurrentConv = !targetConvId || targetConvId === s.activeConversationId;
+      const targetId = browserDockTabId(opts.sessionKey);
+
+      if (opts.closed) {
+        if (isCurrentConv) {
+          const { tabs: nextTabs, nextActiveId } = removeDockTab(
+            s.openDockTabs,
+            s.activeDockTabId,
+            targetId,
+          );
+          const nextActiveTab =
+            nextActiveId && nextActiveId !== LAUNCHER_TAB_ID
+              ? nextTabs.find((t) => t.id === nextActiveId)
+              : undefined;
+          return {
+            openDockTabs: nextTabs,
+            activeDockTabId: nextActiveId,
+            rightPanelTab: nextActiveTab
+              ? tabToRightPanelTab(nextActiveTab, s.rightPanelTab)
+              : s.rightPanelTab,
+            ...persistDockToScopeMaps(s, nextTabs, nextActiveId),
+          };
+        }
+        const convKey = convDockScopeKey(targetConvId);
+        const prevConvTabs = s.dockConvTabsByConversation[convKey] ?? [];
+        const { tabs: nextConvTabs, nextActiveId } = removeDockTab(
+          prevConvTabs,
+          s.dockActiveConvTabByConversation[convKey] ?? null,
+          targetId,
+        );
+        return {
+          dockConvTabsByConversation: {
+            ...s.dockConvTabsByConversation,
+            [convKey]: nextConvTabs,
+          },
+          dockActiveConvTabByConversation: {
+            ...s.dockActiveConvTabByConversation,
+            [convKey]: nextActiveId === LAUNCHER_TAB_ID ? null : nextActiveId,
+          },
+        };
+      }
+
+      const convKey = convDockScopeKey(targetConvId);
+      const sourceTabs = isCurrentConv
+        ? s.openDockTabs
+        : (s.dockConvTabsByConversation[convKey] ?? []);
+      const existing = sourceTabs.find((t) => t.id === targetId);
+      const mergedUrl = opts.url !== undefined ? opts.url : existing?.url;
+      const mergedTitle =
+        opts.title !== undefined
+          ? opts.title
+          : opts.url !== undefined
+            ? undefined
+            : existing?.title;
+      const tab = createBrowserDockTab({
+        sessionKey: opts.sessionKey,
+        url: mergedUrl,
+        initialUrl: existing?.initialUrl,
+        title: mergedTitle,
+        busy: opts.busy !== undefined ? opts.busy : existing?.busy,
+        actorSource: opts.actorSource !== undefined ? opts.actorSource : existing?.actorSource,
+      });
+
+      if (!isCurrentConv) {
+        const nextConvTabs = upsertDockTab(sourceTabs, tab);
+        return {
+          dockConvTabsByConversation: {
+            ...s.dockConvTabsByConversation,
+            [convKey]: nextConvTabs,
+          },
+          ...(opts.autoFocus
+            ? {
+                dockActiveConvTabByConversation: {
+                  ...s.dockActiveConvTabByConversation,
+                  [convKey]: tab.id,
+                },
+              }
+            : {}),
+        };
+      }
+
+      const nextTabs = upsertDockTab(s.openDockTabs, tab);
+      const nextActiveId = opts.autoFocus ? tab.id : s.activeDockTabId;
+      const patch: Partial<AppState> = {
+        openDockTabs: nextTabs,
+        ...persistDockToScopeMaps(s, nextTabs, nextActiveId),
+      };
+      if (opts.autoFocus) {
+        patch.activeDockTabId = tab.id;
+        patch.rightPanelTab = "browser";
+        patch.rightPanelOpen = true;
+        if (s.activeConversationId) {
+          patch.rightPanelTabByConversation = {
+            ...s.rightPanelTabByConversation,
+            [s.activeConversationId]: "browser",
+          };
+        }
       }
       return patch;
     }),
@@ -3253,10 +4429,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
       }
       if (!convId || convId === s.activeConversationId) {
+        const artTab = createDockTabForPanel("artifacts");
+        const nextTabs = upsertDockTab(s.openDockTabs, artTab);
         patch.artifactsList = nextList;
         patch.activeArtifactPath = path;
         patch.rightPanelTab = "artifacts";
         patch.rightPanelOpen = true;
+        patch.openDockTabs = nextTabs;
+        patch.activeDockTabId = artTab.id;
+        Object.assign(patch, persistDockToScopeMaps(s, nextTabs, artTab.id));
         if (convId) {
           patch.rightPanelTabByConversation = {
             ...s.rightPanelTabByConversation,
@@ -3381,24 +4562,30 @@ export const useAppStore = create<AppState>((set, get) => ({
   toggleFindInFilesOpen: () => set((s) => ({ findInFilesOpen: !s.findInFilesOpen })),
 
   openFileTab: (path) => {
-    if (/\.(pptx|docx|pdf)$/i.test(path)) {
-      const wsQuery = get().activeWorkspace?.id ? `&workspaceId=${encodeURIComponent(get().activeWorkspace!.id)}` : "";
-      set({ rightPanelTab: "office", rightPanelOpen: true });
-      apiGet<{ ok: boolean; document: { manifest?: OfficeDocManifest } }>(
-        `/api/office/document?path=${encodeURIComponent(path)}${wsQuery}`
-      )
-        .then((res) => {
-          if (res.ok && res.document.manifest) {
-            const manifest =
-              res.document.manifest.path === path
-                ? res.document.manifest
-                : { ...res.document.manifest, path };
-            set({ activeOfficeDoc: manifest, rightPanelTab: "office", rightPanelOpen: true });
-          }
-        })
-        .catch((e) => {
-          console.warn("[store] office document load failed", e instanceof Error ? e.message : e);
-        });
+    if (OFFICE_FILE_EXT_RE.test(path)) {
+      set((s) => {
+        const officeTab = createDockTabForPanel("office");
+        const nextTabs = upsertDockTab(s.openDockTabs, officeTab);
+        return {
+          activeOfficePath: path,
+          officeRefreshNonce: s.officeRefreshNonce + 1,
+          rightPanelTab: "office",
+          rightPanelOpen: true,
+          openDockTabs: nextTabs,
+          activeDockTabId: officeTab.id,
+          ...persistDockToScopeMaps(s, nextTabs, officeTab.id),
+        };
+      });
+      return;
+    }
+    if (isMediaFilePath(path)) {
+      get().openMediaDockTab({
+        key: `file:${path}`,
+        src: `/api/workspace/file?raw=true&path=${encodeURIComponent(path)}`,
+        title: baseFileName(path),
+        filePath: path,
+        scope: "project",
+      });
       return;
     }
     set((s) => {
@@ -3763,7 +4950,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       const sorted = list.slice().sort(
         (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
       );
-      set({ subagents: sorted, subagentsLoading: false, subagentsError: null });
+      set((s) => {
+        const subagentsById: Record<string, Subagent> = {};
+        const nextPartials: Record<string, SubagentPartial> = {};
+        for (const item of sorted) {
+          subagentsById[item.id] = item;
+          const isTerminal =
+            item.status === "completed" || item.status === "failed" || item.status === "cancelled";
+          if (!isTerminal && s.subagentPartialsById[item.id]) {
+            nextPartials[item.id] = s.subagentPartialsById[item.id];
+          }
+        }
+        return {
+          subagents: sorted,
+          subagentsById,
+          subagentPartialsById: nextPartials,
+          subagentsLoading: false,
+          subagentsError: null,
+        };
+      });
     }
   },
 
@@ -3771,7 +4976,57 @@ export const useAppStore = create<AppState>((set, get) => ({
     const sorted = list.slice().sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
-    set({ subagents: sorted, subagentsConversationId: conversationId, subagentsLoading: false, subagentsError: null });
+    set((s) => {
+      const sameConv = s.subagentsConversationId === conversationId;
+      const subagentsById: Record<string, Subagent> = {};
+      const nextPartials: Record<string, SubagentPartial> = {};
+      for (const item of sorted) {
+        subagentsById[item.id] = item;
+        const isTerminal =
+          item.status === "completed" || item.status === "failed" || item.status === "cancelled";
+        if (sameConv && !isTerminal && s.subagentPartialsById[item.id]) {
+          nextPartials[item.id] = s.subagentPartialsById[item.id];
+        }
+      }
+      return {
+        subagents: sorted,
+        subagentsById,
+        subagentPartialsById: nextPartials,
+        subagentsConversationId: conversationId,
+        subagentsLoading: false,
+        subagentsError: null,
+      };
+    });
+  },
+
+  applySubagentStreamEvent: (evt) => {
+    if (evt.type === "snapshot" || evt.type === "update") {
+      get().setSubagentsForConversation(evt.conversationId, evt.subagents);
+      return;
+    }
+    if (evt.type === "partial") {
+      set((s) => {
+        if (s.subagentsConversationId && s.subagentsConversationId !== evt.conversationId) {
+          return s;
+        }
+        const nextPartials = { ...s.subagentPartialsById };
+        if (evt.partial) {
+          nextPartials[evt.sessionId] = evt.partial;
+        } else {
+          delete nextPartials[evt.sessionId];
+        }
+        const existing = s.subagentsById[evt.sessionId];
+        if (!existing) {
+          return { subagentPartialsById: nextPartials };
+        }
+        const updatedItem: Subagent = { ...existing, partial: evt.partial };
+        return {
+          subagentPartialsById: nextPartials,
+          subagentsById: { ...s.subagentsById, [evt.sessionId]: updatedItem },
+          subagents: s.subagents.map((sa) => (sa.id === evt.sessionId ? updatedItem : sa)),
+        };
+      });
+    }
   },
 
   prepareSubagentsStream: (conversationId) => {
@@ -3779,7 +5034,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearSubagentsForPending: () => {
-    set({ subagents: [], subagentsLoading: false, subagentsError: null });
+    set({
+      subagents: [],
+      subagentsById: {},
+      subagentPartialsById: {},
+      subagentsLoading: false,
+      subagentsError: null,
+    });
   },
 
   refreshSubagents: async (conversationId) => {
@@ -3795,13 +5056,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       );
       // Only commit if we're still on the same conversation.
       if (get().subagentsConversationId === conversationId) {
-        set({ subagents: list, subagentsLoading: false, subagentsError: null });
+        get().setSubagentsForConversation(conversationId, list);
       }
     } catch (e) {
       if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
         if (get().subagentsConversationId === conversationId) {
           set({
             subagents: [],
+            subagentsById: {},
+            subagentPartialsById: {},
             subagentsLoading: false,
             subagentsError: "Subagents unavailable",
           });
@@ -3843,7 +5106,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => {
         // Only prepend if we're still on the same conversation.
         if (s.subagentsConversationId !== conversationId) return s;
-        return { subagents: [created, ...s.subagents] };
+        return {
+          subagents: [created, ...s.subagents],
+          subagentsById: { ...s.subagentsById, [created.id]: created },
+        };
       });
       return created;
     } catch (e) {
@@ -3857,11 +5123,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteSubagent: async (id) => {
     // Optimistic removal so the UI feels instant.
     const prev = get().subagents;
-    set((s) => ({ subagents: s.subagents.filter((x) => x.id !== id) }));
+    const prevById = get().subagentsById;
+    const prevPartials = get().subagentPartialsById;
+    set((s) => {
+      const nextById = { ...s.subagentsById };
+      delete nextById[id];
+      const nextPartials = { ...s.subagentPartialsById };
+      delete nextPartials[id];
+      return {
+        subagents: s.subagents.filter((x) => x.id !== id),
+        subagentsById: nextById,
+        subagentPartialsById: nextPartials,
+        activeSubagentId: s.activeSubagentId === id ? null : s.activeSubagentId,
+      };
+    });
     try {
       await apiDelete(`/api/agents/subagents/${encodeURIComponent(id)}`);
     } catch (e) {
-      set({ subagents: prev });
+      set({ subagents: prev, subagentsById: prevById, subagentPartialsById: prevPartials });
       if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
         throw new Error("Subagents unavailable");
       }
@@ -3878,95 +5157,122 @@ export const useAppStore = create<AppState>((set, get) => ({
       officeLastType: opts?.type ?? (generating ? null : s.officeLastType),
     })),
 
-  setActiveOfficeDoc: (doc) => set({ activeOfficeDoc: doc }),
+  setActiveOfficePath: (path) => set({ activeOfficePath: path }),
 
-  updateActiveOfficeSlide: (slideIndex, patch) =>
-    set((s) => {
-      if (!s.activeOfficeDoc || !s.activeOfficeDoc.slides) return {};
-      const slides = [...s.activeOfficeDoc.slides];
-      if (slideIndex < 0 || slideIndex >= slides.length) return {};
-      slides[slideIndex] = { ...slides[slideIndex], ...patch };
-      return {
-        activeOfficeDoc: {
-          ...s.activeOfficeDoc,
-          slides,
-          updatedAt: Date.now(),
-        },
-      };
-    }),
+  triggerOfficeRefresh: () =>
+    set((s) => ({ officeRefreshNonce: s.officeRefreshNonce + 1 })),
 
-  updateActiveOfficeSection: (sectionIndex, patch) =>
-    set((s) => {
-      if (!s.activeOfficeDoc || !s.activeOfficeDoc.sections) return {};
-      const sections = [...s.activeOfficeDoc.sections];
-      if (sectionIndex < 0 || sectionIndex >= sections.length) return {};
-      sections[sectionIndex] = { ...sections[sectionIndex], ...patch };
-      return {
-        activeOfficeDoc: {
-          ...s.activeOfficeDoc,
-          sections,
-          updatedAt: Date.now(),
-        },
-      };
-    }),
+  fetchBackgroundCommands: async (conversationId) => {
+    try {
+      const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : "";
+      const res = await apiGet<{
+        running?: BackgroundCommandStatusItem[];
+        recentCompleted?: BackgroundCommandStatusItem[];
+        serverBootId?: string | null;
+      }>(`/api/workspace/commands${qs}`);
+      const running = Array.isArray(res.running) ? res.running : [];
+      const recentCompleted = Array.isArray(res.recentCompleted) ? res.recentCompleted : [];
+      const serverBootId = typeof res.serverBootId === "string" ? res.serverBootId : null;
+      set((s) => buildReconciledBgState(s, running, recentCompleted, serverBootId));
+    } catch (e) {
+      console.warn("[store] fetchBackgroundCommands failed:", e instanceof Error ? e.message : e);
+    }
+  },
 
-  updateActiveOfficeDocMeta: (patch) =>
-    set((s) => {
-      if (!s.activeOfficeDoc) return {};
-      return {
-        activeOfficeDoc: {
-          ...s.activeOfficeDoc,
-          ...patch,
-          updatedAt: Date.now(),
-        },
-      };
-    }),
+  stopBackgroundCommand: async (commandId, conversationId) => {
+    try {
+      const res = await apiPost<{
+        stoppedCount?: number;
+        running?: BackgroundCommandStatusItem[];
+        recentCompleted?: BackgroundCommandStatusItem[];
+        serverBootId?: string | null;
+      }>("/api/workspace/commands", {
+        action: "stop",
+        commandId,
+        conversationId,
+      });
+      const running = Array.isArray(res.running) ? res.running : [];
+      const recentCompleted = Array.isArray(res.recentCompleted) ? res.recentCompleted : [];
+      const serverBootId = typeof res.serverBootId === "string" ? res.serverBootId : null;
+      set((s) => buildReconciledBgState(s, running, recentCompleted, serverBootId));
+      return (res.stoppedCount ?? 0) > 0;
+    } catch (e) {
+      console.warn("[store] stopBackgroundCommand failed:", e instanceof Error ? e.message : e);
+      return false;
+    }
+  },
 
-  addActiveOfficeSection: (afterIndex) =>
-    set((s) => {
-      if (!s.activeOfficeDoc) return {};
-      const sections = [...(s.activeOfficeDoc.sections || [])];
-      const newSec: DocSection = {
-        id: `sec-${Date.now()}`,
-        heading: "New Section",
-        paragraphs: ["Click to write content for this section..."],
-        bullets: [],
-      };
-      const insertAt = typeof afterIndex === "number" ? afterIndex + 1 : sections.length;
-      sections.splice(insertAt, 0, newSec);
-      return {
-        activeOfficeDoc: {
-          ...s.activeOfficeDoc,
-          sections,
-          updatedAt: Date.now(),
-        },
-      };
-    }),
+  stopAllBackgroundCommands: async (conversationId) => {
+    try {
+      const res = await apiPost<{
+        stoppedCount?: number;
+        running?: BackgroundCommandStatusItem[];
+        recentCompleted?: BackgroundCommandStatusItem[];
+        serverBootId?: string | null;
+      }>("/api/workspace/commands", {
+        action: "stop_all",
+        conversationId,
+      });
+      const running = Array.isArray(res.running) ? res.running : [];
+      const recentCompleted = Array.isArray(res.recentCompleted) ? res.recentCompleted : [];
+      const serverBootId = typeof res.serverBootId === "string" ? res.serverBootId : null;
+      set((s) => buildReconciledBgState(s, running, recentCompleted, serverBootId));
+      return res.stoppedCount ?? 0;
+    } catch (e) {
+      console.warn("[store] stopAllBackgroundCommands failed:", e instanceof Error ? e.message : e);
+      return 0;
+    }
+  },
 
-  deleteActiveOfficeSection: (sectionIndex) =>
-    set((s) => {
-      if (!s.activeOfficeDoc || !s.activeOfficeDoc.sections) return {};
-      if (s.activeOfficeDoc.sections.length <= 1) return {};
-      const sections = s.activeOfficeDoc.sections.filter((_, idx) => idx !== sectionIndex);
-      return {
-        activeOfficeDoc: {
-          ...s.activeOfficeDoc,
-          sections,
-          updatedAt: Date.now(),
+  clearRecentBackgroundCommands: async () => {
+    try {
+      const res = await apiPost<{
+        running?: BackgroundCommandStatusItem[];
+        recentCompleted?: BackgroundCommandStatusItem[];
+        serverBootId?: string | null;
+      }>("/api/workspace/commands", { action: "clear_recent" });
+      set({
+        backgroundCommands: {
+          running: Array.isArray(res.running) ? res.running : [],
+          recentCompleted: Array.isArray(res.recentCompleted) ? res.recentCompleted : [],
+          hydrated: true,
+          serverBootId: typeof res.serverBootId === "string" ? res.serverBootId : null,
         },
-      };
-    }),
+      });
+    } catch (e) {
+      console.warn("[store] clearRecentBackgroundCommands failed:", e instanceof Error ? e.message : e);
+    }
+  },
 
-  setActiveOfficeTheme: (theme) =>
+  reconcileBackgroundCommandUpdate: (command) =>
     set((s) => {
-      if (!s.activeOfficeDoc) return {};
-      return {
-        activeOfficeDoc: {
-          ...s.activeOfficeDoc,
-          theme,
-          updatedAt: Date.now(),
-        },
+      const sameCmd = (c: BackgroundCommandStatusItem) =>
+        c.commandId === command.commandId || c.execId === command.execId;
+      const existingRunning = s.backgroundCommands.running.find(sameCmd);
+      const merged: BackgroundCommandStatusItem = {
+        ...command,
+        execId: existingRunning?.execId ?? command.execId,
+        startedAt: command.startedAt > 0 ? command.startedAt : (existingRunning?.startedAt ?? 0),
+        elapsedMs:
+          command.elapsedMs > 0
+            ? command.elapsedMs
+            : existingRunning?.startedAt
+              ? Math.max(0, Date.now() - existingRunning.startedAt)
+              : (existingRunning?.elapsedMs ?? 0),
       };
+      const filteredRunning = s.backgroundCommands.running.filter((c) => !sameCmd(c));
+      const filteredRecent = s.backgroundCommands.recentCompleted.filter((c) => !sameCmd(c));
+      const nextRunning = merged.status === "running" ? [merged, ...filteredRunning] : filteredRunning;
+      const nextRecent =
+        merged.status === "running"
+          ? filteredRecent
+          : [merged, ...filteredRecent].slice(0, 20);
+      return buildReconciledBgState(
+        s,
+        nextRunning,
+        nextRecent,
+        s.backgroundCommands.serverBootId,
+      );
     }),
 
   setEditingMessageId: (id) => set({ editingMessageId: id }),
@@ -3998,7 +5304,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       /* best-effort — the local selection stays for the next request */
     }
   },
-  setSystemPrompt: (s) => set({ systemPrompt: s }),
+  setSystemPrompt: (s) => {
+    const prev = get().systemPrompt;
+    safeSetItem(SYSTEM_PROMPT_KEY, s);
+    set((st) => {
+      const convId = st.activeConversationId;
+      if (!convId) return { systemPrompt: s };
+      if (isPendingConversationId(convId)) {
+        return {
+          systemPrompt: s,
+          pendingConversations: st.pendingConversations.map((p) =>
+            p.id === convId ? { ...p, systemPrompt: s } : p,
+          ),
+        };
+      }
+      return {
+        systemPrompt: s,
+        conversations: st.conversations.map((c) =>
+          c.id === convId ? { ...c, systemPrompt: s } : c,
+        ),
+      };
+    });
+    const convId = get().activeConversationId;
+    if (
+      s !== prev &&
+      convId &&
+      !isPendingConversationId(convId) &&
+      get().conversations.some((c) => c.id === convId)
+    ) {
+      void Promise.resolve(
+        apiPatch(`/api/conversations/${encodeURIComponent(convId)}`, {
+          systemPrompt: s.trim(),
+        }),
+      ).catch(() => {});
+    }
+  },
   setEnabledTools: (t) => set({ enabledTools: t }),
   setComposerDraft: (s) => {
     set((st) => {
@@ -4137,12 +5477,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   resolvePermissionPrompt: async (id, decision, opts) => {
     if (permissionResolutionsInFlight.has(id)) return;
     const snapshot = get();
+    const byConvEntry = Object.entries(snapshot.permissionPromptsByConversation).find(([, p]) => p.id === id);
     const current =
-      Object.values(snapshot.permissionPromptsByConversation).find((p) => p.id === id) ??
+      byConvEntry?.[1] ??
       Object.values(snapshot.permissionPromptQueue).flat().find((p) => p.id === id) ??
       (snapshot.permissionPrompt?.id === id ? snapshot.permissionPrompt : undefined);
     if (!current) return;
-    const convId = current.conversationId ?? snapshot.activeConversationId;
+    const convId = current.conversationId ?? byConvEntry?.[0] ?? snapshot.activeConversationId;
 
     // Map store decision strings to the API's PermissionDecision format.
     const apiDecision =
@@ -4241,7 +5582,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         permissionPromptsByConversation: nextByConv,
         permissionPromptQueue: nextQueue,
-        permissionPrompt: s.permissionPrompt?.id === id ? promoted : s.permissionPrompt,
+        permissionPrompt:
+          convId && convId === s.activeConversationId
+            ? (nextByConv[convId] ?? null)
+            : s.permissionPrompt?.id === id
+              ? promoted
+              : s.permissionPrompt,
       };
     });
     // The toast that pointed at this approval has served its purpose.
@@ -4251,14 +5597,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   setQuestionPrompt: (prompt, conversationId?) => {
     set((s) => {
       if (!prompt) {
-        // When conversationId is omitted (undefined), clear ALL prompts globally across all sessions.
         if (conversationId === undefined) {
+          bumpQuestionMutationGen(null);
           return {
             questionPromptsByConversation: {},
             questionPrompt: null,
           };
         }
-        // Specific conversation targeted
+        if (conversationId) bumpQuestionMutationGen(conversationId);
         const nextByConv = { ...s.questionPromptsByConversation };
         if (conversationId) delete nextByConv[conversationId];
         return {
@@ -4267,6 +5613,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
       }
       const convId = conversationId ?? prompt.conversationId ?? s.activeConversationId;
+      if (convId) bumpQuestionMutationGen(convId);
       const nextByConv = { ...s.questionPromptsByConversation };
       if (convId) {
         nextByConv[convId] = { ...prompt, conversationId: convId };
@@ -4279,12 +5626,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resolveQuestionPrompt: async (id, answer) => {
-    const current = Object.values(get().questionPromptsByConversation).find((p) => p.id === id) ?? get().questionPrompt;
-    if (!current || current.id !== id) return;
-    const convId = current.conversationId ?? get().activeConversationId;
+    if (questionResolutionsInFlight.has(id)) return false;
+    const snapshot = get();
+    const byConvEntry = Object.entries(snapshot.questionPromptsByConversation).find(([, p]) => p.id === id);
+    const current =
+      byConvEntry?.[1] ??
+      (snapshot.questionPrompt?.id === id ? snapshot.questionPrompt : undefined);
+    if (!current) return false;
+    const convId = current.conversationId ?? byConvEntry?.[0] ?? snapshot.activeConversationId;
 
-    try {
-      await apiPost("/api/agents/questions/pending", { id, ...answer });
+    const clearResolvedPrompt = () => {
+      bumpQuestionMutationGen(convId);
       set((s) => {
         const nextByConv = { ...s.questionPromptsByConversation };
         if (convId) delete nextByConv[convId];
@@ -4296,53 +5648,85 @@ export const useAppStore = create<AppState>((set, get) => ({
           questionPrompt: s.questionPrompt?.id === id ? null : s.questionPrompt,
         };
       });
+      if (typeof toast?.dismiss === "function") toast.dismiss(`quest-${id}`);
+    };
+
+    questionResolutionsInFlight.add(id);
+    try {
+      await apiPost("/api/agents/questions/pending", { id, ...answer });
+      clearResolvedPrompt();
+      return true;
     } catch (e) {
       // Entry already resolved server-side (timeout/stop) — settle locally.
       if (e instanceof ApiRequestError && e.status === 404) {
-        set((s) => {
-          const nextByConv = { ...s.questionPromptsByConversation };
-          if (convId) delete nextByConv[convId];
-          for (const k of Object.keys(nextByConv)) {
-            if (nextByConv[k]?.id === id) delete nextByConv[k];
-          }
-          return {
-            questionPromptsByConversation: nextByConv,
-            questionPrompt: s.questionPrompt?.id === id ? null : s.questionPrompt,
-          };
-        });
-        return;
+        clearResolvedPrompt();
+        return true;
       }
       // Transient failure — keep the card so the answer is not lost.
-      toast.error("Failed to submit your answer. Please try again.");
+      toast.error(
+        tOr(
+          "question_submit_failed",
+          "Failed to submit your answer. Please try again.",
+          get().language,
+        ),
+      );
+      return false;
+    } finally {
+      questionResolutionsInFlight.delete(id);
     }
   },
 
   recoverQuestionPrompt: async (conversationId: string) => {
-    if (get().questionPromptsByConversation[conversationId] || get().questionPrompt) return;
+    const snap = get();
+    const existingForConv = snap.questionPromptsByConversation[conversationId];
+    const existingLegacy = snap.questionPrompt;
+    if (
+      existingForConv ||
+      (existingLegacy && (!existingLegacy.conversationId || existingLegacy.conversationId === conversationId))
+    ) {
+      return;
+    }
+    const genBefore = getQuestionMutationGen(conversationId);
     try {
       const data = await apiGet<{ pending: PendingQuestionDTO[] }>(
         "/api/agents/questions/pending",
       );
       const match = data?.pending?.find((p) => p.conversationId === conversationId);
-      if (match && !get().questionPromptsByConversation[conversationId]) {
-        const qObj: QuestionPromptState = {
-          id: match.id,
-          toolCallId: match.toolCallId,
-          conversationId: match.conversationId,
-          questions: match.questions,
-          question: match.questions[0]?.question,
-          options: match.questions[0]?.options ?? [],
-          isMultiSelect: match.questions[0]?.isMultiSelect ?? false,
-          createdAt: match.createdAt,
-        };
-        set((s) => ({
-          questionPromptsByConversation: {
-            ...s.questionPromptsByConversation,
-            [conversationId]: qObj,
-          },
-          questionPrompt: conversationId === s.activeConversationId || !s.activeConversationId ? qObj : s.questionPrompt,
-        }));
+      if (
+        !match ||
+        questionResolutionsInFlight.has(match.id) ||
+        getQuestionMutationGen(conversationId) !== genBefore ||
+        get().questionPromptsByConversation[conversationId]
+      ) {
+        return;
       }
+      const rawCreatedAt = match.createdAt as unknown;
+      const createdAt =
+        typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt)
+          ? rawCreatedAt
+          : typeof rawCreatedAt === "string" && Number.isFinite(Date.parse(rawCreatedAt))
+            ? Date.parse(rawCreatedAt)
+            : Date.now();
+      const qObj: QuestionPromptState = {
+        id: match.id,
+        toolCallId: match.toolCallId,
+        conversationId: match.conversationId,
+        questions: match.questions,
+        question: match.questions[0]?.question,
+        options: match.questions[0]?.options ?? [],
+        isMultiSelect: match.questions[0]?.isMultiSelect ?? false,
+        createdAt,
+      };
+      set((s) => ({
+        questionPromptsByConversation: {
+          ...s.questionPromptsByConversation,
+          [conversationId]: qObj,
+        },
+        questionPrompt:
+          conversationId === s.activeConversationId || !s.activeConversationId
+            ? qObj
+            : s.questionPrompt,
+      }));
     } catch (e) {
       console.warn("[HermOS] recoverQuestionPrompt failed for", conversationId, ":", e);
     }
@@ -4497,9 +5881,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         for (const p of targetPrompts) {
           if (typeof toast?.dismiss === "function") toast.dismiss(`perm-${p.id}`);
         }
-        if (typeof toast?.dismiss === "function") {
-          toast.dismiss(`quest-${id}`);
+        const targetQuest = get().questionPromptsByConversation[id];
+        if (targetQuest && typeof toast?.dismiss === "function") {
+          toast.dismiss(`quest-${targetQuest.id}`);
         }
+        bumpQuestionMutationGen(id);
       }
       set((s) => {
         // Build cleaned versions of all per-conversation maps in one pass.
@@ -4510,24 +5896,37 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
           return out;
         };
+        const activeDeleted = Boolean(s.activeConversationId && idSet.has(s.activeConversationId));
+        const clearBrowser =
+          activeDeleted ||
+          (s.browserActivity.conversationId != null && idSet.has(s.browserActivity.conversationId));
         return {
           conversations: s.conversations.filter((c) => !idSet.has(c.id)),
-          activeConversationId:
-            s.activeConversationId && idSet.has(s.activeConversationId)
-              ? null
-              : s.activeConversationId,
-          messages:
-            s.activeConversationId && idSet.has(s.activeConversationId)
-              ? []
-              : s.messages,
-          artifactsList:
-            s.activeConversationId && idSet.has(s.activeConversationId)
-              ? []
-              : s.artifactsList,
-          activeArtifactPath:
-            s.activeConversationId && idSet.has(s.activeConversationId)
-              ? null
-              : s.activeArtifactPath,
+          activeConversationId: activeDeleted ? null : s.activeConversationId,
+          messages: activeDeleted ? [] : s.messages,
+          artifactsList: activeDeleted ? [] : s.artifactsList,
+          activeArtifactPath: activeDeleted ? null : s.activeArtifactPath,
+          checkpoints: activeDeleted ? [] : s.checkpoints,
+          subagents: activeDeleted ? [] : s.subagents,
+          subagentsById: activeDeleted ? {} : s.subagentsById,
+          subagentPartialsById: activeDeleted ? {} : s.subagentPartialsById,
+          subagentsConversationId: activeDeleted ? null : s.subagentsConversationId,
+          activeSubagentId: activeDeleted ? null : s.activeSubagentId,
+          ...(clearBrowser
+            ? {
+                browserAgentActive: false,
+                browserActivity: {
+                  active: false,
+                  source: null,
+                  tool: null,
+                  url: null,
+                  conversationId: null,
+                  sessionKey: null,
+                  parentConversationId: null,
+                },
+              }
+            : {}),
+          ...pruneConversationDockTabs(s, idSet, activeDeleted),
           selectedConversationIds: new Set<string>(),
           bulkSelectMode: false,
           messagesByConversation: cleanMap(s.messagesByConversation),
@@ -4535,6 +5934,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           artifactsByConversation: cleanMap(s.artifactsByConversation),
           activeArtifactByConversation: cleanMap(s.activeArtifactByConversation),
           rightPanelTabByConversation: cleanMap(s.rightPanelTabByConversation),
+          dockConvTabsByConversation: cleanMap(s.dockConvTabsByConversation),
+          dockActiveConvTabByConversation: cleanMap(s.dockActiveConvTabByConversation),
           activeTodosByConversation: cleanMap(s.activeTodosByConversation),
           thinkingExpanded: cleanMap(s.thinkingExpanded),
           scrollPositions: cleanMap(s.scrollPositions),
@@ -4701,10 +6102,30 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await apiPost<{ server: McpServerDTO }>("/api/mcp/servers", req);
       // Refresh MCP server list from backend
       await get().refreshMcpServers();
+      broadcastTabSync("refresh_mcp");
       return res.server;
     } catch (e) {
       const msg = e instanceof ApiRequestError ? e.message : "Failed to create MCP server";
       set({ streamError: msg });
+      toast.error(msg);
+      return null;
+    }
+  },
+
+  updateMcpServer: async (id, patch) => {
+    try {
+      const res = await apiPatch<{ server: McpServerDTO }>(
+        `/api/mcp/servers/${encodeURIComponent(id)}`,
+        patch,
+      );
+      const updated = res.server;
+      set((s) => ({ mcpServers: s.mcpServers.map((x) => (x.id === id ? updated : x)) }));
+      broadcastTabSync("refresh_mcp");
+      return updated;
+    } catch (e) {
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to update MCP server";
+      set({ streamError: msg });
+      toast.error(msg);
       return null;
     }
   },
@@ -4713,8 +6134,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await apiDelete(`/api/mcp/servers/${encodeURIComponent(id)}`);
       set((s) => ({ mcpServers: s.mcpServers.filter((x) => x.id !== id) }));
+      broadcastTabSync("refresh_mcp");
+      return true;
     } catch (e) {
-      console.warn("[HermOS] deleteMcpServer failed for", id, ":", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to remove MCP server";
+      set({ streamError: msg });
+      toast.error(msg);
+      return false;
     }
   },
 
@@ -4727,8 +6153,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       );
       const updated = res.server;
       set((s) => ({ mcpServers: s.mcpServers.map((x) => (x.id === id ? updated : x)) }));
+      broadcastTabSync("refresh_mcp");
+      if (updated.status === "error") {
+        toast.error(updated.lastError || `Failed to connect ${updated.name}`);
+        return false;
+      }
+      return true;
     } catch (e) {
-      console.warn("[HermOS] connectMcpServer failed for", id, ":", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to connect MCP server";
+      set((s) => ({
+        streamError: msg,
+        mcpServers: s.mcpServers.map((x) =>
+          x.id === id ? { ...x, status: "error" as const, lastError: msg } : x,
+        ),
+      }));
+      toast.error(msg);
+      return false;
     }
   },
 
@@ -4742,9 +6182,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await apiPost(`/api/mcp/servers/${encodeURIComponent(id)}/disconnect`, {});
     } catch (e) {
-      console.warn("[HermOS] disconnectMcpServer failed for", id, ":", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to disconnect MCP server";
+      toast.error(msg);
     }
     await get().refreshMcpServers();
+    broadcastTabSync("refresh_mcp");
   },
 
   installPlugin: async (p) => {
@@ -4759,10 +6201,33 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await apiPost<{ plugin: PluginDTO }>("/api/plugins", body);
       await get().refreshPlugins();
       await get().refreshSkills();
+      broadcastTabSync("refresh_integrations");
       return res.plugin;
     } catch (e) {
       const msg = e instanceof ApiRequestError ? e.message : "Failed to install plugin";
       set({ streamError: msg });
+      toast.error(msg);
+      return null;
+    }
+  },
+
+  configurePlugin: async (id, config) => {
+    try {
+      const res = await apiPatch<{ plugin: PluginDTO }>(
+        `/api/plugins/${encodeURIComponent(id)}/config`,
+        { config },
+      );
+      const updated = res.plugin;
+      set((s) => ({
+        plugins: s.plugins.map((x) => (x.id === id ? updated : x)),
+        skills: s.skills.map((x) => (x.id === id ? updated : x)),
+      }));
+      broadcastTabSync("refresh_integrations");
+      return updated;
+    } catch (e) {
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to save configuration";
+      set({ streamError: msg });
+      toast.error(msg);
       return null;
     }
   },
@@ -4778,8 +6243,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         plugins: s.plugins.map((x) => (x.id === id ? updated : x)),
         skills: s.skills.map((x) => (x.id === id ? updated : x)),
       }));
+      broadcastTabSync("refresh_integrations");
+      return true;
     } catch (e) {
-      console.warn("[HermOS] togglePlugin failed for", id, ":", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to toggle plugin";
+      set({ streamError: msg });
+      toast.error(msg);
+      return false;
     }
   },
 
@@ -4790,8 +6260,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         plugins: s.plugins.filter((x) => x.id !== id),
         skills: s.skills.filter((x) => x.id !== id),
       }));
+      broadcastTabSync("refresh_integrations");
+      return true;
     } catch (e) {
-      console.warn("[HermOS] deletePlugin failed for", id, ":", e);
+      const msg = e instanceof ApiRequestError ? e.message : "Failed to delete plugin";
+      set({ streamError: msg });
+      toast.error(msg);
+      return false;
     }
   },
 

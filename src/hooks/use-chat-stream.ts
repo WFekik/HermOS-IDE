@@ -1,15 +1,26 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { useAppStore, isUndoneMessage, isPendingConversationId } from "@/stores/app-store";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useAppStore,
+  isUndoneMessage,
+  isPendingConversationId,
+  broadcastTabSync,
+} from "@/stores/app-store";
 import { apiStream, apiPost, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
 import { t } from "@/lib/i18n";
 import { sanitizeStreamingDelta } from "@/lib/sanitize-content";
 import { parsePermissionPromptEvent } from "@/lib/permission-prompt-events";
+import {
+  LAUNCHER_TAB_ID,
+  browserDockTabId,
+  isComposerInputFocused,
+  shouldAutoFocusBrowserTab,
+} from "@/lib/dock-tabs";
 import type { AttachmentDTO, ChatRequest, ChatStreamEvent, MessageDTO } from "@/lib/types";
 
-interface UseChatStreamReturn {
+interface UseChatStreamActionsReturn {
   stream: (
     req: ChatRequest,
     userMessageText: string,
@@ -21,8 +32,22 @@ interface UseChatStreamReturn {
   ) => Promise<void>;
   regenerate: (conversationId: string, messageId: string) => Promise<void>;
   stop: (conversationId?: string) => void;
+}
+
+interface UseChatStreamReturn extends UseChatStreamActionsReturn {
   isStreaming: boolean;
   error: string | null;
+}
+
+const OFFICE_LIVE_SYNC_TOOLS = new Set([
+  "office_inspect",
+  "office_edit_docx",
+  "office_edit_pptx",
+  "office_edit_xlsx",
+]);
+
+function isValidOfficePath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 500;
 }
 
 /**
@@ -42,6 +67,7 @@ const pendingText = new Map<string, { id: string; text: string; convId: string }
 const pendingThinking = new Map<string, { id: string; thinking: string; convId: string }>();
 const pendingArgs = new Map<string, { toolCallId: string; argsDelta: string; convId: string }>();
 const pendingCmd = new Map<string, { toolCallId: string; text: string; running?: boolean; convId: string }>();
+const lastOfficeUiActionPathByConv = new Map<string, string>();
 let flushTimer: { type: "raf" | "timeout"; id: number } | null = null;
 let lastFlushTime = 0;
 let hiddenListenerPending = false;
@@ -122,98 +148,150 @@ function scheduleFlush(): void {
   }
 }
 
-export function useChatStream(): UseChatStreamReturn {
-  const [error, setError] = useState<string | null>(null);
+const EMPTY_BROWSER_ACTIVITY = {
+  active: false,
+  source: null,
+  tool: null,
+  url: null,
+  conversationId: null,
+  sessionKey: null,
+  parentConversationId: null,
+} as const;
 
-  const isStreaming = useAppStore((s) => s.isStreaming);
+function computeBrowserAutoFocus(
+  source: "agent" | "subagent",
+  targetTabId: string,
+): boolean {
+  const st = useAppStore.getState();
+  const activeTab =
+    st.activeDockTabId === LAUNCHER_TAB_ID
+      ? ({ id: LAUNCHER_TAB_ID, kind: "launcher", scope: "project", title: "New Tab" } as const)
+      : st.openDockTabs.find((tab) => tab.id === st.activeDockTabId);
+  return shouldAutoFocusBrowserTab({
+    rightPanelOpen: st.rightPanelOpen,
+    activeTab,
+    activePanelTab: st.rightPanelTab,
+    source,
+    targetTabId,
+    rightPanelDismissed: st.browserAutoFocusDismissed,
+    userPinnedLayout: st.userPinnedChatLayout,
+    composerFocused: isComposerInputFocused(),
+  });
+}
 
-  const stop = useCallback(
-    (conversationId?: string) => {
-      flushPending();
-      const store = useAppStore.getState();
-      store.setRateLimitRetry(null);
-      if (conversationId) {
-        // Abort the client-side fetch (drops the SSE connection)
-        const controller = activeStreamControllers.get(conversationId);
-        if (controller) {
-          controller.abort();
-          activeStreamControllers.delete(conversationId);
-        }
-        const state = store.streamingStateByConversation[conversationId];
-        if (state?.streamingMessageId) {
-          store.finalizeStreamingMessage(state.streamingMessageId, conversationId);
-        }
-        store.setStreaming(false, conversationId);
-        store.setStreamingMessageId(null, conversationId);
-        if (!conversationId || conversationId === store.activeConversationId) {
-          store.setStreaming(false);
-          store.setStreamingMessageId(null);
-        }
+function clearBrowserActivityForConversation(convId: string): void {
+  const store = useAppStore.getState();
+  const ownerConvId = store.browserActivity.conversationId;
+  if (!ownerConvId || ownerConvId === convId) {
+    if (store.browserActivity.active && store.browserActivity.sessionKey) {
+      store.upsertBrowserDockTab({
+        sessionKey: store.browserActivity.sessionKey,
+        busy: false,
+        conversationId: ownerConvId ?? convId,
+        autoFocus: false,
+      });
+    }
+    store.setBrowserActivity({ ...EMPTY_BROWSER_ACTIVITY });
+  }
+}
 
-        // Call the server-side stop endpoint to abort the executor
-        // Also stop any running commands on the backend
-        apiPost("/api/workspace/command/stop", { conversationId }).catch(() => {});
-        // The server-side stop cancels any pending question or permission for this
-        // conversation — drop the composer card and per-conversation entries so they don't linger.
-        useAppStore.getState().setQuestionPrompt(null, conversationId);
-        useAppStore.getState().setPermissionPrompt(null, conversationId);
-        // The server's teardown drain may have persisted subagent report
-        // rows after the last frame we read — reconcile them (the `done`
-        // event path does the same on a normal finish).
-        // Strategy: refresh once the stop endpoint ACKs (fast path), then
-        // a safety-net refresh to catch late teardown persistence under load.
-        apiPost("/api/agents/chat/stop", { conversationId })
-          .then(() => { void useAppStore.getState().refreshMessages(conversationId); })
-          .catch(() => {});
-        setTimeout(() => {
-          void useAppStore.getState().refreshMessages(conversationId);
-        }, 2500);
-      } else {
-        // Stop all streams
-        for (const [cid, ctrl] of activeStreamControllers) {
-          ctrl.abort();
-          const st = store.streamingStateByConversation[cid];
-          if (st?.streamingMessageId) {
-            store.finalizeStreamingMessage(st.streamingMessageId, cid);
-          }
-          store.setStreaming(false, cid);
-          store.setStreamingMessageId(null, cid);
+function stopChatStream(conversationId?: string): void {
+  flushPending();
+  const store = useAppStore.getState();
+  store.setRateLimitRetry(null);
+  if (conversationId) {
+    clearBrowserActivityForConversation(conversationId);
+    const controller = activeStreamControllers.get(conversationId);
+    if (controller) {
+      controller.abort();
+      activeStreamControllers.delete(conversationId);
+    }
+    const state = store.streamingStateByConversation[conversationId];
+    if (state?.streamingMessageId) {
+      store.finalizeStreamingMessage(state.streamingMessageId, conversationId);
+    }
+    store.setStreaming(false, conversationId);
+    store.setStreamingMessageId(null, conversationId);
+    if (!conversationId || conversationId === store.activeConversationId) {
+      store.setStreaming(false);
+      store.setStreamingMessageId(null);
+    }
 
-          // Call the server-side stop endpoint for each conversation
-          apiPost("/api/agents/chat/stop", { conversationId: cid }).catch(() => {});
-          // Also stop any running commands on the backend
-          apiPost("/api/workspace/command/stop", { conversationId: cid }).catch(() => {});
-        }
-        const stoppedIds = [...activeStreamControllers.keys()];
-        activeStreamControllers.clear();
+    apiPost("/api/workspace/command/stop", { conversationId }).catch(() => {});
+    useAppStore.getState().setQuestionPrompt(null, conversationId);
+    useAppStore.getState().setPermissionPrompt(null, conversationId);
+    apiPost("/api/agents/chat/stop", { conversationId })
+      .then(() => { void useAppStore.getState().refreshMessages(conversationId); })
+      .catch(() => {});
+    setTimeout(() => {
+      void useAppStore.getState().refreshMessages(conversationId);
+    }, 2500);
+    return;
+  }
 
-        // Also handle the active conversation's stale state
-        const activeId = store.activeConversationId;
-        if (activeId && store.isStreaming) {
-          const sid = store.streamingMessageId;
-          if (sid) store.finalizeStreamingMessage(sid);
-          store.setStreaming(false);
-          store.setStreamingMessageId(null);
+  if (store.browserActivity.active && store.browserActivity.sessionKey) {
+    store.upsertBrowserDockTab({
+      sessionKey: store.browserActivity.sessionKey,
+      busy: false,
+      conversationId: store.browserActivity.conversationId ?? store.activeConversationId ?? undefined,
+      autoFocus: false,
+    });
+  }
+  for (const tab of store.openDockTabs) {
+    if (tab.kind === "browser" && tab.busy) {
+      store.upsertBrowserDockTab({
+        sessionKey: tab.sessionKey ?? "default",
+        busy: false,
+        conversationId: store.activeConversationId ?? undefined,
+        autoFocus: false,
+      });
+    }
+  }
+  store.setBrowserActivity({ ...EMPTY_BROWSER_ACTIVITY });
+  for (const [cid, ctrl] of activeStreamControllers) {
+    ctrl.abort();
+    const st = store.streamingStateByConversation[cid];
+    if (st?.streamingMessageId) {
+      store.finalizeStreamingMessage(st.streamingMessageId, cid);
+    }
+    store.setStreaming(false, cid);
+    store.setStreamingMessageId(null, cid);
 
-          // Call server-side stop for active conversation too
-          apiPost("/api/agents/chat/stop", { conversationId: activeId }).catch(() => {});
-          apiPost("/api/workspace/command/stop", { conversationId: activeId }).catch(() => {});
-        }
-        // Stopping everything also cancels every pending question and permission prompt server-side.
-        useAppStore.getState().setQuestionPrompt(null);
-        useAppStore.getState().setPermissionPrompt(null);
-        // Reconcile teardown-drained rows for every stopped conversation.
-        // Staggered: immediate (stop ACKs resolved above) + safety-net.
-        if (activeId && !stoppedIds.includes(activeId)) stoppedIds.push(activeId);
-        setTimeout(() => {
-          const st = useAppStore.getState();
-          for (const cid of stoppedIds) void st.refreshMessages(cid);
-        }, 2500);
-      }
-    },
-    [],
-  );
+    apiPost("/api/agents/chat/stop", { conversationId: cid }).catch(() => {});
+    apiPost("/api/workspace/command/stop", { conversationId: cid }).catch(() => {});
+  }
+  const stoppedIds = [...activeStreamControllers.keys()];
+  activeStreamControllers.clear();
 
+  const activeId = store.activeConversationId;
+  if (activeId && store.isStreaming) {
+    const sid = store.streamingMessageId;
+    if (sid) store.finalizeStreamingMessage(sid);
+    store.setStreaming(false);
+    store.setStreamingMessageId(null);
+
+    apiPost("/api/agents/chat/stop", { conversationId: activeId }).catch(() => {});
+    apiPost("/api/workspace/command/stop", { conversationId: activeId }).catch(() => {});
+  }
+  useAppStore.getState().setQuestionPrompt(null);
+  useAppStore.getState().setPermissionPrompt(null);
+  if (activeId && !stoppedIds.includes(activeId)) stoppedIds.push(activeId);
+  setTimeout(() => {
+    const st = useAppStore.getState();
+    for (const cid of stoppedIds) void st.refreshMessages(cid);
+  }, 2500);
+}
+
+export function useChatStreamActions(): UseChatStreamActionsReturn {
+  return useChatStreamActionsInternal();
+}
+
+function useChatStreamActionsInternal(
+  onError?: (msg: string | null) => void,
+): UseChatStreamActionsReturn {
+  const stop = useCallback((conversationId?: string) => {
+    stopChatStream(conversationId);
+  }, []);
   const parseFrame = (raw: string): ChatStreamEvent | null => {
     const trimmed = raw.trim();
     if (!trimmed.startsWith("data:")) return null;
@@ -271,6 +349,7 @@ export function useChatStream(): UseChatStreamReturn {
     switch (evt.type) {
       case "start": {
         flushPending();
+        lastOfficeUiActionPathByConv.delete(convId);
         store.setRateLimitRetry(null);
         store.setStreamingMessageId(evt.messageId, convId);
         store.appendAssistantPlaceholder(evt.messageId, convId);
@@ -341,34 +420,40 @@ export function useChatStream(): UseChatStreamReturn {
         flushPending();
         store.finishToolCall(evt.toolCallId, evt.result, evt.ok, convId);
         void store.refreshSubagents(convId);
-        if (evt.result && typeof evt.result === "object" && "manifest" in evt.result) {
+        if (evt.ok && evt.result && typeof evt.result === "object") {
           const resultRecord = evt.result as Record<string, unknown>;
-          const rawManifest = resultRecord.manifest;
-          const relPath = resultRecord.path;
-          // Validate manifest shape before touching office state — SSE payloads
-          // must never drive UI without a shape check.
-          if (
-            rawManifest !== null &&
-            typeof rawManifest === "object" &&
-            !Array.isArray(rawManifest) &&
-            typeof relPath === "string" &&
-            relPath.length > 0 &&
-            relPath.length <= 500
-          ) {
-            const manifestRecord = rawManifest as Record<string, unknown>;
-            const manifest =
-              typeof manifestRecord.path === "string" && manifestRecord.path !== relPath
-                ? { ...(manifestRecord as object), path: relPath }
-                : rawManifest;
-            if (
-              manifest !== null &&
-              typeof manifest === "object" &&
-              typeof (manifest as { path?: unknown }).path === "string"
-            ) {
-              store.setActiveOfficeDoc(manifest as never);
-              store.setRightPanelTab("office");
-              store.setRightPanelOpen(true);
+          const latestStore = useAppStore.getState();
+          const msgs =
+            latestStore.messagesByConversation[convId] ??
+            (convId === latestStore.activeConversationId ? latestStore.messages : []);
+          const toolName = msgs
+            .flatMap((m) => m.liveToolCalls ?? [])
+            .find((tc) => tc.id === evt.toolCallId)?.name;
+          const isOfficeSyncTool =
+            (typeof toolName === "string" && OFFICE_LIVE_SYNC_TOOLS.has(toolName)) ||
+            (typeof resultRecord.tool === "string" && OFFICE_LIVE_SYNC_TOOLS.has(resultRecord.tool));
+          const relPath = isValidOfficePath(resultRecord.officePath)
+            ? resultRecord.officePath
+            : isValidOfficePath(resultRecord.path)
+              ? resultRecord.path
+              : null;
+          if (isOfficeSyncTool && relPath) {
+            store.setActiveOfficePath(relPath);
+            const refreshedPath = lastOfficeUiActionPathByConv.get(convId);
+            if (refreshedPath === relPath || refreshedPath === "") {
+              lastOfficeUiActionPathByConv.delete(convId);
+            } else {
+              store.triggerOfficeRefresh();
             }
+            store.setRightPanelTab("office");
+            store.setRightPanelOpen(true);
+          }
+          if (
+            (resultRecord.running === true || resultRecord.status === "running") &&
+            typeof resultRecord.commandId === "string" &&
+            resultRecord.commandId.length > 0
+          ) {
+            void store.fetchBackgroundCommands();
           }
         }
         break;
@@ -549,7 +634,7 @@ export function useChatStream(): UseChatStreamReturn {
         // the browser-active indicator / pre-turn checkpoint mid-run would
         // clear live state while the run is still answering queued turns.
         if (evt.final) {
-          store.setBrowserAgentActive(false);
+          clearBrowserActivityForConversation(convId);
           store.setPreTurnCheckpoint(evt.preTurnCheckpointId ?? null);
           // A run can only finish after its pending question resolved
           // (answered, timed out, or cancelled) — drop any stale card.
@@ -561,6 +646,26 @@ export function useChatStream(): UseChatStreamReturn {
           // queue-injected subagent report rows delivered at iteration
           // boundaries / run teardown — never mid-stream.
           void store.refreshMessages(convId);
+          const latestBg = useAppStore.getState();
+          const convMsgs =
+            latestBg.messagesByConversation[convId] ??
+            (convId === latestBg.activeConversationId ? latestBg.messages : []);
+          const hasRunningBgTool =
+            latestBg.backgroundCommands.running.length > 0 ||
+            convMsgs.some((m) =>
+              m.liveToolCalls?.some(
+                (tc) =>
+                  tc.status === "running" ||
+                  (tc.result !== undefined &&
+                    typeof tc.result === "object" &&
+                    tc.result !== null &&
+                    ((tc.result as { running?: boolean }).running === true ||
+                      (tc.result as { status?: string }).status === "running")),
+              ),
+            );
+          if (hasRunningBgTool) {
+            void store.fetchBackgroundCommands();
+          }
         }
         break;
       }
@@ -603,10 +708,35 @@ export function useChatStream(): UseChatStreamReturn {
             "problems",
           ]);
           if (typeof evt.panel === "string" && allowedPanels.has(evt.panel)) {
-            store.setRightPanelTab(evt.panel as never);
-            store.setRightPanelOpen(true);
             if (evt.panel === "browser") {
-              store.setBrowserAgentActive(true);
+              const effectiveSessionKey = evt.sessionKey ?? `conv:${convId}`;
+              const targetTabId = browserDockTabId(effectiveSessionKey);
+              const autoFocus = computeBrowserAutoFocus("agent", targetTabId);
+              store.upsertBrowserDockTab({
+                sessionKey: effectiveSessionKey,
+                conversationId: convId,
+                actorSource: "agent",
+                busy: true,
+                autoFocus,
+              });
+              store.setBrowserActivity({
+                active: true,
+                source: "agent",
+                conversationId: convId,
+                sessionKey: effectiveSessionKey,
+              });
+            } else {
+              store.setRightPanelTab(evt.panel as never);
+              store.setRightPanelOpen(true);
+              if (evt.panel === "office") {
+                if (isValidOfficePath(evt.officePath)) {
+                  store.setActiveOfficePath(evt.officePath);
+                  lastOfficeUiActionPathByConv.set(convId, evt.officePath);
+                } else {
+                  lastOfficeUiActionPathByConv.set(convId, "");
+                }
+                store.triggerOfficeRefresh();
+              }
             }
           }
         } else if (evt.action === "sync_selection") {
@@ -614,7 +744,66 @@ export function useChatStream(): UseChatStreamReturn {
           // server-side. Refresh the conversation list, then sync the active
           // selection so the status-bar indicator + model selector match.
           void store.refreshConversations().then(() => store.syncSelectionFromActive());
+        } else if (evt.action === "refresh_integrations") {
+          const target = evt.target ?? "all";
+          if (target === "all" || target === "mcp") void store.refreshMcpServers();
+          if (target === "all" || target === "plugins") void store.refreshPlugins();
+          if (target === "all" || target === "skills") void store.refreshSkills();
+          broadcastTabSync("refresh_integrations");
         }
+        break;
+      }
+      case "browser_activity": {
+        const targetConvId = evt.conversationId ?? convId;
+        const effectiveSessionKey = evt.sessionKey ?? `conv:${targetConvId}`;
+        if (evt.active) {
+          const actorSource = evt.source ?? "agent";
+          const targetTabId = browserDockTabId(effectiveSessionKey);
+          const autoFocus = computeBrowserAutoFocus(actorSource, targetTabId);
+          store.setBrowserActivity({
+            active: true,
+            source: actorSource,
+            tool: evt.tool ?? null,
+            url: evt.url ?? null,
+            conversationId: targetConvId,
+            sessionKey: effectiveSessionKey,
+          });
+          store.upsertBrowserDockTab({
+            sessionKey: effectiveSessionKey,
+            url: evt.url ?? undefined,
+            busy: true,
+            actorSource,
+            conversationId: targetConvId,
+            autoFocus,
+          });
+        } else {
+          store.upsertBrowserDockTab({
+            sessionKey: effectiveSessionKey,
+            url: evt.url ?? undefined,
+            busy: false,
+            conversationId: targetConvId,
+            autoFocus: false,
+          });
+          clearBrowserActivityForConversation(targetConvId);
+        }
+        break;
+      }
+      case "background_command_update": {
+        const lastColon = evt.commandId.lastIndexOf(":");
+        const cleanExecId = lastColon >= 0 ? evt.commandId.slice(lastColon + 1) : evt.commandId;
+        store.reconcileBackgroundCommandUpdate({
+          commandId: evt.commandId,
+          execId: cleanExecId,
+          conversationId: evt.conversationId,
+          command: evt.command,
+          startedAt: 0,
+          elapsedMs: 0,
+          status: evt.status,
+          exitCode: evt.exitCode ?? null,
+          completedAt: Date.now(),
+          stdoutTail: evt.stdout,
+          stderrTail: evt.stderr,
+        });
         break;
       }
       case "rate_limit_retry": {
@@ -631,6 +820,7 @@ export function useChatStream(): UseChatStreamReturn {
       case "error": {
         flushPending();
         store.setRateLimitRetry(null);
+        clearBrowserActivityForConversation(convId);
         // Fatal error paths cancel pending questions server-side — drop the card.
         const curQ = useAppStore.getState().questionPrompt;
         if (curQ && curQ.conversationId === convId) {
@@ -638,7 +828,7 @@ export function useChatStream(): UseChatStreamReturn {
         }
         const id = messageIdFallback.id;
         if (id) store.appendAssistantError(id, evt.message, convId);
-        setError(evt.message);
+        onErrorRef.current?.(evt.message);
         toast.error(`Agent error: ${evt.message}`);
         break;
       }
@@ -653,7 +843,12 @@ export function useChatStream(): UseChatStreamReturn {
     }
   };
 
-  const stream = async (
+  const onErrorRef = useRef(onError);
+  useEffect(() => {
+    onErrorRef.current = onError;
+  }, [onError]);
+
+  const stream = useCallback(async (
     req: ChatRequest,
     userMessageText: string,
     opts?: { skipUserAppend?: boolean; attachments?: AttachmentDTO[]; autoWake?: boolean },
@@ -664,7 +859,7 @@ export function useChatStream(): UseChatStreamReturn {
     if (activeStreamControllers.has(convId)) return;
 
     const store = useAppStore.getState();
-    setError(null);
+    onErrorRef.current?.(null);
     store.setStreamError(null);
     store.setStreaming(true, convId);
     // Clear context-trimmed indicator from any previous run so it doesn't
@@ -721,6 +916,7 @@ export function useChatStream(): UseChatStreamReturn {
       await readStream(res, convId, fallback);
     } catch (e) {
       flushPending();
+      clearBrowserActivityForConversation(convId);
       const st = useAppStore.getState();
       if (controller.signal.aborted) {
         streamCompleted = true;
@@ -752,17 +948,18 @@ export function useChatStream(): UseChatStreamReturn {
           startedAt: Date.now(),
         });
         rateLimited = true;
-        setError(msg);
+        onErrorRef.current?.(msg);
         toast.error(`Rate limit exceeded — retry in ${Math.ceil(retryAfterMs / 1000)}s`);
       } else {
         const id = fallback.id;
         if (id) st.appendAssistantError(id, msg, convId);
-        setError(msg);
+        onErrorRef.current?.(msg);
         toast.error(`Agent error: ${msg}`);
         st.setRateLimitRetry(null);
       }
     } finally {
       activeStreamControllers.delete(convId);
+      clearBrowserActivityForConversation(convId);
       const st = useAppStore.getState();
       if (!streamCompleted) {
         const id = fallback.id;
@@ -804,12 +1001,12 @@ export function useChatStream(): UseChatStreamReturn {
     try {
       await finalSt.refreshConversations();
     } catch (e) { console.warn("[HermOS] post-stream conversation refresh failed:", e); }
-  };
+  }, []);
 
   const regenerate = useCallback(
     async (conversationId: string, messageId: string): Promise<void> => {
       if (activeStreamControllers.has(conversationId)) return;
-      setError(null);
+      onErrorRef.current?.(null);
       const store = useAppStore.getState();
       store.setStreamError(null);
       store.setStreaming(true, conversationId);
@@ -851,13 +1048,15 @@ export function useChatStream(): UseChatStreamReturn {
             startedAt: Date.now(),
           });
           rateLimited = true;
+          onErrorRef.current?.(msg);
           toast.error(`Rate limit exceeded — retry in ${Math.ceil(retryAfterMs / 1000)}s`);
         } else {
-          setError(msg);
+          onErrorRef.current?.(msg);
           toast.error(msg);
         }
       } finally {
         activeStreamControllers.delete(conversationId);
+        clearBrowserActivityForConversation(conversationId);
         const st = useAppStore.getState();
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, conversationId);
@@ -891,5 +1090,12 @@ export function useChatStream(): UseChatStreamReturn {
     };
   }, []);
 
-  return { stream, regenerate, stop, isStreaming, error };
+  return { stream, regenerate, stop };
+}
+
+export function useChatStream(): UseChatStreamReturn {
+  const [error, setError] = useState<string | null>(null);
+  const isStreaming = useAppStore((s) => s.isStreaming);
+  const actions = useChatStreamActionsInternal(setError);
+  return { ...actions, isStreaming, error };
 }

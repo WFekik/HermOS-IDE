@@ -49,6 +49,8 @@ describe("system prompt composition", () => {
     expect(BASE_SYSTEM_RULES).toContain("résumé");
     expect(BASE_SYSTEM_RULES).toContain("always reply in the language the user uses in their prompt");
     expect(BASE_SYSTEM_RULES).toContain("Conduct internal thinking and reasoning in the application's selected language");
+    expect(BASE_SYSTEM_RULES).toContain("do only what the user asked");
+    expect(BASE_SYSTEM_RULES).toContain("load_skill");
   });
 
   it("stays framework-agnostic", () => {
