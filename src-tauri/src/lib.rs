@@ -1,22 +1,22 @@
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Manager, RunEvent};
+
+mod commands;
+mod server;
+mod window;
+
+use server::PORT_RANGE_END;
+#[cfg(test)]
+use server::strip_verbatim_prefix;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-/// Loopback port range the desktop server may pick from.
-const PORT_RANGE_START: u16 = 3001;
-const PORT_RANGE_END: u16 = 3999;
-
-const ENC_KEY_FILE: &str = ".enc_key";
-const SECRET_KEY_FILE: &str = ".secret_key";
 
 /// Locate the bundled Node.js sidecar. Tauri `externalBin` sidecars may be
 /// placed next to the executable (Windows NSIS), in a binaries folder, or inside
@@ -139,102 +139,6 @@ fn kill_managed_child(app: &tauri::AppHandle) {
   }
 }
 
-/// Tauri command: Open a native folder picker and return the selected path.
-#[tauri::command]
-fn pick_folder(app: tauri::AppHandle) -> Result<String, String> {
-  use tauri_plugin_dialog::DialogExt;
-
-  let path = app
-    .dialog()
-    .file()
-    .set_title("Select folder to open as workspace")
-    .blocking_pick_folder();
-
-  match path {
-    Some(p) => Ok(p.to_string()),
-    None => Err("No folder selected".to_string()),
-  }
-}
-
-/// Find an available TCP port on the loopback interface within the allowed range.
-fn find_available_port(base_port: u16) -> Option<u16> {
-  for port in base_port..=PORT_RANGE_END {
-    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-      return Some(port);
-    }
-  }
-  None
-}
-
-/// Generate a 64-char lowercase hex secret from a real CSPRNG.
-/// Fallible: callers route the error through `fail_startup` (dialog + log
-/// tail) instead of aborting via `expect` (silent under `panic = "abort"`).
-fn generate_secure_secret() -> Result<String, String> {
-  let mut bytes = [0u8; 32];
-  getrandom::getrandom(&mut bytes)
-    .map_err(|e| format!("CSPRNG failure: could not fill the encryption key buffer ({})", e))?;
-  Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
-}
-
-/// Generate a 32-char hex token for instance identity verification.
-fn generate_instance_token() -> Result<String, String> {
-  let mut bytes = [0u8; 16];
-  getrandom::getrandom(&mut bytes)
-    .map_err(|e| format!("CSPRNG failure: could not fill the instance token buffer ({})", e))?;
-  Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
-}
-
-fn is_valid_key(raw: &str) -> bool {
-  raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Write a secret file with owner-only permissions where supported.
-fn write_secret_file(path: &Path, contents: &str) -> std::io::Result<()> {
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-      .create(true)
-      .truncate(true)
-      .write(true)
-      .mode(0o600)
-      .open(path)?;
-    f.write_all(contents.as_bytes())?;
-    f.flush()
-  }
-  #[cfg(not(unix))]
-  {
-    std::fs::write(path, contents)
-  }
-}
-
-/// Best-effort native error popup for paths where the Tauri event loop (and
-/// therefore tauri_plugin_dialog) is unavailable — i.e. `setup` failures.
-/// No new crates: on Windows this is a one-shot PowerShell
-/// System.Windows.Forms MessageBox; everywhere else it is a no-op (the
-/// %TEMP% file + stderr carry the message). Blocks the setup thread until
-/// acknowledged — correct here (no window exists yet, the app cannot
-/// proceed anyway); never runs in CI/test (setup never executes there).
-#[cfg(target_os = "windows")]
-fn show_native_error(title: &str, msg: &str) {
-  // PowerShell string-literal safety: single the quotes ('' escape), strip
-  // CR/LF (a pasted log line must not break out of the quoted argument).
-  let safe_msg: String = msg.replace('\'', "''").chars().filter(|&c| c != '\r' && c != '\n').collect();
-  let safe_title: String = title.replace('\'', "''");
-  let script = format!(
-    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('{msg}', '{title}', 'OK', 'Error') | Out-Null",
-    msg = safe_msg,
-    title = safe_title
-  );
-  let mut cmd = Command::new("powershell");
-  cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-  cmd.creation_flags(CREATE_NO_WINDOW);
-  let _ = cmd.status();
-}
-
-#[cfg(not(target_os = "windows"))]
-fn show_native_error(_title: &str, _msg: &str) {}
-
 /// Fatal startup failure: log everywhere we can, show a message dialog when
 /// possible, then abort. Never continues with an insecure fallback.
 ///
@@ -269,50 +173,6 @@ fn fail_startup(handle: &tauri::AppHandle, msg: &str) -> ! {
   // Give the dialog thread time to render before tearing the app down.
   std::thread::sleep(Duration::from_secs(8));
   std::process::exit(1);
-}
-
-/// Resolve (or create, then persist) the per-installation encryption key.
-fn resolve_encryption_key(app_data_dir: &Path) -> Result<String, String> {
-  let enc_key_file = app_data_dir.join(ENC_KEY_FILE);
-  let secret_key_file = app_data_dir.join(SECRET_KEY_FILE);
-
-  let enc_key = if enc_key_file.exists() {
-    let raw = std::fs::read_to_string(&enc_key_file).map_err(|e| {
-      format!(
-        "Encryption key file {:?} exists but cannot be read: {}. Refusing to start with a fallback key — remove the file to regenerate.",
-        enc_key_file, e
-      )
-    })?;
-    let key = raw.trim().to_string();
-    if !is_valid_key(&key) {
-      return Err(format!(
-        "Encryption key file {:?} contains an invalid key (expected exactly 64 hex characters, got {}). Refusing to start with a fallback key — remove the file to regenerate.",
-        enc_key_file,
-        key.len()
-      ));
-    }
-    key
-  } else {
-    let new_key = generate_secure_secret()?;
-    write_secret_file(&enc_key_file, &new_key).map_err(|e| {
-      format!(
-        "Failed to write encryption key to {:?}: {}. Refusing to start without a persisted key.",
-        enc_key_file, e
-      )
-    })?;
-    log::info!("Generated new encryption key at {:?}", enc_key_file);
-    new_key
-  };
-
-  if let Err(e) = write_secret_file(&secret_key_file, &enc_key) {
-    log::warn!(
-      "Failed to mirror encryption key to {:?}: {}",
-      secret_key_file,
-      e
-    );
-  }
-
-  Ok(enc_key)
 }
 
 /// Kill the Node child and (on Windows) its whole process tree, then WAIT for
@@ -1226,127 +1086,7 @@ fn sweep_legacy_installations(app: &tauri::AppHandle) {
 #[cfg(not(target_os = "windows"))]
 fn sweep_legacy_installations(_app: &tauri::AppHandle) {}
 
-/// Cached-port helpers: reuse the last working loopback port so warm boots
-/// skip the port scan entirely (~instant). The cache is advisory — if the
-/// port is busy we fall through to the normal scan.
-fn load_cached_port(app_data_dir: &Path) -> Option<u16> {
-  let raw = std::fs::read_to_string(app_data_dir.join("hermos.port")).ok()?;
-  let p: u16 = raw.trim().parse().ok()?;
-  if (PORT_RANGE_START..=PORT_RANGE_END).contains(&p) {
-    Some(p)
-  } else {
-    None
-  }
-}
-
-fn save_cached_port(app_data_dir: &Path, port: u16) {
-  let _ = std::fs::write(app_data_dir.join("hermos.port"), port.to_string());
-}
-
-fn warmup_server(server_url: &str) {
-  log::info!("Warming up server on {}...", server_url);
-  let warmup = reqwest::blocking::Client::builder()
-    .timeout(Duration::from_secs(10))
-    .build()
-    .unwrap_or_else(|_| reqwest::blocking::Client::new());
-  for path in &["/api/auth/me", "/api/auth/status"] {
-    let url = format!("{}{}", server_url, path);
-    match warmup.get(&url).send() {
-      Ok(r) => log::info!("Warmup {} -> {}", path, r.status()),
-      Err(e) => log::warn!("Warmup {} failed: {}", path, e),
-    }
-  }
-  log::info!("Warmup done");
-}
-
-/// Verify that the listener on `addr` is our own Node sidecar by checking
-/// the `X-HermOS-Instance-Token` header on `/api/health`.
-///
-/// Timeouts are tight on purpose: this runs in the startup hot path (polled
-/// every 50ms), and the desktop `/api/health` intentionally skips the DB so
-/// it answers in <50ms once Node is up.
-fn server_reachable_with_token(addr: &str, expected_token: &str) -> bool {
-  let socket_addr: SocketAddr = match addr.parse() {
-    Ok(a) => a,
-    Err(_) => return false,
-  };
-  let mut stream = match TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)) {
-    Ok(s) => s,
-    Err(_) => return false,
-  };
-  let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-  let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-  let req = format!(
-    "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-    addr
-  );
-  if stream.write_all(req.as_bytes()).is_err() {
-    return false;
-  }
-  let mut buf = Vec::new();
-  let mut tmp = [0u8; 2048];
-  loop {
-    use std::io::Read;
-    match stream.read(&mut tmp) {
-      Ok(0) => break,
-      Ok(n) => {
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 8192 {
-          break;
-        }
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-          break;
-        }
-      }
-      Err(_) => break,
-    }
-  }
-  let headers = String::from_utf8_lossy(&buf).to_ascii_lowercase();
-  let status_ok = headers
-    .lines()
-    .next()
-    .map(|line| line.contains(" 200 "))
-    .unwrap_or(false);
-  if !status_ok {
-    return false;
-  }
-  let token_lower = expected_token.to_ascii_lowercase();
-  headers.contains(&format!("x-hermos-instance-token: {}", token_lower))
-}
-
 struct NodeProcess(Mutex<Option<Child>>);
-
-/// Strip the Windows verbatim prefix (`\\?\`, incl. `\\?\UNC\` → `\\`)
-/// from a path before handing it to a CHILD process as an argument.
-///
-/// Why: `resource_dir()`, `current_exe()` etc. return verbatim-prefixed
-/// paths on Windows, and `Path::join/exists` handle them fine — but Node's
-/// CJS loader does NOT: given `\\?\C:\...\server.js` as its entry script,
-/// `_findPath`/`toRealPath` mangles it down to drive-relative `C:` and dies
-/// with `EISDIR: illegal operation on a directory, lstat 'C:'` on every
-/// boot attempt (black "backend failed to start" dialog). The ceased 1.0.9
-/// code never hit this because it passed relative `"server.js"` with
-/// `current_dir(server_dir)`, so Node never parsed a verbatim path.
-/// `CreateProcess` itself accepts verbatim paths, so only values the child
-/// must PARSE (script args, not exe/CWD) strictly need this.
-#[cfg(target_os = "windows")]
-fn strip_verbatim_prefix(p: &Path) -> PathBuf {
-  const VERBATIM: &str = r"\\?\";
-  const UNC: &str = r"\\?\UNC\";
-  let s = p.to_string_lossy();
-  if let Some(rest) = s.strip_prefix(UNC) {
-    return PathBuf::from(format!(r"\\{rest}"));
-  }
-  if let Some(rest) = s.strip_prefix(VERBATIM) {
-    return PathBuf::from(rest.to_string());
-  }
-  p.to_path_buf()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn strip_verbatim_prefix(p: &Path) -> PathBuf {
-  p.to_path_buf()
-}
 
 /// Background boot: spawn the Node sidecar, wait for /api/health with the
 /// instance token, then navigate the splash window to the real app.
@@ -1356,7 +1096,7 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 /// user sees the IDE shell while the DB provisions, instead of staring at
 /// a black screen.
 fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
-  let instance_token = match generate_instance_token() {
+  let instance_token = match server::generate_instance_token() {
     Ok(t) => t,
     Err(msg) => fail_startup(&app_handle, &msg),
   };
@@ -1374,42 +1114,13 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
   // One cheap pidfile kill — NOT the old PowerShell full-system sweep.
   kill_stale_pidfile(&app_data_dir);
 
-  let enc_key = match resolve_encryption_key(&app_data_dir) {
+  let enc_key = match server::resolve_encryption_key(&app_data_dir) {
     Ok(k) => k,
     Err(msg) => fail_startup(&app_handle, &msg),
   };
 
-  const SERVER_RELS: &[&str] = &[
-    "_up_/.next-build/standalone/server.js",
-    ".next-build/standalone/server.js",
-    "_up_/.next/standalone/server.js",
-    ".next/standalone/server.js",
-    "standalone/server.js",
-    "server.js",
-  ];
-  let mut search_bases: Vec<PathBuf> = Vec::new();
-  if let Ok(d) = app_handle.path().resource_dir() {
-    search_bases.push(d);
-  }
-  if let Ok(exe) = std::env::current_exe() {
-    if let Some(parent) = exe.parent() {
-      search_bases.push(parent.to_path_buf());
-      search_bases.push(parent.join("resources"));
-    }
-  }
-  let server_js = search_bases.iter().find_map(|base| {
-    SERVER_RELS.iter().find_map(|rel| {
-      let candidate = base.join(rel);
-      if candidate.exists() {
-        Some(candidate)
-      } else {
-        None
-      }
-    })
-  });
-
-  let server_path = match server_js {
-    Some(p) if p.exists() => strip_verbatim_prefix(&p),
+  let server_path = match server::resolve_server_bundle_path(&app_handle) {
+    Some(p) if p.exists() => p,
     _ => fail_startup(
       &app_handle,
       "Server bundle (server.js) not found in resource directory. Installation may be corrupted.",
@@ -1423,32 +1134,12 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
 
   // Prefer the last working port (warm boot = zero scan), then env override,
   // then a fresh scan. The cached port is advisory — busy means next port.
-  // NOTE: the bind-then-drop check has an inherent TOCTOU race (another
-  // process can grab the port before spawn); the retry loop below is the
-  // real protection, not this probe.
-  let env_port = std::env::var("HERMOS_DESKTOP_PORT")
-    .ok()
-    .and_then(|p| p.parse::<u16>().ok())
-    .filter(|p| (PORT_RANGE_START..=PORT_RANGE_END).contains(p));
-  let port_from_env = env_port.is_some();
-  let initial_port = env_port
-    .or_else(|| {
-      if let Some(cached) = load_cached_port(&app_data_dir) {
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, cached)).is_ok() {
-          log::info!("Reusing cached port {}", cached);
-          return Some(cached);
-        }
-        log::info!("Cached port {} busy, scanning...", cached);
-      }
-      None
-    })
-    .or_else(|| find_available_port(PORT_RANGE_START))
-    .unwrap_or_else(|| {
-      fail_startup(
-        &app_handle,
-        "No free loopback port in 3001..=3999. Close the conflicting process and restart.",
-      )
-    });
+  let (initial_port, port_from_env) = server::resolve_initial_port(&app_data_dir).unwrap_or_else(|| {
+    fail_startup(
+      &app_handle,
+      "No free loopback port in 3001..=3999. Close the conflicting process and restart.",
+    )
+  });
 
   let host_str = "127.0.0.1";
   let mut active_port = initial_port;
@@ -1578,7 +1269,7 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
     // 50ms ticks x 80 = 4s max per port (was 100ms x 120 = 12s).
     for wait_tick in 0..80 {
       std::thread::sleep(Duration::from_millis(50));
-      if server_reachable_with_token(&check_addr, &instance_token) {
+      if server::server_reachable_with_token(&check_addr, &instance_token) {
         server_ready = true;
         final_server_url = server_url.clone();
         log::info!(
@@ -1653,7 +1344,7 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
   // Don't persist an ephemeral HERMOS_DESKTOP_PORT override — it would defeat
   // the warm-boot cache on the next run.
   if !port_from_env {
-    save_cached_port(&app_data_dir, active_port);
+    server::save_cached_port(&app_data_dir, active_port);
   }
 
   // Navigate the already-visible splash window to the real app.
@@ -1698,7 +1389,7 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
   if app_handle.get_webview_window("main").is_none() {
     return;
   }
-  warmup_server(&final_server_url);
+  server::warmup_server(&final_server_url);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1729,7 +1420,10 @@ pub fn run() {
     )
     .manage(NodeProcess(Mutex::new(None)))
     .invoke_handler(tauri::generate_handler![
-      pick_folder,
+      commands::pick_folder,
+      commands::reveal_in_file_manager,
+      commands::open_external_url,
+      commands::is_msix_package,
       stop_node_sidecar,
       check_install_locks
     ]);
@@ -1739,55 +1433,7 @@ pub fn run() {
       log::info!("HermOS IDE starting...");
       let app_handle = app.handle().clone();
 
-      // Show the window IMMEDIATELY (splash) so cold boot feels instant.
-      // The Node sidecar boots in a background thread and the window
-      // navigates to the real app the moment /api/health is verified.
-      // Previously the window was created only after the backend was ready
-      // (Node spawn + 150ms sweep sleeps + up-to-12s poll + blocking warmup
-      // of /api/auth/*) — a black screen of up to ~15s on installed builds.
-      // NOTE: a splash failure here returns Err (no dialog + no 8s sleep:
-      // setup runs before the event loop, so fail_startup's dialog could
-      // never paint). Because a GUI release has no visible console, the
-      // message is ALSO shown natively (Windows MessageBox) and persisted
-      // to %TEMP%/hermos-startup-error.txt so the failure is diagnosable
-      // after exit. A missing splash.html asset vs a broken WebView2
-      // need different fixes — say which one the error looks like.
-      match WebviewWindowBuilder::new(
-        &app_handle,
-        "main",
-        WebviewUrl::App("splash.html".into()),
-      )
-      .title("HermOS IDE")
-      .inner_size(1280.0, 800.0)
-      .min_inner_size(900.0, 600.0)
-      // Frameless by design: custom chrome lives in React (WindowControls)
-      // and in the static splash (public/splash.html + tauri-window-controls.js).
-      // No `titleBarStyle: Overlay` anywhere — with decorations(false) on
-      // macOS the native traffic lights are removed, so the app draws its own
-      // (see top-bar macOS gate). Don't add a second Tauri window for the
-      // splash: single-window navigate() keeps chrome state trivial.
-      .decorations(false)
-      .shadow(true)
-      .resizable(true)
-      .center()
-      .build()
-      {
-        Ok(_w) => {},
-        Err(e) => {
-          let msg = e.to_string();
-          // The window handle is owned by the app; no binding needed here.
-          let hint = if msg.contains("splash") || msg.contains("not found") || msg.contains("404") {
-            format!("Splash asset missing (splash.html not in frontendDist): {}", msg)
-          } else {
-            format!("Failed to create application window (WebView2 may be missing or corrupted): {}", msg)
-          };
-          eprintln!("{}", hint);
-          let err_file = std::env::temp_dir().join("hermos-startup-error.txt");
-          let _ = std::fs::write(&err_file, format!("{}\n", hint));
-          show_native_error("HermOS IDE - Startup Error", &hint);
-          return Err(e.into());
-        }
-      };
+      window::create_main_window(&app_handle)?;
 
       let boot_handle = app_handle.clone();
       std::thread::spawn(move || {

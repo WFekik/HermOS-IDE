@@ -28,6 +28,11 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
 
   const rawUrl = body.url.trim();
 
+  // Ensure no newline or null bytes
+  if (/[\r\n\0]/.test(rawUrl)) {
+    return apiError("Malformed URL containing control characters.", 400);
+  }
+
   // Validate URL scheme and format strictly
   let parsedUrl: URL;
   try {
@@ -37,23 +42,25 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   }
 
   const protocol = parsedUrl.protocol.toLowerCase();
-  if (protocol !== "http:" && protocol !== "https:" && protocol !== "mailto:") {
-    return apiError("Disallowed URL scheme. Only http, https, and mailto are supported.", 400);
-  }
-
-  // Ensure no newline or null bytes
-  if (/[\r\n\0]/.test(rawUrl)) {
-    return apiError("Malformed URL containing control characters.", 400);
+  const isAllowlistedStoreUri =
+    rawUrl.toLowerCase() === "ms-windows-store://pdp/?productid=9njxknss00wq";
+  if (
+    protocol !== "http:" &&
+    protocol !== "https:" &&
+    protocol !== "mailto:" &&
+    !isAllowlistedStoreUri
+  ) {
+    return apiError("Disallowed URL scheme. Only http, https, mailto, and the Microsoft Store PDP URI are supported.", 400);
   }
 
   const platform = os.platform();
-  const safeTarget = parsedUrl.toString();
+  const safeTarget = isAllowlistedStoreUri ? rawUrl : parsedUrl.toString();
 
   try {
     if (platform === "win32") {
-      // Windows: use rundll32 FileProtocolHandler to launch default browser securely
-      // without invoking cmd.exe shell or interpreting command separators (&, |, etc.)
-      spawn("rundll32.exe", ["url.dll,FileProtocolHandler", safeTarget], {
+      // Windows: use explorer.exe directly (no cmd.exe shell) so both https://
+      // and ms-windows-store:// open reliably even inside MSIX AppContainer.
+      spawn("explorer.exe", [safeTarget], {
         windowsHide: true,
         detached: true,
         stdio: "ignore",

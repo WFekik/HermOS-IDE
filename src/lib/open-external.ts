@@ -4,18 +4,24 @@
  * and web browser mode (window.open with noopener/noreferrer).
  */
 
+export const MSSTORE_PDP_URI = "ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ";
+const ALLOWLISTED_STORE_URI_LOWER = MSSTORE_PDP_URI.toLowerCase();
+
 export function isAllowedUrlScheme(url: string): boolean {
   if (!url || typeof url !== "string") return false;
+  if (/[\r\n\0]/.test(url)) return false;
   const trimmed = url.trim().toLowerCase();
   return (
     trimmed.startsWith("http://") ||
     trimmed.startsWith("https://") ||
-    trimmed.startsWith("mailto:")
+    trimmed.startsWith("mailto:") ||
+    trimmed === ALLOWLISTED_STORE_URI_LOWER
   );
 }
 
 /**
- * Safely opens an external URL in the user's default system browser.
+ * Safely opens an external URL in the user's default system browser (or
+ * Microsoft Store app for the allowlisted Store PDP URI).
  */
 export async function openExternalUrl(rawUrl: string): Promise<boolean> {
   if (!rawUrl || typeof rawUrl !== "string") return false;
@@ -29,6 +35,14 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
 
   if (isTauri) {
     try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("open_external_url", { url: trimmed });
+      return true;
+    } catch (e) {
+      console.warn("[openExternalUrl] Tauri invoke open_external_url failed, falling back to API", e);
+    }
+
+    try {
       const res = await fetch("/api/system/open-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -39,6 +53,10 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
       }
     } catch (e) {
       console.warn("[openExternalUrl] API open failed, falling back to window.open", e);
+    }
+
+    if (trimmed.toLowerCase() === ALLOWLISTED_STORE_URI_LOWER) {
+      return false;
     }
   }
 
@@ -80,10 +98,8 @@ export function setupGlobalLinkInterceptor(): () => void {
     const href = anchor.getAttribute("href");
     if (!href) return;
 
-    const lower = href.trim().toLowerCase();
-
-    // Check if it's an external web link
-    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("mailto:")) {
+    // Check if it's an allowed external link (http/https/mailto or allowlisted Store URI)
+    if (isAllowedUrlScheme(href)) {
       e.preventDefault();
       e.stopPropagation();
       void openExternalUrl(href);

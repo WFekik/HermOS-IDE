@@ -66,4 +66,30 @@ describe("POST /api/system/open-url", () => {
     const res = await POST(req);
     expect(res.status).toBe(400);
   });
+
+  it("allows the strictly allowlisted Microsoft Store PDP URI", async () => {
+    const req = new NextRequest("http://127.0.0.1:3000/api/system/open-url", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ" }),
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+  });
+
+  it("rejects arbitrary non-allowlisted ms-windows-store URIs", async () => {
+    const req = new NextRequest("http://127.0.0.1:3000/api/system/open-url", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "ms-windows-store://pdp/?ProductId=OTHER123" }),
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toContain("Disallowed URL scheme");
+  });
 });

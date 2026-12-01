@@ -32,10 +32,12 @@
     var mac = isMac();
     var win = document.getElementById("chrome-win");
     var macEl = document.getElementById("chrome-mac");
-    if (mac && macEl && win) {
-      win.setAttribute("hidden", "");
-      macEl.removeAttribute("hidden");
-      return { min: "btn-min-mac", max: "btn-max-mac", close: "btn-close-mac" };
+    if (mac) {
+      // macOS renders native TitleBarStyle::Overlay traffic lights (window.rs);
+      // keep custom splash chrome hidden so traffic lights never duplicate.
+      if (win) win.setAttribute("hidden", "");
+      if (macEl) macEl.setAttribute("hidden", "");
+      return null;
     }
     if (macEl) macEl.setAttribute("hidden", "");
     if (win) win.removeAttribute("hidden");
@@ -150,6 +152,7 @@
 
   function boot() {
     var ids = pickCluster();
+    if (!ids) return;
     var all = [ids.min, ids.max, ids.close];
     // Buttons render disabled until the API is ready (safe during load).
     setEnabled(all, false);
