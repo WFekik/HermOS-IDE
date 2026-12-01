@@ -25,25 +25,80 @@ export * from "@/lib/permissions-core";
 export const PERMISSIONS_PLUGIN_NAME = "__permissions__";
 
 /** Persisted config version — bump when the rule set semantics change. */
-const CONFIG_VERSION = 3;
+const CONFIG_VERSION = 4;
 
-function normalize(config: PermissionsConfig): PermissionsConfig {
-  // Clamp rules to known actions/modes; dedupe by action (first wins).
+const LEGACY_BROWSER_ACTIONS: ReadonlySet<string> = new Set([
+  "browser.read",
+  "browser.open",
+  "browser.click",
+  "browser.type",
+]);
+
+const MODE_STRICTNESS: Record<PermissionMode, number> = {
+  allow: 1,
+  ask: 2,
+  deny: 3,
+};
+
+function isValidMode(mode: unknown): mode is PermissionMode {
+  return typeof mode === "string" && KNOWN_PERMISSION_MODES.has(mode as PermissionMode);
+}
+
+/**
+ * Normalize a permissions config: clamps to known actions/modes, migrates legacy
+ * granular browser rules (`browser.read`, `browser.open`, `browser.click`, `browser.type`)
+ * into unified `"browser.use"` (keeping strictest explicit mode unless `"browser.use"` is
+ * already set), and deduplicates by action (first wins).
+ */
+export function normalizePermissionsConfig(
+  config: Partial<PermissionsConfig> | null | undefined,
+): PermissionsConfig {
+  const rawRules = Array.isArray(config?.rules) ? config.rules : [];
+
+  let hasExplicitBrowserUse = false;
+  let strictestLegacyBrowserMode: PermissionMode | null = null;
+  for (const r of rawRules) {
+    if (!r || typeof r !== "object") continue;
+    const rawAction = (r as { action?: unknown }).action;
+    const rawMode = (r as { mode?: unknown }).mode;
+    if (!isValidMode(rawMode)) continue;
+    if (rawAction === "browser.use") {
+      hasExplicitBrowserUse = true;
+    } else if (typeof rawAction === "string" && LEGACY_BROWSER_ACTIONS.has(rawAction)) {
+      if (
+        strictestLegacyBrowserMode === null ||
+        MODE_STRICTNESS[rawMode] > MODE_STRICTNESS[strictestLegacyBrowserMode]
+      ) {
+        strictestLegacyBrowserMode = rawMode;
+      }
+    }
+  }
+
   const seen = new Set<PermissionAction>();
   const rules: PermissionRule[] = [];
-  for (const r of config.rules ?? []) {
+  for (const r of rawRules) {
     if (!r || typeof r !== "object") continue;
-    const action = r.action as PermissionAction;
-    const mode = r.mode as PermissionMode;
+    const rawAction = (r as { action?: unknown }).action;
+    const rawMode = (r as { mode?: unknown }).mode;
+    if (!isValidMode(rawMode) || typeof rawAction !== "string") continue;
+
+    if (LEGACY_BROWSER_ACTIONS.has(rawAction)) {
+      if (!hasExplicitBrowserUse && strictestLegacyBrowserMode && !seen.has("browser.use")) {
+        seen.add("browser.use");
+        rules.push({ action: "browser.use", mode: strictestLegacyBrowserMode });
+      }
+      continue;
+    }
+
+    const action = rawAction as PermissionAction;
     if (!KNOWN_PERMISSION_ACTIONS.has(action)) continue;
-    if (!KNOWN_PERMISSION_MODES.has(mode)) continue;
     if (seen.has(action)) continue;
     seen.add(action);
-    rules.push({ action, mode });
+    rules.push({ action, mode: rawMode });
   }
   return {
     rules,
-    autoAllowReadonly: Boolean(config.autoAllowReadonly),
+    autoAllowReadonly: Boolean(config?.autoAllowReadonly),
   };
 }
 
@@ -69,33 +124,48 @@ export async function getPermissions(
     if (!row || !row.config) return { ...DEFAULT_PERMISSIONS };
     const parsed = JSON.parse(row.config) as Partial<PermissionsConfig> & { v?: number };
 
-    // Migration: configs older than v3 may carry the old restrictive defaults
-    // and — worse — read-only "allow" rules that shadow the auto-allow switch
-    // forever. Preserve custom user rules by placing them before the defaults
-    // (normalize keeps the first occurrence).
+    // Migration: configs older than CONFIG_VERSION may carry legacy defaults,
+    // read-only "allow" rules that shadow autoAllowReadonly (v < 3), or granular
+    // browser.* rules (v < 4). Preserve custom user rules by placing them before
+    // defaults (normalizePermissionsConfig keeps the first occurrence).
     if (parsed.v !== CONFIG_VERSION) {
+      const parsedVersion = typeof parsed.v === "number" ? parsed.v : 0;
       const autoAllowReadonly =
         parsed.autoAllowReadonly ?? DEFAULT_PERMISSIONS.autoAllowReadonly;
-      const userRules = (parsed.rules ?? []).map((r) => {
-        // The outside-workspace rule was INERT before v3 (it was never
-        // consulted), so an "allow" stored back then never had any effect.
-        // Honoring it now would silently grant a far stronger privilege than
-        // the user ever exercised — downgrade it to "ask" so the choice is
-        // made again, consciously.
-        if (r.action === "command.outside_workspace" && r.mode === "allow") {
-          return { action: r.action, mode: "ask" as PermissionMode };
-        }
-        return r;
-      }).filter((r) => {
-        // A read-only "allow" rule is exactly what the auto-allow switch
-        // produces — keeping it would make the switch a no-op. Dropping it is
-        // lossless while the switch is on.
-        if (autoAllowReadonly && r.mode === "allow" && isReadOnlyAction(r.action)) return false;
-        return true;
+      const rawRules = Array.isArray(parsed.rules) ? parsed.rules : [];
+      const userRules = rawRules
+        .filter((r): r is PermissionRule => Boolean(r && typeof r === "object"))
+        .map((r) => {
+          // The outside-workspace rule was INERT before v3, so an "allow"
+          // stored back then never had any effect — downgrade it to "ask".
+          if (
+            parsedVersion < 3 &&
+            (r.action as string) === "command.outside_workspace" &&
+            r.mode === "allow"
+          ) {
+            return { action: r.action, mode: "ask" as PermissionMode };
+          }
+          return r;
+        })
+        .filter((r) => {
+          // Drop v<3 read-only "allow" rules that shadow the auto-allow switch,
+          // including legacy browser.read so it doesn't implicitly allow mutating browser use.
+          if (
+            parsedVersion < 3 &&
+            autoAllowReadonly &&
+            r.mode === "allow" &&
+            (isReadOnlyAction(r.action) || (r.action as string) === "browser.read")
+          ) {
+            return false;
+          }
+          return true;
+        });
+      const migratedUser = normalizePermissionsConfig({
+        rules: userRules,
+        autoAllowReadonly,
       });
-      const mergedRules = [...userRules, ...DEFAULT_PERMISSIONS.rules];
-      const normalized = normalize({
-        rules: mergedRules,
+      const normalized = normalizePermissionsConfig({
+        rules: [...migratedUser.rules, ...DEFAULT_PERMISSIONS.rules],
         autoAllowReadonly,
       });
       // Persist the migrated config through the per-user write queue unless
@@ -126,7 +196,7 @@ export async function getPermissions(
       return normalized;
     }
 
-    return normalize({
+    return normalizePermissionsConfig({
       rules: parsed.rules ?? DEFAULT_PERMISSIONS.rules,
       autoAllowReadonly: parsed.autoAllowReadonly ?? DEFAULT_PERMISSIONS.autoAllowReadonly,
     });
@@ -164,7 +234,7 @@ async function persistPermissions(
   userId: string,
   config: PermissionsConfig,
 ): Promise<PermissionsConfig> {
-  const normalized = normalize(config);
+  const normalized = normalizePermissionsConfig(config);
   const json = JSON.stringify({ ...normalized, v: CONFIG_VERSION });
   await db.plugin.upsert({
     where: { userId_name: { userId, name: PERMISSIONS_PLUGIN_NAME } },

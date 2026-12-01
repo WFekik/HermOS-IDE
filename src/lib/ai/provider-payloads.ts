@@ -306,6 +306,10 @@ export interface BuildProviderHeadersOptions {
    * Set to false for body-less GETs (e.g. `/models`) where it is unnecessary.
    */
   includeContentType?: boolean;
+  /** GitHub Copilot request attribution ("user" burns user request quota; "agent" for tool loops/subagents/one-shots). */
+  initiator?: "user" | "agent";
+  /** Adds `Copilot-Vision-Request: true` when outgoing payloads include images. */
+  hasVision?: boolean;
 }
 
 /** crypto.randomUUID with fallback for non-secure contexts (http, older browsers). */
@@ -338,6 +342,24 @@ export function isZenProvider(providerId?: string, baseUrl?: string): boolean {
   return false;
 }
 
+/** True when `providerId` or `baseUrl` targets GitHub Copilot inference endpoints. */
+export function isCopilotProvider(providerId?: string, baseUrl?: string): boolean {
+  if (providerId === "github-copilot") return true;
+  if (typeof baseUrl === "string" && baseUrl) {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      return (
+        host === "api.githubcopilot.com" ||
+        host.endsWith(".githubcopilot.com") ||
+        host.startsWith("copilot-api.")
+      );
+    } catch {
+      return baseUrl.includes("githubcopilot.com");
+    }
+  }
+  return false;
+}
+
 /** Trim trailing slashes for stable URL concatenation. */
 export function normalizeBaseUrl(baseUrl?: string): string {
   return (baseUrl || "").replace(/\/+$/, "");
@@ -350,6 +372,11 @@ export function normalizeBaseUrl(baseUrl?: string): string {
  * gateway accounts for that traffic during abuse monitoring.
  */
 export const PROVIDER_CLIENT_USER_AGENT = `HermOS/${getAppVersion()}`;
+
+const COPILOT_EDITOR_VERSION = "vscode/1.99.0";
+const COPILOT_PLUGIN_VERSION = "copilot-chat/0.26.0";
+const COPILOT_INTEGRATION_ID = "vscode-chat";
+const COPILOT_USER_AGENT = "GitHubCopilotChat/0.26.0";
 
 /**
  * Retired base URLs per provider. A row saved before an endpoint move pins the
@@ -368,6 +395,17 @@ export function resolveProviderBaseUrl(providerId?: string, storedBaseUrl?: stri
   const stored = normalizeBaseUrl(storedBaseUrl ?? undefined);
   const retired = providerId ? RETIRED_PROVIDER_BASE_URLS[providerId] : undefined;
   if (stored && retired?.includes(stored)) return registry;
+  if (providerId === "github-copilot" && stored && !isCopilotProvider(undefined, stored)) {
+    try {
+      const host = new URL(stored).hostname.toLowerCase();
+      if (host && host !== "github.com" && host !== "api.github.com") {
+        return `https://copilot-api.${host}`;
+      }
+    } catch {
+      /* fall through to registry default */
+    }
+    return registry;
+  }
   return stored || registry;
 }
 
@@ -437,8 +475,8 @@ const FREE_TIER_ERROR_TYPES = new Set(["FreeTierError", "FreeUsageLimitError", "
 const FREE_TIER_GATE_RE =
   /free tier can only be used|free (?:usage )?limit reached|free models work in opencode/i;
 
-/** Extracts the upstream error type/message from a provider error body. */
-function parseProviderErrorBody(bodyText: string): { type?: string; message?: string } {
+/** Extracts the upstream error type/code/message from a provider error body. */
+function parseProviderErrorBody(bodyText: string): { type?: string; code?: string; message?: string } {
   if (!bodyText) return {};
   let parsed: any;
   try {
@@ -454,13 +492,19 @@ function parseProviderErrorBody(bodyText: string): { type?: string; message?: st
       : typeof parsed?.type === "string" && parsed.type !== "error"
         ? parsed.type
         : undefined;
+  const code =
+    typeof envelope?.code === "string"
+      ? envelope.code
+      : typeof parsed?.code === "string"
+        ? parsed.code
+        : undefined;
   const message =
     typeof envelope?.message === "string"
       ? envelope.message
       : typeof parsed?.message === "string"
         ? parsed.message
         : undefined;
-  return { type, message };
+  return { type: type ?? code, code, message };
 }
 
 /** True when a body is the free-tier client gate, in either its 403 or 429 form. */
@@ -481,7 +525,7 @@ export function describeProviderError(
   bodyText: string,
   providerId?: string,
 ): ProviderErrorDetail {
-  const { type, message } = parseProviderErrorBody(bodyText);
+  const { type, code, message } = parseProviderErrorBody(bodyText);
   const upstream = `${type ?? ""} ${message ?? ""}`;
   const isConsole = providerId === "zen" || providerId === "zen-go";
 
@@ -493,11 +537,31 @@ export function describeProviderError(
     };
   }
 
+  if (
+    providerId === "github-copilot" &&
+    (code === "model_not_supported" ||
+      type === "model_not_supported" ||
+      /requested model is not supported/i.test(message ?? ""))
+  ) {
+    return {
+      type: type ?? code,
+      message:
+        "This model is not enabled or supported on your current GitHub Copilot plan. Check github.com/settings/copilot/features or pick an included model like gpt-4.1, gpt-4o, or gpt-5.4-nano.",
+    };
+  }
+
   if (type === "ModelDeprecated" || /has been deprecated/i.test(upstream)) {
     return { type, message: "The provider retired this model. Pick another model from the list." };
   }
 
-  if (status === 401) {
+  if (status === 401 || (status === 403 && providerId === "github-copilot")) {
+    if (providerId === "github-copilot") {
+      return {
+        type,
+        message:
+          "GitHub Copilot rejected this token or your Copilot subscription is unavailable. Re-authenticate in Settings -> Providers.",
+      };
+    }
     return {
       type,
       message: isConsole
@@ -547,6 +611,8 @@ export function buildProviderHeaders({
   sessionId,
   acceptStream = true,
   includeContentType = true,
+  initiator = "user",
+  hasVision = false,
 }: BuildProviderHeadersOptions): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: acceptStream ? "application/json, text/event-stream" : "application/json",
@@ -557,6 +623,19 @@ export function buildProviderHeaders({
 
   if (apiKey && apiKey !== "not-needed") {
     headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  if (isCopilotProvider(providerId, baseUrl)) {
+    headers["Editor-Version"] = COPILOT_EDITOR_VERSION;
+    headers["Editor-Plugin-Version"] = COPILOT_PLUGIN_VERSION;
+    headers["Copilot-Integration-Id"] = COPILOT_INTEGRATION_ID;
+    headers["Openai-Intent"] = "conversation-panel";
+    headers["User-Agent"] = COPILOT_USER_AGENT;
+    headers["X-Initiator"] = initiator === "agent" ? "agent" : "user";
+    if (hasVision) {
+      headers["Copilot-Vision-Request"] = "true";
+    }
+    return headers;
   }
 
   const isZen = isZenProvider(providerId, baseUrl);
@@ -648,6 +727,44 @@ export function clearResponsesRequired(baseUrl?: string, model?: string): void {
  * signals (400/404/405/422), applied symmetrically both directions.
  */
 export const ZEN_PROTOCOL_FAILOVER_STATUSES = new Set([400, 404, 405, 422]);
+
+const WRONG_PROTOCOL_PATTERN =
+  /unsupported_api_for_model|not accessible via the \/(?:chat\/completions|responses)|only supported in[^\n]*responses|use(?: the)? \/(?:chat\/completions|responses)/i;
+
+/**
+ * True when an error response warrants failing over between `/chat/completions`
+ * and `/responses` (Zen gateways on any 400/404/405/422, or any OpenAI/Copilot
+ * gateway whose body explicitly rejects the attempted endpoint protocol).
+ */
+export function shouldFailoverProtocol(
+  status: number,
+  bodyText: string,
+  providerId?: string,
+  baseUrl?: string,
+): boolean {
+  if (!ZEN_PROTOCOL_FAILOVER_STATUSES.has(status)) return false;
+  if (isZenProvider(providerId, baseUrl)) return true;
+  if (!bodyText) return false;
+  const { code, type, message } = parseProviderErrorBody(bodyText);
+  return WRONG_PROTOCOL_PATTERN.test(`${code ?? ""} ${type ?? ""} ${message ?? ""} ${bodyText}`);
+}
+
+/** Reads an error response body via `clone()` when available so callers can still inspect `res`. */
+export async function probeShouldFailoverProtocol(
+  res: Response,
+  providerId?: string,
+  baseUrl?: string,
+): Promise<boolean> {
+  if (!ZEN_PROTOCOL_FAILOVER_STATUSES.has(res.status)) return false;
+  if (isZenProvider(providerId, baseUrl)) return true;
+  try {
+    const source = typeof res.clone === "function" ? res.clone() : res;
+    const text = await source.text().catch(() => "");
+    return shouldFailoverProtocol(res.status, text, providerId, baseUrl);
+  } catch {
+    return false;
+  }
+}
 
 export interface BuildResponsesRequestBodyOptions {
   model: string;

@@ -8,6 +8,7 @@ import {
   evaluatePermission,
   actionForTool,
   isReadOnlyAction,
+  isTrustedLoopbackBrowserAction,
   DEFAULT_PERMISSIONS,
   PERMISSION_ACTIONS,
   PERMISSIONS_PLUGIN_NAME,
@@ -104,6 +105,7 @@ const {
   upsertPermissionRule,
   evaluateToolPermission,
   applyAlwaysAllowToConfig,
+  normalizePermissionsConfig,
 } = await import("./permissions");
 
 beforeEach(() => {
@@ -186,7 +188,16 @@ describe("actionForTool — tool name → permission action", () => {
     expect(actionForTool("grep")).toBe("file.read");
     expect(actionForTool("glob")).toBe("file.read");
     expect(actionForTool("todo_read")).toBe("file.read");
-    expect(actionForTool("todo_write")).toBe("file.write");
+    expect(actionForTool("todo_write")).toBe("todo.write");
+    expect(actionForTool("todo_clear")).toBe("todo.write");
+    expect(actionForTool("load_skill")).toBe("file.read");
+    expect(actionForTool("lsp_diagnostics")).toBe("file.read");
+    expect(actionForTool("lsp_definition")).toBe("file.read");
+    expect(actionForTool("lsp_references")).toBe("file.read");
+    expect(actionForTool("lsp_symbols")).toBe("file.read");
+    expect(actionForTool("git_status")).toBe("file.read");
+    expect(actionForTool("git_diff")).toBe("file.read");
+    expect(actionForTool("git_log")).toBe("file.read");
   });
 
   it("maps mutating file tools to file.write", () => {
@@ -199,10 +210,24 @@ describe("actionForTool — tool name → permission action", () => {
     expect(actionForTool("run_command")).toBe("command.run");
   });
 
-  it("maps browser tools to their respective actions", () => {
-    expect(actionForTool("browser_open")).toBe("browser.open");
-    expect(actionForTool("browser_click")).toBe("browser.click");
-    expect(actionForTool("browser_type")).toBe("browser.type");
+  it("maps all browser tools to unified browser.use", () => {
+    expect(actionForTool("browser_open")).toBe("browser.use");
+    expect(actionForTool("browser_download")).toBe("browser.use");
+    expect(actionForTool("browser_reload")).toBe("browser.use");
+    expect(actionForTool("browser_go_back")).toBe("browser.use");
+    expect(actionForTool("browser_go_forward")).toBe("browser.use");
+    expect(actionForTool("browser_press")).toBe("browser.use");
+    expect(actionForTool("browser_close")).toBe("browser.use");
+    expect(actionForTool("browser_click")).toBe("browser.use");
+    expect(actionForTool("browser_hover")).toBe("browser.use");
+    expect(actionForTool("browser_type")).toBe("browser.use");
+    expect(actionForTool("browser_select")).toBe("browser.use");
+    expect(actionForTool("browser_screenshot")).toBe("browser.use");
+    expect(actionForTool("browser_extract")).toBe("browser.use");
+    expect(actionForTool("browser_scroll")).toBe("browser.use");
+    expect(actionForTool("browser_console")).toBe("browser.use");
+    expect(actionForTool("browser_errors")).toBe("browser.use");
+    expect(actionForTool("browser_wait")).toBe("browser.use");
   });
 
   it("maps web tools to their actions", () => {
@@ -220,10 +245,18 @@ describe("actionForTool — tool name → permission action", () => {
   });
 
   it("returns explicit actions for office and utility tools", () => {
-    expect(actionForTool("generate_ppt")).toBe("file.write");
-    expect(actionForTool("generate_doc")).toBe("file.write");
-    expect(actionForTool("generate_pdf")).toBe("file.write");
+    expect(actionForTool("office_inspect")).toBe("file.read");
+    expect(actionForTool("office_edit_docx")).toBe("file.write");
+    expect(actionForTool("office_edit_pptx")).toBe("file.write");
+    expect(actionForTool("office_edit_xlsx")).toBe("file.write");
     expect(actionForTool("read_doc")).toBe("file.read");
+    expect(actionForTool("office_list")).toBeNull();
+    expect(actionForTool("generate_ppt")).toBeNull();
+    expect(actionForTool("init_presentation")).toBeNull();
+    expect(actionForTool("add_presentation_slide")).toBeNull();
+    expect(actionForTool("update_presentation_slide")).toBeNull();
+    expect(actionForTool("generate_doc")).toBeNull();
+    expect(actionForTool("generate_pdf")).toBeNull();
   });
 
   it("returns null for unknown tool names", () => {
@@ -359,9 +392,10 @@ describe("PERMISSION_ACTIONS — canonical catalog", () => {
       "spawn_subagent",
       "get_subagent",
       "message_subagent",
-      "generate_ppt",
-      "generate_doc",
-      "generate_pdf",
+      "office_inspect",
+      "office_edit_docx",
+      "office_edit_pptx",
+      "office_edit_xlsx",
       "read_doc",
       "create_artifact",
       "create_skill",
@@ -378,10 +412,12 @@ describe("PERMISSION_ACTIONS — canonical catalog", () => {
 
   it("isReadOnlyAction matches the readonly evaluation defaults", () => {
     expect(isReadOnlyAction("file.read")).toBe(true);
+    expect(isReadOnlyAction("todo.write")).toBe(true);
     expect(isReadOnlyAction("web.search")).toBe(true);
     expect(isReadOnlyAction("question.ask")).toBe(true);
     expect(isReadOnlyAction("file.write")).toBe(false);
     expect(isReadOnlyAction("command.run")).toBe(false);
+    expect(isReadOnlyAction("browser.use")).toBe(false);
     expect(isReadOnlyAction("web.fetch")).toBe(false);
     expect(isReadOnlyAction("mcp.call")).toBe(false);
     expect(isReadOnlyAction("subagent.spawn")).toBe(false);
@@ -420,9 +456,7 @@ describe("DEFAULT_PERMISSIONS", () => {
         { action: "file.write", mode: "allow" },
         { action: "command.run", mode: "ask" },
         { action: "command.outside_workspace", mode: "ask" },
-        { action: "browser.open", mode: "ask" },
-        { action: "browser.click", mode: "ask" },
-        { action: "browser.type", mode: "ask" },
+        { action: "browser.use", mode: "ask" },
         { action: "web.fetch", mode: "ask" },
         { action: "mcp.call", mode: "ask" },
         { action: "subagent.spawn", mode: "allow" },
@@ -581,7 +615,7 @@ describe("getPermissions — DB-backed (mocked)", () => {
     expect(cfg.rules.find((r) => r.action === "command.run")?.mode).toBe("allow");
   });
 
-  it("returns sanitized config when v=2", async () => {
+  it("migrates legacy granular browser rules cleanly when v=2", async () => {
     const { db } = await import("@/lib/db");
     await db.plugin.upsert({
       where: { userId_name: { userId: "user-good-config", name: PERMISSIONS_PLUGIN_NAME } },
@@ -616,10 +650,117 @@ describe("getPermissions — DB-backed (mocked)", () => {
     });
     const cfg = await getPermissions("user-good-config");
     const actions = cfg.rules.map((r) => r.action);
-    expect(actions).toContain("browser.click");
+    expect(actions).toContain("browser.use");
     expect(actions).toContain("file.write");
     expect(actions).not.toContain("totally.fake" as PermissionAction);
-    expect(cfg.rules.find((r) => r.action === "browser.click")?.mode).toBe("deny");
+    expect(cfg.rules.find((r) => r.action === "browser.use")?.mode).toBe("deny");
+  });
+
+  it("migrates v3 granular browser rules to browser.use using strictest explicit mode", async () => {
+    const { db } = await import("@/lib/db");
+    await db.plugin.upsert({
+      where: { userId_name: { userId: "user-v3-browser", name: PERMISSIONS_PLUGIN_NAME } },
+      update: {
+        config: JSON.stringify({
+          v: 3,
+          rules: [
+            { action: "browser.open", mode: "allow" },
+            { action: "browser.click", mode: "ask" },
+            { action: "browser.type", mode: "allow" },
+          ],
+          autoAllowReadonly: true,
+        }),
+        type: "plugin",
+      },
+      create: {
+        userId: "user-v3-browser",
+        name: PERMISSIONS_PLUGIN_NAME,
+        type: "plugin",
+        source: "system",
+        enabled: true,
+        config: JSON.stringify({
+          v: 3,
+          rules: [
+            { action: "browser.open", mode: "allow" },
+            { action: "browser.click", mode: "ask" },
+            { action: "browser.type", mode: "allow" },
+          ],
+          autoAllowReadonly: true,
+        }),
+      },
+    });
+    const cfg = await getPermissions("user-v3-browser");
+    expect(cfg.rules.filter((r) => r.action === "browser.use")).toEqual([
+      { action: "browser.use", mode: "ask" },
+    ]);
+  });
+
+  it("migrates all-allow v3 browser rules to browser.use allow", async () => {
+    const { db } = await import("@/lib/db");
+    await db.plugin.upsert({
+      where: { userId_name: { userId: "user-v3-allow", name: PERMISSIONS_PLUGIN_NAME } },
+      update: {
+        config: JSON.stringify({
+          v: 3,
+          rules: [
+            { action: "browser.open", mode: "allow" },
+            { action: "browser.click", mode: "allow" },
+            { action: "browser.type", mode: "allow" },
+          ],
+          autoAllowReadonly: true,
+        }),
+        type: "plugin",
+      },
+      create: {
+        userId: "user-v3-allow",
+        name: PERMISSIONS_PLUGIN_NAME,
+        type: "plugin",
+        source: "system",
+        enabled: true,
+        config: JSON.stringify({
+          v: 3,
+          rules: [
+            { action: "browser.open", mode: "allow" },
+            { action: "browser.click", mode: "allow" },
+            { action: "browser.type", mode: "allow" },
+          ],
+          autoAllowReadonly: true,
+        }),
+      },
+    });
+    const cfg = await getPermissions("user-v3-allow");
+    expect(cfg.rules.find((r) => r.action === "browser.use")?.mode).toBe("allow");
+  });
+
+  it("normalizePermissionsConfig handles legacy browser rules and malformed input safely", () => {
+    expect(normalizePermissionsConfig(null)).toEqual({ rules: [], autoAllowReadonly: false });
+    expect(
+      normalizePermissionsConfig({
+        rules: [
+          { action: "browser.read" as PermissionAction, mode: "allow" },
+          { action: "browser.open" as PermissionAction, mode: "deny" },
+          { action: "browser.type" as PermissionAction, mode: "ask" },
+        ],
+        autoAllowReadonly: true,
+      }),
+    ).toEqual({
+      rules: [{ action: "browser.use", mode: "deny" }],
+      autoAllowReadonly: true,
+    });
+
+    // Explicit browser.use takes precedence over legacy rules.
+    expect(
+      normalizePermissionsConfig({
+        rules: [
+          { action: "browser.open" as PermissionAction, mode: "deny" },
+          { action: "browser.use", mode: "allow" },
+        ],
+        autoAllowReadonly: false,
+      }),
+    ).toEqual({
+      rules: [{ action: "browser.use", mode: "allow" }],
+      autoAllowReadonly: false,
+    });
   });
 
   it("falls back to DEFAULT_PERMISSIONS on JSON parse error", async () => {
@@ -653,7 +794,7 @@ describe("setPermissions — DB-backed (mocked)", () => {
     });
     expect(row).not.toBeNull();
     const parsed = JSON.parse(row!.config);
-    expect(parsed.v).toBe(3);
+    expect(parsed.v).toBe(4);
     expect(parsed.rules[0]).toEqual({ action: "file.read", mode: "deny" });
   });
 
@@ -736,7 +877,7 @@ describe("upsertPermissionRule — atomic single-rule updates (mocked)", () => {
 describe("evaluateToolPermission — convenience wrapper", () => {
   it("returns 'allow' for tools with no associated action", async () => {
     expect(await evaluateToolPermission("u1", "web_search")).toBe("allow");
-    expect(await evaluateToolPermission("u1", "generate_ppt")).toBe("allow");
+    expect(await evaluateToolPermission("u1", "office_edit_docx")).toBe("allow");
     expect(await evaluateToolPermission("u1", "spawn_subagent")).toBe("allow");
     expect(await evaluateToolPermission("u1", "get_subagent")).toBe("allow");
   });
@@ -754,7 +895,7 @@ describe("evaluateToolPermission — convenience wrapper", () => {
       rules: [
         { action: "command.run", mode: "allow" },
         { action: "file.write", mode: "allow" },
-        { action: "browser.open", mode: "allow" },
+        { action: "browser.use", mode: "allow" },
       ],
       autoAllowReadonly: true,
     });
@@ -943,9 +1084,69 @@ describe("evaluateToolPermission — outside-workspace commands", () => {
     expect(await evaluateToolPermission("u1", "message_subagent", "architect", cfg)).toBe("allow");
   });
 
-  it("maps browser_close so it is configurable and durably allowable", async () => {
-    expect(actionForTool("browser_close")).toBe("browser.open");
+  it("maps browser_close to unified browser.use so it is configurable and durably allowable", async () => {
+    expect(actionForTool("browser_close")).toBe("browser.use");
     const cfg: PermissionsConfig = { rules: [], autoAllowReadonly: true };
     expect(await evaluateToolPermission("u1", "browser_close", "agent", cfg)).toBe("ask");
+  });
+
+  it("allows todo.write, load_skill, lsp_*, and git_* in architect mode while denying browser.use tools", async () => {
+    const cfg: PermissionsConfig = { rules: [], autoAllowReadonly: true };
+    for (const tool of [
+      "todo_write",
+      "todo_clear",
+      "load_skill",
+      "lsp_diagnostics",
+      "lsp_definition",
+      "lsp_references",
+      "lsp_symbols",
+      "git_status",
+      "git_diff",
+      "git_log",
+    ]) {
+      expect(await evaluateToolPermission("u1", tool, "architect", cfg), tool).toBe("allow");
+    }
+    for (const denied of [
+      "browser_screenshot",
+      "browser_extract",
+      "browser_scroll",
+      "browser_console",
+      "browser_errors",
+      "browser_wait",
+      "browser_open",
+      "browser_click",
+      "browser_type",
+      "browser_hover",
+      "browser_select",
+      "browser_download",
+    ]) {
+      expect(await evaluateToolPermission("u1", denied, "architect", cfg), denied).toBe("deny");
+    }
+  });
+});
+
+describe("isTrustedLoopbackBrowserAction", () => {
+  it("allows browser_open only for canonical loopback URLs", () => {
+    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "http://localhost:3000" })).toBe(true);
+    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "http://127.0.0.1:5173/app" })).toBe(true);
+    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "https://example.com" })).toBe(false);
+    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "https://example.com" }, "http://localhost:3000")).toBe(false);
+  });
+
+  it("auto-allows interactive browser actions when live session is loopback, keeping external and download gated", () => {
+    for (const tool of [
+      "browser_click",
+      "browser_type",
+      "browser_press",
+      "browser_scroll",
+      "browser_reload",
+      "browser_hover",
+      "browser_select",
+    ]) {
+      expect(isTrustedLoopbackBrowserAction(tool, {}, "http://localhost:3000"), tool).toBe(true);
+      expect(isTrustedLoopbackBrowserAction(tool, {}, "https://external.example"), tool).toBe(false);
+      expect(isTrustedLoopbackBrowserAction(tool, {}, null), tool).toBe(false);
+    }
+    expect(isTrustedLoopbackBrowserAction("browser_download", {}, "http://localhost:3000")).toBe(false);
   });
 });

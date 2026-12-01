@@ -8,13 +8,15 @@ import { Agent } from "undici";
  *
  * POLICY (fail-closed by default):
  *   - `SSRF_BLOCK_PRIVATE` unset or "true"  → strict: RFC1918/loopback/link-local/unspecified
- *     ranges are BLOCKED, EXCEPT a small allowlist of well-known local-AI hosts used by the
- *     app (Ollama / LM Studio / llama.cpp on http://localhost:11434, http://127.0.0.1:1234,
- *     etc.): `localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, and `[::ffff:127.0.0.1]` mapped forms,
- *     on any port. Other local hostnames (e.g. a LAN Ollama box) require
- *     `SSRF_BLOCK_PRIVATE=false`.
+ *     ranges are BLOCKED, EXCEPT well-known loopback dev/local-AI hosts (`localhost`,
+ *     `localhost.localdomain`, `*.localhost`, `127.0.0.0/8`, `::1`, and IPv4-mapped loopback
+ *     forms like `[::ffff:127.0.0.1]`), excluding HermOS IDE's own listening port and
+ *     restricted non-HTTP service ports (`BLOCKED_LOOPBACK_PORTS`). Unspecified addresses
+ *     (`0.0.0.0`, `::`) are always blocked. Other local hostnames (e.g. a LAN Ollama box)
+ *     require `SSRF_BLOCK_PRIVATE=false`.
  *   - `SSRF_BLOCK_PRIVATE=false` → lenient: private/loopback allowed (local-first IDE default
- *     behavior), metadata/link-local/unspecified still blocked.
+ *     behavior), metadata/link-local/unspecified, restricted loopback ports, and HermOS's own
+ *     listening port are still blocked.
  *   - Cloud metadata addresses (169.254.169.254 etc.) are ALWAYS rejected, including
  *     encoded/octal/hex/mapped-IPv6 tricks of the same ranges.
  *   - The allowlist matches the *configured* host string, never DNS resolution results, so a
@@ -121,41 +123,86 @@ export function hostClassError(cls: HostClass): string | null {
 }
 
 /**
- * Well-known local-AI hosts the app legitimately talks to (Ollama, LM Studio,
- * llama.cpp, vLLM …) — allowed on standard model ports even under the strict policy.
- * Matched against the CONFIGURED host string, not DNS-resolved addresses.
+ * Well-known loopback hosts the app and integrated browser legitimately target
+ * (local dev servers, Ollama, LM Studio, llama.cpp, vLLM …). Matched against
+ * the CONFIGURED host string, never DNS-resolved addresses, so external domains
+ * resolving to 127.0.0.1 (DNS rebinding) never inherit loopback privileges.
+ * Unspecified addresses (`0.0.0.0`, `::`) are deliberately excluded.
  */
-const LOCAL_AI_ALLOWLIST = new Set(["localhost", "127.0.0.1", "::1", "0.0.0.0"]);
-
-/**
- * Loopback ports that local model servers and their web UIs bind to. Kept
- * deliberately narrow: agent-driven fetches share this policy, so generic
- * dev/admin surfaces (3001, 4000, 8088, 8443, 8888...) stay blocked — they are
- * not model endpoints and some expose privileged local APIs.
- */
-const LOCAL_AI_ALLOWED_PORTS = new Set([
-  80, 443, 1234, 2242, 3000, 5000, 5173, 7860, 7861, 8000, 8080, 8081, 11434,
+const LOCAL_LOOPBACK_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "127.0.0.1",
+  "::1",
 ]);
 
+/**
+ * Non-HTTP infrastructure and database/admin ports that remain blocked on
+ * loopback to prevent SSRF against local services (SSH, Redis, Postgres, etc.).
+ * Developer web servers on any other port (3001, 4000, 4200, 4321,
+ * 5173, 5174, 6006, 8080, 8888, 9000, 1420, etc.) are permitted — EXCEPT
+ * HermOS IDE's own listening port (`process.env.PORT`, CLI `-p`/`--port`, or default 3000).
+ */
+const BLOCKED_LOOPBACK_PORTS = new Set([
+  0, 22, 23, 25, 53, 111, 135, 139, 445, 512, 513, 514, 1433, 1521, 2049,
+  2375, 2376, 3306, 3389, 5432, 5900, 6379, 6380, 9200, 10250, 11211, 27017,
+]);
+
+function normalizeHostInput(host: string): string {
+  let h = host.toLowerCase();
+  if (h.endsWith(".")) h = h.slice(0, -1);
+  if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
+  return h;
+}
+
+function getSelfListeningPort(): number {
+  const raw = process.env.PORT;
+  if (raw) {
+    const p = Number(raw);
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+  }
+  for (let i = 0; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    let val: string | undefined;
+    if (arg === "-p" || arg === "--port") {
+      val = process.argv[i + 1];
+    } else if (arg.startsWith("--port=")) {
+      val = arg.slice("--port=".length);
+    }
+    if (val) {
+      const p = Number(val);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p;
+    }
+  }
+  return 3000;
+}
+
 function isLocalAiHost(host: string): boolean {
-  const h = host.toLowerCase();
-  if (LOCAL_AI_ALLOWLIST.has(h)) return true;
+  const h = normalizeHostInput(host);
+  if (LOCAL_LOOPBACK_HOSTS.has(h) || h.endsWith(".localhost")) return true;
+  if (isIP(h) === 4 && LOOPBACK_V4_RE.test(h)) return true;
   // IPv4-mapped loopback forms: [::ffff:127.0.0.1], 0:0:0:0:0:ffff:127.0.0.1,
   // ::ffff:7f00:1 (hex-group form).
   const mapped = /^(?:::ffff|0:0:0:0:0:ffff):(.+)$/.exec(h);
   if (!mapped) return false;
   const inner = mapped[1];
   const hexForm = hexGroupsToIpv4(inner);
-  if (hexForm === "127.0.0.1") return true;
+  if (hexForm && classifyIpv4(hexForm) === "loopback") return true;
   const dotted = parseIpv4Literal(inner);
-  return dotted === "127.0.0.1";
+  return dotted !== null && classifyIpv4(dotted) === "loopback";
 }
 
 /** Combined policy: allowlist first, then class-based policy. */
 function policyErrorFor(host: string, cls: HostClass, port?: number): string | null {
   if (isLocalAiHost(host)) {
-    if (port !== undefined && !LOCAL_AI_ALLOWED_PORTS.has(port)) {
-      return `Requests to loopback port ${port} are blocked (only standard local-model and web ports are allowed).`;
+    if (port !== undefined) {
+      const selfPort = getSelfListeningPort();
+      if (port === selfPort) {
+        return `Requests to HermOS IDE's own port (${port}) are blocked.`;
+      }
+      if (BLOCKED_LOOPBACK_PORTS.has(port)) {
+        return `Requests to loopback port ${port} are blocked (restricted non-HTTP service port).`;
+      }
     }
     return null;
   }
@@ -188,7 +235,7 @@ async function checkUrlHostDetailed(urlStr: string): Promise<HostCheckResult> {
   if (host.endsWith(".")) host = host.slice(0, -1);
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
   if (!host) return { reason: "Invalid URL host." };
-  if (host === "localhost" || host === "localhost.localdomain") {
+  if (host === "localhost" || host === "localhost.localdomain" || host.endsWith(".localhost")) {
     return { reason: policyErrorFor(host, "loopback", port) };
   }
   const literal = parseIpv4Literal(host);
@@ -260,6 +307,31 @@ export async function assertUrlAllowed(urlStr: string): Promise<void> {
 let _ssrfDispatcher: Agent | null = null;
 
 /**
+ * Filter DNS lookup results for `hostname` according to the active SSRF policy.
+ * Normalizes trailing dots and brackets on `hostname` so allowlist checks work
+ * consistently for FQDN-suffixed hosts (e.g. `localhost.`), and restricts
+ * allowlisted local-AI hosts to `"loopback"` addresses only.
+ */
+export function filterSsrfResolvedAddresses(
+  hostname: string,
+  addrs: Array<{ address: string; family: number }>,
+): Array<{ address: string; family: number }> {
+  const normHost = normalizeHostInput(hostname);
+  const localHost = isLocalAiHost(normHost);
+  return addrs.filter((a) => {
+    const cls = a.family === 6 ? classifyIpv6(a.address) : classifyIpv4(a.address);
+    if (localHost) {
+      return cls === "loopback";
+    }
+    if (cls === "linklocal" || cls === "unspecified") return false;
+    if (isStrictPolicy() && (cls === "loopback" || cls === "private")) {
+      return false;
+    }
+    return policyErrorFor(normHost, cls) === null;
+  });
+}
+
+/**
  * Returns an undici Agent configured with a custom DNS lookup callback.
  * When undici connects to any hostname, it validates all resolved IP addresses
  * against the SSRF policy before opening the socket.
@@ -279,18 +351,7 @@ export function getSsrfDispatcher(): Agent {
           ) => void;
           dnsLookup(hostname, { all: true, verbatim: true })
             .then((addrs) => {
-              const safeAddrs = addrs.filter((a) => {
-                const cls = a.family === 6 ? classifyIpv6(a.address) : classifyIpv4(a.address);
-                if (isLocalAiHost(hostname)) {
-                  if (cls === "linklocal") return false;
-                  return true;
-                }
-                if (cls === "linklocal" || cls === "unspecified") return false;
-                if (isStrictPolicy() && (cls === "loopback" || cls === "private")) {
-                  return false;
-                }
-                return policyErrorFor(hostname, cls) === null;
-              });
+              const safeAddrs = filterSsrfResolvedAddresses(hostname, addrs);
               if (safeAddrs.length === 0) {
                 return callback(new Error(`SSRF policy blocked all resolved addresses for host: ${hostname}`), []);
               }

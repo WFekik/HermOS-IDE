@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { decrypt, encrypt } from "@/lib/encryption";
-import { PROVIDERS, getProvider } from "@/lib/ai/providers";
+import { PROVIDERS, getProvider, isLocalEndpointUrl, isLocalProvider } from "@/lib/ai/providers";
 import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, shouldPersistFetchedModels, type ModelRate, type ProviderModelConfig } from "@/lib/provider-models";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { lookupModelInRegistry } from "@/lib/models-dev";
@@ -8,7 +8,12 @@ import type { ProviderId } from "@/lib/types";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import { normalizeThinkingLevel, parseModelReasoningCapabilities } from "@/lib/reasoning";
 import type { ModelReasoningCapabilities } from "@/lib/reasoning";
-import { buildProviderHeaders, resolveProviderModelsUrl, resolveProviderBaseUrl } from "@/lib/ai/provider-payloads";
+import { buildProviderHeaders, resolveModelsUrl, resolveProviderModelsUrl, resolveProviderBaseUrl } from "@/lib/ai/provider-payloads";
+
+export const LOCAL_FETCH_TIMEOUT_MS = 3_500;
+export const REMOTE_FETCH_TIMEOUT_MS = 10_000;
+export const OLLAMA_SHOW_TIMEOUT_MS = 3_000;
+export const LOCAL_PROBE_TIMEOUT_MS = 1_500;
 
 interface ModelCapabilities {
   id: string;
@@ -131,8 +136,10 @@ export async function resolveOllamaContextWindows(
   // unbounded fan-out would open a socket per model at once.
   const BATCH = 8;
   for (let i = 0; i < ids.length; i += BATCH) {
+    let batchErrors = 0;
+    const batch = ids.slice(i, i + BATCH);
     await Promise.all(
-      ids.slice(i, i + BATCH).map(async (id) => {
+      batch.map(async (id) => {
         try {
           // SSRF: same user-editable baseUrl as the /models fetch — fetchWithSsrf
           // validates it (loopback + port 11434 are policy-allowed for Ollama).
@@ -140,18 +147,92 @@ export async function resolveOllamaContextWindows(
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
             body: JSON.stringify({ model: id }),
-            signal: AbortSignal.timeout(8000),
+            signal: AbortSignal.timeout(OLLAMA_SHOW_TIMEOUT_MS),
           });
           if (!resp.ok) return;
           const win = extractOllamaContextLength(await resp.json());
           if (win) out.set(id, win);
         } catch {
-          /* model stays unknown */
+          batchErrors++;
         }
       }),
     );
+    // If every probe in the first batch failed at the network/timeout layer,
+    // stop early instead of waiting through remaining batches.
+    if (i === 0 && out.size === 0 && batchErrors === batch.length) {
+      break;
+    }
   }
   return out;
+}
+
+export interface LocalProbeResult {
+  reachable: boolean;
+  latencyMs: number;
+  modelsCount?: number;
+  error?: string;
+}
+
+/**
+ * Quick localhost reachability check for Ollama, LM Studio, or local custom
+ * OpenAI-compatible servers. Checks `/models` (and Ollama `/api/tags` on 404)
+ * with a short timeout so offline/stopped servers fail fast without hanging.
+ */
+export async function probeLocalEndpoint(
+  baseUrl: string,
+  opts?: { timeoutMs?: number },
+): Promise<LocalProbeResult> {
+  if (!isLocalEndpointUrl(baseUrl)) {
+    return { reachable: false, latencyMs: 0, error: "Not a local endpoint." };
+  }
+  const timeoutMs = opts?.timeoutMs ?? LOCAL_PROBE_TIMEOUT_MS;
+  const modelsUrl = resolveModelsUrl(baseUrl);
+  const start = Date.now();
+  try {
+    const resp = await fetchWithSsrf(modelsUrl, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - start;
+    if (resp.ok) {
+      const json = (await resp.json().catch(() => null)) as {
+        data?: unknown[];
+        models?: unknown[];
+      } | null;
+      const list = json?.data ?? json?.models;
+      return {
+        reachable: true,
+        latencyMs,
+        modelsCount: Array.isArray(list) ? list.length : undefined,
+      };
+    }
+    if (resp.status === 404) {
+      const origin = new URL(baseUrl).origin;
+      const tagsResp = await fetchWithSsrf(`${origin}/api/tags`, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (tagsResp.ok) {
+        const json = (await tagsResp.json().catch(() => null)) as { models?: unknown[] } | null;
+        return {
+          reachable: true,
+          latencyMs: Date.now() - start,
+          modelsCount: Array.isArray(json?.models) ? json.models.length : undefined,
+        };
+      }
+    }
+    return {
+      reachable: false,
+      latencyMs,
+      error: `HTTP ${resp.status}`,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      latencyMs: Date.now() - start,
+      error: err instanceof Error ? err.message : "Local endpoint unreachable",
+    };
+  }
 }
 
 /** Fetches and persists the available model list for a provider to the database. */
@@ -174,15 +255,20 @@ export async function refreshProviderModels(
 
   let apiKey = "";
   if (row?.isActive && !keyless) {
-    try {
-      apiKey = decrypt(row.encryptedKey);
-    } catch {
+    if (row.encryptedKey) {
+      try {
+        apiKey = decrypt(row.encryptedKey);
+      } catch {
+        if (!isLocalEndpointUrl(row.baseUrl)) return null;
+      }
+    } else if (!isLocalEndpointUrl(row.baseUrl)) {
       return null;
     }
   }
 
   const baseUrl = resolveProviderBaseUrl(provider, row?.baseUrl);
   if (!baseUrl) return null;
+  const isLocal = isLocalProvider(provider, baseUrl);
 
   try {
     const isAnthropic = provider === "anthropic";
@@ -208,7 +294,8 @@ export async function refreshProviderModels(
           includeContentType: false,
         });
 
-    const resp = await fetchWithSsrf(url, { headers, signal: AbortSignal.timeout(15000) });
+    const timeoutMs = isLocal ? LOCAL_FETCH_TIMEOUT_MS : REMOTE_FETCH_TIMEOUT_MS;
+    const resp = await fetchWithSsrf(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (!resp.ok) return null;
 
     const json = (await resp.json()) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
@@ -236,7 +323,7 @@ export async function refreshProviderModels(
         const caps = extractCapabilities(item);
         const prev = existingById.get(id);
         // Persist only core capacity facts (contextWindow/maxOutput) from registry; reasoning facts are scoped separately.
-        const reg = await lookupModelInRegistry(id, provider, { core: true });
+        const reg = await lookupModelInRegistry(id, provider, { core: true, nonBlocking: isLocal });
         const { contextWindow, contextWindowSource } = resolveModelContextWindow(
           prev,
           caps.contextWindow ?? ollamaWins?.get(id),

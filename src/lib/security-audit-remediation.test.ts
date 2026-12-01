@@ -143,26 +143,34 @@ describe("Security Audit Remediation Regression Suite", () => {
     });
   });
 
-  describe("5. SSRF Loopback Port Allowlist", () => {
-    it("allows standard local AI ports on loopback", async () => {
+  describe("5. SSRF Loopback Port Policy", () => {
+    it("allows standard local AI and loopback dev ports on loopback", async () => {
       expect(await checkUrlHost("http://127.0.0.1:11434/api/generate")).toBeNull();
       expect(await checkUrlHost("http://localhost:1234/v1/models")).toBeNull();
       expect(await checkUrlHost("http://127.0.0.1:8080/completion")).toBeNull();
       expect(await checkUrlHost("http://localhost:8000/v1/chat/completions")).toBeNull();
       expect(await checkUrlHost("http://127.0.0.1:7860/v1")).toBeNull();
       expect(await checkUrlHost("http://127.0.0.1:8081/v1")).toBeNull();
+      expect(await checkUrlHost("http://127.0.0.1:8888/v1")).toBeNull();
+      expect(await checkUrlHost("http://127.0.0.1:9000/")).toBeNull();
     });
 
-    it("blocks dangerous non-AI ports on loopback (e.g. database, redis, ssh, docker)", async () => {
+    it("blocks dangerous infrastructure/admin ports, metadata IPs, and own listening port", async () => {
       expect(await checkUrlHost("http://127.0.0.1:6379/")).toMatch(/blocked/);
       expect(await checkUrlHost("http://127.0.0.1:22/")).toMatch(/blocked/);
       expect(await checkUrlHost("http://localhost:5432/")).toMatch(/blocked/);
       expect(await checkUrlHost("http://127.0.0.1:2375/")).toMatch(/blocked/);
-      expect(await checkUrlHost("http://127.0.0.1:9000/")).toMatch(/blocked/);
-      // The desktop server binds 3001–3999; agent fetches must not bridge into
-      // the app's own authenticated-looking API surface.
-      expect(await checkUrlHost("http://127.0.0.1:3001/api/providers")).toMatch(/blocked/);
-      expect(await checkUrlHost("http://127.0.0.1:8888/v1")).toMatch(/blocked/);
+      expect(await checkUrlHost("http://127.0.0.1:3306/")).toMatch(/blocked/);
+      expect(await checkUrlHost("http://169.254.169.254/latest/meta-data/")).toMatch(/not allowed/);
+
+      const prevPort = process.env.PORT;
+      process.env.PORT = "3001";
+      try {
+        expect(await checkUrlHost("http://127.0.0.1:3001/api/providers")).toMatch(/blocked/);
+      } finally {
+        if (prevPort === undefined) delete process.env.PORT;
+        else process.env.PORT = prevPort;
+      }
     });
   });
 });

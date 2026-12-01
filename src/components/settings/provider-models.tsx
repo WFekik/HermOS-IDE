@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useMutation } from "@tanstack/react-query";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   RefreshCw,
   Loader2,
@@ -17,6 +18,7 @@ import {
   Search,
   CheckSquare,
   Square,
+  WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -41,6 +43,7 @@ import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 import { getThinkingLabel } from "@/lib/i18n";
 import { apiPost, apiPatch, ApiRequestError } from "@/lib/api-client";
+import { isLocalProvider } from "@/lib/ai/providers";
 import {
   getReasoningLevels,
   normalizeThinkingLevel,
@@ -303,6 +306,21 @@ export function ProviderModels({
   const [fetchError, setFetchError] = React.useState<string | null>(null);
   const [dirty, setDirty] = React.useState(false);
   const initialized = React.useRef(false);
+  const [isOnline, setIsOnline] = React.useState(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true,
+  );
+  const isLocal = isLocalProvider(provider, keyInfo?.baseUrl ?? catalog?.baseUrl);
+
+  React.useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
 
   /**
    * Map of model id → live reasoning capabilities, derived from the
@@ -437,6 +455,7 @@ export function ProviderModels({
 
   const [isOpen, setIsOpen] = React.useState(false);
   const [modelFilter, setModelFilter] = React.useState("");
+  const listScrollRef = React.useRef<HTMLDivElement>(null);
 
   const filteredRows = React.useMemo(() => {
     const q = modelFilter.trim().toLowerCase();
@@ -445,6 +464,14 @@ export function ProviderModels({
       (r) => r.id.toLowerCase().includes(q) || (r.name && r.name.toLowerCase().includes(q)),
     );
   }, [rows, modelFilter]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: filteredRows.length,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => 48,
+    overscan: 6,
+    getItemKey: (index) => filteredRows[index]?.id ?? index,
+  });
 
   const enabledCount = rows.filter((r) => r.enabled).length;
 
@@ -481,17 +508,17 @@ export function ProviderModels({
     setDirty(true);
   };
 
-  const handleRemoveModel = (id: string) => {
+  const handleRemoveModel = React.useCallback((id: string) => {
     setRows((cur) => cur.filter((r) => r.id !== id));
     setDirty(true);
-  };
+  }, []);
 
-  const setRowEnabled = (id: string, enabled: boolean) => {
+  const setRowEnabled = React.useCallback((id: string, enabled: boolean) => {
     setRows((cur) => cur.map((r) => (r.id === id ? { ...r, enabled } : r)));
     setDirty(true);
-  };
+  }, []);
 
-  const setRowContextWindow = (id: string, contextWindow?: number) => {
+  const setRowContextWindow = React.useCallback((id: string, contextWindow?: number) => {
     setRows((cur) =>
       cur.map((r) => {
         if (r.id !== id) return r;
@@ -507,17 +534,14 @@ export function ProviderModels({
       }),
     );
     setDirty(true);
-  };
+  }, []);
 
-  const setRowThinking = (id: string, thinkingLevel: ThinkingLevel) => {
+  const setRowThinking = React.useCallback((id: string, thinkingLevel: ThinkingLevel) => {
     setRows((cur) =>
       cur.map((r) => (r.id === id ? { ...r, thinkingLevel } : r)),
     );
     setDirty(true);
-  };
-
-  const levelsFor = (row: ModelRow): ThinkingLevelOption[] =>
-    getReasoningLevels({ providerId: provider, caps: reasoningMap.get(row.id) });
+  }, []);
 
   const handleSave = () => {
     if (!dirty || rows.length === 0) return;
@@ -564,6 +588,10 @@ export function ProviderModels({
           className="h-6 gap-1 text-[10px] px-2 shrink-0"
           onClick={() => {
             if (!isOpen) setIsOpen(true);
+            if (!isOnline && !isLocal) {
+              toast.info(t("offline_using_cached_models"));
+              return;
+            }
             refreshMut.mutate();
           }}
           disabled={refreshMut.isPending}
@@ -577,6 +605,13 @@ export function ProviderModels({
           {t("fetch_models")}
         </Button>
       </div>
+
+      {!isOnline && !isLocal && rows.length > 0 && (
+        <div className="mx-2.5 mb-2 flex items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-2 py-1.5 text-[11px] text-muted-foreground">
+          <WifiOff className="size-3 shrink-0" />
+          <span>{t("offline_using_cached_models")}</span>
+        </div>
+      )}
 
       {fetchError && (
         <div className="mx-2.5 mb-2 flex items-start gap-1.5 rounded-md border border-amber-400/40 bg-amber-50 dark:bg-amber-950/20 p-2 text-[11px] text-amber-700 dark:text-amber-300">
@@ -628,13 +663,16 @@ export function ProviderModels({
             </div>
           )}
 
-          <div className="max-h-56 overflow-y-auto space-y-1 pe-1">
-            {rows.length === 0 ? (
+          <div ref={listScrollRef} className="max-h-56 overflow-y-auto pe-1">
+            {refreshMut.isPending && rows.length === 0 ? (
               <div className="space-y-1.5 py-2">
                 <Skeleton className="h-7 w-full" />
                 <Skeleton className="h-7 w-full" />
+              </div>
+            ) : rows.length === 0 ? (
+              <div className="py-2">
                 <p className="text-[11px] text-muted-foreground">
-                  {t("fetch_models_hint")}
+                  {t("offline_models_hint")}
                 </p>
               </div>
             ) : filteredRows.length === 0 ? (
@@ -642,17 +680,40 @@ export function ProviderModels({
                 {t("no_models_matching").replace("{filter}", modelFilter)}
               </div>
             ) : (
-              filteredRows.map((row) => (
-                <ModelRowView
-                  key={row.id}
-                  row={row}
-                  levels={levelsFor(row)}
-                  onToggleEnabled={(v) => setRowEnabled(row.id, v)}
-                  onChangeContextWindow={(cw) => setRowContextWindow(row.id, cw)}
-                  onChangeThinking={(tl) => setRowThinking(row.id, tl)}
-                  onDelete={() => handleRemoveModel(row.id)}
-                />
-              ))
+              <div
+                className="relative w-full"
+                style={{ height: rowVirtualizer.getTotalSize() }}
+              >
+                {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                  const row = filteredRows[virtualRow.index];
+                  if (!row) return null;
+                  return (
+                    <div
+                      key={row.id}
+                      data-index={virtualRow.index}
+                      ref={rowVirtualizer.measureElement}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${virtualRow.start}px)`,
+                      }}
+                      className="pb-1"
+                    >
+                      <ModelRowView
+                        row={row}
+                        provider={provider}
+                        caps={reasoningMap.get(row.id)}
+                        onToggleEnabled={setRowEnabled}
+                        onChangeContextWindow={setRowContextWindow}
+                        onChangeThinking={setRowThinking}
+                        onDelete={handleRemoveModel}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
 
@@ -729,22 +790,28 @@ export function ProviderModels({
   );
 }
 
-function ModelRowView({
+const ModelRowView = React.memo(function ModelRowView({
   row,
-  levels,
+  provider,
+  caps,
   onToggleEnabled,
   onChangeContextWindow,
   onChangeThinking,
   onDelete,
 }: {
   row: ModelRow;
-  levels: ThinkingLevelOption[];
-  onToggleEnabled: (v: boolean) => void;
-  onChangeContextWindow?: (cw: number | undefined) => void;
-  onChangeThinking?: (tl: ThinkingLevel) => void;
-  onDelete: () => void;
+  provider: ProviderId;
+  caps?: ModelReasoningCapabilities;
+  onToggleEnabled: (id: string, v: boolean) => void;
+  onChangeContextWindow?: (id: string, cw: number | undefined) => void;
+  onChangeThinking?: (id: string, tl: ThinkingLevel) => void;
+  onDelete: (id: string) => void;
 }) {
   const { t } = useTranslation();
+  const levels = React.useMemo(
+    () => getReasoningLevels({ providerId: provider, caps }),
+    [provider, caps],
+  );
   const normalized = normalizeThinkingLevel(row.thinkingLevel);
   const current =
     levels.some((lvl) => lvl.value === normalized)
@@ -759,7 +826,7 @@ function ModelRowView({
     >
       <Switch
         checked={row.enabled}
-        onCheckedChange={onToggleEnabled}
+        onCheckedChange={(v) => onToggleEnabled(row.id, v)}
         aria-label={`${t("toggle")} ${row.id}`}
         id={`model-${row.id}`}
       />
@@ -785,11 +852,11 @@ function ModelRowView({
           onChange={(e) => {
             const raw = parseInt(e.target.value, 10);
             if (!Number.isFinite(raw) || raw <= 0) {
-              onChangeContextWindow?.(undefined);
+              onChangeContextWindow?.(row.id, undefined);
               return;
             }
             const capped = row.serverContextWindow ? Math.min(raw, row.serverContextWindow) : raw;
-            onChangeContextWindow?.(capped);
+            onChangeContextWindow?.(row.id, capped);
           }}
           placeholder={row.serverContextWindow ? String(row.serverContextWindow) : "context"}
           className="h-6 w-20 text-[11px] font-mono px-1.5 text-end"
@@ -803,7 +870,7 @@ function ModelRowView({
       {levels.length > 0 && (
         <Select
           value={current}
-          onValueChange={(v) => onChangeThinking?.(v as ThinkingLevel)}
+          onValueChange={(v) => onChangeThinking?.(row.id, v as ThinkingLevel)}
           aria-label={`${t("thinking_level")}: ${row.id}`}
         >
           <SelectTrigger className="h-6 w-[7.5rem] text-[11px]">
@@ -822,11 +889,11 @@ function ModelRowView({
         size="icon"
         variant="ghost"
         className="size-6 text-muted-foreground hover:text-destructive"
-        onClick={onDelete}
+        onClick={() => onDelete(row.id)}
         title={t("remove_model")}
       >
         <Trash2 className="size-3" />
       </Button>
     </div>
   );
-}
+});

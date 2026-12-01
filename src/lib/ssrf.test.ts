@@ -107,32 +107,43 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
     expect(await m.checkUrlHost("//169.254.169.254/")).toMatch(/Invalid URL/);
   });
 
-  it("allows the local-AI allowlist (localhost / 127.0.0.1 / ::1 / 0.0.0.0 + mapped forms)", async () => {
+  it("allows loopback dev hosts (localhost, *.localhost, 127.x, ::1 + mapped forms) and blocks 0.0.0.0 / ::", async () => {
     const m = await loadSsrf("default");
-    expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
     expect(await m.checkUrlHost("http://localhost/")).toBeNull();
+    expect(await m.checkUrlHost("http://app.localhost:3001/")).toBeNull();
     expect(await m.checkUrlHost("http://localhost:11434/")).toBeNull();
     expect(await m.checkUrlHost("http://[::1]/")).toBeNull();
     expect(await m.checkUrlHost("http://[::1]:11434/")).toBeNull();
-    expect(await m.checkUrlHost("http://0.0.0.0/")).toBeNull();
     expect(await m.checkUrlHost("http://[::ffff:127.0.0.1]/")).toBeNull();
     expect(await m.checkUrlHost("http://[::ffff:7f00:1]/")).toBeNull();
-    expect(await m.checkUrlHost("http://127.0.0.1:7860/")).toBeNull();
-    expect(await m.checkUrlHost("http://127.0.0.1:7861/")).toBeNull();
-    expect(await m.checkUrlHost("http://127.0.0.1:8081/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:4000/")).toBeNull();
+    expect(await m.checkUrlHost("http://localhost:4200/")).toBeNull();
+    expect(await m.checkUrlHost("http://localhost:4321/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:5174/")).toBeNull();
+    expect(await m.checkUrlHost("http://localhost:6006/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:8888/v1")).toBeNull();
+    expect(await m.checkUrlHost("http://localhost:9000/")).toBeNull();
+    // Default HermOS port (3000) is blocked even when process.env.PORT is unset.
+    expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toMatch(/own port/);
+    expect(await m.checkUrlHost("http://localhost:3000/api")).toMatch(/own port/);
+    // Unspecified addresses are never valid targets.
+    expect(await m.checkUrlHost("http://0.0.0.0/")).toMatch(/unspecified/);
+    expect(await m.checkUrlHost("http://[::]/")).toMatch(/unspecified/);
   });
 
-  it("blocks unapproved loopback ports (e.g. redis, postgres, ssh, app APIs)", async () => {
+  it("blocks restricted non-HTTP service ports and HermOS own PORT on loopback", async () => {
+    vi.stubEnv("PORT", "3009");
     const m = await loadSsrf("default");
     expect(await m.checkUrlHost("http://127.0.0.1:6379/")).toMatch(/blocked/);
     expect(await m.checkUrlHost("http://localhost:22/")).toMatch(/blocked/);
     expect(await m.checkUrlHost("http://127.0.0.1:5432/")).toMatch(/blocked/);
-    // Generic dev/admin surfaces are not model endpoints, and the desktop
-    // server's own API port must never be reachable from agent-driven fetches.
-    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toMatch(/blocked/);
-    expect(await m.checkUrlHost("http://127.0.0.1:4000/")).toMatch(/blocked/);
-    expect(await m.checkUrlHost("http://127.0.0.1:8888/v1")).toMatch(/blocked/);
-    expect(await m.checkUrlHost("http://127.0.0.1:1337/")).toMatch(/blocked/);
+    expect(await m.checkUrlHost("http://127.0.0.1:3306/")).toMatch(/blocked/);
+    expect(await m.checkUrlHost("http://127.0.0.1:3009/")).toMatch(/own port/);
+    expect(await m.checkUrlHost("http://localhost:3009/api")).toMatch(/own port/);
+    // Sibling dev ports (including 3000) remain reachable when PORT=3009
+    expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
   });
 
   it("blocks RFC1918 and other loopback-adjacent ranges by default", async () => {
@@ -164,7 +175,7 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
 describe("checkUrlHost — lenient mode (SSRF_BLOCK_PRIVATE=false)", () => {
   it("allows loopback and RFC1918", async () => {
     const m = await loadSsrf("lenient");
-    expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
     expect(await m.checkUrlHost("http://localhost/")).toBeNull();
     expect(await m.checkUrlHost("http://[::1]/")).toBeNull();
     expect(await m.checkUrlHost("http://10.0.0.5/")).toBeNull();
@@ -192,7 +203,7 @@ describe("checkUrlHost — lenient mode (SSRF_BLOCK_PRIVATE=false)", () => {
 describe("checkUrlHost — strict mode (SSRF_BLOCK_PRIVATE=true)", () => {
   it("blocks RFC1918 but keeps the local-AI allowlist reachable", async () => {
     const m = await loadSsrf("strict");
-    expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
     expect(await m.checkUrlHost("http://localhost/")).toBeNull();
     expect(await m.checkUrlHost("http://[::1]/")).toBeNull();
     expect(await m.checkUrlHost("http://2130706433/")).toBeNull();
@@ -364,5 +375,33 @@ describe("fetchWithSsrf", () => {
     await expect(assertUrlAllowed("http://169.254.169.254/")).rejects.toThrow(
       /URL blocked by SSRF policy/i,
     );
+  });
+});
+
+describe("filterSsrfResolvedAddresses (getSsrfDispatcher lookup filter)", () => {
+  it("strips trailing dots on hostname and restricts local-AI hosts to loopback only", async () => {
+    const m = await loadSsrf("strict");
+    const filtered = m.filterSsrfResolvedAddresses("localhost.", [
+      { address: "127.0.0.1", family: 4 },
+      { address: "::1", family: 6 },
+      { address: "10.0.0.5", family: 4 },
+      { address: "93.184.216.34", family: 4 },
+      { address: "169.254.169.254", family: 4 },
+      { address: "0.0.0.0", family: 4 },
+    ]);
+    expect(filtered).toEqual([
+      { address: "127.0.0.1", family: 4 },
+      { address: "::1", family: 6 },
+    ]);
+  });
+
+  it("rejects DNS rebinding to loopback or private IPs for non-allowlisted hostnames", async () => {
+    const m = await loadSsrf("strict");
+    const filtered = m.filterSsrfResolvedAddresses("evil.example.com.", [
+      { address: "127.0.0.1", family: 4 },
+      { address: "192.168.1.1", family: 4 },
+      { address: "93.184.216.34", family: 4 },
+    ]);
+    expect(filtered).toEqual([{ address: "93.184.216.34", family: 4 }]);
   });
 });

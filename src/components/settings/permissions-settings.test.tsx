@@ -103,4 +103,22 @@ describe("Permissions settings — the table never lies", () => {
     expect(displayedMode("subagent.message")).toBe("Allow");
     expect(displayedMode("subagent.spawn")).toBe("Allow");
   });
+
+  it("renders unified browser.use row without legacy granular browser rows", async () => {
+    mockApiGet.mockResolvedValue({ config: DEFAULT_PERMISSIONS } as never);
+    renderSettings();
+    await waitFor(() => expect(screen.getByText("browser.use")).toBeTruthy());
+    expect(screen.getByText("Browser use")).toBeTruthy();
+    expect(screen.queryByText("browser.open")).toBeNull();
+    expect(screen.queryByText("browser.click")).toBeNull();
+    expect(screen.queryByText("browser.type")).toBeNull();
+    expect(screen.queryByText("browser.read")).toBeNull();
+  });
+
+  it("renders error alert with retry button when loading fails instead of infinite skeleton", async () => {
+    mockApiGet.mockRejectedValue(new Error("Permissions endpoint offline"));
+    renderSettings();
+    await waitFor(() => expect(screen.getByText("Permissions endpoint offline")).toBeTruthy());
+    expect(screen.getByRole("button", { name: /try again/i })).toBeTruthy();
+  });
 });

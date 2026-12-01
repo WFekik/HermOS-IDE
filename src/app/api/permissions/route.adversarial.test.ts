@@ -90,6 +90,22 @@ describe("PUT /api/permissions — config schema hardening", () => {
     expect(mockSetPermissions).not.toHaveBeenCalled();
   });
 
+  it("accepts unified browser.use and rejects legacy granular browser actions", async () => {
+    const okRes = await put({
+      rules: [{ action: "browser.use", mode: "allow" }],
+      autoAllowReadonly: true,
+    });
+    expect(okRes.status).toBe(200);
+
+    for (const legacy of ["browser.open", "browser.click", "browser.type", "browser.read"]) {
+      const badRes = await put({
+        rules: [{ action: legacy, mode: "allow" }],
+        autoAllowReadonly: true,
+      });
+      expect(badRes.status).toBe(400);
+    }
+  });
+
   it("rejects unknown actions and modes", async () => {
     const badAction = await put({
       rules: [{ action: "file.fake", mode: "allow" }],

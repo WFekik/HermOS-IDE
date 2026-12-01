@@ -200,6 +200,19 @@ export const PROVIDERS: Record<ProviderId, ProviderInfoWithFlags> = {
     supportsVision: true,
     models: [], // Models are fetched live from the local server
   },
+  "github-copilot": {
+    id: "github-copilot",
+    name: "GitHub Copilot",
+    description:
+      "Sign in with your GitHub account (or paste a Copilot OAuth/PAT token) to access models included in your GitHub Copilot subscription.",
+    docsUrl: "https://docs.github.com/en/copilot",
+    baseUrl: "https://api.individual.githubcopilot.com",
+    requiresKey: true,
+    supportsNativeFunctionCalling: true,
+    reasoningScheme: "custom_effort",
+    supportsVision: true,
+    models: [], // Models are fetched live from GitHub Copilot after sign-in
+  },
   custom: {
     id: "custom",
     name: "Custom (OpenAI-compatible)",
@@ -224,6 +237,45 @@ export function listProviders(): ProviderInfoWithFlags[] {
 export function isKeylessProvider(providerId?: string): boolean {
   if (!providerId) return false;
   return PROVIDERS[providerId as ProviderId]?.requiresKey === false;
+}
+
+/**
+ * True when `baseUrl` targets a local/loopback model server (localhost, 127.0.0.0/8,
+ * ::1, 0.0.0.0, host.docker.internal, or *.local mDNS). Used to allow keyless local
+ * OpenAI-compatible servers and apply snappy offline timeouts.
+ */
+export function isLocalEndpointUrl(baseUrl?: string | null): boolean {
+  if (!baseUrl || typeof baseUrl !== "string") return false;
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const rawHost = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+    if (
+      host === "localhost" ||
+      host === "localhost.localdomain" ||
+      host.endsWith(".localhost") ||
+      host === "::1" ||
+      host === "0.0.0.0" ||
+      host === "host.docker.internal" ||
+      host.endsWith(".local")
+    ) {
+      return true;
+    }
+    if (/^127\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/.test(host)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** True when a provider is inherently local/keyless or points to a local endpoint URL. */
+export function isLocalProvider(providerId?: string, baseUrl?: string | null): boolean {
+  return isKeylessProvider(providerId) || isLocalEndpointUrl(baseUrl);
 }
 
 export function getProvider(

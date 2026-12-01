@@ -8,8 +8,9 @@ import {
   apiError,
   audit,
 } from "@/app/api/_lib/helpers";
-import { decrypt, encrypt } from "@/lib/encryption";
+import { encrypt } from "@/lib/encryption";
 import { PROVIDERS, getProvider, isKeylessProvider } from "@/lib/ai/providers";
+import { ProviderAuthError, resolveProviderAuth, type ResolvedProviderAuth } from "@/lib/ai/provider-auth";
 import { db } from "@/lib/db";
 import { z } from "zod";
 import { providerIdSchema, thinkingLevelSchema } from "@/lib/validation";
@@ -21,7 +22,12 @@ import type { ModelReasoningCapabilities } from "@/lib/reasoning";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { lookupModelInRegistry } from "@/lib/models-dev";
 import type { ProviderId } from "@/lib/types";
-import { buildProviderHeaders, resolveProviderModelsUrl, resolveProviderBaseUrl, describeProviderError } from "@/lib/ai/provider-payloads";
+import {
+  buildProviderHeaders,
+  resolveProviderModelsUrl,
+  describeProviderError,
+  markResponsesRequired,
+} from "@/lib/ai/provider-payloads";
 
 export const dynamic = "force-dynamic";
 
@@ -81,6 +87,13 @@ function isDynamicActiveChatModel(item: any): boolean {
   if (item.active === false || item.enabled === false || item.ready === false || item.archived === true) {
     return false;
   }
+  if (
+    item.policy &&
+    typeof item.policy === "object" &&
+    String((item.policy as { state?: unknown }).state || "").toLowerCase() === "disabled"
+  ) {
+    return false;
+  }
   if (typeof item.status === "string") {
     const status = item.status.toLowerCase();
     if (status === "deprecated" || status === "inactive" || status === "deleted" || status === "offline" || status === "disabled") {
@@ -88,15 +101,33 @@ function isDynamicActiveChatModel(item: any): boolean {
     }
   }
 
-  // 2. Non-chat model type checks in metadata (type, kind, object, task)
-  const metaType = String(item.type || item.kind || item.object || item.task || "").toLowerCase();
+  // 2. Non-chat model type checks in metadata (type, kind, object, task, capabilities.type)
+  const capType =
+    item.capabilities && typeof item.capabilities === "object"
+      ? String((item.capabilities as { type?: unknown }).type || "")
+      : "";
+  const capTypeLower = capType.trim().toLowerCase();
+  const metaType = String(item.type || item.kind || item.object || item.task || capType || "").toLowerCase();
   if (
     metaType.includes("embed") ||
     metaType.includes("rerank") ||
     metaType.includes("guard") ||
-    metaType.includes("image")
+    metaType.includes("image") ||
+    metaType.includes("decision") ||
+    (capTypeLower !== "" && capTypeLower !== "chat")
   ) {
     return false;
+  }
+
+  // 2b. Explicit endpoint declarations (e.g. GitHub Copilot `supported_endpoints`):
+  // drop decisions/systemone-only entries that expose no chat/responses/messages endpoint.
+  if (Array.isArray(item.supported_endpoints) && item.supported_endpoints.length > 0) {
+    const hasInferenceEndpoint = item.supported_endpoints.some(
+      (ep: unknown) =>
+        typeof ep === "string" &&
+        /^(?:\/v\d+)?\/(?:chat\/completions|responses|messages)$/i.test(ep.trim()),
+    );
+    if (!hasInferenceEndpoint) return false;
   }
 
   const idLower = id.toLowerCase();
@@ -125,6 +156,7 @@ async function fetchProviderModels(
   provider: ProviderId,
   apiKey: string,
   baseUrl: string,
+  refreshAuth?: ResolvedProviderAuth["refreshAuth"],
 ): Promise<{ ok: true; models: FetchedModel[] } | { ok: false; error: string }> {
   try {
     // Puter exposes a public catalog endpoint (no auth required).
@@ -205,23 +237,45 @@ async function fetchProviderModels(
         clearTimeout(timer);
       }
     }
-    // OpenAI-compatible (openrouter, openai, groq, mistral, together, custom, puter, nvidia, zen)
-    const url = resolveProviderModelsUrl(provider, baseUrl);
+    // OpenAI-compatible (openrouter, openai, groq, mistral, together, custom, puter, nvidia, zen, github-copilot)
+    let activeKey = apiKey;
+    let activeBaseUrl = baseUrl;
+    const url = resolveProviderModelsUrl(provider, activeBaseUrl);
     if (!url) return { ok: true, models: [] };
     // SSRF: user-editable baseUrl — fetchWithSsrf validates every redirect hop.
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const resp = await fetchWithSsrf(url, {
+      let resp = await fetchWithSsrf(url, {
         headers: buildProviderHeaders({
           providerId: provider,
-          baseUrl,
-          apiKey,
+          baseUrl: activeBaseUrl,
+          apiKey: activeKey,
           acceptStream: false,
           includeContentType: false,
         }),
         signal: controller.signal,
       });
+      if (resp.status === 401 && refreshAuth) {
+        const refreshed = await refreshAuth().catch(() => null);
+        if (refreshed) {
+          activeKey = refreshed.apiKey;
+          activeBaseUrl = refreshed.baseUrl;
+          const retryUrl = resolveProviderModelsUrl(provider, activeBaseUrl);
+          if (retryUrl) {
+            resp = await fetchWithSsrf(retryUrl, {
+              headers: buildProviderHeaders({
+                providerId: provider,
+                baseUrl: activeBaseUrl,
+                apiKey: activeKey,
+                acceptStream: false,
+                includeContentType: false,
+              }),
+              signal: controller.signal,
+            });
+          }
+        }
+      }
       if (!resp.ok) {
         // 404 = the endpoint genuinely has no /models listing: empty is
         // truthful. Any other non-OK is transient — fail instead of
@@ -245,20 +299,43 @@ async function fetchProviderModels(
       const deduped = dedupeByIds(ids);
       // Ollama reports context lengths only on its native /api/show endpoint —
       // probe them so truncation and auto-compact have a real window to work with.
-      const ollamaWins = provider === "ollama" ? await resolveOllamaContextWindows(baseUrl, deduped) : undefined;
+      const ollamaWins = provider === "ollama" ? await resolveOllamaContextWindows(activeBaseUrl, deduped) : undefined;
       const models = await Promise.all(
         deduped.map(async (id) => {
           const item = activeList.find((m) => m?.id === id);
-          const caps = extractCapabilities(item);
-          const serverCtx = caps.contextWindow ?? ollamaWins?.get(id);
-          const reg = serverCtx !== undefined ? {} : await lookupModelInRegistry(id, provider, { core: true });
+          if (Array.isArray(item?.supported_endpoints) && item.supported_endpoints.length > 0) {
+            const endpoints = item.supported_endpoints
+              .filter((ep: unknown): ep is string => typeof ep === "string")
+              .map((ep: string) => ep.trim().toLowerCase());
+            const supportsResponses = endpoints.some((ep: string) => /^(?:\/v\d+)?\/responses$/.test(ep));
+            const supportsChat = endpoints.some((ep: string) => /^(?:\/v\d+)?\/chat\/completions$/.test(ep));
+            if (supportsResponses && !supportsChat) {
+              markResponsesRequired(activeBaseUrl, id);
+            }
+          }
+          const rawCaps = extractCapabilities(item);
+          const nestedLimits =
+            item?.capabilities && typeof item.capabilities === "object"
+              ? (item.capabilities as { limits?: Record<string, unknown> }).limits
+              : undefined;
+          const nestedCtx =
+            typeof nestedLimits?.max_context_window_tokens === "number" && nestedLimits.max_context_window_tokens > 0
+              ? nestedLimits.max_context_window_tokens
+              : undefined;
+          const nestedOut =
+            typeof nestedLimits?.max_output_tokens === "number" && nestedLimits.max_output_tokens > 0
+              ? nestedLimits.max_output_tokens
+              : undefined;
+          const serverCtx = rawCaps.contextWindow ?? nestedCtx ?? ollamaWins?.get(id);
+          const maxOut = rawCaps.maxOutput ?? nestedOut;
+          const reg = serverCtx !== undefined && maxOut !== undefined ? {} : await lookupModelInRegistry(id, provider, { core: true });
           const cw = serverCtx ?? reg.contextWindow ?? lookupContextWindow(id) ?? (provider === "ollama" || provider === "lmstudio" ? 4096 : undefined);
           return {
             id,
             name: id,
             contextWindow: cw,
             serverContextWindow: serverCtx,
-            maxOutput: caps.maxOutput ?? reg.maxOutput,
+            maxOutput: maxOut ?? reg.maxOutput,
             pricing: extractPricing(item) ?? undefined,
             reasoning: extractReasoningCapabilities(item),
           };
@@ -316,29 +393,25 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   const info = getProvider(provider) ?? PROVIDERS[provider];
   if (!info) return ok({ ok: false, error: "Unknown provider." });
 
-  const row = await db.providerKey.findUnique({
-    where: { userId_provider: { userId: user.id, provider } },
-  });
-  // Local model servers need no key: they are usable straight from the
-  // registry endpoint, with or without a saved row.
   const keyless = info.requiresKey === false;
-  if ((!row || !row.isActive) && !keyless) {
+  let auth: ResolvedProviderAuth | null;
+  try {
+    auth = await resolveProviderAuth(user.id, provider, { throwOnError: true });
+  } catch (err) {
+    if (err instanceof ProviderAuthError) {
+      return ok({ ok: false, error: err.message });
+    }
+    throw err;
+  }
+  if (!auth) {
     return ok({ ok: false, error: `No API key saved for ${info.name}.` });
   }
-  let apiKey = "";
-  if (row?.isActive && !keyless) {
-    try {
-      apiKey = decrypt(row.encryptedKey);
-    } catch {
-      return ok({ ok: false, error: "Saved key could not be decrypted. Re-save it." });
-    }
-  }
-  const baseUrl = resolveProviderBaseUrl(provider, row?.baseUrl);
-  if (!baseUrl) {
+  const row = auth.row;
+  if (!auth.baseUrl) {
     return ok({ ok: false, error: "No base URL configured for this provider." });
   }
 
-  const result = await fetchProviderModels(provider, apiKey, baseUrl);
+  const result = await fetchProviderModels(provider, auth.apiKey, auth.baseUrl, auth.refreshAuth);
   if (!result.ok) {
     return ok({ ok: false, error: result.error });
   }
@@ -411,7 +484,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
           provider,
           encryptedKey: encrypt(""),
           keyHint: "",
-          baseUrl: baseUrl || null,
+          baseUrl: auth.baseUrl || null,
           models: JSON.stringify(merged),
           isActive: true,
         },

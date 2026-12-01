@@ -16,6 +16,8 @@ import { lookupContextWindow } from "@/lib/model-context-windows";
 import {
   buildProviderHeaders,
   isResponsesRequired,
+  shouldFailoverProtocol,
+  probeShouldFailoverProtocol,
   markResponsesRequired,
   clearResponsesRequired,
   buildResponsesRequestBody,
@@ -58,6 +60,7 @@ describe("Provider Catalog", () => {
       expect(ids).toContain("mistral");
       expect(ids).toContain("together");
       expect(ids).toContain("gemini");
+      expect(ids).toContain("github-copilot");
       expect(ids).toContain("custom");
     });
 
@@ -740,6 +743,104 @@ describe("Provider Catalog", () => {
         { id: "zen", modelsConfig: [{ id: "any-model", visionEnabled: false }] },
       ];
       expect(modelSupportsVision("zen", "any-model", denyModel)).toBe(false);
+    });
+  });
+
+  describe("GitHub Copilot catalog & headers", () => {
+    it("registers github-copilot in PROVIDERS with native tools, vision, and custom_effort", () => {
+      const copilot = getProvider("github-copilot");
+      expect(copilot).toBeDefined();
+      expect(copilot?.baseUrl).toBe("https://api.individual.githubcopilot.com");
+      expect(copilot?.requiresKey).toBe(true);
+      expect(copilot?.supportsNativeFunctionCalling).toBe(true);
+      expect(copilot?.supportsVision).toBe(true);
+      expect(copilot?.reasoningScheme).toBe("custom_effort");
+    });
+
+    it("injects required Copilot headers including X-Initiator and Copilot-Vision-Request", () => {
+      const userHeaders = buildProviderHeaders({
+        providerId: "github-copilot",
+        baseUrl: "https://api.individual.githubcopilot.com",
+        apiKey: "jwt-1",
+        initiator: "user",
+      });
+      expect(userHeaders.Authorization).toBe("Bearer jwt-1");
+      expect(userHeaders["Editor-Version"]).toBe("vscode/1.99.0");
+      expect(userHeaders["Editor-Plugin-Version"]).toBe("copilot-chat/0.26.0");
+      expect(userHeaders["Copilot-Integration-Id"]).toBe("vscode-chat");
+      expect(userHeaders["Openai-Intent"]).toBe("conversation-panel");
+      expect(userHeaders["X-Initiator"]).toBe("user");
+      expect(userHeaders["Copilot-Vision-Request"]).toBeUndefined();
+
+      const agentVisionHeaders = buildProviderHeaders({
+        providerId: "github-copilot",
+        baseUrl: "https://copilot-api.acme.ghe.com",
+        apiKey: "jwt-2",
+        initiator: "agent",
+        hasVision: true,
+      });
+      expect(agentVisionHeaders["X-Initiator"]).toBe("agent");
+      expect(agentVisionHeaders["Copilot-Vision-Request"]).toBe("true");
+    });
+
+    it("maps GitHub Enterprise baseUrl safely and describes 401/403 errors clearly", () => {
+      expect(resolveProviderBaseUrl("github-copilot", "https://acme.ghe.com")).toBe(
+        "https://copilot-api.acme.ghe.com",
+      );
+      expect(describeProviderError(403, "{}", "github-copilot").message).toMatch(/Copilot/i);
+    });
+
+    it("explains GitHub Copilot plan/tier model_not_supported errors clearly", () => {
+      const body = JSON.stringify({
+        error: { code: "model_not_supported", message: "The requested model is not supported." },
+      });
+      const detail = describeProviderError(400, body, "github-copilot");
+      expect(detail.type).toBe("model_not_supported");
+      expect(detail.message).toContain("github.com/settings/copilot/features");
+      expect(detail.message).toMatch(/gpt-4\.1|gpt-4o|gpt-5\.4-nano/);
+    });
+
+    it("triggers protocol failover for Copilot/OpenAI wrong-endpoint errors without consuming response body", async () => {
+      const chatRejected = JSON.stringify({
+        error: {
+          code: "unsupported_api_for_model",
+          message: 'model "gpt-5.4-nano" is not accessible via the /chat/completions endpoint',
+        },
+      });
+      expect(
+        shouldFailoverProtocol(400, chatRejected, "github-copilot", "https://api.individual.githubcopilot.com"),
+      ).toBe(true);
+      expect(
+        shouldFailoverProtocol(
+          400,
+          '{"error":{"message":"This model is only supported in v1/responses."}}',
+          "openai",
+          "https://api.openai.com/v1",
+        ),
+      ).toBe(true);
+      expect(
+        shouldFailoverProtocol(
+          400,
+          '{"error":{"message":"not accessible via the /responses endpoint, use /chat/completions"}}',
+          "github-copilot",
+        ),
+      ).toBe(true);
+
+      const modelUnsupported = JSON.stringify({
+        error: { code: "model_not_supported", message: "The requested model is not supported." },
+      });
+      expect(
+        shouldFailoverProtocol(400, modelUnsupported, "github-copilot", "https://api.individual.githubcopilot.com"),
+      ).toBe(false);
+      expect(shouldFailoverProtocol(500, chatRejected, "zen")).toBe(false);
+      expect(shouldFailoverProtocol(400, "", "zen")).toBe(true);
+
+      const res = new Response(modelUnsupported, { status: 400 });
+      expect(
+        await probeShouldFailoverProtocol(res, "github-copilot", "https://api.individual.githubcopilot.com"),
+      ).toBe(false);
+      // Must still allow downstream callers to read `res.text()`.
+      expect(await res.text()).toBe(modelUnsupported);
     });
   });
 });

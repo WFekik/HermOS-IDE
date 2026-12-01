@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { promises as fs } from "fs";
+import * as path from "path";
+import * as os from "os";
 import {
   normalizeModelId,
   lookupModelInRegistry,
@@ -111,5 +114,67 @@ describe("provider-scoped registry lookups (live models.dev)", () => {
     // registry returns `{}` — the ambiguity assertions hold either way.)
     const reg = await lookupModelInRegistry("thinkingmachines/inkling");
     expect(reg).toEqual({});
+  });
+});
+
+describe("offline resilience (cooldown & stale cache fallback)", () => {
+  const CACHE_PATH = path.join(os.tmpdir(), ".hermos", "models-dev-v4.json");
+  let originalFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+  });
+
+  afterEach(async () => {
+    global.fetch = originalFetch;
+    resetRegistryCache();
+    try {
+      await fs.unlink(CACHE_PATH);
+    } catch {}
+  });
+
+  it("falls back to stale disk cache and enters offline cooldown when remote fails", async () => {
+    await fs.mkdir(path.dirname(CACHE_PATH), { recursive: true });
+    await fs.writeFile(
+      CACHE_PATH,
+      JSON.stringify({
+        ts: Date.now() - 10 * 60 * 1000,
+        entries: [["openai/gpt-4o", { contextWindow: 128000, maxOutput: 16384 }]],
+      }),
+      "utf-8",
+    );
+
+    const fetchSpy = vi.fn().mockRejectedValue(new Error("ENOTFOUND models.dev"));
+    global.fetch = fetchSpy as unknown as typeof global.fetch;
+
+    const first = await lookupModelInRegistry("gpt-4o", "openai", { core: true });
+    expect(first.contextWindow).toBe(128000);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent lookup within offline cooldown must not hit fetch again.
+    const second = await lookupModelInRegistry("gpt-4o", "openai", { core: true });
+    expect(second.contextWindow).toBe(128000);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves from stale cache immediately without blocking when nonBlocking is true", async () => {
+    await fs.mkdir(path.dirname(CACHE_PATH), { recursive: true });
+    await fs.writeFile(
+      CACHE_PATH,
+      JSON.stringify({
+        ts: Date.now() - 10 * 60 * 1000,
+        entries: [["ollama/qwen3", { contextWindow: 32768 }]],
+      }),
+      "utf-8",
+    );
+
+    const fetchSpy = vi.fn().mockRejectedValue(new Error("offline"));
+    global.fetch = fetchSpy as unknown as typeof global.fetch;
+
+    const res = await lookupModelInRegistry("qwen3", "ollama", {
+      core: true,
+      nonBlocking: true,
+    });
+    expect(res.contextWindow).toBe(32768);
   });
 });

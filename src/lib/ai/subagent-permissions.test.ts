@@ -12,6 +12,15 @@ import {
   subscribeUserSubagentPermissions,
   updateSession,
 } from "./subagent-session";
+import {
+  buildPermissionTarget,
+  browserConversationScopeKey,
+  browserSubagentScopeKey,
+  grantBrowserUseSession,
+  hasBrowserUseSession,
+  clearBrowserUseSessionForConversation,
+  __clearBrowserUseSessionsForTests,
+} from "./subagent-permissions";
 import { spawnSubagentSchema } from "./tools";
 import { peekPendingApproval, resolvePendingApproval } from "@/lib/permissions-prompt";
 import { SUBAGENT_PERMISSION_APPROVAL_TTL_MS } from "@/lib/permissions-core";
@@ -283,5 +292,39 @@ describe("reviveSubagent — the revived worker follows the parent's current mod
     reviveSubagent(userId, session.id, "continue", { agentMode: "agent" });
 
     expect(getSession(userId, session.id)!.allowedTools).toEqual(["read_file"]);
+  });
+});
+
+describe("browser.use session grants and permission targets", () => {
+  afterEach(() => {
+    __clearBrowserUseSessionsForTests();
+  });
+
+  it("scopes allow-once browser.use grants per conversation and subagent session", () => {
+    const convKey = browserConversationScopeKey("u1", "conv-1");
+    const otherConvKey = browserConversationScopeKey("u1", "conv-2");
+    const saKey = browserSubagentScopeKey("u1", "sa-1");
+
+    expect(hasBrowserUseSession(convKey)).toBe(false);
+    grantBrowserUseSession(convKey);
+    expect(hasBrowserUseSession(convKey)).toBe(true);
+    expect(hasBrowserUseSession(saKey, convKey)).toBe(true);
+    expect(hasBrowserUseSession(otherConvKey)).toBe(false);
+
+    clearBrowserUseSessionForConversation("conv-1");
+    expect(hasBrowserUseSession(convKey)).toBe(false);
+
+    grantBrowserUseSession(saKey);
+    expect(hasBrowserUseSession(saKey)).toBe(true);
+  });
+
+  it("formats crisp permission targets for all browser tools", () => {
+    expect(buildPermissionTarget("browser_open", "browser.use", { url: "https://example.com" })).toBe("open `https://example.com`");
+    expect(buildPermissionTarget("browser_click", "browser.use", { ref: "@e3" })).toBe("click `@e3`");
+    expect(buildPermissionTarget("browser_hover", "browser.use", { selector: "#menu" })).toBe("hover `#menu`");
+    expect(buildPermissionTarget("browser_type", "browser.use", { ref: "@e5" })).toBe("type into `@e5`");
+    expect(buildPermissionTarget("browser_select", "browser.use", { ref: "@e7" })).toBe("select in `@e7`");
+    expect(buildPermissionTarget("browser_scroll", "browser.use", { direction: "down" })).toBe("scroll down");
+    expect(buildPermissionTarget("browser_screenshot", "browser.use", {})).toBe("use browser (screenshot)");
   });
 });

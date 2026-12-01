@@ -25,7 +25,13 @@ vi.mock("@/lib/models-dev", () => ({
   lookupModelInRegistry: vi.fn(async () => ({})),
 }));
 
-import { extractOllamaContextLength, refreshProviderModels, resolveOllamaContextWindows } from "@/lib/provider-fetch";
+import {
+  extractOllamaContextLength,
+  probeLocalEndpoint,
+  refreshProviderModels,
+  resolveOllamaContextWindows,
+} from "@/lib/provider-fetch";
+import { lookupModelInRegistry } from "@/lib/models-dev";
 
 function modelsResponse(ids: string[]) {
   return { ok: true, json: async () => ({ data: ids.map((id) => ({ id })) }) };
@@ -71,6 +77,26 @@ describe("refreshProviderModels", () => {
     await expect(refreshProviderModels("user-1", "openai")).resolves.toBeNull();
     expect(mocks.fetchWithSsrf).not.toHaveBeenCalled();
   });
+
+  it("uses nonBlocking registry lookup for local providers and supports empty encrypted keys on local custom endpoints", async () => {
+    mocks.findUnique.mockResolvedValue({
+      id: "k1",
+      provider: "custom:llama-cpp",
+      encryptedKey: "",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      models: null,
+      isActive: true,
+    });
+    mocks.fetchWithSsrf.mockResolvedValue(modelsResponse(["qwen2.5-coder"]));
+
+    const models = await refreshProviderModels("user-1", "custom:llama-cpp");
+    expect(models?.map((m) => m.id)).toEqual(["qwen2.5-coder"]);
+    expect(lookupModelInRegistry).toHaveBeenCalledWith(
+      "qwen2.5-coder",
+      "custom:llama-cpp",
+      expect.objectContaining({ core: true, nonBlocking: true }),
+    );
+  });
 });
 
 describe("extractOllamaContextLength", () => {
@@ -110,6 +136,10 @@ describe("extractOllamaContextLength", () => {
 });
 
 describe("resolveOllamaContextWindows", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   it("probes /api/show and populates context window map", async () => {
     mocks.fetchWithSsrf.mockResolvedValue({
       ok: true,
@@ -127,5 +157,56 @@ describe("resolveOllamaContextWindows", () => {
         body: JSON.stringify({ model: "qwen2.5:7b" }),
       }),
     );
+  });
+
+  it("bails early when the first batch fails completely", async () => {
+    mocks.fetchWithSsrf.mockRejectedValue(new Error("ECONNREFUSED"));
+    const ids = Array.from({ length: 16 }, (_, i) => `model-${i}`);
+
+    const res = await resolveOllamaContextWindows("http://localhost:11434/v1", ids);
+    expect(res.size).toBe(0);
+    expect(mocks.fetchWithSsrf).toHaveBeenCalledTimes(8);
+  });
+});
+
+describe("probeLocalEndpoint", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("rejects non-local URLs without making network calls", async () => {
+    const res = await probeLocalEndpoint("https://api.openai.com/v1");
+    expect(res.reachable).toBe(false);
+    expect(res.error).toMatch(/not a local/i);
+    expect(mocks.fetchWithSsrf).not.toHaveBeenCalled();
+  });
+
+  it("detects reachable local /models endpoints and reports model count", async () => {
+    mocks.fetchWithSsrf.mockResolvedValueOnce(modelsResponse(["llama3.2", "qwen3"]));
+    const res = await probeLocalEndpoint("http://localhost:11434/v1");
+    expect(res.reachable).toBe(true);
+    expect(res.modelsCount).toBe(2);
+  });
+
+  it("falls back to Ollama /api/tags when /models returns 404", async () => {
+    mocks.fetchWithSsrf
+      .mockResolvedValueOnce({ ok: false, status: 404 })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ models: [{ name: "llama3" }] }) });
+
+    const res = await probeLocalEndpoint("http://127.0.0.1:11434/v1");
+    expect(res.reachable).toBe(true);
+    expect(res.modelsCount).toBe(1);
+    expect(mocks.fetchWithSsrf).toHaveBeenNthCalledWith(
+      2,
+      "http://127.0.0.1:11434/api/tags",
+      expect.any(Object),
+    );
+  });
+
+  it("reports unreachable cleanly on connection refused", async () => {
+    mocks.fetchWithSsrf.mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:1234"));
+    const res = await probeLocalEndpoint("http://127.0.0.1:1234/v1");
+    expect(res.reachable).toBe(false);
+    expect(res.error).toContain("ECONNREFUSED");
   });
 });

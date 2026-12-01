@@ -1,3 +1,5 @@
+import { isTrustedLoopbackUrl } from "@/lib/browser-trust";
+
 /**
  * Pure permission classification core — dependency-free and safe for client bundles.
  * `@/lib/permissions` re-exports everything from here and adds the DB persistence layer.
@@ -6,11 +8,10 @@
 export type PermissionAction =
   | "file.read"
   | "file.write"
+  | "todo.write"
   | "command.run"
   | "command.outside_workspace"
-  | "browser.open"
-  | "browser.click"
-  | "browser.type"
+  | "browser.use"
   | "web.fetch"
   | "web.search"
   | "mcp.call"
@@ -28,7 +29,7 @@ export interface PermissionRule {
 
 export interface PermissionsConfig {
   rules: PermissionRule[];
-  /** Auto-allows the read-only actions (file.read, web.search, question.ask) that carry no explicit rule. */
+  /** Auto-allows the read-only actions (file.read, todo.write, web.search, question.ask) that carry no explicit rule. */
   autoAllowReadonly: boolean;
 }
 
@@ -36,11 +37,10 @@ export interface PermissionsConfig {
 export const PERMISSION_ACTIONS: readonly PermissionAction[] = [
   "file.read",
   "file.write",
+  "todo.write",
   "command.run",
   "command.outside_workspace",
-  "browser.open",
-  "browser.click",
-  "browser.type",
+  "browser.use",
   "web.fetch",
   "web.search",
   "mcp.call",
@@ -77,9 +77,7 @@ export const DEFAULT_PERMISSIONS: PermissionsConfig = {
     { action: "file.write", mode: "allow" },
     { action: "command.run", mode: "ask" },
     { action: "command.outside_workspace", mode: "ask" },
-    { action: "browser.open", mode: "ask" },
-    { action: "browser.click", mode: "ask" },
-    { action: "browser.type", mode: "ask" },
+    { action: "browser.use", mode: "ask" },
     { action: "web.fetch", mode: "ask" },
     { action: "mcp.call", mode: "ask" },
     { action: "subagent.spawn", mode: "allow" },
@@ -91,6 +89,7 @@ export const DEFAULT_PERMISSIONS: PermissionsConfig = {
 
 const READONLY_ACTIONS: ReadonlySet<PermissionAction> = new Set([
   "file.read",
+  "todo.write",
   "web.search",
   "question.ask",
 ]);
@@ -114,9 +113,7 @@ export const ARCHITECT_DENIED_ACTIONS: ReadonlySet<PermissionAction> = new Set([
   "file.write",
   "command.run",
   "command.outside_workspace",
-  "browser.open",
-  "browser.click",
-  "browser.type",
+  "browser.use",
   "mcp.call",
 ]);
 
@@ -168,9 +165,18 @@ export function actionForTool(toolName: string): PermissionAction | null {
     case "grep":
     case "glob": // file-glob search — read-only, allow by default
     case "todo_read": // in-memory todo list — read-only, allow by default
+    case "load_skill":
+    case "lsp_diagnostics":
+    case "lsp_definition":
+    case "lsp_references":
+    case "lsp_symbols":
+    case "git_status":
+    case "git_diff":
+    case "git_log":
       return "file.read";
-    case "todo_write": // in-memory todo list modification — stateful write
-    case "todo_clear": // clears the in-memory todo list — same as a write
+    case "todo_write": // in-session todo checklist — allowed in Architect mode
+    case "todo_clear":
+      return "todo.write";
     case "write_file":
     case "edit_file":
     case "multi_edit": // multi-edit on a file — same as edit_file (ask by default)
@@ -178,19 +184,24 @@ export function actionForTool(toolName: string): PermissionAction | null {
     case "run_command":
     case "command_stop": // kills a background command — same class as running one
       return "command.run";
-    case "browser_open":
     case "browser_screenshot":
     case "browser_extract":
+    case "browser_scroll":
+    case "browser_console":
+    case "browser_errors":
+    case "browser_wait":
+    case "browser_open":
     case "browser_go_back":
     case "browser_go_forward":
-    case "browser_scroll":
+    case "browser_reload":
     case "browser_press":
-    case "browser_close": // closes a page of the session — same class as opening one
-      return "browser.open";
+    case "browser_close":
+    case "browser_download":
     case "browser_click":
-      return "browser.click";
+    case "browser_hover":
     case "browser_type":
-      return "browser.type";
+    case "browser_select":
+      return "browser.use";
     case "http_fetch":
       return "web.fetch";
     case "web_search":
@@ -206,15 +217,13 @@ export function actionForTool(toolName: string): PermissionAction | null {
       // under its own action so a deny rule can block re-arming write
       // capability. Defaults to allow like the other subagent actions.
       return "subagent.message";
-    case "generate_ppt":
-    case "init_presentation":
-    case "add_presentation_slide":
-    case "update_presentation_slide":
-    case "generate_doc":
-    case "generate_pdf":
+    case "office_edit_docx":
+    case "office_edit_pptx":
+    case "office_edit_xlsx":
     case "create_artifact":
       return "file.write";
     case "read_doc":
+    case "office_inspect":
       return "file.read";
     case "create_skill":
       // Writes a skill/plugin manifest into the user's plugin store —
@@ -266,4 +275,36 @@ export function isReadOnlyTool(toolName: string): boolean {
 export function isWriteTool(toolName: string): boolean {
   const action = actionForTool(toolName);
   return action === "file.write" || action === "command.run" || toolName === "create_artifact";
+}
+
+const TRUSTED_LOOPBACK_INTERACTION_TOOLS: ReadonlySet<string> = new Set([
+  "browser_click",
+  "browser_type",
+  "browser_press",
+  "browser_scroll",
+  "browser_reload",
+  "browser_hover",
+  "browser_select",
+]);
+
+/**
+ * Pure sync gate exemption for local dev-server browser workflows: auto-allows
+ * `browser_open` targeting a canonical loopback URL and subsequent interactive
+ * actions while the session remains on a trusted loopback origin, keeping
+ * external pages and `browser_download` gated.
+ */
+export function isTrustedLoopbackBrowserAction(
+  toolName: string,
+  args: unknown,
+  currentSessionUrl?: string | null,
+): boolean {
+  if (toolName === "browser_open") {
+    if (!args || typeof args !== "object") return false;
+    const url = (args as Record<string, unknown>).url;
+    return isTrustedLoopbackUrl(typeof url === "string" ? url : null);
+  }
+  if (TRUSTED_LOOPBACK_INTERACTION_TOOLS.has(toolName)) {
+    return isTrustedLoopbackUrl(currentSessionUrl);
+  }
+  return false;
 }

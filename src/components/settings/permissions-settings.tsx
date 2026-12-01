@@ -106,12 +106,9 @@ function PermissionsSettingsInner() {
     toast.info(t("reverted_default_config"));
   };
 
-  if (query.isLoading || !draft) {
-    return <PermissionsSkeleton />;
-  }
   if (query.isError && !draft) {
     return (
-      <div className="max-w-2xl space-y-3">
+      <div className="max-w-3xl space-y-3">
         <Header />
         <div className="rounded-md border border-amber-400/40 bg-amber-50 dark:bg-amber-950/20 p-3 text-xs text-amber-700 dark:text-amber-300">
           <div className="flex items-start gap-2">
@@ -136,11 +133,14 @@ function PermissionsSettingsInner() {
       </div>
     );
   }
+  if (query.isLoading || !draft) {
+    return <PermissionsSkeleton />;
+  }
 
   const dirty = !!draft && JSON.stringify(draft) !== lastLoaded;
 
   return (
-    <div className="max-w-2xl space-y-5">
+    <div className="max-w-3xl space-y-5">
       <Header />
 
       <div className="space-y-2">
@@ -196,7 +196,21 @@ function PermissionsSettingsInner() {
                       </div>
                     </td>
                     <td className="px-3 py-2 align-top text-muted-foreground">
-                      {(() => { const k = `perm_desc_${def.action.replace(/\./g, "_")}`; const v = t(k); return v !== k ? v : def.description; })()}
+                      {(() => {
+                        const slug = def.action.replace(/\./g, "_");
+                        const labelKey = `perm_label_${slug}`;
+                        const descKey = `perm_desc_${slug}`;
+                        const labelVal = t(labelKey);
+                        const descVal = t(descKey);
+                        return (
+                          <div className="space-y-0.5">
+                            <div className="font-medium text-foreground">
+                              {labelVal !== labelKey ? labelVal : def.label}
+                            </div>
+                            <div>{descVal !== descKey ? descVal : def.description}</div>
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="px-3 py-2 align-top">
                       <div className="flex justify-end">
@@ -280,7 +294,7 @@ function Header() {
   return (
     <div className="space-y-1">
       <div className="flex items-center gap-2">
-        <ShieldCheck className="size-4 text-brand" />
+        <ShieldCheck className="size-4 text-muted-foreground" />
         <h3 className="text-base font-semibold">{t("permissions_and_safety")}</h3>
       </div>
       <p className="text-sm text-muted-foreground">
@@ -290,7 +304,7 @@ function Header() {
   );
 }
 
-function ModeToggle({
+const ModeToggle = React.memo(function ModeToggle({
   value,
   onChange,
 }: {
@@ -298,44 +312,51 @@ function ModeToggle({
   onChange: (m: PermissionMode) => void;
 }) {
   const { t } = useTranslation();
-  const modes: { value: PermissionMode; label: string }[] = [
-    { value: "allow", label: t("mode_allow") },
-    { value: "ask", label: t("mode_ask") },
-    { value: "deny", label: t("mode_deny") },
+  const modes: { value: PermissionMode; label: string; dotClass: string }[] = [
+    { value: "allow", label: t("mode_allow"), dotClass: "bg-emerald-500" },
+    { value: "ask", label: t("mode_ask"), dotClass: "bg-amber-500" },
+    { value: "deny", label: t("mode_deny"), dotClass: "bg-destructive" },
   ];
   return (
     <div
-      className="inline-flex overflow-hidden rounded-md border"
+      className="inline-flex rounded-md border bg-muted/50 p-0.5 gap-0.5"
       role="group"
       aria-label={t("permission_mode_aria")}
     >
-      {modes.map((m) => (
-        <button
-          key={m.value}
-          type="button"
-          onClick={() => onChange(m.value)}
-          aria-pressed={value === m.value}
-          className={cn(
-            "px-2 py-1 text-[11px] transition-colors",
-            value === m.value
-              ? m.value === "allow"
-                ? "bg-brand text-brand-foreground"
-                : m.value === "deny"
-                  ? "bg-destructive text-destructive-foreground"
-                  : "bg-primary text-primary-foreground"
-              : "hover:bg-accent",
-          )}
-        >
-          {m.label}
-        </button>
-      ))}
+      {modes.map((m) => {
+        const active = value === m.value;
+        return (
+          <button
+            key={m.value}
+            type="button"
+            onClick={() => onChange(m.value)}
+            aria-pressed={active}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-sm px-2 py-1 text-[11px] transition-colors",
+              active
+                ? "bg-background text-foreground font-medium shadow-2xs"
+                : "text-muted-foreground hover:text-foreground hover:bg-background/40",
+            )}
+          >
+            <span
+              className={cn(
+                "size-1.5 rounded-full transition-opacity",
+                m.dotClass,
+                active ? "opacity-100" : "opacity-30",
+              )}
+              aria-hidden="true"
+            />
+            {m.label}
+          </button>
+        );
+      })}
     </div>
   );
-}
+});
 
 function PermissionsSkeleton() {
   return (
-    <div className="max-w-2xl space-y-4">
+    <div className="max-w-3xl space-y-4">
       <Header />
       <Skeleton className="h-40 w-full" />
       <div className="grid gap-3 sm:grid-cols-2">

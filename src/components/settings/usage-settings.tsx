@@ -140,12 +140,12 @@ interface StatCardProps {
 
 function StatCard({ label, value, icon: Icon }: StatCardProps) {
   return (
-    <Card className="p-4 gap-0 transition-transform hover:-translate-y-0.5 hover:shadow-md">
+    <Card className="p-4 gap-0 bg-card/40">
       <div className="flex items-start justify-between gap-2">
         <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
           {label}
         </div>
-        <Icon className="size-4 text-brand" aria-hidden="true" />
+        <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
       </div>
       <div className="mt-2 text-2xl font-semibold tabular-nums text-foreground">
         {value}

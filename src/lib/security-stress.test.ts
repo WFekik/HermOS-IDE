@@ -200,12 +200,12 @@ describe("Security Stress — Encryption, Rate Limit, Permissions & Subagents", 
 
       const config = await getPermissions(userId);
 
-      const browserRule = config.rules.find((r) => r.action === "browser.open");
+      const browserRule = config.rules.find((r) => r.action === "browser.use");
       expect(browserRule?.mode).toBe("allow");
 
       const row = await db.plugin.findFirst({ where: { userId, name: PERMISSIONS_PLUGIN_NAME } });
       const parsed = JSON.parse(row!.config);
-      expect(parsed.v).toBe(3);
+      expect(parsed.v).toBe(4);
     });
   });
 

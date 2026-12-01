@@ -36,6 +36,8 @@ type Registry = Map<string, RegistryEntry>;
 
 const CACHE_PATH = path.join(os.tmpdir(), ".hermos", "models-dev-v4.json");
 const TTL = 5 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 3_500;
+const OFFLINE_COOLDOWN_MS = 60_000;
 
 interface DiskCache {
   /** Epoch ms when this cache was written (enforces the TTL on load). */
@@ -45,11 +47,13 @@ interface DiskCache {
 
 let cached: { registry: Registry; normalizedIndex: Map<string, string[]>; ts: number } | null = null;
 let fetchInFlight: Promise<Registry> | null = null;
+let lastFetchFailedAt: number | null = null;
 
 /** Resets in-memory and disk registry caches for test isolation. */
 export function resetRegistryCache(): void {
   cached = null;
   fetchInFlight = null;
+  lastFetchFailedAt = null;
   try {
     fsSync.unlinkSync(CACHE_PATH);
   } catch {}
@@ -58,6 +62,7 @@ export function resetRegistryCache(): void {
 /** Scopes provider ID for reasoning capabilities; gateways map to "custom" to avoid invalid vendor facts. */
 function registryScopeProvider(providerId?: string): string | undefined {
   if (providerId === "nvidia" || providerId === "zen" || providerId === "zen-go") return "custom";
+  if (providerId === "copilot") return "github-copilot";
   return providerId;
 }
 
@@ -67,13 +72,15 @@ function registryCoreScopeProvider(providerId?: string): string | undefined {
   return registryScopeProvider(providerId);
 }
 
-async function loadDiskCache(): Promise<{ registry: Registry; normalizedIndex: Map<string, string[]> } | null> {
+async function loadDiskCache(
+  allowStale = false,
+): Promise<{ registry: Registry; normalizedIndex: Map<string, string[]> } | null> {
   try {
     const raw = await fs.readFile(CACHE_PATH, "utf-8");
     const parsed = JSON.parse(raw) as Partial<DiskCache>;
-    // Ignore stale (past TTL) or unversioned disk payloads.
     if (!parsed || typeof parsed !== "object") return null;
-    if (typeof parsed.ts !== "number" || Date.now() - parsed.ts > TTL) return null;
+    if (typeof parsed.ts !== "number") return null;
+    if (!allowStale && Date.now() - parsed.ts > TTL) return null;
     if (!Array.isArray(parsed.entries)) return null;
     const registry = new Map(parsed.entries);
     const normalizedIndex = buildNormalizedIndex(registry);
@@ -117,7 +124,7 @@ function buildNormalizedIndex(registry: Registry): Map<string, string[]> {
 async function fetchRegistry(): Promise<Registry> {
   const resp = await fetch("https://models.dev/api.json", {
     headers: { "User-Agent": "HermOS/1.0" },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!resp.ok) throw new Error(`models.dev returned ${resp.status}`);
   const data = await resp.json() as Record<string, ProviderEntry>;
@@ -148,12 +155,25 @@ async function fetchRegistry(): Promise<Registry> {
   return map;
 }
 
+function isInOfflineCooldown(now = Date.now()): boolean {
+  return lastFetchFailedAt !== null && now - lastFetchFailedAt < OFFLINE_COOLDOWN_MS;
+}
+
 /** Fetches models.dev registry, deduplicating concurrent requests via a shared in-flight promise. */
 function fetchRegistryShared(): Promise<Registry> {
   if (!fetchInFlight) {
-    fetchInFlight = fetchRegistry().finally(() => {
-      fetchInFlight = null;
-    });
+    fetchInFlight = fetchRegistry()
+      .then((reg) => {
+        lastFetchFailedAt = null;
+        return reg;
+      })
+      .catch((err) => {
+        lastFetchFailedAt = Date.now();
+        throw err;
+      })
+      .finally(() => {
+        fetchInFlight = null;
+      });
   }
   return fetchInFlight;
 }
@@ -166,9 +186,10 @@ async function installRegistry(registry: Registry): Promise<void> {
 
 /** Asynchronously warms the registry cache without blocking caller execution. */
 export function warmRegistryCache(): void {
+  if (isInOfflineCooldown()) return;
   void fetchRegistryShared()
     .then(installRegistry)
-    .catch(() => { /* keep whatever caches hold; retry on next warm */ });
+    .catch(() => { /* keep whatever caches hold; retry after offline cooldown */ });
 }
 
 /** Registry lookup result — every field optional; `{}` means unknown. */
@@ -237,25 +258,46 @@ function coreOnly(info: RegistryModelInfo): RegistryModelInfo {
   return out;
 }
 
+async function resolveFromFreshCache(
+  modelId: string,
+  providerId?: string,
+  core?: boolean,
+): Promise<RegistryModelInfo | null> {
+  const now = Date.now();
+  if (cached && now - cached.ts < TTL) {
+    return resolveEntry(cached.registry, cached.normalizedIndex, modelId, providerId, core) ?? {};
+  }
+  const disk = await loadDiskCache(false);
+  if (disk) {
+    cached = { registry: disk.registry, normalizedIndex: disk.normalizedIndex, ts: now };
+    return resolveEntry(disk.registry, disk.normalizedIndex, modelId, providerId, core) ?? {};
+  }
+  return null;
+}
+
+async function resolveFromStaleFallback(
+  modelId: string,
+  providerId?: string,
+  core?: boolean,
+): Promise<RegistryModelInfo> {
+  if (cached) {
+    return resolveEntry(cached.registry, cached.normalizedIndex, modelId, providerId, core) ?? {};
+  }
+  const staleDisk = await loadDiskCache(true);
+  if (staleDisk) {
+    return resolveEntry(staleDisk.registry, staleDisk.normalizedIndex, modelId, providerId, core) ?? {};
+  }
+  return {};
+}
+
 /** Non-blocking registry lookup against memory/disk caches; warms cache in background if cold. */
 export async function peekModelInRegistry(
   modelId: string,
   providerId?: string,
   opts?: { core?: boolean },
 ): Promise<RegistryModelInfo> {
-  const now = Date.now();
-
-  // Memory cache still fresh
-  if (cached && now - cached.ts < TTL) {
-    return resolveEntry(cached.registry, cached.normalizedIndex, modelId, registryScopeProvider(providerId), opts?.core) ?? {};
-  }
-
-  // Disk cache still fresh (fast file read, never network)
-  const disk = await loadDiskCache();
-  if (disk) {
-    cached = { registry: disk.registry, normalizedIndex: disk.normalizedIndex, ts: now };
-    return resolveEntry(disk.registry, disk.normalizedIndex, modelId, registryScopeProvider(providerId), opts?.core) ?? {};
-  }
+  const hit = await resolveFromFreshCache(modelId, providerId, opts?.core);
+  if (hit) return hit;
 
   // Cold — warm in the background (one shared download for all concurrent
   // cold peeks, see fetchRegistryShared) and return unknown now.
@@ -263,36 +305,30 @@ export async function peekModelInRegistry(
   return {};
 }
 
-/** Looks up model info in the models.dev registry, performing a blocking fetch if caches are cold. */
+/** Looks up model info in the models.dev registry, falling back to stale cache when offline. */
 export async function lookupModelInRegistry(
   modelId: string,
   providerId?: string,
-  opts?: { core?: boolean },
+  opts?: { core?: boolean; nonBlocking?: boolean },
 ): Promise<RegistryModelInfo> {
-  const now = Date.now();
+  const hit = await resolveFromFreshCache(modelId, providerId, opts?.core);
+  if (hit) return hit;
 
-  // Memory cache still fresh
-  if (cached && now - cached.ts < TTL) {
-    return resolveEntry(cached.registry, cached.normalizedIndex, modelId, registryScopeProvider(providerId), opts?.core) ?? {};
+  if (opts?.nonBlocking) {
+    warmRegistryCache();
+    return resolveFromStaleFallback(modelId, providerId, opts?.core);
   }
 
-  // Disk cache still fresh
-  const disk = await loadDiskCache();
-  if (disk) {
-    cached = { registry: disk.registry, normalizedIndex: disk.normalizedIndex, ts: now };
-    return resolveEntry(disk.registry, disk.normalizedIndex, modelId, registryScopeProvider(providerId), opts?.core) ?? {};
+  if (isInOfflineCooldown()) {
+    return resolveFromStaleFallback(modelId, providerId, opts?.core);
   }
 
   // Fetch from remote, sharing in-flight download promise across concurrent callers.
   try {
     const registry = await fetchRegistryShared();
     await installRegistry(registry);
-    return resolveEntry(registry, cached!.normalizedIndex, modelId, registryScopeProvider(providerId), opts?.core) ?? {};
+    return resolveEntry(registry, cached!.normalizedIndex, modelId, providerId, opts?.core) ?? {};
   } catch {
-    // Remote failed — use whatever we have cached
-    if (cached) {
-      return resolveEntry(cached.registry, cached.normalizedIndex, modelId, registryScopeProvider(providerId), opts?.core) ?? {};
-    }
-    return {};
+    return resolveFromStaleFallback(modelId, providerId, opts?.core);
   }
 }

@@ -48,6 +48,10 @@ const ACTION_META: Record<PermissionAction, { label: string; description: string
     label: "Create or edit files",
     description: "Write, create, or modify files in the workspace.",
   },
+  "todo.write": {
+    label: "Manage task checklists",
+    description: "Create, update, and clear in-session task checklists.",
+  },
   "command.run": {
     label: "Run shell commands",
     description: "Execute allowlisted shell commands in the workspace.",
@@ -57,17 +61,10 @@ const ACTION_META: Record<PermissionAction, { label: string; description: string
     description:
       "Run commands that target directories outside the workspace root. In Ask mode every such command needs an explicit confirmation.",
   },
-  "browser.open": {
-    label: "Open URLs in the browser",
-    description: "Open a URL in the integrated browser session.",
-  },
-  "browser.click": {
-    label: "Click elements on web pages",
-    description: "Click an element identified by its accessibility ref.",
-  },
-  "browser.type": {
-    label: "Type into web forms",
-    description: "Type text into form fields on a web page.",
+  "browser.use": {
+    label: "Browser use",
+    description:
+      "Open URLs, inspect pages, click, scroll, and type in the integrated browser. Approving once covers browsing, clicking, scrolling, and typing in the session.",
   },
   "web.fetch": {
     label: "Fetch web pages",

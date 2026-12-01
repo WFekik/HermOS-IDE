@@ -2,7 +2,6 @@
 
 import pkg from "../../../package.json";
 import * as React from "react";
-import { motion } from "framer-motion";
 import {
   KeyRound,
   Palette,
@@ -23,9 +22,11 @@ import {
   Monitor,
   Globe,
   Github,
+  Search,
+  X,
 } from "lucide-react";
 import { HermOSLogo } from "@/components/brand/hermos-logo";
-import { LANGUAGES, type SupportedLanguage } from "@/lib/i18n";
+import { LANGUAGES, tOr, type SupportedLanguage } from "@/lib/i18n";
 import { useTranslation } from "@/hooks/use-translation";
 import {
   type ConversationWidth,
@@ -45,7 +46,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Slider } from "@/components/ui/slider";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -57,7 +57,8 @@ import {
 } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { AGENT_MODES } from "@/lib/agent-modes";
-import { useAppStore, DEFAULT_SYSTEM_PROMPT, DEFAULT_FONT_SIZE, FONT_SIZE_MIN, FONT_SIZE_MAX } from "@/stores/app-store";
+import { useAppStore, DEFAULT_FONT_SIZE, FONT_SIZE_MIN, FONT_SIZE_MAX } from "@/stores/app-store";
+import { PUBLIC_BUILTIN_TOOL_NAMES } from "@/components/ide/composer";
 import { useTheme } from "@/components/theme/theme-provider";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -123,8 +124,8 @@ export function SettingsDialog({ open, onOpenChange, tab, onTabChange }: Setting
   const switchTab = (tabVal: string) => React.startTransition(() => onTabChange(tabVal));
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogTitle className="sr-only">{t("settings")}</DialogTitle>
       <DialogContent className="sm:max-w-4xl h-[85vh] p-0 flex overflow-hidden" showCloseButton closeLabel={t("close")}>
+        <DialogTitle className="sr-only">{t("settings")}</DialogTitle>
         <aside className="w-44 sm:w-52 border-e bg-muted/30 p-2 hidden sm:block shrink-0">
           <div className="px-2 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             {t("settings")}
@@ -134,6 +135,7 @@ export function SettingsDialog({ open, onOpenChange, tab, onTabChange }: Setting
               <button
                 key={item.value}
                 type="button"
+                aria-current={tab === item.value ? "page" : undefined}
                 onClick={() => switchTab(item.value)}
                 className={cn(
                   "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-start text-xs transition-colors",
@@ -158,6 +160,7 @@ export function SettingsDialog({ open, onOpenChange, tab, onTabChange }: Setting
                   variant={tab === item.value ? "default" : "outline"}
                   size="sm"
                   className="h-7 text-xs"
+                  aria-current={tab === item.value ? "page" : undefined}
                   onClick={() => switchTab(item.value)}
                 >
                   <item.icon className="size-3" />
@@ -166,53 +169,102 @@ export function SettingsDialog({ open, onOpenChange, tab, onTabChange }: Setting
               ))}
             </div>
           </div>
-          <ScrollArea className="flex-1 min-h-0">
+          <div className="flex-1 min-h-0 overflow-y-auto">
             <React.Suspense fallback={<TabSkeleton />}>
-              <motion.div
-                key={tab}
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.15 }}
-                className="p-4 sm:p-6 min-w-0"
-              >
+              <div className="p-5 sm:p-6 min-w-0">
                 {tab === "providers" && <ProvidersTab />}
                 {tab === "appearance" && <AppearanceTab />}
                 {tab === "agent" && <AgentTab />}
-                {tab === "mcp" && <RedirectTab label={t("mcp_servers")} hint={t("mcp_redirect_hint")} tab="mcp" />}
-                {tab === "plugins" && <RedirectTab label={t("plugins_skills")} hint={t("plugins_redirect_hint")} tab="plugins" />}
+                {tab === "mcp" && <ExtensionsSummaryTab label={t("mcp_servers")} hint={t("mcp_redirect_hint")} tab="mcp" />}
+                {tab === "plugins" && <ExtensionsSummaryTab label={t("plugins_skills")} hint={t("plugins_redirect_hint")} tab="plugins" />}
                 {tab === "security" && <SecurityTab />}
                 {tab === "permissions" && <PermissionsSettings />}
                 {tab === "usage" && <UsageSettings />}
                 {tab === "context" && <ContextTab />}
                 {tab === "about" && <AboutTab />}
-              </motion.div>
+              </div>
             </React.Suspense>
-          </ScrollArea>
+          </div>
         </div>
       </DialogContent>
     </Dialog>
   );
 }
 
-function RedirectTab({ label, hint, tab }: { label: string; hint: string; tab: string }) {
+function ExtensionsSummaryTab({ label, hint, tab }: { label: string; hint: string; tab: "mcp" | "plugins" }) {
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const mcpServers = useAppStore((s) => s.mcpServers);
+  const plugins = useAppStore((s) => s.plugins);
   const { t, language } = useTranslation();
+
+  const isMcp = tab === "mcp";
+  const rows = isMcp
+    ? mcpServers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        meta: `${s.transport} · ${s.tools?.length ?? 0} ${tOr("tools", "tools", language)}`,
+        active: s.status === "connected",
+        statusLabel: s.status,
+      }))
+    : plugins.map((p) => ({
+        id: p.id,
+        name: p.name,
+        meta: `v${p.version} · ${p.source}`,
+        active: p.enabled,
+        statusLabel: p.enabled ? tOr("enabled", "enabled", language) : tOr("disabled", "disabled", language),
+      }));
+
   return (
-    <div className="max-w-md">
-      <h3 className="text-base font-semibold mb-1">{label}</h3>
-      <p className="text-sm text-muted-foreground">{hint}</p>
-      <Button
-        variant="outline"
-        size="sm"
-        className="mt-3"
-        onClick={() => {
-          setRightPanelTab(tab as "mcp" | "plugins" | "skills" | "terminal");
-          setSettingsOpen(false);
-        }}
-      >
-        {t("open")} {label}
-      </Button>
+    <div className="max-w-3xl space-y-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="text-base font-semibold">{label}</h3>
+          <p className="text-xs text-muted-foreground mt-0.5">{hint}</p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 text-xs shrink-0"
+          onClick={() => {
+            setRightPanelTab(tab);
+            setSettingsOpen(false);
+          }}
+        >
+          {t("open")} {label}
+        </Button>
+      </div>
+
+      {rows.length === 0 ? (
+        <div className="rounded-lg border border-dashed p-6 text-center text-xs text-muted-foreground">
+          {isMcp
+            ? tOr("mcp_none_configured", "No MCP servers configured yet. Open the MCP Servers panel to connect one.", language)
+            : tOr("plugins_none_installed", "No plugins installed yet. Open Plugins & Skills to install or manage extensions.", language)}
+        </div>
+      ) : (
+        <div className="rounded-lg border divide-y bg-card/40">
+          {rows.map((row) => (
+            <div key={row.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={cn(
+                    "size-2 rounded-full shrink-0",
+                    row.active ? "bg-emerald-500" : "bg-muted-foreground/40",
+                  )}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <div className="font-medium truncate">{row.name}</div>
+                  <div className="text-[11px] text-muted-foreground truncate">{row.meta}</div>
+                </div>
+              </div>
+              <Badge variant="outline" className="text-[10px] h-5 font-normal capitalize shrink-0">
+                {row.statusLabel}
+              </Badge>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -220,7 +272,7 @@ function RedirectTab({ label, hint, tab }: { label: string; hint: string; tab: s
 
 /* ----------------------------- Appearance ----------------------------- */
 function AppearanceTab() {
-  const { theme, setTheme } = useTheme();
+  const { theme, resolvedTheme, setTheme } = useTheme();
   const density = useAppStore((s) => s.density);
   const fontSize = useAppStore((s) => s.fontSize);
   const conversationWidth = useAppStore((s) => s.conversationWidth);
@@ -234,9 +286,18 @@ function AppearanceTab() {
   const resetThemeConfig = useAppStore((s) => s.resetThemeConfig);
   const { t, language } = useTranslation();
   const setLanguage = useAppStore((s) => s.setLanguage);
+  const [editingPalette, setEditingPalette] = React.useState<"light" | "dark">(
+    () => (resolvedTheme === "light" ? "light" : "dark"),
+  );
+
+  React.useEffect(() => {
+    if (theme === "light" || theme === "dark") {
+      setEditingPalette(theme);
+    }
+  }, [theme]);
 
   return (
-    <div className="space-y-6 max-w-lg pb-4">
+    <div className="space-y-6 max-w-3xl pb-4">
       {/* 1. Language */}
       <div className="space-y-3">
         <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
@@ -361,35 +422,68 @@ function AppearanceTab() {
         </div>
       </div>
 
-      {/* 3. Light Theme Customization */}
-      <ThemeSection
-        mode="light"
-        config={lightThemeConfig}
-        presets={LIGHT_PRESETS}
-        onChange={setLightThemeConfig}
-        onReset={() => resetThemeConfig("light")}
-      />
+      {/* Palette Customization */}
+      <div className="space-y-2.5">
+        <div
+          className="inline-flex rounded-md border bg-muted/40 p-0.5 gap-0.5"
+          role="group"
+          aria-label={t("theme_palette_editor")}
+        >
+          <button
+            type="button"
+            aria-pressed={editingPalette === "light"}
+            onClick={() => setEditingPalette("light")}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs transition-colors",
+              editingPalette === "light"
+                ? "bg-background text-foreground font-medium shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Sun className="size-3" /> {t("light_theme")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={editingPalette === "dark"}
+            onClick={() => setEditingPalette("dark")}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-xs transition-colors",
+              editingPalette === "dark"
+                ? "bg-background text-foreground font-medium shadow-2xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Moon className="size-3" /> {t("dark_theme")}
+          </button>
+        </div>
 
-      {/* 4. Dark Theme Customization */}
-      <ThemeSection
-        mode="dark"
-        config={darkThemeConfig}
-        presets={DARK_PRESETS}
-        onChange={setDarkThemeConfig}
-        onReset={() => resetThemeConfig("dark")}
-      />
-
-      {/* 5. Live Theme Preview */}
-      <ThemeLivePreview />
+        {editingPalette === "light" ? (
+          <ThemeSection
+            mode="light"
+            config={lightThemeConfig}
+            presets={LIGHT_PRESETS}
+            onChange={setLightThemeConfig}
+            onReset={() => resetThemeConfig("light")}
+          />
+        ) : (
+          <ThemeSection
+            mode="dark"
+            config={darkThemeConfig}
+            presets={DARK_PRESETS}
+            onChange={setDarkThemeConfig}
+            onReset={() => resetThemeConfig("dark")}
+          />
+        )}
+      </div>
 
       <Separator />
 
-      {/* 6. Density */}
+      {/* Density */}
       <DensityRow density={density} setDensity={setDensity} />
 
       <Separator />
 
-      {/* 7. Font Size */}
+      {/* Font Size */}
       <div>
         <div className="flex items-center justify-between">
           <Label className="text-sm">{t("font_size")}</Label>
@@ -445,7 +539,7 @@ function ThemeSection({
       <div className="flex items-center justify-between">
         <h4 className="text-xs font-semibold tracking-wide text-foreground">{title}</h4>
         {config.preset === "custom" && (
-          <Badge variant="outline" className="text-[10px] h-4 text-brand border-brand/30">
+          <Badge variant="secondary" className="text-[10px] h-4 font-normal">
             {t("custom")}
           </Badge>
         )}
@@ -704,39 +798,6 @@ function ColorFieldRow({
   );
 }
 
-function ThemeLivePreview() {
-  const { t, language } = useTranslation();
-  return (
-    <div className="rounded-xl border p-3.5 bg-card/60 space-y-2.5">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-foreground">{t("live_theme_preview")}</span>
-        <Badge variant="outline" className="text-[10px] h-4 border-brand/40 text-brand">
-          {t("active_accent")}
-        </Badge>
-      </div>
-      <div className="rounded-lg border border-border p-3 bg-background space-y-2">
-        <div className="flex items-center gap-2">
-          <Button size="sm" className="h-6 px-2.5 text-[11px] bg-brand text-brand-foreground hover:bg-brand/90 font-medium">
-            {t("primary_button")}
-          </Button>
-          <Button size="sm" variant="outline" className="h-6 px-2.5 text-[11px]">
-            {t("secondary_button")}
-          </Button>
-          <span className="text-[11px] text-muted-foreground ms-auto font-mono">
-            var(--brand)
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5 font-mono text-[11px] bg-muted/40 p-2 rounded border border-border/40">
-          <span className="text-brand font-semibold">const</span>
-          <span className="text-foreground">ideTheme</span>
-          <span className="text-muted-foreground">=</span>
-          <span className="text-brand">"customized"</span>;
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function DensityRow({ density, setDensity }: { density: "comfortable" | "compact"; setDensity: (d: "comfortable" | "compact") => void }) {
   const { t, language } = useTranslation();
   return (
@@ -860,6 +921,39 @@ function FontSizeSlider({ fontSize, setFontSize }: { fontSize: number; setFontSi
   );
 }
 
+const ToolToggleRow = React.memo(function ToolToggleRow({
+  id,
+  name,
+  source,
+  badgeVariant,
+  checked,
+  onToggle,
+}: {
+  id: string;
+  name: string;
+  source: string;
+  badgeVariant: "secondary" | "outline";
+  checked: boolean;
+  onToggle: (name: string, enable: boolean) => void;
+}) {
+  return (
+    <Label
+      htmlFor={`tool-${id}`}
+      className="flex items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/40 cursor-pointer"
+    >
+      <Switch
+        id={`tool-${id}`}
+        checked={checked}
+        onCheckedChange={(v) => onToggle(name, v)}
+      />
+      <span className="font-mono truncate">{name}</span>
+      <Badge variant={badgeVariant} className="ms-auto text-[9px] h-4 shrink-0 font-normal">
+        {source}
+      </Badge>
+    </Label>
+  );
+});
+
 /* ----------------------------- Agent ----------------------------- */
 function AgentTab() {
   const { t, language } = useTranslation();
@@ -872,32 +966,171 @@ function AgentTab() {
   const applyChatModelSelection = useAppStore((s) => s.applyChatModelSelection);
   const providers = useAppStore((s) => s.providers);
   const mcpServers = useAppStore((s) => s.mcpServers);
+  const plugins = useAppStore((s) => s.plugins);
   const enabledTools = useAppStore((s) => s.enabledTools);
   const setEnabledTools = useAppStore((s) => s.setEnabledTools);
+  const [toolQuery, setToolQuery] = React.useState("");
 
-  const allTools = React.useMemo(() => {
-    return mcpServers.flatMap((s) => s.tools?.map((t) => ({ ...t, server: s.name })) ?? []);
-  }, [mcpServers]);
+  // Buffer system prompt typing locally so global store subscribers never re-render per keystroke.
+  const [draftPrompt, setDraftPrompt] = React.useState(systemPrompt);
+  const promptTimerRef = React.useRef<number | undefined>(undefined);
+  const pendingPromptRef = React.useRef<string | null>(null);
+  const latestStorePromptRef = React.useRef(systemPrompt);
+  const setSystemPromptRef = React.useRef(setSystemPrompt);
+  React.useEffect(() => {
+    setSystemPromptRef.current = setSystemPrompt;
+  });
+
+  React.useEffect(() => {
+    setDraftPrompt(systemPrompt);
+    latestStorePromptRef.current = systemPrompt;
+    if (promptTimerRef.current !== undefined) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = undefined;
+    }
+    pendingPromptRef.current = null;
+  }, [systemPrompt]);
+
+  const flushPrompt = React.useCallback((nextValue?: string) => {
+    if (promptTimerRef.current !== undefined) {
+      window.clearTimeout(promptTimerRef.current);
+      promptTimerRef.current = undefined;
+    }
+    const target = nextValue ?? pendingPromptRef.current;
+    pendingPromptRef.current = null;
+    if (target !== null && target !== latestStorePromptRef.current) {
+      latestStorePromptRef.current = target;
+      setSystemPromptRef.current(target);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (promptTimerRef.current !== undefined) {
+        window.clearTimeout(promptTimerRef.current);
+        promptTimerRef.current = undefined;
+      }
+      const pending = pendingPromptRef.current;
+      pendingPromptRef.current = null;
+      if (pending !== null && pending !== latestStorePromptRef.current) {
+        try {
+          setSystemPromptRef.current(pending);
+        } catch {
+          /* best-effort flush on unmount */
+        }
+      }
+    };
+  }, []);
+
+  const handlePromptChange = React.useCallback((next: string) => {
+    setDraftPrompt(next);
+    pendingPromptRef.current = next;
+    if (promptTimerRef.current !== undefined) {
+      window.clearTimeout(promptTimerRef.current);
+    }
+    promptTimerRef.current = window.setTimeout(() => {
+      promptTimerRef.current = undefined;
+      pendingPromptRef.current = null;
+      if (next !== latestStorePromptRef.current) {
+        latestStorePromptRef.current = next;
+        setSystemPromptRef.current(next);
+      }
+    }, 220);
+  }, []);
+
+  const categorizedTools = React.useMemo(() => {
+    const builtin = PUBLIC_BUILTIN_TOOL_NAMES.map((name) => ({
+      id: `builtin:${name}`,
+      name,
+      category: "builtin" as const,
+      source: t("builtin"),
+    }));
+    const mcp = mcpServers.flatMap(
+      (s) =>
+        s.tools?.map((tool) => ({
+          id: `mcp:${s.id}:${tool.name}`,
+          name: tool.name,
+          category: "mcp" as const,
+          source: s.name,
+        })) ?? [],
+    );
+    const plugin = plugins.flatMap((p) => {
+      if (!p.enabled) return [];
+      const manifest = p.manifest as { tools?: Array<{ name?: string }> } | undefined;
+      if (!Array.isArray(manifest?.tools)) return [];
+      return manifest.tools
+        .filter((tool): tool is { name: string } => Boolean(tool?.name))
+        .map((tool) => ({
+          id: `plugin:${p.id}:${tool.name}`,
+          name: tool.name,
+          category: "plugin" as const,
+          source: p.name,
+        }));
+    });
+    return { builtin, mcp, plugin };
+  }, [mcpServers, plugins, t]);
+
+  // Empty enabledTools means "all built-in + active integration tools" (executor default).
+  const isAllDefault = enabledTools.length === 0;
+  const activeSet = React.useMemo(() => {
+    if (isAllDefault) {
+      return new Set<string>([
+        ...PUBLIC_BUILTIN_TOOL_NAMES,
+        ...categorizedTools.mcp.map((x) => x.name),
+        ...categorizedTools.plugin.map((x) => x.name),
+      ]);
+    }
+    return new Set<string>(enabledTools);
+  }, [isAllDefault, enabledTools, categorizedTools]);
+
+  const filteredToolGroups = React.useMemo(() => {
+    const q = toolQuery.trim().toLowerCase();
+    const match = (item: { name: string; source: string }) =>
+      !q || item.name.toLowerCase().includes(q) || item.source.toLowerCase().includes(q);
+    return [
+      {
+        heading: t("builtin"),
+        items: categorizedTools.builtin.filter(match),
+        badgeVariant: "secondary" as const,
+      },
+      {
+        heading: t("mcp"),
+        items: categorizedTools.mcp.filter(match),
+        badgeVariant: "outline" as const,
+      },
+      {
+        heading: t("plugins"),
+        items: categorizedTools.plugin.filter(match),
+        badgeVariant: "outline" as const,
+      },
+    ];
+  }, [categorizedTools, toolQuery, t]);
+
+  const activeSetRef = React.useRef(activeSet);
+  React.useEffect(() => {
+    activeSetRef.current = activeSet;
+  });
+
+  const toggleToolEnabled = React.useCallback(
+    (toolName: string, enable: boolean) => {
+      const next = new Set(activeSetRef.current);
+      if (enable) next.add(toolName);
+      else next.delete(toolName);
+      setEnabledTools(Array.from(next));
+    },
+    [setEnabledTools],
+  );
 
   const currentModels = React.useMemo(() => {
     return providers.find((p) => p.id === selectedProvider)?.models ?? [];
   }, [providers, selectedProvider]);
 
   return (
-    <div className="space-y-5 max-w-2xl">
+    <div className="space-y-5 max-w-3xl">
       <div>
         <h3 className="text-base font-semibold">{t("agent_configuration")}</h3>
         <p className="text-sm text-muted-foreground mt-0.5">
           {t("agent_config_desc")}
-        </p>
-      </div>
-
-      <div className="rounded-md border border-brand/30 bg-brand/[0.03] p-3 text-xs space-y-1">
-        <div className="font-semibold text-brand flex items-center gap-1.5">
-          <Bot className="size-3.5" /> {t("autodriven_context_rules")}
-        </div>
-        <p className="text-muted-foreground">
-          {t("autodriven_context_rules_desc")}
         </p>
       </div>
 
@@ -976,57 +1209,107 @@ function AgentTab() {
       <div className="grid gap-1.5">
         <div className="flex items-center justify-between">
           <Label htmlFor="sysprompt" className="text-xs">{t("system_prompt_instructions")}</Label>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-6 text-[11px] gap-1"
-            onClick={() => {
-              setSystemPrompt(DEFAULT_SYSTEM_PROMPT);
-              toast.success(t("system_prompt_reset_success"));
-            }}
-          >
-            <RotateCcw className="size-3" /> {t("reset_to_default")}
-          </Button>
+          {draftPrompt.length > 0 && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 text-[11px] gap-1 text-muted-foreground hover:text-foreground"
+              onClick={() => {
+                if (promptTimerRef.current !== undefined) {
+                  window.clearTimeout(promptTimerRef.current);
+                  promptTimerRef.current = undefined;
+                }
+                pendingPromptRef.current = null;
+                latestStorePromptRef.current = "";
+                setDraftPrompt("");
+                setSystemPrompt("");
+                toast.success(tOr("system_prompt_cleared", "Custom instructions cleared", language));
+              }}
+            >
+              <X className="size-3" /> {tOr("clear", "Clear", language)}
+            </Button>
+          )}
         </div>
         <Textarea
           id="sysprompt"
-          value={systemPrompt}
-          onChange={(e) => setSystemPrompt(e.target.value)}
-          className="min-h-[100px] text-xs font-mono"
+          value={draftPrompt}
+          onChange={(e) => handlePromptChange(e.target.value)}
+          onBlur={() => flushPrompt(draftPrompt)}
+          placeholder={tOr(
+            "system_prompt_placeholder",
+            "Optional custom instructions appended across turns. Leave blank unless you want to enforce specific rules.",
+            language,
+          )}
+          className="min-h-[110px] text-xs font-mono"
         />
       </div>
 
-      <div className="grid gap-1.5">
-        <Label className="text-xs">{t("enabled_tools")}</Label>
-        {allTools.length === 0 ? (
-          <p className="text-xs text-muted-foreground italic">
-            {t("no_mcp_tools_available")}
-          </p>
-        ) : (
-          <div className="rounded-md border divide-y max-h-48 overflow-y-auto">
-            {allTools.map((tItem) => {
-              const checked = enabledTools.includes(tItem.name);
-              return (
-                <Label
-                  key={tItem.name + tItem.server}
-                  htmlFor={`tool-${tItem.name}`}
-                  className="flex items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-accent/40 cursor-pointer"
+      <div className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Label className="text-xs">{t("enabled_tools")}</Label>
+          <div className="flex items-center gap-1.5 ms-auto">
+            {!isAllDefault && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 text-[11px] gap-1"
+                onClick={() => setEnabledTools([])}
+              >
+                <RotateCcw className="size-3" /> {t("reset_to_default")}
+              </Button>
+            )}
+            <div className="relative">
+              <Search className="size-3 text-muted-foreground absolute start-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value={toolQuery}
+                onChange={(e) => setToolQuery(e.target.value)}
+                placeholder={tOr("filter_tools", "Filter tools...", language)}
+                aria-label={tOr("filter_tools", "Filter tools", language)}
+                className="h-7 w-44 ps-6.5 pe-6 text-xs"
+              />
+              {toolQuery && (
+                <button
+                  type="button"
+                  onClick={() => setToolQuery("")}
+                  aria-label={tOr("clear_filter", "Clear tool filter", language)}
+                  className="absolute end-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                 >
-                  <Switch
-                    id={`tool-${tItem.name}`}
-                    checked={checked}
-                    onCheckedChange={(v) => {
-                      if (v) setEnabledTools([...enabledTools, tItem.name]);
-                      else setEnabledTools(enabledTools.filter((x) => x !== tItem.name));
-                    }}
-                  />
-                  <span className="font-mono">{tItem.name}</span>
-                  <span className="text-[10px] text-muted-foreground">{t("via")} {tItem.server}</span>
-                </Label>
-              );
-            })}
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
           </div>
-        )}
+        </div>
+        <div className="rounded-md border divide-y max-h-60 overflow-y-auto">
+          {filteredToolGroups.every((group) => group.items.length === 0) ? (
+            <div className="px-3 py-6 text-center text-xs text-muted-foreground">
+              {t("no_tools_matching", { filter: toolQuery })}
+            </div>
+          ) : (
+            filteredToolGroups.map((group) =>
+              group.items.length === 0 ? null : (
+                <div key={group.heading} className="divide-y">
+                  <div className="bg-muted/40 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {group.heading} ({group.items.length})
+                  </div>
+                  {group.items.map((tItem) => (
+                    <ToolToggleRow
+                      key={tItem.id}
+                      id={tItem.id}
+                      name={tItem.name}
+                      source={tItem.source}
+                      badgeVariant={group.badgeVariant}
+                      checked={activeSet.has(tItem.name)}
+                      onToggle={toggleToolEnabled}
+                    />
+                  ))}
+                </div>
+              ),
+            )
+          )}
+        </div>
       </div>
     </div>
   );
@@ -1039,8 +1322,77 @@ function SecurityTab() {
   const setSec = useAppStore((s) => s.setSecuritySettings);
   const [rotateOpen, setRotateOpen] = React.useState(false);
 
+  const [draftRegex, setDraftRegex] = React.useState(sec.customRedactionRegex);
+  const [regexError, setRegexError] = React.useState<string | null>(null);
+  const regexTimerRef = React.useRef<number | undefined>(undefined);
+  const latestRegexRef = React.useRef(sec.customRedactionRegex);
+  const setSecRef = React.useRef(setSec);
+  React.useEffect(() => {
+    setSecRef.current = setSec;
+  });
+
+  React.useEffect(() => {
+    setDraftRegex(sec.customRedactionRegex);
+    latestRegexRef.current = sec.customRedactionRegex;
+    setRegexError(null);
+    if (regexTimerRef.current !== undefined) {
+      window.clearTimeout(regexTimerRef.current);
+      regexTimerRef.current = undefined;
+    }
+  }, [sec.customRedactionRegex]);
+
+  const validateRegex = (pattern: string): string | null => {
+    if (!pattern) return null;
+    try {
+      new RegExp(pattern);
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : "Invalid regular expression";
+    }
+  };
+
+  const commitRegex = React.useCallback((pattern: string) => {
+    if (regexTimerRef.current !== undefined) {
+      window.clearTimeout(regexTimerRef.current);
+      regexTimerRef.current = undefined;
+    }
+    const err = validateRegex(pattern);
+    setRegexError(err);
+    if (!err && pattern !== latestRegexRef.current) {
+      latestRegexRef.current = pattern;
+      setSecRef.current({ customRedactionRegex: pattern });
+    }
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (regexTimerRef.current !== undefined) {
+        window.clearTimeout(regexTimerRef.current);
+        regexTimerRef.current = undefined;
+      }
+    };
+  }, []);
+
+  const handleRegexChange = React.useCallback((pattern: string) => {
+    setDraftRegex(pattern);
+    const err = validateRegex(pattern);
+    setRegexError(err);
+    if (regexTimerRef.current !== undefined) {
+      window.clearTimeout(regexTimerRef.current);
+    }
+    if (!err) {
+      regexTimerRef.current = window.setTimeout(() => {
+        regexTimerRef.current = undefined;
+        if (pattern !== latestRegexRef.current) {
+          latestRegexRef.current = pattern;
+          setSecRef.current({ customRedactionRegex: pattern });
+        }
+      }, 200);
+    }
+  }, []);
+
   return (
-    <div className="space-y-6 max-w-2xl">
+    <div className="space-y-6 max-w-3xl">
       <div>
         <h3 className="text-base font-semibold">{t("security_guardrails")}</h3>
         <p className="text-sm text-muted-foreground mt-0.5">
@@ -1048,11 +1400,11 @@ function SecurityTab() {
         </p>
       </div>
 
-      {/* Pillar 2: Pre-flight Secret & Credential Redaction */}
-      <div className="rounded-xl border p-4 space-y-4 bg-card">
+      {/* Pre-flight Secret & Credential Redaction */}
+      <div className="rounded-lg border p-4 space-y-4 bg-card/40">
         <div className="flex items-center gap-2 border-b pb-2">
-          <Lock className="size-4 text-brand" />
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-brand">{t("secret_scrubbing_title")}</h4>
+          <Lock className="size-4 text-muted-foreground" />
+          <h4 className="text-xs font-semibold uppercase tracking-wider text-foreground">{t("secret_scrubbing_title")}</h4>
         </div>
 
         <div className="flex items-start justify-between gap-3">
@@ -1075,24 +1427,33 @@ function SecurityTab() {
         </div>
 
         <div className="grid gap-1.5 pt-1">
-          <Label className="text-xs">{t("custom_redaction_regex")}</Label>
+          <Label htmlFor="customRedactionRegex" className="text-xs">{t("custom_redaction_regex")}</Label>
           <Input
+            id="customRedactionRegex"
             placeholder="e.g. COMPANY_TOKEN_[A-Z0-9]+"
-            value={sec.customRedactionRegex}
-            onChange={(e) => setSec({ customRedactionRegex: e.target.value })}
+            value={draftRegex}
+            onChange={(e) => handleRegexChange(e.target.value)}
+            onBlur={() => commitRegex(draftRegex)}
+            aria-invalid={Boolean(regexError)}
             className="h-8 text-xs font-mono"
           />
-          <p className="text-[10px] text-muted-foreground">
-            {t("custom_redaction_desc")}
-          </p>
+          {regexError ? (
+            <p className="text-[11px] text-destructive">
+              {regexError}
+            </p>
+          ) : (
+            <p className="text-[10px] text-muted-foreground">
+              {t("custom_redaction_desc")}
+            </p>
+          )}
         </div>
       </div>
 
-      {/* Pillar 4: Destructive Action Safety & Encryption */}
-      <div className="rounded-xl border p-4 space-y-4 bg-card">
+      {/* Destructive Action Safety & Encryption */}
+      <div className="rounded-lg border p-4 space-y-4 bg-card/40">
         <div className="flex items-center gap-2 border-b pb-2">
-          <ShieldCheck className="size-4 text-brand" />
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-brand">{t("destructive_action_title")}</h4>
+          <ShieldCheck className="size-4 text-muted-foreground" />
+          <h4 className="text-xs font-semibold uppercase tracking-wider text-foreground">{t("destructive_action_title")}</h4>
         </div>
 
         <div className="flex items-start justify-between gap-3">
@@ -1112,19 +1473,22 @@ function SecurityTab() {
             <div className="text-xs font-medium">{t("master_key_encryption")}</div>
             <div className="text-[11px] text-muted-foreground">{t("master_key_encryption_desc")}</div>
           </div>
-          <Button variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={() => setRotateOpen(true)}>
+          <Button variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={() => setRotateOpen((v) => !v)}>
             <RefreshCw className="size-3" /> {t("rotate_master_key")}
           </Button>
         </div>
 
         {rotateOpen && (
-          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs space-y-1">
-            <p className="font-medium text-amber-600 dark:text-amber-400">{t("server_key_rotation_instructions")}</p>
+          <div className="rounded-md border bg-muted/30 p-3 text-xs space-y-1.5">
+            <p className="font-medium text-foreground">{t("server_key_rotation_instructions")}</p>
             <p className="text-muted-foreground text-[11px]">
-              {t("update_encryption_key_env")}
+              {tOr(
+                "encryption_key_rotation_note",
+                "Set a 64-hex-character ENCRYPTION_KEY environment variable or replace .secret_key inside your HermOS data directory, then restart HermOS.",
+                language,
+              )}
             </p>
-            <pre className="font-mono text-[11px] bg-muted/60 p-1.5 rounded">bun run scripts/rotate-keys.ts</pre>
-            <Button size="sm" variant="ghost" className="h-6 text-[11px] mt-1" onClick={() => setRotateOpen(false)}>
+            <Button size="sm" variant="ghost" className="h-6 text-[11px]" onClick={() => setRotateOpen(false)}>
               {t("close")}
             </Button>
           </div>
@@ -1183,12 +1547,19 @@ async function fetchReleaseFeed(repoUrl: string, signal?: AbortSignal): Promise<
 function AboutTab() {
   const { t, language } = useTranslation();
   const [checkingUpdate, setCheckingUpdate] = React.useState(false);
+  const [storeDistributed, setStoreDistributed] = React.useState(false);
   const [appInfo, setAppInfo] = React.useState<{
     version: string;
     channel: string;
     buildHash: string;
     repoUrl: string;
   } | null>(null);
+
+  React.useEffect(() => {
+    void import("@/lib/updater").then(({ isStoreDistributed }) => {
+      setStoreDistributed(isStoreDistributed());
+    }).catch(() => {});
+  }, []);
 
   React.useEffect(() => {
     // 6s timeout like the updater paths — a hung /api/version must not leave
@@ -1218,11 +1589,12 @@ function AboutTab() {
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     try {
-      const { checkForUpdates } = await import("@/lib/updater");
+      const { checkForUpdates, isStoreDistributed, openMicrosoftStorePage } = await import("@/lib/updater");
       const res = await checkForUpdates(false);
       if (res.status === "up-to-date") {
         toast.success(`${t("up_to_date")} (v${res.currentVersion}).`);
       } else if (res.status === "available") {
+        const isStoreUpdate = res.source === "msstore" || isStoreDistributed();
         // Feed the persistent titlebar button (it stays until the user
         // acts) AND keep a short manual-check toast, since this check was
         // explicitly requested and the dialog may cover the titlebar.
@@ -1234,6 +1606,7 @@ function AboutTab() {
             releaseName: res.releaseName,
             releaseNotes: res.releaseNotes,
             releaseUrl: res.releaseUrl,
+            source: res.source,
           });
         } catch {
           // Store chunk failed to load (rare) — the toast below still
@@ -1242,26 +1615,33 @@ function AboutTab() {
         toast.info(t("update_to_version", { version: res.latestVersion }), {
           id: "app-update-available-manual",
           duration: 10000,
-          action: res.releaseUrl
+          action: isStoreUpdate
             ? {
-                label: t("update_view_release"),
+                label: t("update_in_msstore"),
                 onClick: () => {
-                  void openExternalUrl(res.releaseUrl!);
+                  void openMicrosoftStorePage();
                 },
               }
-            : {
-                label: t("update_now"),
-                onClick: () => {
-                  // Desktop auto-install toasts internally and can throw;
-                  // never leave an unhandled rejection from a click handler.
-                  checkForUpdates(true).catch(() => {});
+            : res.releaseUrl
+              ? {
+                  label: t("update_view_release"),
+                  onClick: () => {
+                    void openExternalUrl(res.releaseUrl!);
+                  },
+                }
+              : {
+                  label: t("update_now"),
+                  onClick: () => {
+                    // Desktop auto-install toasts internally and can throw;
+                    // never leave an unhandled rejection from a click handler.
+                    checkForUpdates(true).catch(() => {});
+                  },
                 },
-              },
         });
       } else if (res.status === "error") {
         toast.error(`${t("update_failed")}: ${res.message}`);
       }
-    } catch (e) {
+    } catch {
       toast.error(t("update_failed"));
     } finally {
       setCheckingUpdate(false);
@@ -1298,7 +1678,7 @@ function AboutTab() {
   }, [repoUrl]);
 
   return (
-    <div className="space-y-5 max-w-md">
+    <div className="space-y-5 max-w-3xl">
       <div className="flex items-center gap-3.5 p-3.5 rounded-lg border bg-card/40">
         <HermOSLogo size={36} className="rounded-lg shadow-xs" />
         <div className="space-y-0.5 min-w-0">
@@ -1342,6 +1722,19 @@ function AboutTab() {
           <RefreshCw className={cn("size-3.5", checkingUpdate && "animate-spin")} />
           {checkingUpdate ? t("checking_updates") : t("check_for_updates")}
         </Button>
+        {storeDistributed && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs font-normal"
+            onClick={() => {
+              void import("@/lib/updater").then(({ openMicrosoftStorePage }) => openMicrosoftStorePage());
+            }}
+          >
+            <ExternalLink className="size-3.5" />
+            <span>{t("microsoft_store")}</span>
+          </Button>
+        )}
         <Button
           size="sm"
           variant="outline"
@@ -1435,8 +1828,70 @@ function ContextTab() {
   const cfg = useAppStore((s) => s.contextConfig);
   const setCfg = useAppStore((s) => s.setContextConfig);
 
+  const [draftCfg, setDraftCfg] = React.useState(cfg);
+  const timerRef = React.useRef<number | undefined>(undefined);
+  const pendingRef = React.useRef<typeof cfg | null>(null);
+  const setCfgRef = React.useRef(setCfg);
+  React.useEffect(() => {
+    setCfgRef.current = setCfg;
+  });
+
+  React.useEffect(() => {
+    setDraftCfg(cfg);
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    pendingRef.current = null;
+  }, [cfg]);
+
+  React.useEffect(() => {
+    return () => {
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = undefined;
+      }
+      const pending = pendingRef.current;
+      pendingRef.current = null;
+      if (pending) {
+        try {
+          setCfgRef.current(pending);
+        } catch {
+          /* best-effort flush on unmount */
+        }
+      }
+    };
+  }, []);
+
+  const scheduleSliderCommit = React.useCallback((patch: Partial<typeof cfg>) => {
+    setDraftCfg((prev) => {
+      const next = { ...prev, ...patch };
+      pendingRef.current = next;
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined;
+        pendingRef.current = null;
+        setCfgRef.current(next);
+      }, 150);
+      return next;
+    });
+  }, []);
+
+  const commitSliderNow = React.useCallback((patch: Partial<typeof cfg>) => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    pendingRef.current = null;
+    setDraftCfg((prev) => {
+      const next = { ...prev, ...patch };
+      setCfgRef.current(next);
+      return next;
+    });
+  }, []);
+
   return (
-    <div className="space-y-5 max-w-md">
+    <div className="space-y-5 max-w-3xl">
       <div>
         <h3 className="text-base font-semibold">{t("context_governance")}</h3>
         <p className="text-sm text-muted-foreground mt-0.5">
@@ -1448,7 +1903,7 @@ function ContextTab() {
         <div className="grid gap-2">
           <div className="flex items-center justify-between">
             <Label className="text-xs">{t("protection_window")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{cfg.pruneProtectTokens.toLocaleString()}</span>
+            <span className="text-xs font-mono text-muted-foreground">{draftCfg.pruneProtectTokens.toLocaleString()}</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("protection_window_desc")}
@@ -1457,12 +1912,13 @@ function ContextTab() {
             min={5000}
             max={200000}
             step={5000}
-            value={[cfg.pruneProtectTokens]}
-            onValueChange={(v) => setCfg({ pruneProtectTokens: v[0]! })}
+            value={[draftCfg.pruneProtectTokens]}
+            onValueChange={(v) => scheduleSliderCommit({ pruneProtectTokens: v[0]! })}
+            onValueCommit={(v) => commitSliderNow({ pruneProtectTokens: v[0]! })}
           />
           <div className="flex justify-between text-[10px] text-muted-foreground">
             <span>5K</span>
-            <span className="text-brand">{DEFAULT_CONTEXT_CONFIG.pruneProtectTokens.toLocaleString()} {t("default")}</span>
+            <span>{DEFAULT_CONTEXT_CONFIG.pruneProtectTokens.toLocaleString()} {t("default")}</span>
             <span>200K</span>
           </div>
         </div>
@@ -1472,7 +1928,7 @@ function ContextTab() {
         <div className="grid gap-2">
           <div className="flex items-center justify-between">
             <Label className="text-xs">{t("compaction_buffer")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{cfg.compactionBuffer.toLocaleString()}</span>
+            <span className="text-xs font-mono text-muted-foreground">{draftCfg.compactionBuffer.toLocaleString()}</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("compaction_buffer_desc")}
@@ -1481,12 +1937,13 @@ function ContextTab() {
             min={2000}
             max={80000}
             step={2000}
-            value={[cfg.compactionBuffer]}
-            onValueChange={(v) => setCfg({ compactionBuffer: v[0]! })}
+            value={[draftCfg.compactionBuffer]}
+            onValueChange={(v) => scheduleSliderCommit({ compactionBuffer: v[0]! })}
+            onValueCommit={(v) => commitSliderNow({ compactionBuffer: v[0]! })}
           />
           <div className="flex justify-between text-[10px] text-muted-foreground">
             <span>2K</span>
-            <span className="text-brand">{DEFAULT_CONTEXT_CONFIG.compactionBuffer.toLocaleString()} {t("default")}</span>
+            <span>{DEFAULT_CONTEXT_CONFIG.compactionBuffer.toLocaleString()} {t("default")}</span>
             <span>80K</span>
           </div>
         </div>
@@ -1496,7 +1953,7 @@ function ContextTab() {
         <div className="grid gap-2">
           <div className="flex items-center justify-between">
             <Label className="text-xs">{t("tail_turns")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{cfg.tailTurns}</span>
+            <span className="text-xs font-mono text-muted-foreground">{draftCfg.tailTurns}</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("tail_turns_desc")}
@@ -1505,12 +1962,13 @@ function ContextTab() {
             min={1}
             max={10}
             step={1}
-            value={[cfg.tailTurns]}
-            onValueChange={(v) => setCfg({ tailTurns: v[0]! })}
+            value={[draftCfg.tailTurns]}
+            onValueChange={(v) => scheduleSliderCommit({ tailTurns: v[0]! })}
+            onValueCommit={(v) => commitSliderNow({ tailTurns: v[0]! })}
           />
           <div className="flex justify-between text-[10px] text-muted-foreground">
             <span>1</span>
-            <span className="text-brand">{DEFAULT_CONTEXT_CONFIG.tailTurns} {t("default")}</span>
+            <span>{DEFAULT_CONTEXT_CONFIG.tailTurns} {t("default")}</span>
             <span>10</span>
           </div>
         </div>
@@ -1522,6 +1980,12 @@ function ContextTab() {
           size="sm"
           className="h-8 text-xs gap-1"
           onClick={() => {
+            if (timerRef.current !== undefined) {
+              window.clearTimeout(timerRef.current);
+              timerRef.current = undefined;
+            }
+            pendingRef.current = null;
+            setDraftCfg({ ...DEFAULT_CONTEXT_CONFIG });
             setCfg({ ...DEFAULT_CONTEXT_CONFIG });
             toast.success(t("context_reset_success"));
           }}
