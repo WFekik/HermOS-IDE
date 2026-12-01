@@ -2,14 +2,15 @@
 
 import * as React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp } from "lucide-react";
+import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageRenderer, cleanUserMessageContent, MarkdownContent } from "@/components/ide/message-renderer";
 import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
 import { Composer } from "@/components/ide/composer";
 import { EmptyState } from "@/components/ide/empty-state";
 import { useAppStore, isPendingConversationId } from "@/stores/app-store";
-import { useChatStream } from "@/hooks/use-chat-stream";
+import { useChatStreamActions } from "@/hooks/use-chat-stream";
+import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import { apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
 import { ConfirmUndoDialog, type UndoConfirmState } from "@/components/ide/confirm-undo-dialog";
 import type { UndoPreview } from "@/lib/undo-plan";
@@ -20,8 +21,22 @@ import type { UIMessage } from "@/stores/app-store";
 import { cn } from "@/lib/utils";
 import { conversationWidthClass } from "@/lib/color-theme";
 
+const INTERNAL_BG_CMD_PREFIX_RE =
+  /^\[System:\s*Background command finished\]|^\[Background command completed:/i;
+
+export function isInternalBackgroundCommandMessage(content: string): boolean {
+  return INTERNAL_BG_CMD_PREFIX_RE.test((content ?? "").trimStart());
+}
+
 export const ChatView = React.memo(function ChatView() {
   const messages = useAppStore((s) => s.messages);
+  const visibleMessages = React.useMemo(
+    () =>
+      messages.filter(
+        (m) => !(m.role === "user" && isInternalBackgroundCommandMessage(m.content)),
+      ),
+    [messages],
+  );
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const conversationCount = useAppStore((s) => s.conversations.length);
   const conversationWidth = useAppStore((s) => s.conversationWidth);
@@ -35,17 +50,17 @@ export const ChatView = React.memo(function ChatView() {
   const ensureRealConversation = useAppStore((s) => s.ensureRealConversation);
   const { t } = useTranslation();
 
-  const { stream, stop } = useChatStream();
+  const { stream, stop } = useChatStreamActions();
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
 
   const virtualizer = useVirtualizer({
-    count: messages.length,
+    count: visibleMessages.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 200,
     overscan: 6,
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getItemKey: (index) => visibleMessages[index]?.id ?? index,
     useFlushSync: false,
     useAnimationFrameWithResizeObserver: true,
   });
@@ -58,7 +73,7 @@ export const ChatView = React.memo(function ChatView() {
   const MAX_NAV_DOTS = 40;
   const userDots = React.useMemo(() => {
     const dots: Array<{ id: string; index: number; preview: string }> = [];
-    messages.forEach((m, index) => {
+    visibleMessages.forEach((m, index) => {
       if (m.role !== "user") return;
       const raw = (m.content ?? "").trim();
       if (
@@ -80,7 +95,7 @@ export const ChatView = React.memo(function ChatView() {
     const step = dots.length / MAX_NAV_DOTS;
     for (let i = 0; i < MAX_NAV_DOTS; i++) sampled.push(dots[Math.floor(i * step)]);
     return sampled;
-  }, [messages]);
+  }, [visibleMessages]);
 
   const [railScrollable, setRailScrollable] = React.useState(false);
   const measureRailScrollable = React.useCallback(() => {
@@ -96,7 +111,7 @@ export const ChatView = React.memo(function ChatView() {
   }, []);
   React.useEffect(() => {
     measureRailScrollable();
-  }, [messages.length, activeConversationId, measureRailScrollable]);
+  }, [visibleMessages.length, activeConversationId, measureRailScrollable]);
   // Content streams without changing message count — observe size changes so
   // the rail appears as soon as the chat actually overflows.
   React.useEffect(() => {
@@ -152,8 +167,8 @@ export const ChatView = React.memo(function ChatView() {
 
     scrollRafId.current = requestAnimationFrame(() => {
       scrollRafId.current = null;
-      if (stickRef.current && messages.length > 0) {
-        virtualizer.scrollToIndex(messages.length - 1, { align: "end" });
+      if (stickRef.current && visibleMessages.length > 0) {
+        virtualizer.scrollToIndex(visibleMessages.length - 1, { align: "end" });
       }
     });
 
@@ -163,18 +178,14 @@ export const ChatView = React.memo(function ChatView() {
         scrollRafId.current = null;
       }
     };
-  }, [messages, virtualizer, measureRailScrollable]);
+  }, [visibleMessages, virtualizer, measureRailScrollable]);
 
-  // Restore the saved scroll offset once per conversation switch. Must NOT
-  // re-run on every message append: `onScroll` persists the offset as the
-  // conversation streams (including the offsets produced by programmatic
-  // auto-scrolls), so re-applying it on a new turn would yank the view back
-  // to the older position and flip stickRef off — the streamed answer would
-  // then render below the viewport with no auto-follow.
+  // Restore the saved scroll offset once per conversation switch, waiting
+  // until uncached messages actually hydrate (`visibleMessages.length > 0`).
   const lastRestoredConvRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     const vl = virtualizer;
-    if (!activeConversationId) return;
+    if (!activeConversationId || visibleMessages.length === 0) return;
     if (lastRestoredConvRef.current === activeConversationId) return;
     lastRestoredConvRef.current = activeConversationId;
 
@@ -183,8 +194,8 @@ export const ChatView = React.memo(function ChatView() {
     if (isStreamingNow) {
       stickRef.current = true;
       requestAnimationFrame(() => {
-        if (messages.length > 0) {
-          vl.scrollToIndex(messages.length - 1, { align: "end" });
+        if (visibleMessages.length > 0) {
+          vl.scrollToIndex(visibleMessages.length - 1, { align: "end" });
         }
       });
     } else if (saved !== undefined) {
@@ -195,12 +206,9 @@ export const ChatView = React.memo(function ChatView() {
         vl.scrollToOffset(target);
       });
     } else {
-      // No saved offset — stick to the bottom. Messages may hydrate
-      // asynchronously after switch, so the auto-scroll effect below
-      // applies the bottom-stick lazily once they land.
       stickRef.current = true;
     }
-  }, [activeConversationId, virtualizer]);
+  }, [activeConversationId, visibleMessages.length, virtualizer]);
 
   const onScroll = React.useCallback(() => {
     const el = scrollRef.current;
@@ -212,7 +220,11 @@ export const ChatView = React.memo(function ChatView() {
       return prev === next ? prev : next;
     });
     const now = Date.now();
-    if (activeConversationId && now - lastScrollSave.current > 100) {
+    if (
+      activeConversationId &&
+      lastRestoredConvRef.current === activeConversationId &&
+      now - lastScrollSave.current > 100
+    ) {
       lastScrollSave.current = now;
       saveScrollPosition(activeConversationId, el.scrollTop);
     }
@@ -303,26 +315,11 @@ export const ChatView = React.memo(function ChatView() {
     if (isPendingConversationId(activeConversationId)) return;
     if (typeof EventSource === "undefined") return;
 
-    let es: EventSource | null = null;
-    let closed = false;
-
-    try {
-      const url = `/api/agents/subagents/stream?conversationId=${encodeURIComponent(activeConversationId)}&types=wake`;
-      es = new EventSource(url);
-      es.addEventListener("wake", () => {
-        if (closed) return;
+    return subscribeSubagentStream(activeConversationId, {
+      onWake: () => {
         void launchAutoWake(activeConversationId);
-      });
-    } catch {
-      /* SSE unavailable — fall back to manual synthesis (user can re-send) */
-    }
-
-    return () => {
-      closed = true;
-      if (es) {
-        try { es.close(); } catch { /* ignore */ }
-      }
-    };
+      },
+    });
   }, [activeConversationId, launchAutoWake]);
 
   // Flush a deferred auto-wake once the conversation stops streaming.
@@ -450,7 +447,7 @@ export const ChatView = React.memo(function ChatView() {
         },
       );
     },
-    [activeConversationId, createConversation, ensureRealConversation, stream, selectedProvider, selectedModel, composerMode, systemPrompt, mcpServers],
+    [activeConversationId, createConversation, ensureRealConversation, stream, selectedProvider, selectedModel, composerMode, systemPrompt, mcpServers, t],
   );
 
   // Queue a message into the running agent loop (no interrupt). Appends the
@@ -659,6 +656,15 @@ export const ChatView = React.memo(function ChatView() {
     }
   }, [streamingByConv, flushQueuedFallback]);
 
+  React.useEffect(() => {
+    return () => {
+      for (const timer of Object.values(flushTimersRef.current)) {
+        clearTimeout(timer);
+      }
+      flushTimersRef.current = {};
+    };
+  }, []);
+
   return (
     <div className="flex h-full flex-col bg-background">
       <div className="relative min-h-0 flex-1">
@@ -667,7 +673,7 @@ export const ChatView = React.memo(function ChatView() {
           onScroll={onScroll}
           className="h-full min-h-0 overflow-y-auto [overflow-anchor:auto]"
         >
-          {messages.length === 0 ? (
+          {visibleMessages.length === 0 ? (
             <EmptyState onPick={(p) => setComposerDraft(p)} />
           ) : (
             <div
@@ -675,7 +681,7 @@ export const ChatView = React.memo(function ChatView() {
               style={{ height: virtualizer.getTotalSize() }}
             >
               {virtualizer.getVirtualItems().map((virtualRow) => {
-                const m = messages[virtualRow.index];
+                const m = visibleMessages[virtualRow.index];
                 if (!m) return null;
                 return (
                   <div
@@ -812,6 +818,13 @@ function CompactionSummaryRow({ content }: { content: string }) {
 }
 
 function MessageRow({ message }: { message: UIMessage; index: number }) {
+  const { t: tRow } = useTranslation();
+  const [assistantCopied, setAssistantCopied] = React.useState(false);
+
+  if (message.role === "user" && isInternalBackgroundCommandMessage(message.content)) {
+    return null;
+  }
+
   const isCompaction = isCompactionMarker(message.content);
   const isSubagentResult =
     message.role === "user" &&
@@ -820,8 +833,6 @@ function MessageRow({ message }: { message: UIMessage; index: number }) {
       message.content.startsWith("[Subagent failed]"));
   const isUser = message.role === "user" && !isSubagentResult && !isCompaction;
   const isAssistant = message.role === "assistant";
-  const [assistantCopied, setAssistantCopied] = React.useState(false);
-  const { t: tRow } = useTranslation();
 
   if (isCompaction) {
     return (
@@ -890,7 +901,15 @@ function UserMessageRow({ message }: { message: UIMessage }) {
   const closeAllFileTabs = useAppStore((s) => s.closeAllFileTabs);
   const setPreTurnCheckpoint = useAppStore((s) => s.setPreTurnCheckpoint);
   const branchConversation = useAppStore((s) => s.branchConversation);
+  const setEditingMessageId = useAppStore((s) => s.setEditingMessageId);
   const { t } = useTranslation();
+
+  const startEdit = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (isStreaming || busy) return;
+    setEditingMessageId(message.id);
+    setComposerDraft(cleanUserMessageContent(message.content));
+  };
 
   const copyPrompt = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -1097,6 +1116,18 @@ function UserMessageRow({ message }: { message: UIMessage }) {
             variant="ghost"
             size="sm"
             className="h-5 px-1.5 gap-1 text-muted-foreground/75 hover:text-foreground text-[10px]"
+            onClick={startEdit}
+            disabled={isStreaming || busy}
+            aria-label={t("edit")}
+            type="button"
+          >
+            <Pencil className="size-3" />
+            <span>{t("edit")}</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-5 px-1.5 gap-1 text-muted-foreground/75 hover:text-foreground text-[10px]"
             onClick={undo}
             disabled={isStreaming || busy}
             aria-label={t("undo")}
@@ -1157,7 +1188,11 @@ function RateLimitRetryBanner({ onStop }: { onStop: (conversationId: string) => 
   const { t } = useTranslation();
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const rateLimitRetry = useAppStore((s) => s.rateLimitRetry);
-  const isStreaming = useAppStore((s) => s.isStreaming);
+  const isStreaming = useAppStore((s) =>
+    activeConversationId
+      ? s.streamingStateByConversation[activeConversationId]?.isStreaming ?? false
+      : false,
+  );
   const [, setTick] = React.useState(0);
 
   React.useEffect(() => {

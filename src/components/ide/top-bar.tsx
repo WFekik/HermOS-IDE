@@ -10,21 +10,12 @@ import {
   PanelRightClose,
   PanelLeftOpen,
   PanelLeftClose,
-  ChevronDown,
+  Search,
   GitBranch,
   Check,
   Bot,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HermOSLogo } from "@/components/brand/hermos-logo";
@@ -54,7 +45,6 @@ export function TopBar({
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const setCommandOpen = useAppStore((s) => s.setCommandOpen);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
-  const currentUser = useAppStore((s) => s.currentUser);
   const gitStatus = useAppStore((s) => s.gitStatus);
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const refreshGitStatus = useAppStore((s) => s.refreshGitStatus);
@@ -115,14 +105,6 @@ export function TopBar({
         ? t("theme_dark")
         : t("theme_system");
 
-  const initials = (currentUser?.name || currentUser?.email || "U")
-    .split(/[ @]/)
-    .map((s) => s[0])
-    .filter(Boolean)
-    .slice(0, 2)
-    .join("")
-    .toUpperCase();
-
   // Git indicator summary — derived from the store's gitStatus. Counts
   // are split into "unstaged/untracked" (amber) and "staged" (emerald)
   // so the user can see at a glance whether they have anything ready
@@ -147,7 +129,9 @@ export function TopBar({
 
   const tauriDesktop = isTauri();
   const needsTrafficLightsPad = tauriDesktop && isMacPlatform();
+  const isMac = mounted && isMacPlatform();
   const sidebarLabel = sidebarCollapsed ? t("show_sidebar") : t("hide_sidebar");
+  const noDragStyle = tauriDesktop ? ({ WebkitAppRegion: "no-drag" } as React.CSSProperties) : undefined;
 
   return (
     <header
@@ -166,7 +150,7 @@ export function TopBar({
               onClick={onToggleSidebar}
               aria-label={sidebarLabel}
               data-tauri-drag-region="false"
-              style={tauriDesktop ? ({ WebkitAppRegion: "no-drag" } as React.CSSProperties) : undefined}
+              style={noDragStyle}
             >
               {sidebarCollapsed ? <PanelLeftOpen className="size-3" /> : <PanelLeftClose className="size-3" />}
             </Button>
@@ -179,12 +163,13 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Center group — git status + export + controls */}
-      <div
-        className="flex-1 flex items-center justify-center gap-0.5"
-        data-tauri-drag-region="false"
-        style={tauriDesktop ? ({ WebkitAppRegion: "no-drag" } as React.CSSProperties) : undefined}
-      >
+      {/* Center spacer stays draggable; only the interactive cluster opts out */}
+      <div className="flex-1 flex items-center justify-center min-w-0">
+        <div
+          className="flex items-center gap-1 min-w-0"
+          data-tauri-drag-region="false"
+          style={noDragStyle}
+        >
         {/* Git status indicator */}
         {isRepo && (
           <Tooltip>
@@ -261,6 +246,26 @@ export function TopBar({
           </Tooltip>
         )}
 
+        {/* Unified command palette pill */}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1.5 px-2 text-[11px] text-muted-foreground hover:text-foreground bg-muted/40 border-border/60 rounded-md"
+              onClick={() => setCommandOpen(true)}
+              aria-label={t("open_command_palette")}
+            >
+              <Search className="size-3 shrink-0" />
+              <span className="hidden sm:inline truncate max-w-[110px]">{t("quick_switch")}</span>
+              <kbd className="rounded border bg-background/80 px-1 text-[9px] font-mono text-muted-foreground">
+                {isMac ? "⌘K" : "Ctrl K"}
+              </kbd>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t("command_palette_shortcut")}</TooltipContent>
+        </Tooltip>
+
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -282,21 +287,6 @@ export function TopBar({
               variant="ghost"
               size="icon"
               className="size-6"
-              onClick={() => setCommandOpen(true)}
-              aria-label={t("open_command_palette")}
-            >
-              <ChevronDown className="size-3" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t("command_palette_shortcut")}</TooltipContent>
-        </Tooltip>
-
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-6"
               onClick={() => setSettingsOpen(true)}
               aria-label={t("open_settings")}
             >
@@ -305,39 +295,11 @@ export function TopBar({
           </TooltipTrigger>
           <TooltipContent>{t("settings")}</TooltipContent>
         </Tooltip>
-
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="sm" className="h-6 gap-0.5 px-0.5">
-              <Avatar className="size-4">
-                <AvatarFallback className="bg-secondary text-secondary-foreground text-[10px]">
-                  {initials}
-                </AvatarFallback>
-              </Avatar>
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-56">
-            <DropdownMenuLabel className="flex flex-col gap-0.5">
-              <span className="text-sm font-medium truncate">
-                {currentUser?.name || "Local Developer"}
-              </span>
-              <span className="text-xs text-muted-foreground font-normal truncate">
-                {currentUser?.email || "desktop@hermos.local"}
-              </span>
-              <Badge variant="secondary" className="text-[10px] w-fit mt-1">
-                Local / Offline
-              </Badge>
-            </DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
-              <SettingsIcon className="size-3" /> {t("settings")}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        </div>
       </div>
 
       {/* Right panel toggle — right edge */}
-      <div data-tauri-drag-region="false" style={tauriDesktop ? ({ WebkitAppRegion: "no-drag" } as React.CSSProperties) : undefined}>
+      <div data-tauri-drag-region="false" style={noDragStyle}>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -358,7 +320,11 @@ export function TopBar({
           browser download button. Never auto-dismisses; the user chooses
           whether and when to download. macOS renders it at the right edge
           (traffic lights live on the left via Overlay). */}
-      <div className="shrink-0 ms-0.5 flex items-center">
+      <div
+        className="shrink-0 ms-0.5 flex items-center"
+        data-tauri-drag-region="false"
+        style={noDragStyle}
+      >
         <UpdateButton />
       </div>
 
@@ -368,7 +334,7 @@ export function TopBar({
           <div className="h-4 w-px shrink-0 bg-border/60 ms-1" aria-hidden />
           <div
             data-tauri-drag-region="false"
-            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            style={noDragStyle}
             className="shrink-0 -me-1.5"
           >
             <WindowControls />

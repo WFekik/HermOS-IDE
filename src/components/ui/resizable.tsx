@@ -64,9 +64,11 @@ function ResizableHandle({
       }
     };
     window.addEventListener("pointerup", handleGlobalEnd, { passive: true });
+    window.addEventListener("pointercancel", handleGlobalEnd, { passive: true });
     window.addEventListener("blur", handleGlobalEnd, { passive: true });
     return () => {
       window.removeEventListener("pointerup", handleGlobalEnd);
+      window.removeEventListener("pointercancel", handleGlobalEnd);
       window.removeEventListener("blur", handleGlobalEnd);
       if (typeof document !== "undefined") {
         document.body.removeAttribute("data-resizing");

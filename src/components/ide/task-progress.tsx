@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
+import { cn } from "@/lib/utils";
 import type { Subagent } from "@/stores/app-store";
 
 /* ------------------------------------------------------------------ *
@@ -31,7 +32,6 @@ import type { Subagent } from "@/stores/app-store";
  * shell, just above the status bar, when one or more long-running
  * background tasks are active:
  *
- *   - Office generation (POST /api/office/generate in flight)
  *   - Subagents running (any subagent in pending / running state)
  *   - Checkpoint creation (POST /api/checkpoints in flight)
  *
@@ -70,6 +70,7 @@ export function TaskProgress() {
   const subagents = useAppStore((s) => s.subagents);
   const checkpointCreating = useAppStore((s) => s.checkpointCreating);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
+  const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
 
   const [expanded, setExpanded] = React.useState(false);
   // Tracks whether the user has dismissed the card for the current
@@ -163,11 +164,14 @@ export function TaskProgress() {
     <AnimatePresence>
       {visible && (
         <motion.div
-          initial={{ opacity: 0, y: 12, scale: 0.97 }}
+          initial={{ opacity: 0, y: -8, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: 12, scale: 0.97 }}
+          exit={{ opacity: 0, y: -8, scale: 0.97 }}
           transition={{ duration: 0.18, ease: "easeOut" }}
-          className="fixed z-50 end-3 bottom-9 max-w-[320px] w-[calc(100vw-1.5rem)] sm:w-auto"
+          className={cn(
+            "fixed z-40 top-10 max-w-[320px] w-[calc(100vw-1.5rem)] sm:w-auto",
+            rightPanelOpen ? "end-3" : "end-14",
+          )}
           role="status"
           aria-live="polite"
           aria-label={summaryLabel}

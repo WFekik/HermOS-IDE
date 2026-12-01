@@ -39,7 +39,7 @@ import { ProjectSelector } from "@/components/ide/project-selector";
 import { TodoCollapsedBanner } from "@/components/ide/todo-collapsed-banner";
 import { QuestionPromptCard } from "@/components/ide/question-prompt";
 import { useAppStore } from "@/stores/app-store";
-import { useChatStream } from "@/hooks/use-chat-stream";
+import { useChatStreamActions } from "@/hooks/use-chat-stream";
 import {
   getReasoningLevels,
   normalizeThinkingLevel,
@@ -52,10 +52,9 @@ import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
 import { getThinkingDesc, getThinkingLabel } from "@/lib/i18n";
 import { formatBytes } from "@/lib/tool-ui-shared";
-import { PERMISSION_APPROVAL_TTL_MS } from "@/lib/permissions-core";
 import {
+  PERMISSION_APPROVAL_TTL_MS,
   evaluatePermission,
-  evaluateOutsideWorkspaceCommand,
   type PermissionAction,
   type PermissionsConfig,
 } from "@/lib/permissions-core";
@@ -73,19 +72,63 @@ const MAX_LINES = 8;
 const LINE_HEIGHT = 22;
 const MAX_ATTACHMENT_BYTES = 50 * 1000 * 1000;
 
-/** MIME families we accept. Images show inline preview; everything else shows an icon chip. */
-const ACCEPTED_TYPES = [
-  "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/svg+xml", "image/tiff",
-  "application/pdf",
-  "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  "application/rtf",
-  "text/plain", "text/markdown", "text/html", "text/css", "text/csv", "text/javascript", "text/typescript",
-  "application/json", "application/xml", "application/x-yaml", "application/zip", "application/x-tar", "application/gzip",
-  // Catch all text and image subtypes
-  "image/*", "text/*",
+/** Client-safe catalog of public built-in agent tools (excludes internal todo_clear). */
+export const PUBLIC_BUILTIN_TOOL_NAMES: readonly string[] = [
+  "read_file",
+  "write_file",
+  "create_artifact",
+  "edit_file",
+  "multi_edit",
+  "list_directory",
+  "glob",
+  "grep",
+  "run_command",
+  "command_stop",
+  "web_search",
+  "http_fetch",
+  "browser_open",
+  "browser_click",
+  "browser_type",
+  "browser_screenshot",
+  "browser_extract",
+  "browser_go_back",
+  "browser_go_forward",
+  "browser_scroll",
+  "browser_press",
+  "browser_close",
+  "browser_hover",
+  "browser_select",
+  "browser_wait",
+  "browser_reload",
+  "browser_console",
+  "browser_errors",
+  "browser_download",
+  "mcp_call",
+  "plugin_call",
+  "install_mcp_server",
+  "create_skill",
+  "load_skill",
+  "office_inspect",
+  "office_edit_docx",
+  "office_edit_pptx",
+  "office_edit_xlsx",
+  "read_doc",
+  "todo_write",
+  "todo_read",
+  "spawn_subagent",
+  "get_subagent",
+  "message_subagent",
+  "lsp_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_symbols",
+  "git_status",
+  "git_diff",
+  "git_log",
+  "ask_question",
 ];
+
+const PUBLIC_BUILTIN_SET: ReadonlySet<string> = new Set(PUBLIC_BUILTIN_TOOL_NAMES);
 
 interface AttachPreview {
   /** Client-side temp id. */
@@ -108,6 +151,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
   const composerMode = useAppStore((s) => s.composerMode);
   const setComposerMode = useAppStore((s) => s.setComposerMode);
   const mcpServers = useAppStore((s) => s.mcpServers);
+  const plugins = useAppStore((s) => s.plugins);
   const enabledTools = useAppStore((s) => s.enabledTools);
   const editingMessageId = useAppStore((s) => s.editingMessageId);
   const setEditingMessageId = useAppStore((s) => s.setEditingMessageId);
@@ -200,8 +244,10 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       }
     };
   }, [setStoreText]);
-  const { stream, stop } = useChatStream();
+  const { stream, stop } = useChatStreamActions();
   const { t } = useTranslation();
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => setMounted(true), []);
   // Only subscribe to the message list while editing an existing message —
   // when not editing the selector is a constant `null` and the composer
   // subtree no longer re-renders on every streaming flush.
@@ -222,7 +268,17 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
   const [modeOpen, setModeOpen] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [attachments, setAttachments] = React.useState<AttachPreview[]>([]);
-  const uploadInFlight = React.useRef(false);
+  const attachmentsRef = React.useRef<AttachPreview[]>([]);
+  React.useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
+  React.useEffect(() => {
+    return () => {
+      for (const a of attachmentsRef.current) {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      }
+    };
+  }, []);
 
   // Typed text OR a pasted/attached file. While the agent is running a draft
   // enables the Queue button (the draft becomes the next iteration's user
@@ -233,20 +289,72 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     const list: { server: string; tool: string; description?: string }[] = [];
     for (const s of mcpServers) {
       if (s.status !== "connected") continue;
-      for (const t of s.tools ?? []) {
-        list.push({ server: s.name, tool: t.name, description: t.description });
+      for (const tool of s.tools ?? []) {
+        list.push({ server: s.name, tool: tool.name, description: tool.description });
       }
     }
     return list;
   }, [mcpServers]);
 
-  const enabledToolsCount = connectedMcpTools.length + enabledTools.length;
+  const enabledPluginTools = React.useMemo(() => {
+    const list: { plugin: string; tool: string; description?: string }[] = [];
+    for (const p of plugins) {
+      if (!p.enabled) continue;
+      const manifest = p.manifest as { tools?: Array<{ name?: string; description?: string }> } | undefined;
+      if (!Array.isArray(manifest?.tools)) continue;
+      for (const tool of manifest.tools) {
+        if (tool?.name) {
+          list.push({ plugin: p.name, tool: tool.name, description: tool.description });
+        }
+      }
+    }
+    return list;
+  }, [plugins]);
+
+  const groupedTools = React.useMemo(() => {
+    const mcpByName = new Map(connectedMcpTools.map((m) => [m.tool, m]));
+    const pluginByName = new Map(enabledPluginTools.map((p) => [p.tool, p]));
+
+    if (enabledTools.length === 0) {
+      return {
+        builtin: PUBLIC_BUILTIN_TOOL_NAMES,
+        mcp: connectedMcpTools,
+        plugin: enabledPluginTools,
+      };
+    }
+
+    const builtin: string[] = [];
+    const mcp: { server: string; tool: string; description?: string }[] = [];
+    const plugin: { plugin: string; tool: string; description?: string }[] = [];
+
+    for (const name of enabledTools) {
+      if (PUBLIC_BUILTIN_SET.has(name)) {
+        builtin.push(name);
+      } else if (mcpByName.has(name)) {
+        mcp.push(mcpByName.get(name)!);
+      } else if (pluginByName.has(name)) {
+        plugin.push(pluginByName.get(name)!);
+      } else {
+        // Custom/unclassified enabled tool — keep distinct rather than mislabeling builtin
+        plugin.push({ plugin: t("plugins"), tool: name });
+      }
+    }
+
+    return { builtin, mcp, plugin };
+  }, [enabledTools, connectedMcpTools, enabledPluginTools, t]);
+
+  const enabledToolsCount =
+    groupedTools.builtin.length + groupedTools.mcp.length + groupedTools.plugin.length;
 
   const grow = React.useCallback(() => {
     const el = taRef.current;
     if (!el) return;
+    if (textRef.current.length === 0) {
+      el.style.height = "38px";
+      return;
+    }
     el.style.height = "auto";
-    const next = Math.min(el.scrollHeight, LINE_HEIGHT * MAX_LINES);
+    const next = Math.min(Math.max(el.scrollHeight, 38), LINE_HEIGHT * MAX_LINES);
     el.style.height = `${next}px`;
   }, []);
 
@@ -294,10 +402,10 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       const providerInfo = providers.find((p) => p.id === selectedProvider);
       const needsKey = providerInfo ? providerInfo.requiresKey : false;
       if (needsKey) {
-        toast.error("Add your API key in Settings → Providers", {
-          description: `${providerInfo?.name ?? selectedProvider} requires an API key to send messages.`,
+        toast.error(t("add_api_key_toast"), {
+          description: t("provider_requires_api_key", { provider: providerInfo?.name ?? selectedProvider }),
           action: {
-            label: "Open Settings",
+            label: t("open_settings"),
             onClick: () => {
               setSettingsTab("providers");
               setSettingsOpen(true);
@@ -359,7 +467,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       // materialize a pending chat first, otherwise the route 404s and the
       // files would be silently dropped on send.
       const realConvId = await ensureRealConversation(activeConversationId ?? undefined);
-      if (!realConvId) { toast.error("No active conversation"); return; }
+      if (!realConvId) { toast.error(t("no_active_conversation")); return; }
       const convId = realConvId;
       results = await Promise.all(
         pending.map(async (a) => {
@@ -372,13 +480,13 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
               body: formData,
             });
             if (!res.ok) {
-              const err = await res.json().catch(() => ({ error: "Upload failed" }));
-              return { id: a.id, error: err.error || "Upload failed" };
+              const err = await res.json().catch(() => ({ error: t("upload_failed") }));
+              return { id: a.id, error: err.error || t("upload_failed") };
             }
             const data = await res.json();
             return { id: a.id, uploadedId: data.attachments?.[0]?.id };
           } catch (e: any) {
-            return { id: a.id, error: e?.message || "Upload failed" };
+            return { id: a.id, error: e?.message || t("upload_failed") };
           }
         }),
       );
@@ -397,7 +505,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     const uploadErrors = results.filter((r) => "error" in r && r.error);
     const alreadyUploaded = attachments.filter((a) => a.uploadedId && !pending.some((p) => p.id === a.id));
     if (!value && newlyUploaded.length === 0 && alreadyUploaded.length === 0) {
-      if (uploadErrors.length > 0) toast.error(uploadErrors[0].error ?? "Upload failed");
+      if (uploadErrors.length > 0) toast.error(uploadErrors[0].error ?? t("upload_failed"));
       setAttachments((prev) => prev.map((a) => ({ ...a, uploading: false })));
       return;
     }
@@ -463,11 +571,11 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     // Reset the input so the same file can be re-selected
     if (fileInputRef.current) fileInputRef.current.value = "";
     if (files.some((f) => f.size > MAX_ATTACHMENT_BYTES)) {
-      toast.error(`Each file must be under ${MAX_ATTACHMENT_BYTES / 1000 / 1000} MB.`);
+      toast.error(t("attachment_max_size", { mb: MAX_ATTACHMENT_BYTES / 1000 / 1000 }));
       return;
     }
     if (attachments.length + files.length > 20) {
-      toast.error("Max 20 attachments per message.");
+      toast.error(t("attachment_max_count", { max: 20 }));
       return;
     }
     const newPreviews: AttachPreview[] = files.map((file) => {
@@ -485,15 +593,16 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     const fileItems = items.filter((item) => item.kind === "file");
     if (fileItems.length === 0) return;
     e.preventDefault();
-    // Insert text at cursor position (handle selection replacement)
+    // Insert text at cursor position (reading textRef so rapid/async pastes never read stale closure)
     const pastedText = e.clipboardData.getData("text");
     if (pastedText) {
       const el = taRef.current;
       if (el) {
-        const start = el.selectionStart ?? text.length;
-        const end = el.selectionEnd ?? text.length;
-        const before = text.slice(0, start);
-        const after = text.slice(end);
+        const curText = textRef.current;
+        const start = el.selectionStart ?? curText.length;
+        const end = el.selectionEnd ?? curText.length;
+        const before = curText.slice(0, start);
+        const after = curText.slice(end);
         setText(before + pastedText + after);
         requestAnimationFrame(() => {
           const pos = start + pastedText.length;
@@ -506,11 +615,11 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       const file = item.getAsFile();
       if (!file) continue;
       if (file.size > MAX_ATTACHMENT_BYTES) {
-        toast.error(`File "${file.name}" exceeds ${MAX_ATTACHMENT_BYTES / 1000 / 1000} MB limit.`);
+        toast.error(t("attachment_file_too_large", { name: file.name, mb: MAX_ATTACHMENT_BYTES / 1000 / 1000 }));
         continue;
       }
       if (newChips.length + attachments.length >= 20) {
-        toast.error("Max 20 attachments per message.");
+        toast.error(t("attachment_max_count", { max: 20 }));
         break;
       }
       const id = crypto.randomUUID();
@@ -521,6 +630,26 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       setAttachments((prev) => [...prev, ...newChips]);
     }
   };
+
+  const previewAttachment = React.useCallback((a: AttachPreview) => {
+    const open = (src: string) => {
+      useAppStore.getState().openMediaDockTab({
+        key: `composer:${a.id}`,
+        src,
+        title: a.file.name,
+        scope: "conversation",
+      });
+    };
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") open(reader.result);
+      else if (a.previewUrl) open(a.previewUrl);
+    };
+    reader.onerror = () => {
+      if (a.previewUrl) open(a.previewUrl);
+    };
+    reader.readAsDataURL(a.file);
+  }, []);
 
   const removeAttachment = (id: string) => {
     setAttachments((prev) => {
@@ -584,12 +713,13 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     });
   }, [text]);
 
-  // Also recompute on selection changes (cursor moves without text edit).
+  // Recompute trigger on selection changes (cursor moves without text edit),
+  // attached once using textRef so keystrokes never thrash DOM listeners.
   React.useEffect(() => {
     const el = taRef.current;
     if (!el) return;
     const onSel = () => {
-      const next = detectTrigger(text, el.selectionStart ?? 0);
+      const next = detectTrigger(textRef.current, el.selectionStart ?? 0);
       setTrigger((cur) => {
         if (
           cur &&
@@ -612,13 +742,14 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       el.removeEventListener("keyup", onSel);
       el.removeEventListener("click", onSel);
     };
-  }, [text]);
+  }, []);
 
   const handleMentionPick = React.useCallback(
     (insertText: string) => {
       if (!trigger) return;
-      const before = text.slice(0, trigger.start);
-      const after = text.slice(trigger.end);
+      const curText = textRef.current;
+      const before = curText.slice(0, trigger.start);
+      const after = curText.slice(trigger.end);
       const next = before + insertText + after;
       setText(next);
       setTrigger(null);
@@ -631,7 +762,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
         el.setSelectionRange(pos, pos);
       });
     },
-    [trigger, text, setText],
+    [trigger, setText],
   );
 
   const handleMentionClose = React.useCallback(() => setTrigger(null), []);
@@ -682,6 +813,14 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
         </AnimatePresence>
 
         <div
+          onClick={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (!target) return;
+            if (target.closest("button, a, input, textarea, select, [role='button'], [role='dialog']")) {
+              return;
+            }
+            taRef.current?.focus();
+          }}
           className={cn(
             "relative rounded-xl bg-card shadow-xs transition-all border p-2 flex flex-col gap-1",
             isEditMode
@@ -752,11 +891,19 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                       >
                         {isImage ? (
                           <>
-                            <img
-                              src={a.previewUrl}
-                              alt={a.file.name}
-                              className="size-full object-cover rounded-xl"
-                            />
+                            <button
+                              type="button"
+                              onClick={() => previewAttachment(a)}
+                              title={a.file.name}
+                              aria-label={a.file.name}
+                              className="block size-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            >
+                              <img
+                                src={a.previewUrl}
+                                alt={a.file.name}
+                                className="size-full object-cover rounded-xl"
+                              />
+                            </button>
                             {a.uploading && (
                               <div className="absolute inset-0 bg-black/40 backdrop-blur-2xs flex items-center justify-center text-[10px] text-white font-medium">
                                 {t("uploading")}…
@@ -813,7 +960,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                 }}
                 onPaste={handlePaste}
                 placeholder={isEditMode ? `${t("editing_message")}…` : t("type_message")}
-                className="min-h-[40px] border-0 bg-transparent shadow-none resize-none focus-visible:ring-0 px-2.5 pt-1.5 pb-0 text-sm leading-relaxed placeholder:text-muted-foreground/50"
+                className="[field-sizing:fixed] min-h-[38px] border-0 bg-transparent shadow-none resize-none focus-visible:ring-0 px-2.5 pt-1.5 pb-0 text-sm leading-relaxed placeholder:text-muted-foreground/50"
                 disabled={disabled && !isStreaming}
                 aria-label={t("type_message")}
                 rows={1}
@@ -839,8 +986,9 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                     onClick={() => {
                       const el = taRef.current;
                       if (!el) return;
-                      const pos = el.selectionStart ?? text.length;
-                      const next = text.slice(0, pos) + "@" + text.slice(pos);
+                      const curText = textRef.current;
+                      const pos = el.selectionStart ?? curText.length;
+                      const next = curText.slice(0, pos) + "@" + curText.slice(pos);
                       setText(next);
                       requestAnimationFrame(() => {
                         el.focus();
@@ -859,22 +1007,23 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                     onClick={() => {
                       const el = taRef.current;
                       if (!el) return;
-                      const pos = el.selectionStart ?? text.length;
-                      const lineStart = text.lastIndexOf("\n", pos - 1) + 1;
-                      const linePrefix = text.slice(lineStart, pos);
+                      const curText = textRef.current;
+                      const pos = el.selectionStart ?? curText.length;
+                      const lineStart = curText.lastIndexOf("\n", pos - 1) + 1;
+                      const linePrefix = curText.slice(lineStart, pos);
                       if (linePrefix.trim() === "") {
-                        const next = text.slice(0, lineStart) + "/" + text.slice(lineStart);
+                        const next = curText.slice(0, lineStart) + "/" + curText.slice(lineStart);
                         setText(next);
                         requestAnimationFrame(() => {
                           el.focus();
                           el.setSelectionRange(lineStart + 1, lineStart + 1);
                         });
                       } else {
-                        setText(text + "\n/clear ");
+                        const next = curText.slice(0, pos) + "\n/" + curText.slice(pos);
+                        setText(next);
                         requestAnimationFrame(() => {
                           el.focus();
-                          const p = (text + "\n/clear ").length;
-                          el.setSelectionRange(p, p);
+                          el.setSelectionRange(pos + 2, pos + 2);
                         });
                       }
                     }}
@@ -954,25 +1103,35 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                       </div>
                       <ScrollArea className="flex-1 min-h-0 overflow-auto">
                         <div className="p-1.5 space-y-0.5">
-                          {enabledTools.length === 0 && connectedMcpTools.length === 0 ? (
+                          {enabledToolsCount === 0 ? (
                             <div className="px-2 py-3 text-[11px] text-muted-foreground text-center">
                               {t("no_tools_enabled")}
                             </div>
                           ) : (
                             <>
-                              {enabledTools.map((toolName) => (
+                              {groupedTools.builtin.length > 0 && (
+                                <div className="bg-muted/40 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground rounded-sm">
+                                  {t("builtin_tools_count", { count: groupedTools.builtin.length })}
+                                </div>
+                              )}
+                              {groupedTools.builtin.map((toolName) => (
                                 <div
                                   key={`builtin-${toolName}`}
                                   className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[11px]"
                                 >
                                   <Wrench className="size-3 text-muted-foreground" />
-                                  <span className="font-mono">{toolName}</span>
-                                  <Badge variant="secondary" className="ms-auto text-[9px] h-4">
+                                  <span className="font-mono truncate">{toolName}</span>
+                                  <Badge variant="secondary" className="ms-auto text-[9px] h-4 shrink-0">
                                     {t("builtin")}
                                   </Badge>
                                 </div>
                               ))}
-                              {connectedMcpTools.map((mcpItem, i) => (
+                              {groupedTools.mcp.length > 0 && (
+                                <div className="bg-muted/40 px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground rounded-sm">
+                                  {t("mcp")} ({groupedTools.mcp.length})
+                                </div>
+                              )}
+                              {groupedTools.mcp.map((mcpItem, i) => (
                                 <div
                                   key={`mcp-${mcpItem.server}-${mcpItem.tool}-${i}`}
                                   className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[11px]"
@@ -984,11 +1143,38 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                                       {mcpItem.server}
                                     </div>
                                   </div>
-                                  <Badge variant="outline" className="ms-auto text-[9px] h-4">
+                                  <Badge variant="outline" className="ms-auto text-[9px] h-4 shrink-0">
                                     {t("mcp")}
                                   </Badge>
                                 </div>
                               ))}
+                              {groupedTools.plugin.length > 0 && (
+                                <div className="bg-muted/40 px-2 py-1 mt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground rounded-sm">
+                                  {t("plugins")} ({groupedTools.plugin.length})
+                                </div>
+                              )}
+                              {groupedTools.plugin.map((pluginItem, i) => (
+                                <div
+                                  key={`plugin-${pluginItem.plugin}-${pluginItem.tool}-${i}`}
+                                  className="flex items-center gap-2 rounded-md px-2 py-1.5 text-[11px]"
+                                >
+                                  <Wrench className="size-3 text-muted-foreground" />
+                                  <div className="min-w-0">
+                                    <div className="font-mono truncate">{pluginItem.tool}</div>
+                                    <div className="text-[10px] text-muted-foreground truncate">
+                                      {pluginItem.plugin}
+                                    </div>
+                                  </div>
+                                  <Badge variant="outline" className="ms-auto text-[9px] h-4 shrink-0 border-brand/40 text-brand">
+                                    {t("plugins")}
+                                  </Badge>
+                                </div>
+                              ))}
+                              {groupedTools.mcp.length === 0 && groupedTools.plugin.length === 0 && (
+                                <div className="px-2 py-1.5 mt-1 border-t border-border/40 text-[10px] text-muted-foreground">
+                                  {t("connect_external_tools_hint")}
+                                </div>
+                              )}
                             </>
                           )}
                         </div>
@@ -999,72 +1185,56 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
 
                 <div className="ms-auto flex items-center gap-1.5 shrink-0">
                   <span className="hidden md:flex items-center gap-0.5 text-[10px] text-muted-foreground me-0.5">
-                    <kbd className="inline-flex items-center justify-center min-w-[1.1rem] rounded border bg-muted px-1 py-px font-mono text-[9px] text-foreground/80">{isMacPlatform() ? "⌘" : "Ctrl"}</kbd>
+                    <kbd className="inline-flex items-center justify-center min-w-[1.1rem] rounded border bg-muted px-1 py-px font-mono text-[9px] text-foreground/80">{mounted && isMacPlatform() ? "⌘" : "Ctrl"}</kbd>
                     <kbd className="inline-flex items-center justify-center min-w-[1.1rem] rounded border bg-muted px-1 py-px font-mono text-[9px] text-foreground/80">↵</kbd>
                   </span>
-                  <AnimatePresence mode="wait" initial={false}>
-                    {isStreaming ? (
-                      // While the agent runs, Stop is ALWAYS available — a
-                      // draft must never hide the only way to halt the run.
-                      // With a draft, a Queue button sits next to it; the
-                      // draft becomes the next iteration's user turn.
-                      <motion.div
-                        key="streaming"
-                        initial={{ opacity: 0, scale: 0.85 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={{ opacity: 0, scale: 0.85 }}
-                        transition={{ duration: 0.15 }}
-                        className="flex items-center gap-1.5 shrink-0"
-                      >
-                        {hasDraft && !isEditMode && (
-                          <Button
-                            size="sm"
-                            className="h-7 px-2.5 gap-1.5 rounded-lg bg-brand hover:bg-brand/90 text-brand-foreground transition-all text-xs font-medium shrink-0 flex items-center justify-center shadow-2xs"
-                            onClick={() => void submit()}
-                            title={t("queue_message")}
-                            aria-label={t("queue_message")}
-                          >
-                            <SendHorizonal className="size-3.5" />
-                            <span className="hidden sm:inline">{t("queue_message")}</span>
-                          </Button>
-                        )}
+                  {isStreaming ? (
+                    // While the agent runs, Stop is ALWAYS available — a
+                    // draft must never hide the only way to halt the run.
+                    // With a draft, a Queue button sits next to it; the
+                    // draft becomes the next iteration's user turn.
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {hasDraft && !isEditMode && (
                         <Button
                           size="sm"
-                          variant="ghost"
-                          className="size-7 p-0 rounded-lg text-rose-500 dark:text-rose-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-300 transition-colors shrink-0 flex items-center justify-center border-0"
-                          onClick={onStop}
-                          aria-label={t("stop_agent")}
-                          title={t("stop_agent")}
-                        >
-                          <Square className="size-3.5 fill-rose-500 text-rose-500" />
-                        </Button>
-                      </motion.div>
-                    ) : (
-                      <motion.div
-                        key="send"
-                        initial={{ opacity: 0, scale: 0.85 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={{ opacity: 0, scale: 0.85 }}
-                        transition={{ duration: 0.15 }}
-                        className="shrink-0"
-                      >
-                        <Button
-                          size="sm"
-                          className="size-7 p-0 rounded-lg bg-brand hover:bg-brand/90 text-brand-foreground transition-all text-xs font-medium disabled:opacity-30 shrink-0 flex items-center justify-center shadow-2xs"
+                          className="h-7 px-2.5 gap-1.5 rounded-lg bg-brand hover:bg-brand/90 text-brand-foreground transition-all text-xs font-medium shrink-0 flex items-center justify-center shadow-2xs"
                           onClick={() => void submit()}
-                          disabled={!hasDraft || disabled}
-                          title={isEditMode ? t("save_edit") : t("send_message")}
-                          aria-label={isEditMode ? t("save_edit") : t("send_message")}
+                          title={t("queue_message")}
+                          aria-label={t("queue_message")}
                         >
-                          {isEditMode ? (
-                            <Pencil className="size-3.5" />
-                          ) : (
-                            <Send className="size-3.5" />
-                          )}
+                          <SendHorizonal className="size-3.5" />
+                          <span className="hidden sm:inline">{t("queue_message")}</span>
                         </Button>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="size-7 p-0 rounded-lg text-rose-500 dark:text-rose-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-300 transition-colors shrink-0 flex items-center justify-center border-0"
+                        onClick={onStop}
+                        aria-label={t("stop_agent")}
+                        title={t("stop_agent")}
+                      >
+                        <Square className="size-3.5 fill-rose-500 text-rose-500" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="shrink-0">
+                      <Button
+                        size="sm"
+                        className="size-7 p-0 rounded-lg bg-brand hover:bg-brand/90 text-brand-foreground transition-all text-xs font-medium disabled:opacity-30 shrink-0 flex items-center justify-center shadow-2xs"
+                        onClick={() => void submit()}
+                        disabled={!hasDraft || disabled}
+                        title={isEditMode ? t("save_edit") : t("send_message")}
+                        aria-label={isEditMode ? t("save_edit") : t("send_message")}
+                      >
+                        {isEditMode ? (
+                          <Pencil className="size-3.5" />
+                        ) : (
+                          <Send className="size-3.5" />
+                        )}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </div>
             </React.Fragment>
@@ -1164,7 +1334,10 @@ function PermissionsButton() {
     if (!open) return;
     let cancelled = false;
     fetch("/api/permissions", { credentials: "include" })
-      .then((r) => r.json())
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<{ config?: PermissionsConfig }>;
+      })
       .then((d) => {
         if (!cancelled) setPerms(d?.config ?? null);
       })
@@ -1180,12 +1353,6 @@ function PermissionsButton() {
 
   const getMode = (action: string): string => {
     if (!perms) return "ask";
-    // The EFFECTIVE mode — the same evaluation the Settings table and the
-    // engine use. Reading the raw rule would show "ask" for actions that are
-    // actually allowed (auto-allow switch, subagent defaults).
-    if (action === "command.outside_workspace") {
-      return evaluateOutsideWorkspaceCommand(perms);
-    }
     return evaluatePermission(perms, action as PermissionAction);
   };
 
@@ -1205,7 +1372,7 @@ function PermissionsButton() {
     { action: "file.read", label: t("action_file_read") },
     { action: "file.write", label: t("action_file_write") },
     { action: "command.run", label: t("action_commands") },
-    { action: "browser.open", label: t("action_browser") },
+    { action: "browser.use", label: t("action_browser") },
   ];
 
   return (
@@ -1262,7 +1429,7 @@ function PermissionsButton() {
  * server-side TTL, measured from the server's creation timestamp.
  * ------------------------------------------------------------------ */
 
-function PermissionPromptCard({
+export function PermissionPromptCard({
   prompt,
   onResolve,
 }: {
@@ -1350,7 +1517,7 @@ function PermissionPromptCard({
             {prompt.action}
           </span>
           <code className="truncate font-mono text-[11px] text-foreground" title={prompt.target}>
-            {prompt.target || prompt.toolName || "action"}
+            {prompt.target || prompt.toolName || t("action_fallback")}
           </code>
         </div>
 

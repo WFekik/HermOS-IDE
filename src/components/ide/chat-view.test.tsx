@@ -1,0 +1,158 @@
+// @vitest-environment jsdom
+import * as React from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, cleanup, act, waitFor } from "@testing-library/react";
+import { ChatView, isInternalBackgroundCommandMessage } from "./chat-view";
+import { useAppStore } from "@/stores/app-store";
+
+const subStreamSpy = vi.fn(() => () => {});
+const scrollToOffsetSpy = vi.fn();
+
+vi.mock("@/lib/subagent-stream-client", () => ({
+  subscribeSubagentStream: (...args: unknown[]) => subStreamSpy(...args),
+}));
+
+vi.mock("@/hooks/use-chat-stream", () => ({
+  useChatStreamActions: () => ({
+    stream: vi.fn(),
+    regenerate: vi.fn(),
+    stop: vi.fn(),
+  }),
+}));
+
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: ({ count }: { count: number }) => ({
+    getTotalSize: () => count * 500,
+    getVirtualItems: () =>
+      Array.from({ length: count }, (_, index) => ({
+        key: index,
+        index,
+        start: index * 500,
+        size: 500,
+      })),
+    measureElement: () => {},
+    scrollToIndex: () => {},
+    scrollToOffset: scrollToOffsetSpy,
+  }),
+}));
+
+vi.mock("@/components/ide/composer", () => ({
+  Composer: () => <div data-testid="composer" />,
+}));
+
+vi.mock("@/components/ide/message-renderer", () => ({
+  MessageRenderer: ({ message }: { message: { content: string } }) => <div>{message.content}</div>,
+  MarkdownContent: ({ content }: { content: string }) => <div>{content}</div>,
+  cleanUserMessageContent: (s: string) => s,
+}));
+
+afterEach(cleanup);
+
+describe("ChatView", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    (globalThis as unknown as { EventSource?: unknown }).EventSource = vi.fn();
+    useAppStore.setState({
+      language: "en",
+      activeConversationId: "conv-1",
+      conversations: [],
+      messages: [
+        {
+          id: "msg-u1",
+          role: "user",
+          content: "Hello agent",
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      scrollPositions: {},
+      streamingStateByConversation: {},
+      queuedAnsweredByConversation: {},
+      rateLimitRetry: null,
+      editingMessageId: null,
+    });
+  });
+
+  it("subscribes to subagents via shared subscribeSubagentStream", () => {
+    render(<ChatView />);
+    expect(subStreamSpy).toHaveBeenCalledWith(
+      "conv-1",
+      expect.objectContaining({ onWake: expect.any(Function) }),
+    );
+  });
+
+  it("wires the Edit button on UserMessageRow to editingMessageId and composerDraft", () => {
+    render(<ChatView />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(useAppStore.getState().editingMessageId).toBe("msg-u1");
+    expect(useAppStore.getState().composerDraft).toBe("Hello agent");
+  });
+
+  it("waits until uncached messages hydrate before restoring scroll offset", async () => {
+    useAppStore.setState({
+      activeConversationId: "conv-uncached",
+      messages: [],
+      scrollPositions: { "conv-uncached": 240 },
+    });
+    const { rerender } = render(<ChatView />);
+    expect(scrollToOffsetSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      useAppStore.setState({
+        messages: [
+          {
+            id: "msg-hydrated",
+            role: "user",
+            content: "Hydrated message",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      });
+    });
+    rerender(<ChatView />);
+    await waitFor(() => expect(scrollToOffsetSpy).toHaveBeenCalledWith(240));
+  });
+
+  it("filters internal background command wake/delivery user messages from ChatView transcript and jump rail", () => {
+    expect(isInternalBackgroundCommandMessage("[System: Background command finished]\nstdout: ok")).toBe(true);
+    expect(isInternalBackgroundCommandMessage("[Background command completed: npm run dev]")).toBe(true);
+    expect(isInternalBackgroundCommandMessage("Please run npm run dev")).toBe(false);
+
+    useAppStore.setState({
+      activeConversationId: "conv-bg-filter",
+      messages: [
+        {
+          id: "msg-real-1",
+          role: "user",
+          content: "Start the server",
+          createdAt: new Date(1000).toISOString(),
+        },
+        {
+          id: "msg-internal-1",
+          role: "user",
+          content: "[System: Background command finished]\ncommand: npm run dev\nexitCode: 0\nstdout:\nServer listening",
+          createdAt: new Date(2000).toISOString(),
+        },
+        {
+          id: "msg-internal-2",
+          role: "user",
+          content: "[Background command completed: npm test]\nAll 10 tests passed",
+          createdAt: new Date(3000).toISOString(),
+        },
+        {
+          id: "msg-asst-1",
+          role: "assistant",
+          content: "The server is up and ready.",
+          createdAt: new Date(4000).toISOString(),
+        },
+      ],
+    });
+
+    const { container } = render(<ChatView />);
+    expect(screen.getByText("Start the server")).toBeTruthy();
+    expect(screen.getByText("The server is up and ready.")).toBeTruthy();
+    expect(screen.queryByText(/Background command finished/)).toBeNull();
+    expect(screen.queryByText(/Background command completed/)).toBeNull();
+    expect(screen.queryByText(/Server listening/)).toBeNull();
+    expect(container.querySelectorAll("[data-message-id]").length).toBe(2);
+  });
+});

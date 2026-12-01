@@ -19,6 +19,12 @@ import {
   Folder,
   Search,
   ExternalLink,
+  Sparkles,
+  FileCode2,
+  Presentation,
+  FileSpreadsheet,
+  Square,
+  AlertTriangle,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
@@ -28,7 +34,16 @@ import { FILE_OP_TOOLS, computeDiffStats, fileTypeIconMeta, formatBytes } from "
 import { DiffViewer } from "@/components/ide/diff-viewer";
 import { CodeBlock } from "@/components/ide/code-block";
 import { useAppStore, type LiveToolCall } from "@/stores/app-store";
+import { useShallow } from "zustand/react/shallow";
+import { baseFileName } from "@/lib/dock-tabs";
+import type { BackgroundCommandStatusItem } from "@/lib/types";
 import { useTranslation } from "@/hooks/use-translation";
+
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
+
+export function isSafeImageDataUrl(val: unknown): boolean {
+  return typeof val === "string" && SAFE_IMAGE_DATA_URL_RE.test(val.trim());
+}
 
 interface ToolCallCardProps {
   tc: LiveToolCall;
@@ -52,10 +67,12 @@ const SHELL_OP_TOOLS = new Set(["run_command", "run_terminal", "terminal", "comm
  * run_command gets a terminal-style command header. The card is always
  * visible (no overflow:hidden on the outer container, no z-index tricks).
  */
-export function ToolCallCard({ tc, defaultOpen }: ToolCallCardProps) {
+export const ToolCallCard = React.memo(function ToolCallCard({ tc, defaultOpen }: ToolCallCardProps) {
   const { t } = useTranslation();
-  const activeWorkspace = useAppStore((s) => s.activeWorkspace);
-  const wsName = activeWorkspace?.name || "workspace";
+  const wsName = useAppStore((s) => s.activeWorkspace?.name || "workspace");
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const stopBackgroundCommand = useAppStore((s) => s.stopBackgroundCommand);
+  const [stopping, setStopping] = React.useState(false);
 
   const args = React.useMemo(
     () => tc.parsedArgs ?? safeParse(tc.args),
@@ -98,13 +115,95 @@ export function ToolCallCard({ tc, defaultOpen }: ToolCallCardProps) {
     tc.result !== null &&
     (tc.result as { created?: boolean }).created === true;
 
-  const isBackgroundRunning =
+  const rawCommandId =
+    tc.result !== undefined && typeof tc.result === "object" && tc.result !== null
+      ? (tc.result as { commandId?: unknown }).commandId
+      : undefined;
+  const commandIdStr = typeof rawCommandId === "string" && rawCommandId.length > 0 ? rawCommandId : null;
+
+  const rawBackgroundRunning =
     status === "running" ||
     (tc.result !== undefined &&
       typeof tc.result === "object" &&
       tc.result !== null &&
       ((tc.result as { status?: string }).status === "running" ||
         (tc.result as { running?: boolean }).running === true));
+
+  const {
+    hydrated: bgHydrated,
+    matchedRunning,
+    matchedCompleted,
+  } = useAppStore(
+    useShallow((s) => {
+      if (!rawBackgroundRunning) {
+        return {
+          hydrated: false,
+          matchedRunning: false,
+          matchedCompleted: undefined as BackgroundCommandStatusItem | undefined,
+        };
+      }
+      const bg = s.backgroundCommands;
+      const activeConvId = s.activeConversationId;
+      const runningItem = commandIdStr
+        ? bg.running.find(
+            (c) => c.commandId === commandIdStr || c.execId === commandIdStr,
+          )
+        : status === "running" && shellCommand
+          ? bg.running.find((c) => c.command.trim() === shellCommand.trim())
+          : undefined;
+      const completedItem = commandIdStr
+        ? bg.recentCompleted.find(
+            (c) => c.commandId === commandIdStr || c.execId === commandIdStr,
+          )
+        : status === "running" && shellCommand && !runningItem
+          ? bg.recentCompleted.find(
+              (c) =>
+                c.command.trim() === shellCommand.trim() &&
+                (!activeConvId || !c.conversationId || c.conversationId === activeConvId),
+            )
+          : undefined;
+      return {
+        hydrated: bg.hydrated,
+        matchedRunning: Boolean(runningItem),
+        matchedCompleted: completedItem,
+      };
+    }),
+  );
+
+  const isReconciledEnded =
+    rawBackgroundRunning &&
+    bgHydrated &&
+    !matchedRunning &&
+    (matchedCompleted !== undefined || (status !== "running" && commandIdStr !== null));
+
+  const effectiveBackgroundRunning = rawBackgroundRunning && !isReconciledEnded;
+  const reconciledState: ReconciledCommandState | undefined = isReconciledEnded
+    ? matchedCompleted?.status ?? "ended_on_server"
+    : undefined;
+  const effectiveStatus: LiveToolCall["status"] =
+    isReconciledEnded && matchedCompleted?.status === "failed"
+      ? "error"
+      : isReconciledEnded
+        ? "done"
+        : status;
+
+  const canStopBackground =
+    effectiveBackgroundRunning &&
+    Boolean(commandIdStr || (isShellOp && activeConversationId));
+
+  const handleStopCommand = React.useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (stopping) return;
+      setStopping(true);
+      try {
+        await stopBackgroundCommand(commandIdStr ?? undefined, activeConversationId ?? undefined);
+      } finally {
+        setStopping(false);
+      }
+    },
+    [stopping, stopBackgroundCommand, commandIdStr, activeConversationId],
+  );
 
   const compactArgs = React.useMemo(
     () => (args ? formatArgsCompact(tc.name, args) : ""),
@@ -113,55 +212,112 @@ export function ToolCallCard({ tc, defaultOpen }: ToolCallCardProps) {
 
   return (
     <div
+      data-testid="tool-call-card"
       className={cn(
-        "group/tc relative rounded border border-border/40 bg-zinc-500/5 hover:bg-zinc-500/10 text-zinc-800 dark:text-zinc-200 transition-colors my-0.5",
-        status === "error" && "border-red-500/40 bg-red-500/5",
+        "group/tc relative text-foreground/85 transition-colors my-1",
+        open
+          ? "w-full rounded-xl border border-border/45 bg-muted/35"
+          : "w-fit max-w-full rounded-full border border-transparent bg-muted/50 hover:bg-muted/75",
+        effectiveStatus === "error" &&
+          (isShellOp
+            ? open
+              ? "border-amber-500/30 bg-amber-500/[0.04]"
+              : "bg-amber-500/[0.08] hover:bg-amber-500/[0.12]"
+            : open
+              ? "border-border/55 bg-muted/45"
+              : "bg-muted/60 hover:bg-muted/80"),
       )}
     >
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        className="flex w-full items-center gap-1.5 px-2 py-1 text-start text-xs transition-colors"
-      >
-        <ToolStatusIcon status={status} isBackgroundRunning={isBackgroundRunning} />
-        <ToolIcon name={tc.name} className="size-3.5 text-brand shrink-0" />
-        <span className="font-mono text-[11px] font-medium text-foreground shrink-0">{formatToolDisplayName(tc.name, t, status, isBackgroundRunning)}</span>
-        {isCreatedFile && (
-          <Badge
-            variant="outline"
-            className="h-3.5 px-1 text-[8px] font-mono border-0 bg-emerald-500/15 text-emerald-400 shrink-0"
-          >
-            <FilePlus2 className="size-2 me-0.5" />
-            {t("new_badge")}
-          </Badge>
-        )}
-        {summary && (
-          <span className="font-mono text-[11px] text-foreground/90 truncate min-w-0 flex-1">
-            <span className="text-foreground/40 mx-1">·</span>
-            {summary}
+      <div className={cn("flex items-center gap-1.5 px-3 py-1.5", open ? "w-full" : "w-auto max-w-full")}>
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className={cn(
+            "flex items-center gap-2 text-start text-xs transition-colors min-w-0",
+            open ? "flex-1 w-full" : "w-auto max-w-full",
+          )}
+        >
+          <ToolPillIcon
+            name={tc.name}
+            status={effectiveStatus}
+            isBackgroundRunning={effectiveBackgroundRunning}
+            isShellOp={isShellOp}
+            reconciledState={reconciledState}
+          />
+          <span className="text-xs font-medium text-foreground/85 shrink-0">
+            {formatToolDisplayName(tc.name, t, effectiveStatus, effectiveBackgroundRunning, reconciledState)}
           </span>
-        )}
-        {diffStats && (
-          <span className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
-            <span className="text-emerald-500 dark:text-emerald-400">+{diffStats.add}</span>
-            <span className="text-red-500 dark:text-red-400">-{diffStats.del}</span>
-          </span>
-        )}
-        <span className="ms-auto flex items-center gap-1.5 shrink-0">
-          {durationLabel && (
-            <span className="font-mono text-[10px] text-foreground font-medium">
-              {durationLabel}
+          {isCreatedFile && (
+            <Badge
+              variant="outline"
+              className="h-4 px-1.5 text-[10px] font-medium border-0 rounded-full bg-muted text-muted-foreground shrink-0"
+            >
+              <FilePlus2 className="size-2.5 me-0.5" />
+              {t("new_badge")}
+            </Badge>
+          )}
+          {summary && (
+            <span className="text-xs text-muted-foreground truncate min-w-0 max-w-[44ch]">
+              {summary}
             </span>
           )}
-          <ChevronRight
-            className={cn(
-              "size-3 text-foreground/80 transition-transform",
-              open && "rotate-90",
+          {diffStats && (
+            <span className="flex items-center gap-1 shrink-0 font-mono text-[10px]">
+              <span className="text-emerald-600 dark:text-emerald-400">+{diffStats.add}</span>
+              <span className="text-rose-500/80 dark:text-rose-400/80">-{diffStats.del}</span>
+            </span>
+          )}
+          {!canStopBackground && (
+            <span className={cn("flex items-center gap-1.5 shrink-0", open ? "ms-auto" : "ms-0.5")}>
+              {durationLabel && (
+                <span className="text-[11px] text-muted-foreground">
+                  {durationLabel}
+                </span>
+              )}
+              <ChevronRight
+                className={cn(
+                  "size-3.5 text-muted-foreground/70 transition-transform",
+                  open && "rotate-90",
+                )}
+              />
+            </span>
+          )}
+        </button>
+        {canStopBackground && (
+          <div className={cn("flex items-center gap-1.5 shrink-0", open ? "ms-auto" : "ms-1")}>
+            {durationLabel && (
+              <span className="text-[11px] text-muted-foreground">
+                {durationLabel}
+              </span>
             )}
-          />
-        </span>
-      </button>
+            <button
+              type="button"
+              onClick={handleStopCommand}
+              disabled={stopping}
+              aria-label={t("stop_command")}
+              className="inline-flex items-center gap-1 rounded-full border border-border/60 bg-background/80 px-2 py-0.5 text-[10px] font-medium text-foreground/80 hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50"
+            >
+              <Square className="size-2.5 fill-current shrink-0" />
+              <span>{t("stop")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              aria-label={open ? t("collapse_tool_details") : t("expand_tool_details")}
+              aria-expanded={open}
+              className="inline-flex items-center rounded-full p-0.5 text-muted-foreground/80 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+            >
+              <ChevronRight
+                className={cn(
+                  "size-3.5 transition-transform",
+                  open && "rotate-90",
+                )}
+              />
+            </button>
+          </div>
+        )}
+      </div>
       <AnimatePresence initial={false}>
         {open && (
           <motion.div
@@ -171,7 +327,7 @@ export function ToolCallCard({ tc, defaultOpen }: ToolCallCardProps) {
             transition={{ duration: 0.15, ease: "easeOut" }}
             className="overflow-hidden"
           >
-            <div className="border-t border-white/10 px-2.5 py-2 space-y-2">
+            <div className="border-t border-border/35 px-3 py-2.5 space-y-2">
               {/* File/dir path row — shows the full path with copy button. */}
               {filePath && !isDirOp && (
                 <FilePathRow path={filePath} isDir={isDirOp} />
@@ -186,14 +342,19 @@ export function ToolCallCard({ tc, defaultOpen }: ToolCallCardProps) {
                   {compactArgs}
                 </pre>
               )}
-              <ToolResultBody tc={tc} />
+              <ToolResultBody
+                tc={tc}
+                isBackgroundRunning={effectiveBackgroundRunning}
+                reconciledCommand={matchedCompleted ?? null}
+                reconciledState={reconciledState}
+              />
             </div>
           </motion.div>
         )}
       </AnimatePresence>
     </div>
   );
-}
+});
 
 /** File-type icon based on extension. */
 export function FileTypeIcon({ ext, className }: { ext: string; className?: string }) {
@@ -206,8 +367,9 @@ export function FileTypeIcon({ ext, className }: { ext: string; className?: stri
 function handleOpenFile(filePath: string, line?: number) {
   if (!filePath) return;
   const store = useAppStore.getState();
-  if (/\.(pptx|docx|pdf)$/i.test(filePath)) {
-    store.openFileTab(filePath);
+  if (/\.(pptx|docx|xlsx|xlsm|csv|tsv|pdf)$/i.test(filePath)) {
+    store.setActiveOfficePath(filePath);
+    store.triggerOfficeRefresh();
     store.setRightPanelTab("office");
     store.setRightPanelOpen(true);
     return;
@@ -382,35 +544,41 @@ export function DirListingView({
           return (
             <div
               key={entry.path || entry.name}
-              onClick={() => {
-                if (!isDir && entry.path) {
-                  handleOpenFile(entry.path);
-                }
-              }}
-              className={cn(
-                "flex items-center gap-2 px-2 py-1 rounded transition-colors group/item select-none",
-                !isDir ? "cursor-pointer hover:bg-black/5 dark:hover:bg-white/5" : "hover:bg-black/5 dark:hover:bg-white/5"
-              )}
+              className="flex items-center gap-1 px-2 py-1 rounded transition-colors group/item select-none hover:bg-black/5 dark:hover:bg-white/5"
             >
-              {isDir ? (
-                <Folder className="size-3.5 text-amber-500/90 dark:text-amber-400/90 shrink-0" />
-              ) : (
-                <FileTypeIcon ext={ext} className="size-3.5 shrink-0" />
-              )}
-              <span
+              <button
+                type="button"
+                disabled={isDir || !entry.path}
+                onClick={() => {
+                  if (!isDir && entry.path) {
+                    handleOpenFile(entry.path);
+                  }
+                }}
                 className={cn(
-                  "truncate min-w-0 flex-1",
-                  isDir ? "font-medium text-foreground" : "text-zinc-700 dark:text-zinc-300 group-hover/item:text-foreground"
+                  "flex flex-1 min-w-0 items-center gap-2 text-start",
+                  !isDir && entry.path ? "cursor-pointer" : "cursor-default",
                 )}
-                title={entry.name}
               >
-                {entry.name}
-              </span>
-              {typeof entry.size === "number" && entry.size >= 0 && (
-                <span className="text-[10px] text-muted-foreground shrink-0 opacity-70">
-                  {formatBytes(entry.size)}
+                {isDir ? (
+                  <Folder className="size-3.5 text-amber-500/90 dark:text-amber-400/90 shrink-0" />
+                ) : (
+                  <FileTypeIcon ext={ext} className="size-3.5 shrink-0" />
+                )}
+                <span
+                  className={cn(
+                    "truncate min-w-0 flex-1",
+                    isDir ? "font-medium text-foreground" : "text-zinc-700 dark:text-zinc-300 group-hover/item:text-foreground"
+                  )}
+                  title={entry.name}
+                >
+                  {entry.name}
                 </span>
-              )}
+                {typeof entry.size === "number" && entry.size >= 0 && (
+                  <span className="text-[10px] text-muted-foreground shrink-0 opacity-70">
+                    {formatBytes(entry.size)}
+                  </span>
+                )}
+              </button>
               {entry.path && (
                 <button
                   type="button"
@@ -487,13 +655,18 @@ export function GlobResultView({
           return (
             <div
               key={filePath}
-              onClick={() => handleOpenFile(filePath)}
-              className="flex items-center gap-2 px-2 py-1 rounded transition-colors group/item cursor-pointer hover:bg-black/5 dark:hover:bg-white/5 select-none"
+              className="flex items-center gap-1 px-2 py-1 rounded transition-colors group/item hover:bg-black/5 dark:hover:bg-white/5 select-none"
             >
-              <FileTypeIcon ext={ext} className="size-3.5 shrink-0" />
-              <span className="truncate min-w-0 flex-1 text-zinc-700 dark:text-zinc-300 group-hover/item:text-foreground" title={filePath}>
-                {filePath}
-              </span>
+              <button
+                type="button"
+                onClick={() => handleOpenFile(filePath)}
+                className="flex flex-1 min-w-0 items-center gap-2 text-start cursor-pointer"
+              >
+                <FileTypeIcon ext={ext} className="size-3.5 shrink-0" />
+                <span className="truncate min-w-0 flex-1 text-zinc-700 dark:text-zinc-300 group-hover/item:text-foreground" title={filePath}>
+                  {filePath}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={(e) => handleCopy(filePath, e)}
@@ -559,20 +732,22 @@ export function GrepResultView({
           const ext = file.includes(".") ? file.split(".").pop()?.toLowerCase() || "" : "";
           return (
             <div key={file} className="rounded bg-black/5 dark:bg-black/30 border border-black/5 dark:border-white/5 overflow-hidden">
-              <div
+              <button
+                type="button"
                 onClick={() => handleOpenFile(file, items[0]?.line)}
-                className="flex items-center gap-1.5 px-2 py-1 bg-black/5 dark:bg-black/40 border-b border-black/5 dark:border-white/5 cursor-pointer hover:bg-black/10 dark:hover:bg-white/10 transition-colors select-none"
+                className="flex w-full items-center gap-1.5 px-2 py-1 bg-black/5 dark:bg-black/40 border-b border-black/5 dark:border-white/5 cursor-pointer hover:bg-black/10 dark:hover:bg-white/10 transition-colors select-none text-start"
               >
                 <FileTypeIcon ext={ext} className="size-3.5 shrink-0" />
                 <span className="font-semibold text-foreground truncate min-w-0 flex-1">{file}</span>
                 <span className="text-[10px] text-muted-foreground shrink-0">{t("items_count", { count: items.length })}</span>
-              </div>
+              </button>
               <div className="divide-y divide-black/5 dark:divide-white/5">
                 {items.map((item, idx) => (
-                  <div
+                  <button
+                    type="button"
                     key={`${file}-${item.line}-${idx}`}
                     onClick={() => handleOpenFile(file, item.line)}
-                    className="flex items-start gap-2 px-2 py-1 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer transition-colors"
+                    className="flex w-full items-start gap-2 px-2 py-1 hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer transition-colors text-start"
                   >
                     <span className="text-[10px] text-muted-foreground shrink-0 select-none pt-0.5 min-w-[32px] text-end font-medium">
                       L{item.line}
@@ -580,7 +755,7 @@ export function GrepResultView({
                     <code className="text-zinc-700 dark:text-zinc-300 text-[11px] whitespace-pre-wrap break-words min-w-0 flex-1 font-mono">
                       {item.text}
                     </code>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -760,11 +935,11 @@ export function StructuredObjectView({
           } else if (typeof val === "number") {
             renderedVal = <span className="text-blue-500 dark:text-blue-400">{val}</span>;
           } else if (typeof val === "string") {
-            if (val.startsWith("data:image/")) {
+            if (isSafeImageDataUrl(val)) {
               renderedVal = (
                 <div className="my-1.5 inline-block">
                   <img
-                    src={val}
+                    src={val.trim()}
                     alt={key}
                     className="max-h-56 max-w-full rounded border border-border/70 object-contain shadow-xs"
                     loading="lazy"
@@ -773,11 +948,12 @@ export function StructuredObjectView({
               );
             } else if (key.toLowerCase() === "base64" && val.length > 50) {
               const mime = sniffBase64ImageMime(val);
-              if (mime) {
+              const constructed = mime ? `data:${mime};base64,${val.trim()}` : null;
+              if (constructed && isSafeImageDataUrl(constructed)) {
                 renderedVal = (
                   <div className="my-1.5 inline-block">
                     <img
-                      src={`data:${mime};base64,${val}`}
+                      src={constructed}
                       alt={key}
                       className="max-h-56 max-w-full rounded border border-border/70 object-contain shadow-xs"
                       loading="lazy"
@@ -987,7 +1163,19 @@ function CopyableOutput({
 
 /* ----------------------------- Result body ----------------------------- */
 
-export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
+type ReconciledCommandState = "running" | "completed" | "failed" | "stopped" | "ended_on_server";
+
+export function ToolResultBody({
+  tc,
+  isBackgroundRunning,
+  reconciledCommand,
+  reconciledState,
+}: {
+  tc: LiveToolCall;
+  isBackgroundRunning?: boolean;
+  reconciledCommand?: BackgroundCommandStatusItem | null;
+  reconciledState?: ReconciledCommandState;
+}) {
   const { t } = useTranslation();
   // Live command output — show a progress terminal while the command runs.
   if (tc.name === "run_command" && tc.liveOutput && tc.liveOutput.length > 0) {
@@ -1111,16 +1299,27 @@ export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
 
   const args = tc.parsedArgs ?? safeParse(tc.args);
 
-  // run_command: split stdout/stderr if present.
-  if (tc.name === "run_command" && typeof tc.result === "object" && tc.result !== null) {
+  // run_command / shell tools: split stdout/stderr if present.
+  if (SHELL_OP_TOOLS.has(tc.name) && typeof tc.result === "object" && tc.result !== null) {
     const r = tc.result as {
       stdout?: string;
       stderr?: string;
       exitCode?: number;
       ok?: boolean;
       status?: string;
+      running?: boolean;
     };
-    const isRunning = r.status === "running";
+    const isRunning =
+      isBackgroundRunning !== undefined ? isBackgroundRunning : r.status === "running" || r.running === true;
+    const effectiveExitCode = reconciledCommand?.exitCode ?? r.exitCode;
+    const stdoutText = r.stdout && r.stdout.trim().length > 0 ? r.stdout : reconciledCommand?.stdoutTail;
+    const stderrText = r.stderr && r.stderr.trim().length > 0 ? r.stderr : reconciledCommand?.stderrTail;
+    const endedLabel =
+      reconciledState === "stopped"
+        ? t("bg_cmd_stopped")
+        : reconciledState === "ended_on_server"
+          ? t("stopped_ended_on_server")
+          : null;
     return (
       <div className="space-y-1.5">
         <div className="flex items-center gap-2">
@@ -1128,36 +1327,45 @@ export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
             <Badge variant="outline" className="text-[10px] h-4 font-mono border-0 text-brand bg-brand/10 animate-pulse">
               {t("running")}…
             </Badge>
+          ) : endedLabel && effectiveExitCode == null ? (
+            <Badge
+              variant="outline"
+              className="text-[10px] h-4 font-mono border-0 text-amber-700 dark:text-amber-300 bg-amber-500/10"
+            >
+              {endedLabel}
+            </Badge>
           ) : (
             <Badge
               variant="outline"
               className={cn(
                 "text-[10px] h-4 font-mono border-0",
-                r.exitCode === 0
+                (effectiveExitCode ?? (reconciledState === "failed" || tc.ok === false ? 1 : 0)) === 0
                   ? "text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/20"
-                  : "text-red-500 dark:text-red-400 bg-red-500/10 border-red-500/20",
+                  : "text-amber-700 dark:text-amber-300 bg-amber-500/10 border-amber-500/20",
               )}
             >
-              {t("exit_code", { code: r.exitCode ?? (tc.ok === false ? 1 : 0) })}
+              {t("exit_code", {
+                code: effectiveExitCode ?? (reconciledState === "failed" || tc.ok === false ? 1 : 0),
+              })}
             </Badge>
           )}
         </div>
-        {r.stdout && r.stdout.trim().length > 0 && (
+        {stdoutText && stdoutText.trim().length > 0 && (
           <CopyableOutput
             label="stdout"
-            text={r.stdout}
+            text={stdoutText}
             className="text-foreground/90"
           />
         )}
-        {r.stderr && r.stderr.trim().length > 0 && (
+        {stderrText && stderrText.trim().length > 0 && (
           <CopyableOutput
             label="stderr"
-            text={r.stderr}
+            text={stderrText}
             className="text-amber-400/90"
           />
         )}
-        {(!r.stdout || r.stdout.trim().length === 0) &&
-          (!r.stderr || r.stderr.trim().length === 0) && (
+        {(!stdoutText || stdoutText.trim().length === 0) &&
+          (!stderrText || stderrText.trim().length === 0) && (
             <pre className="font-mono text-[11px] whitespace-pre-wrap break-words text-zinc-500 dark:text-zinc-400 bg-black/5 dark:bg-black/30 rounded px-2 py-1.5 max-h-96 overflow-y-auto">
               {formatResult(tc.result)}
             </pre>
@@ -1225,19 +1433,43 @@ export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
     tc.name === "take_screenshot" ||
     (typeof tc.result === "object" && tc.result !== null && "dataUrl" in (tc.result as Record<string, unknown>))
   ) {
-    const r = tc.result as { dataUrl?: string; path?: string };
-    const src = r?.dataUrl || (r?.path ? `/api/workspace/file?raw=true&path=${encodeURIComponent(r.path)}` : "");
+    const r = tc.result as { dataUrl?: unknown; path?: unknown };
+    const safeDataUrl = typeof r?.dataUrl === "string" && isSafeImageDataUrl(r.dataUrl) ? r.dataUrl.trim() : "";
+    const safePath = typeof r?.path === "string" && r.path.trim().length > 0 ? r.path.trim() : "";
+    const src = safeDataUrl || (safePath ? `/api/workspace/file?raw=true&path=${encodeURIComponent(safePath)}` : "");
     if (src) {
+      const title = safePath ? baseFileName(safePath) : t("browser_screenshot");
+      const openPreview = () => {
+        useAppStore.getState().openMediaDockTab({
+          key: safePath ? `file:${safePath}` : `tc:${tc.id}`,
+          src,
+          title,
+          filePath: safePath || undefined,
+          scope: safePath ? "project" : "conversation",
+        });
+      };
       return (
         <div className="space-y-1.5 p-2 rounded bg-black/5 dark:bg-black/30 border border-black/5 dark:border-white/5">
           <div className="flex items-center justify-between text-[11px] text-muted-foreground font-mono">
-            <span>{r.path || "Screenshot"}</span>
-            <a href={src} target="_blank" rel="noopener noreferrer" className="text-brand hover:underline">
-              Open full size
-            </a>
+            <span>{safePath || t("browser_screenshot")}</span>
+            <button
+              type="button"
+              onClick={openPreview}
+              className="text-brand hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <span>{t("open")}</span>
+              <ExternalLink className="size-3" />
+            </button>
           </div>
           <div className="flex items-center justify-center p-2 bg-muted/20 rounded overflow-hidden">
-            <img src={src} alt="Screenshot" className="max-h-72 max-w-full rounded object-contain shadow-xs" loading="lazy" />
+            <button
+              type="button"
+              onClick={openPreview}
+              aria-label={t("open_file_aria", { path: title })}
+              className="cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <img src={src} alt={t("browser_screenshot")} className="max-h-72 max-w-full rounded object-contain shadow-xs" loading="lazy" />
+            </button>
           </div>
         </div>
       );
@@ -1260,22 +1492,44 @@ export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
       isImage?: boolean;
       path?: string;
     };
-    const filePath = typeof r.path === "string" ? r.path : (typeof tc.parsedArgs?.path === "string" ? tc.parsedArgs.path : "");
+    const filePath = (typeof r.path === "string" ? r.path : (typeof tc.parsedArgs?.path === "string" ? tc.parsedArgs.path : "")).trim();
     const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
     const isImageFile = ["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(ext);
 
-    if (r.isImage || isImageFile) {
+    if ((r.isImage || isImageFile) && filePath.length > 0) {
       const imgSrc = `/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`;
+      const imgTitle = baseFileName(filePath);
+      const openPreview = () => {
+        useAppStore.getState().openMediaDockTab({
+          key: `file:${filePath}`,
+          src: imgSrc,
+          title: imgTitle,
+          filePath,
+          scope: "project",
+        });
+      };
       return (
         <div className="space-y-1.5 p-2 rounded bg-black/5 dark:bg-black/30 border border-black/5 dark:border-white/5">
           <div className="flex items-center justify-between text-[11px] text-muted-foreground font-mono">
             <span>{filePath}</span>
-            <a href={imgSrc} target="_blank" rel="noopener noreferrer" className="text-brand hover:underline">
-              Open full size
-            </a>
+            <button
+              type="button"
+              onClick={openPreview}
+              className="text-brand hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <span>{t("open")}</span>
+              <ExternalLink className="size-3" />
+            </button>
           </div>
           <div className="flex items-center justify-center p-2 bg-muted/20 rounded overflow-hidden">
-            <img src={imgSrc} alt={filePath} className="max-h-72 max-w-full rounded object-contain shadow-xs" loading="lazy" />
+            <button
+              type="button"
+              onClick={openPreview}
+              aria-label={t("open_file_aria", { path: imgTitle })}
+              className="cursor-pointer rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <img src={imgSrc} alt={filePath} className="max-h-72 max-w-full rounded object-contain shadow-xs" loading="lazy" />
+            </button>
           </div>
         </div>
       );
@@ -1362,8 +1616,11 @@ export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
     }
 
     if (tc.ok === false) {
+      const shellErrorClass = SHELL_OP_TOOLS.has(tc.name)
+        ? "text-amber-700 dark:text-amber-300 bg-amber-500/5"
+        : "text-red-400 bg-red-500/5";
       return (
-        <pre className="font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto text-red-400 bg-red-500/5">
+        <pre className={cn("font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto", shellErrorClass)}>
           {formatResult(tc.result)}
         </pre>
       );
@@ -1374,13 +1631,16 @@ export function ToolResultBody({ tc }: { tc: LiveToolCall }) {
 
   // Generic JSON result — terminal-style fallback.
   const resultText = formatResult(tc.result);
+  const genericErrorClass = SHELL_OP_TOOLS.has(tc.name)
+    ? "text-amber-700 dark:text-amber-300 bg-amber-500/5"
+    : "text-red-400 bg-red-500/5";
   return (
     <div>
       <pre
         className={cn(
           "font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto",
           tc.ok === false
-            ? "text-red-400 bg-red-500/5"
+            ? genericErrorClass
             : "text-zinc-500 dark:text-zinc-400 bg-black/5 dark:bg-black/30",
         )}
       >
@@ -1644,20 +1904,32 @@ export function parseHttpFetchResult(result: unknown, args?: Record<string, unkn
 
 /* ------------------------------ helpers ------------------------------ */
 
-function ToolStatusIcon({
+function ToolPillIcon({
+  name,
   status,
   isBackgroundRunning,
+  isShellOp,
+  reconciledState,
 }: {
+  name: string;
   status: LiveToolCall["status"];
   isBackgroundRunning?: boolean;
+  isShellOp?: boolean;
+  reconciledState?: ReconciledCommandState;
 }) {
   if (status === "running" || isBackgroundRunning) {
-    return <Loader2 className="size-3 animate-spin text-brand shrink-0" />;
+    return <Loader2 className="size-3.5 animate-spin text-muted-foreground shrink-0" />;
   }
-  if (status === "done") {
-    return <CheckCircle2 className="size-3 text-brand shrink-0" />;
+  if (reconciledState === "stopped" || reconciledState === "ended_on_server") {
+    return <Square className="size-3 text-muted-foreground/80 shrink-0" />;
   }
-  return <XCircle className="size-3 text-rose-500 shrink-0" />;
+  if (status === "error") {
+    if (isShellOp) {
+      return <AlertTriangle className="size-3.5 text-amber-600/80 dark:text-amber-400/80 shrink-0" />;
+    }
+    return <XCircle className="size-3.5 text-muted-foreground/80 shrink-0" />;
+  }
+  return <ToolIcon name={name} className="size-3.5 text-muted-foreground shrink-0" />;
 }
 
 function ToolIcon({ name, className }: { name: string; className?: string }) {
@@ -1672,8 +1944,28 @@ function pickToolIcon(name: string): React.ElementType {
   if (name === "list_directory" || name === "list_dir") {
     return Folder;
   }
-  if (name === "read_file" || name === "write_file" || name === "edit_file" || name === "multi_edit") {
+  if (
+    name === "read_file" ||
+    name === "write_file" ||
+    name === "edit_file" ||
+    name === "multi_edit" ||
+    name === "office_inspect" ||
+    name === "office_edit_docx" ||
+    name === "read_doc"
+  ) {
     return FileText;
+  }
+  if (name === "office_edit_pptx") {
+    return Presentation;
+  }
+  if (name === "office_edit_xlsx") {
+    return FileSpreadsheet;
+  }
+  if (name.startsWith("lsp_")) {
+    return FileCode2;
+  }
+  if (name === "load_skill") {
+    return Sparkles;
   }
   if (name === "run_command" || name === "run_terminal") return TerminalIcon;
   if (name === "web_search" || name === "http_fetch" || name.startsWith("browser_")) {
@@ -1686,23 +1978,65 @@ function pickToolIcon(name: string): React.ElementType {
   return Wrench;
 }
 
+const BROWSER_TOOL_LABEL_KEYS: Record<string, { key: string; fallback: string }> = {
+  browser_open: { key: "tool_browser_open", fallback: "Browser open" },
+  browser_click: { key: "tool_browser_click", fallback: "Browser click" },
+  browser_type: { key: "tool_browser_type", fallback: "Browser type" },
+  browser_press: { key: "tool_browser_press", fallback: "Browser press" },
+  browser_scroll: { key: "tool_browser_scroll", fallback: "Browser scroll" },
+  browser_snapshot: { key: "tool_browser_snapshot", fallback: "Browser snapshot" },
+  browser_screenshot: { key: "tool_browser_screenshot", fallback: "Browser screenshot" },
+  browser_extract: { key: "tool_browser_extract", fallback: "Browser extract" },
+  browser_go_back: { key: "tool_browser_go_back", fallback: "Browser back" },
+  browser_hover: { key: "tool_browser_hover", fallback: "Browser hover" },
+  browser_select: { key: "tool_browser_select", fallback: "Browser select" },
+  browser_wait: { key: "tool_browser_wait", fallback: "Browser wait" },
+  browser_console: { key: "tool_browser_console", fallback: "Browser console" },
+  browser_errors: { key: "tool_browser_errors", fallback: "Browser errors" },
+  browser_reload: { key: "tool_browser_reload", fallback: "Browser reload" },
+  browser_download: { key: "tool_browser_download", fallback: "Browser download" },
+  browser_close: { key: "tool_browser_close", fallback: "Browser close" },
+};
+
+const LSP_TOOL_LABEL_KEYS: Record<string, { key: string; fallback: string }> = {
+  lsp_diagnostics: { key: "tool_lsp_diagnostics", fallback: "LSP diagnostics" },
+  lsp_hover: { key: "tool_lsp_hover", fallback: "LSP hover" },
+  lsp_definition: { key: "tool_lsp_definition", fallback: "LSP definition" },
+  lsp_references: { key: "tool_lsp_references", fallback: "LSP references" },
+  lsp_symbols: { key: "tool_lsp_symbols", fallback: "LSP symbols" },
+};
+
+const OFFICE_TOOL_LABEL_KEYS: Record<string, { key: string; fallback: string }> = {
+  office_inspect: { key: "tool_office_inspect", fallback: "Inspected document" },
+  office_edit_docx: { key: "tool_office_edit_docx", fallback: "Edited Word doc" },
+  office_edit_pptx: { key: "tool_office_edit_pptx", fallback: "Edited presentation" },
+  office_edit_xlsx: { key: "tool_office_edit_xlsx", fallback: "Edited spreadsheet" },
+  read_doc: { key: "tool_read_doc", fallback: "Read document" },
+};
+
 function formatToolDisplayName(
   name: string,
   t?: (key: string, params?: Record<string, string | number>) => string,
   status?: LiveToolCall["status"],
   isBackgroundRunning?: boolean,
+  reconciledState?: ReconciledCommandState,
 ): string {
-  // Failed calls must never read as "Executed" — an ambiguous label on a red
-  // card looks like a platform failure rather than a command that exited
-  // non-zero.
+  // Failed calls must never read as "Executed" — an ambiguous label makes a
+  // non-zero exit look like silent success.
+  if (reconciledState === "stopped") {
+    return t ? t("bg_cmd_stopped") : "Stopped";
+  }
+  if (reconciledState === "ended_on_server") {
+    return t ? t("stopped_ended_on_server") : "Stopped / ended on server";
+  }
   if (status === "error") {
-    if (name === "run_command" || name === "run_terminal") {
+    if (SHELL_OP_TOOLS.has(name)) {
       return t ? t("command_failed") : "Command failed";
     }
     return t ? t("tool_failed") : "Failed";
   }
   if (status === "running" || isBackgroundRunning) {
-    if (name === "run_command" || name === "run_terminal") {
+    if (SHELL_OP_TOOLS.has(name)) {
       return t ? t("running_ellipsis") : "Running…";
     }
   }
@@ -1716,6 +2050,20 @@ function formatToolDisplayName(
   if (name === "grep" || name === "grep_search" || name === "glob") return t ? t("tool_searched") : "Searched";
   if (name === "web_search") return t ? t("tool_searched_web") : "Searched web";
   if (name === "http_fetch") return t ? t("tool_fetched") : "Fetched";
+  if (name in BROWSER_TOOL_LABEL_KEYS) {
+    const meta = BROWSER_TOOL_LABEL_KEYS[name];
+    return t ? t(meta.key) : meta.fallback;
+  }
+  if (name in LSP_TOOL_LABEL_KEYS) {
+    const meta = LSP_TOOL_LABEL_KEYS[name];
+    return t ? t(meta.key) : meta.fallback;
+  }
+  if (name in OFFICE_TOOL_LABEL_KEYS) {
+    const meta = OFFICE_TOOL_LABEL_KEYS[name];
+    return t ? t(meta.key) : meta.fallback;
+  }
+  if (name === "load_skill") return t ? t("tool_loaded_skill") : "Loaded skill";
+  if (name === "plugin_call") return t ? t("tool_plugin_tool") : "Plugin tool";
   return name;
 }
 
@@ -1777,6 +2125,10 @@ function pickFirstArg(args: Record<string, unknown>): string {
     "AbsolutePath",
     "url",
     "Url",
+    "selector",
+    "skill",
+    "plugin",
+    "symbol",
     "expression",
     "tool",
     "ref",

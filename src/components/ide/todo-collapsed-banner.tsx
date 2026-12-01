@@ -12,7 +12,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useAppStore } from "@/stores/app-store";
+import { useAppStore, isPendingConversationId } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 
 /* ------------------------------------------------------------------ *
@@ -100,7 +100,11 @@ export function TodoCollapsedBanner({ conversationId }: TodoCollapsedBannerProps
 
   React.useEffect(() => {
     const convId = conversationId;
-    if (!convId) return;
+    if (!convId || isPendingConversationId(convId)) {
+      setLiveTodos(null);
+      setStreamError(false);
+      return;
+    }
     const ac = new AbortController();
     let isMounted = true;
     setStreamError(false);

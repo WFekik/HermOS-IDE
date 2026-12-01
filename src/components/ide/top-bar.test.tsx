@@ -105,7 +105,7 @@ describe("TopBar Component (Milestone 1)", () => {
     expect(setSettingsOpenMock).toHaveBeenCalledWith(true);
   });
 
-  it("renders Local Developer profile with Local / Offline badge and without Sign Out", async () => {
+  it("renders unified command pill without redundant Local Developer menu or Sign Out", async () => {
     render(
       <TopBar
         onToggleSidebar={onToggleSidebarMock}
@@ -115,8 +115,9 @@ describe("TopBar Component (Milestone 1)", () => {
       />
     );
 
-    // Initial avatar button (LD initials)
-    expect(screen.getByText("LD")).toBeDefined();
+    expect(screen.queryByText("LD")).toBeNull();
+    expect(screen.queryByText("Local Developer")).toBeNull();
+    expect(screen.getByRole("button", { name: "Open command palette" })).toBeDefined();
   });
 
   it("statically verifies that Sign Out, LogOut icon, and next-auth are not in top-bar.tsx", () => {

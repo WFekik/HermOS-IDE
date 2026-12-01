@@ -3,7 +3,7 @@ import * as React from "react";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FileOpBlock } from "@/components/ide/message-renderer";
-import type { LiveToolCall } from "@/stores/app-store";
+import { useAppStore, type LiveToolCall } from "@/stores/app-store";
 
 vi.mock("@/components/ide/code-block", () => ({
   CodeBlock: ({ value }: { value: string }) => (
@@ -81,10 +81,34 @@ describe("FileOpBlock — manual expand/collapse", () => {
     expect(screen.getByRole("button", { name: /expand/i })).toBeTruthy();
   });
 
-  it("read_file (no-toggle) never renders expanded content", () => {
+  it("read_file (no-toggle) never renders expanded content and disables button without path", () => {
     render(<FileOpBlock tc={readTc()} />);
+    const btn = screen.getByRole("button") as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
     expect(screen.queryByTestId("code-mock")).toBeNull();
-    fireEvent.click(screen.getByRole("button"));
+    fireEvent.click(btn);
     expect(screen.queryByTestId("code-mock")).toBeNull();
+  });
+
+  it("read_file opens the file in the right-panel workspace when path is present without expanding inline", () => {
+    render(
+      <FileOpBlock
+        tc={{
+          id: "r2",
+          name: "read_file",
+          args: JSON.stringify({ path: "src/app.ts" }),
+          parsedArgs: { path: "src/app.ts" },
+          status: "done",
+          result: { path: "src/app.ts", startLine: 10, endLine: 20 },
+        }}
+      />,
+    );
+    const btn = screen.getByRole("button", { name: "Open src/app.ts" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    expect(screen.queryByTestId("code-mock")).toBeNull();
+    expect(useAppStore.getState().activeFileTab).toBe("src/app.ts");
+    expect(useAppStore.getState().rightPanelTab).toBe("files");
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
   });
 });

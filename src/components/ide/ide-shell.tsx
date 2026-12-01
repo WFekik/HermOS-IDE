@@ -6,7 +6,7 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
-import type { ImperativePanelGroupHandle } from "react-resizable-panels";
+import type { ImperativePanelGroupHandle, ImperativePanelHandle } from "react-resizable-panels";
 import {
   Tooltip,
   TooltipContent,
@@ -14,9 +14,18 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Plus,
   Settings as SettingsIcon,
+  MessageSquare,
+  Maximize2,
+  Eye,
+  X,
+  Send,
+  SendHorizonal,
+  Square,
+  Globe,
 } from "lucide-react";
 import { Sidebar } from "@/components/ide/sidebar";
 import { TopBar } from "@/components/ide/top-bar";
@@ -24,8 +33,19 @@ import { ChatView } from "@/components/ide/chat-view";
 import { StatusBar } from "@/components/ide/status-bar";
 import { KeyboardShortcuts } from "@/components/ide/keyboard-shortcuts";
 import { TaskProgress } from "@/components/ide/task-progress";
+import { MessageRenderer } from "@/components/ide/message-renderer";
+import { PermissionPromptCard } from "@/components/ide/composer";
+import { QuestionPromptCard } from "@/components/ide/question-prompt";
 import { RightPanel, RIGHT_PANEL_TABS } from "@/components/panels/right-panel";
 import { FindInFilesPanel } from "@/components/panels/find-in-files-panel";
+import {
+  LAUNCHER_TAB_ID,
+  browserDockTabId,
+  isComposerInputFocused,
+  shouldAutoFocusBrowserTab,
+  tabToRightPanelTab,
+  type DockTab,
+} from "@/lib/dock-tabs";
 import dynamic from "next/dynamic";
 // Code-split the settings dialog (~1.1k lines + providers/usage/permissions
 // modules) out of the initial bundle; an idle prefetch warms the chunks so
@@ -39,6 +59,9 @@ import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { ErrorBoundary } from "@/components/ide/error-boundary";
 import { dispatchExportConversation } from "@/components/ide/chat-export-button";
 import { useAppStore, isPendingConversationId } from "@/stores/app-store";
+import { apiPost } from "@/lib/api-client";
+import { useChatStreamActions } from "@/hooks/use-chat-stream";
+import { subscribeBrowserEvents } from "@/lib/browser-client";
 import { useIsTablet, useIsMobile } from "@/hooks/use-mobile";
 import { useSubagentPermissionStream } from "@/hooks/use-subagent-permissions";
 import { toast } from "sonner";
@@ -52,16 +75,41 @@ import { useTranslation } from "@/hooks/use-translation";
    user still sees the active affordances (logo + new chat + settings
    on the left; tab icons on the right) and can click to re-expand. */
 const RAIL_WIDTH_PX = 48;
+const CHAT_RAIL_WIDTH_PX = 44;
 
 /* ⌘1-9 switch right-panel tabs; the order (and the collapsed rail's
    icons below) derive from RIGHT_PANEL_TABS so the keyboard shortcuts,
    rail, and tab bar always agree. */
 const RIGHT_PANEL_TAB_ORDER: RightPanelTab[] = RIGHT_PANEL_TABS.map((t) => t.value);
 
+function resolveEffectiveActiveDockTab(
+  openDockTabs: DockTab[],
+  activeDockTabId: string | null,
+  rightPanelTab: RightPanelTab,
+): DockTab | null {
+  if (!activeDockTabId) return null;
+  if (activeDockTabId === LAUNCHER_TAB_ID) {
+    return {
+      id: LAUNCHER_TAB_ID,
+      kind: "launcher",
+      scope: "conversation",
+      title: "New Tab",
+    };
+  }
+  const found = openDockTabs.find((t) => t.id === activeDockTabId) ?? null;
+  if (!found) return null;
+  return tabToRightPanelTab(found, rightPanelTab) === rightPanelTab ? found : null;
+}
+
 export function IdeShell() {
   const { t } = useTranslation();
-  const [sidebarCollapsed, setSidebarCollapsed] = React.useState(true);
-  const [rightCollapsed, setRightCollapsed] = React.useState(true);
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const chatLayoutMode = useAppStore((s) => s.chatLayoutMode);
+  const chatPeekOpen = useAppStore((s) => s.chatPeekOpen);
+  const setChatPeekOpen = useAppStore((s) => s.setChatPeekOpen);
+  const restoreChatLayout = useAppStore((s) => s.restoreChatLayout);
+  const browserActivity = useAppStore((s) => s.browserActivity);
 
   // Subagent tool approvals are user-scoped: a worker blocked on a decision
   // in a background conversation must still reach the user.
@@ -79,11 +127,33 @@ export function IdeShell() {
   const toggleShortcutsOpen = useAppStore((s) => s.toggleShortcutsOpen);
   const setFindInFilesOpen = useAppStore((s) => s.setFindInFilesOpen);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const isStreaming = useAppStore((s) =>
+    s.activeConversationId
+      ? s.streamingStateByConversation[s.activeConversationId]?.isStreaming ?? false
+      : s.isStreaming,
+  );
+  const pendingPermissionPrompt = useAppStore((s) =>
+    s.activeConversationId
+      ? s.permissionPromptsByConversation[s.activeConversationId] ?? s.permissionPrompt
+      : s.permissionPrompt,
+  );
+  const pendingQuestionPrompt = useAppStore((s) =>
+    s.activeConversationId
+      ? s.questionPromptsByConversation[s.activeConversationId] ?? s.questionPrompt
+      : s.questionPrompt,
+  );
 
+  const rightCollapsed = !rightPanelOpen;
   const isTablet = useIsTablet();
   const isMobile = useIsMobile();
   const openSettings = React.useCallback(() => setSettingsOpen(true), [setSettingsOpen]);
   const openCommand = React.useCallback(() => setCommandOpen(true), [setCommandOpen]);
+  const closeSidebar = React.useCallback(() => {
+    useAppStore.setState({ sidebarCollapsed: true });
+  }, []);
+  const closeRightPanel = React.useCallback(() => {
+    setRightPanelOpen(false);
+  }, [setRightPanelOpen]);
 
   // Warm the code-split settings chunks while the shell idles so the first
   // settings click opens instantly (dialog + providers tab module cache).
@@ -96,27 +166,14 @@ export function IdeShell() {
     return () => window.clearTimeout(id);
   }, []);
 
-  // Auto-collapse sidebar & right panel into 48px rails on tablet screens
-  // (768px-1024px) to preserve main chat/editor width. Phones collapse fully.
+  // Auto-collapse sidebar & right panel on tablet/mobile screens
+  // to preserve main chat/editor width.
   React.useEffect(() => {
-    if (isMobile) {
-      setSidebarCollapsed(true);
-      setRightPanelOpen(false);
-    } else if (isTablet) {
-      setSidebarCollapsed(true);
+    if (isMobile || isTablet) {
+      useAppStore.setState({ sidebarCollapsed: true });
       setRightPanelOpen(false);
     }
   }, [isTablet, isMobile, setRightPanelOpen]);
-
-  // Keep the local collapse state in sync with the global rightPanelOpen
-  // store flag (opened from the rail, top bar, or ⌘J).
-  React.useEffect(() => {
-    setRightCollapsed(!rightPanelOpen);
-  }, [rightPanelOpen]);
-
-  const toggleSidebar = React.useCallback(() => {
-    setSidebarCollapsed((v) => !v);
-  }, []);
 
   const toggleRight = React.useCallback(() => {
     const current = useAppStore.getState().rightPanelOpen;
@@ -128,6 +185,8 @@ export function IdeShell() {
   // out via data-resizing (see globals.css). Double-clicking a divider
   // restores the default 25/52/23 layout (persisted by autoSaveId).
   const panelGroupRef = React.useRef<ImperativePanelGroupHandle | null>(null);
+  const mainPanelRef = React.useRef<ImperativePanelHandle | null>(null);
+  const rightPanelRef = React.useRef<ImperativePanelHandle | null>(null);
   const resetPanelLayout = React.useCallback(() => {
     try {
       const group = panelGroupRef.current;
@@ -137,6 +196,228 @@ export function IdeShell() {
       /* non-fatal UI nicety */
     }
   }, []);
+
+  // Subscribe to live browser activity SSE and react once per turn without hiding
+  // the user's chat input or overriding pinned/dismissed layout preferences.
+  React.useEffect(() => {
+    return subscribeBrowserEvents((ev) => {
+      try {
+        const data = JSON.parse(ev.data) as {
+          type?: string;
+          active?: boolean;
+          source?: "agent" | "subagent" | null;
+          tool?: string | null;
+          url?: string | null;
+          title?: string | null;
+          sessionKey?: string | null;
+          parentConversationId?: string | null;
+          conversationId?: string | null;
+          closed?: boolean;
+        };
+        if (data?.type !== "activity") return;
+        const st = useAppStore.getState();
+        const eventConvId = data.parentConversationId ?? data.conversationId ?? null;
+        const matchesActiveConv =
+          !st.activeConversationId || !eventConvId || eventConvId === st.activeConversationId;
+        if (matchesActiveConv) {
+          st.setBrowserActivity({
+            active: Boolean(data.active),
+            source: data.source ?? null,
+            tool: data.tool ?? null,
+            url: data.url ?? null,
+            conversationId: data.conversationId ?? null,
+            sessionKey: data.sessionKey ?? null,
+            parentConversationId: data.parentConversationId ?? null,
+          });
+        }
+        const targetTabId = browserDockTabId(data.sessionKey);
+        const activeTab = resolveEffectiveActiveDockTab(
+          st.openDockTabs,
+          st.activeDockTabId,
+          st.rightPanelTab,
+        );
+        const autoFocus = data.closed || !matchesActiveConv
+          ? false
+          : shouldAutoFocusBrowserTab({
+              rightPanelOpen: st.rightPanelOpen,
+              activeTab,
+              activePanelTab: st.rightPanelTab,
+              source: data.source ?? null,
+              targetTabId,
+              rightPanelDismissed: st.browserAutoFocusDismissed,
+              userPinnedLayout: st.userPinnedChatLayout,
+              composerFocused: isComposerInputFocused(),
+            });
+        st.upsertBrowserDockTab({
+          sessionKey: data.sessionKey ?? null,
+          url: data.url ?? null,
+          title: data.title ?? null,
+          busy: Boolean(data.active),
+          actorSource: data.source ?? null,
+          conversationId:
+            data.parentConversationId ?? data.conversationId ?? st.activeConversationId,
+          closed: Boolean(data.closed),
+          autoFocus,
+        });
+      } catch {
+        /* ignore malformed browser SSE event */
+      }
+    });
+  }, []);
+
+  const browserActivityActive = browserActivity.active;
+  const prevBrowserActivityRef = React.useRef(browserActivityActive);
+  const autoFocusedTurnRef = React.useRef(false);
+  React.useEffect(() => {
+    autoFocusedTurnRef.current = false;
+  }, [activeConversationId]);
+  React.useEffect(() => {
+    if (!isStreaming && !browserActivityActive) {
+      autoFocusedTurnRef.current = false;
+    }
+  }, [isStreaming, browserActivityActive]);
+
+  React.useEffect(() => {
+    const wasActive = prevBrowserActivityRef.current;
+    prevBrowserActivityRef.current = browserActivityActive;
+    if (!wasActive && browserActivityActive) {
+      const st = useAppStore.getState();
+      const eventConvId =
+        st.browserActivity.parentConversationId ?? st.browserActivity.conversationId ?? null;
+      if (st.activeConversationId && eventConvId && eventConvId !== st.activeConversationId) {
+        return;
+      }
+      const activeTab = resolveEffectiveActiveDockTab(
+        st.openDockTabs,
+        st.activeDockTabId,
+        st.rightPanelTab,
+      );
+      const targetTabId = browserDockTabId(st.browserActivity.sessionKey);
+      const allowFocus = shouldAutoFocusBrowserTab({
+        rightPanelOpen: st.rightPanelOpen,
+        activeTab,
+        activePanelTab: st.rightPanelTab,
+        source: st.browserActivity.source ?? null,
+        targetTabId,
+        rightPanelDismissed: st.browserAutoFocusDismissed,
+        userPinnedLayout: st.userPinnedChatLayout,
+        composerFocused: isComposerInputFocused(),
+      });
+      if (!allowFocus) return;
+      // Only auto-open the browser side-by-side once per active turn; never
+      // fight the user by re-expanding/collapsing on subsequent tool calls.
+      if (!autoFocusedTurnRef.current && !st.userPinnedChatLayout && !st.browserAutoFocusDismissed) {
+        autoFocusedTurnRef.current = true;
+        st.focusBrowserPanel({
+          mode: "compact",
+          tab: "browser",
+          sessionKey: st.browserActivity.sessionKey ?? null,
+          collapseSidebar: true,
+          currentLayout: panelGroupRef.current?.getLayout(),
+        });
+      } else if (st.browserActivity.sessionKey) {
+        st.upsertBrowserDockTab({
+          sessionKey: st.browserActivity.sessionKey,
+          url: st.browserActivity.url ?? null,
+          busy: true,
+          actorSource: st.browserActivity.source ?? null,
+          conversationId:
+            st.browserActivity.parentConversationId ??
+            st.browserActivity.conversationId ??
+            st.activeConversationId,
+          autoFocus: true,
+        });
+      } else {
+        st.setRightPanelTab("browser");
+      }
+    }
+  }, [browserActivityActive]);
+
+  // Sync ImperativePanelHandle collapse/compact/expand with chatLayoutMode without unmounting ChatView.
+  const isChatCollapsedDesktop = !isMobile && chatLayoutMode === "collapsed";
+  const isChatCompactDesktop = !isMobile && chatLayoutMode === "compact";
+  const preBrowserLayout = useAppStore((s) => s.preBrowserLayout);
+  const savedPreCollapseLayoutRef = React.useRef<number[] | null>(null);
+  const wasNonNormalLayoutRef = React.useRef(isChatCollapsedDesktop || isChatCompactDesktop);
+  React.useEffect(() => {
+    if (preBrowserLayout?.layout && preBrowserLayout.layout.length > 0) {
+      savedPreCollapseLayoutRef.current = preBrowserLayout.layout;
+    }
+  }, [preBrowserLayout]);
+
+  React.useEffect(() => {
+    const group = panelGroupRef.current;
+    const panel = mainPanelRef.current;
+    if (!group) return;
+    try {
+      if (isChatCollapsedDesktop) {
+        wasNonNormalLayoutRef.current = true;
+        if (!rightCollapsed) {
+          if (sidebarCollapsed) {
+            group.setLayout([0, 100]);
+            return;
+          }
+          const mounted = group.getLayout();
+          const sidebarSize = mounted.length === 3 && mounted[0] >= 12 && mounted[0] <= 70 ? mounted[0] : 25;
+          group.setLayout([sidebarSize, 0, 100 - sidebarSize]);
+          return;
+        }
+        if (group.getLayout().length > 0 && panel) {
+          panel.collapse();
+        }
+      } else if (isChatCompactDesktop) {
+        wasNonNormalLayoutRef.current = true;
+        if (!rightCollapsed) {
+          if (sidebarCollapsed) {
+            group.setLayout([36, 64]);
+            return;
+          }
+          const mounted = group.getLayout();
+          const sidebarSize = mounted.length === 3 && mounted[0] >= 12 && mounted[0] <= 70 ? mounted[0] : 25;
+          const chatSize = 32;
+          group.setLayout([sidebarSize, chatSize, Math.max(20, 100 - sidebarSize - chatSize)]);
+        }
+      } else if (wasNonNormalLayoutRef.current || (group.getLayout().length > 0 && panel?.isCollapsed())) {
+        wasNonNormalLayoutRef.current = false;
+        const expectedCount =
+          1 + (!isMobile && !sidebarCollapsed ? 1 : 0) + (!isMobile && !rightCollapsed ? 1 : 0);
+        const layoutToRestore = preBrowserLayout?.layout ?? savedPreCollapseLayoutRef.current;
+        if (layoutToRestore && layoutToRestore.length === expectedCount) {
+          group.setLayout(layoutToRestore);
+        } else if (!isMobile && !rightCollapsed) {
+          group.setLayout(sidebarCollapsed ? [65, 35] : [25, 52, 23]);
+        } else if (group.getLayout().length > 0 && panel?.isCollapsed()) {
+          panel.expand();
+        }
+        savedPreCollapseLayoutRef.current = null;
+      }
+    } catch {
+      /* non-fatal if panel is unmounted during responsive switch */
+    }
+  }, [isChatCollapsedDesktop, isChatCompactDesktop, isMobile, rightCollapsed, sidebarCollapsed, preBrowserLayout]);
+
+  // Auto-open Peek Drawer when human intervention (permission/question) arrives while collapsed.
+  React.useEffect(() => {
+    if (isChatCollapsedDesktop && (pendingPermissionPrompt || pendingQuestionPrompt)) {
+      setChatPeekOpen(true);
+    }
+  }, [isChatCollapsedDesktop, pendingPermissionPrompt, pendingQuestionPrompt, setChatPeekOpen]);
+
+  // Close mobile drawers or Peek Drawer on Escape.
+  React.useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (isMobile && !sidebarCollapsed) {
+        closeSidebar();
+      } else if (isMobile && rightPanelOpen) {
+        closeRightPanel();
+      } else if (chatPeekOpen) {
+        setChatPeekOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [isMobile, sidebarCollapsed, rightPanelOpen, chatPeekOpen, closeSidebar, closeRightPanel, setChatPeekOpen]);
 
   // Global keyboard shortcut handler.
   React.useEffect(() => {
@@ -305,83 +586,187 @@ export function IdeShell() {
   return (
     <TooltipProvider delayDuration={200}>
       <div className="h-screen w-screen flex flex-col bg-background overflow-hidden">
-        <TopBar
-          onToggleSidebar={toggleSidebar}
-          sidebarCollapsed={sidebarCollapsed}
-          onToggleRight={toggleRight}
-          rightCollapsed={rightCollapsed}
-        />
-        <div className="flex-1 min-h-0 relative">
+        <ErrorBoundary fallbackTitle="Top bar encountered an error">
+          <TopBar
+            onToggleSidebar={toggleSidebar}
+            sidebarCollapsed={sidebarCollapsed}
+            onToggleRight={toggleRight}
+            rightCollapsed={rightCollapsed}
+          />
+        </ErrorBoundary>
+        <div className="flex-1 min-h-0 relative flex">
+          {!isMobile && sidebarCollapsed && (
+            <SidebarRail
+              onExpand={toggleSidebar}
+              onNewChat={() =>
+                void useAppStore
+                  .getState()
+                  .createConversation()
+                  .then(() => toast.success(t("cmd_new_conversation")))
+              }
+              onOpenSettings={openSettings}
+            />
+          )}
+          {isChatCollapsedDesktop && (
+            <ChatCollapsedRail
+              isStreaming={isStreaming}
+              peekOpen={chatPeekOpen}
+              browserActive={browserActivity.active}
+              onExpand={restoreChatLayout}
+              onTogglePeek={() => setChatPeekOpen(!chatPeekOpen)}
+            />
+          )}
           <ResizablePanelGroup
             direction="horizontal"
             autoSaveId="hermos-layout"
             ref={panelGroupRef}
+            className="flex-1 min-w-0 h-full"
           >
-              {sidebarCollapsed ? (
-                /* Collapsed-left rail — 48px wide, just the logo +
-                   new-chat + settings icons. Clicking the rail
-                   re-expands the sidebar. */
-                <SidebarRail
-                  onExpand={toggleSidebar}
-                  onNewChat={() =>
-                    void useAppStore
-                      .getState()
-                      .createConversation()
-                      .then(() => toast.success(t("cmd_new_conversation")))
-                  }
-                  onOpenSettings={openSettings}
+            {!isMobile && !sidebarCollapsed && (
+              <>
+                <ResizablePanel id="sidebar" order={1} defaultSize={25} minSize={12} maxSize={70} className="min-w-0 md:min-w-[260px] md:max-w-[750px]">
+                  <ErrorBoundary fallbackTitle="Sidebar encountered an error">
+                    <Sidebar
+                      onOpenSettings={openSettings}
+                      onOpenCommand={openCommand}
+                    />
+                  </ErrorBoundary>
+                </ResizablePanel>
+                <ResizableHandle
+                  withHandle
+                  onDoubleClick={resetPanelLayout}
+                  onDragging={(dragging) => {
+                    if (!dragging) {
+                      const st = useAppStore.getState();
+                      if (st.browserActivity.active || st.chatLayoutMode !== "normal") {
+                        st.setUserPinnedChatLayout(true);
+                      }
+                    }
+                  }}
                 />
-              ) : (
-                <>
-                  <ResizablePanel id="sidebar" order={1} defaultSize={25} minSize={12} maxSize={70} className="min-w-0 md:min-w-[260px] md:max-w-[750px]">
-                    <ErrorBoundary fallbackTitle="Sidebar encountered an error">
-                      <Sidebar
-                        onOpenSettings={openSettings}
-                        onOpenCommand={openCommand}
-                      />
-                    </ErrorBoundary>
-                  </ResizablePanel>
-                  <ResizableHandle
-                    withHandle
-                    onDoubleClick={resetPanelLayout}
-                  />
-                </>
+              </>
+            )}
+
+            <ResizablePanel
+              id="main"
+              order={2}
+              ref={mainPanelRef}
+              defaultSize={52}
+              minSize={15}
+              collapsible
+              collapsedSize={0}
+              className={cn(
+                "min-w-0 transition-[flex-grow,flex-basis] duration-200 ease-out",
+                isChatCollapsedDesktop && "overflow-hidden",
               )}
-              <ResizablePanel id="main" order={2} defaultSize={52} minSize={15} className="min-w-0">
+            >
+              <React.Activity mode={isChatCollapsedDesktop ? "hidden" : "visible"}>
                 <ErrorBoundary fallbackTitle="Chat View encountered an error">
                   <ChatView />
                 </ErrorBoundary>
-              </ResizablePanel>
-              {rightCollapsed ? (
-                /* Collapsed-right rail — 48px wide, vertical column of
-                   tab icons. Clicking any icon re-expands the right
-                   panel on that tab. */
-                <RightPanelRail
-                  activeTab={rightPanelTab}
-                  onPick={(t) => {
-                    setRightPanelTab(t);
-                    setRightPanelOpen(true);
+              </React.Activity>
+            </ResizablePanel>
+
+            {!isMobile && !rightCollapsed && (
+              <>
+                <ResizableHandle
+                  withHandle
+                  onDoubleClick={resetPanelLayout}
+                  onDragging={(dragging) => {
+                    if (!dragging) {
+                      const st = useAppStore.getState();
+                      if (st.browserActivity.active || st.chatLayoutMode !== "normal") {
+                        st.setUserPinnedChatLayout(true);
+                      }
+                    }
                   }}
+                  className={isChatCollapsedDesktop ? "w-0 border-0 opacity-0 pointer-events-none" : undefined}
                 />
-              ) : (
-                <>
-                  <ResizableHandle
-                    withHandle
-                    onDoubleClick={resetPanelLayout}
-                  />
-                  <ResizablePanel id="right-panel" order={3} defaultSize={23} minSize={18} maxSize={85} className="min-w-0 md:min-w-[280px]">
-                    <ErrorBoundary fallbackTitle="Panel encountered an error">
-                      <RightPanel />
-                    </ErrorBoundary>
-                  </ResizablePanel>
-                </>
-              )}
-            </ResizablePanelGroup>
+                <ResizablePanel
+                  id="right-panel"
+                  order={3}
+                  ref={rightPanelRef}
+                  defaultSize={23}
+                  minSize={18}
+                  maxSize={100}
+                  className="min-w-0 md:min-w-[280px] transition-[flex-grow,flex-basis] duration-200 ease-out"
+                >
+                  <ErrorBoundary fallbackTitle="Panel encountered an error">
+                    <RightPanel />
+                  </ErrorBoundary>
+                </ResizablePanel>
+              </>
+            )}
+          </ResizablePanelGroup>
+          {!isMobile && rightCollapsed && (
+            <RightPanelRail
+              activeTab={rightPanelTab}
+              onPick={(tab) => {
+                setRightPanelTab(tab);
+                setRightPanelOpen(true);
+              }}
+            />
+          )}
+
+          {isChatCollapsedDesktop && chatPeekOpen && (
+            <ChatPeekDrawer
+              isStreaming={isStreaming}
+              sidebarCollapsed={sidebarCollapsed}
+              onExpand={restoreChatLayout}
+              onClose={() => setChatPeekOpen(false)}
+            />
+          )}
+
+          {isMobile && !sidebarCollapsed && (
+            <MobileDrawer
+              ariaLabel={t("show_sidebar")}
+              onClose={closeSidebar}
+              panelClassName="h-full w-[min(320px,85vw)] bg-sidebar shadow-xl border-e"
+            >
+              <ErrorBoundary fallbackTitle="Sidebar encountered an error">
+                <Sidebar
+                  onNavigate={closeSidebar}
+                  onOpenSettings={openSettings}
+                  onOpenCommand={openCommand}
+                />
+              </ErrorBoundary>
+            </MobileDrawer>
+          )}
+
+          {isMobile && !rightCollapsed && (
+            <MobileDrawer
+              ariaLabel={t("show_right_panel")}
+              onClose={closeRightPanel}
+              containerClassName="justify-end"
+              panelClassName="flex h-full w-[min(380px,92vw)] flex-col bg-card shadow-xl border-s"
+            >
+              <div className="flex items-center justify-end border-b px-2 py-1 shrink-0">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="size-7 p-0"
+                  onClick={closeRightPanel}
+                  aria-label={t("close")}
+                >
+                  <X className="size-4" />
+                </Button>
+              </div>
+              <div className="flex-1 min-h-0">
+                <ErrorBoundary fallbackTitle="Panel encountered an error">
+                  <RightPanel />
+                </ErrorBoundary>
+              </div>
+            </MobileDrawer>
+          )}
         </div>
         <div className="shrink-0">
-          <StatusBar />
+          <ErrorBoundary fallbackTitle="Status bar encountered an error">
+            <StatusBar />
+          </ErrorBoundary>
         </div>
-        <TaskProgress />
+        <ErrorBoundary fallbackTitle="Task progress encountered an error">
+          <TaskProgress />
+        </ErrorBoundary>
         <ErrorBoundary fallbackTitle="Settings encountered an error">
           <SettingsDialog
             open={settingsOpen}
@@ -527,5 +912,459 @@ function RightPanelRail({
         );
       })}
     </aside>
+  );
+}
+
+/* ------------------------ Mobile overlay drawer ------------------------- */
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function MobileDrawer({
+  ariaLabel,
+  onClose,
+  containerClassName,
+  panelClassName,
+  children,
+}: {
+  ariaLabel: string;
+  onClose: () => void;
+  containerClassName?: string;
+  panelClassName: string;
+  children: React.ReactNode;
+}) {
+  const panelRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = panelRef.current;
+    if (panel) {
+      const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      (focusables[0] ?? panel).focus();
+    }
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab" || !panel) return;
+      const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length === 0) {
+        e.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first || !panel.contains(document.activeElement)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !panel.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      if (previousFocus && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      className={cn("fixed inset-0 z-40 flex", containerClassName)}
+      role="dialog"
+      aria-modal="true"
+      aria-label={ariaLabel}
+    >
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
+        onClick={onClose}
+      />
+      <div ref={panelRef} tabIndex={-1} className={cn("relative z-10 outline-none", panelClassName)}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------ Chat collapsed rail & peek ------------------------ */
+
+function ChatCollapsedRail({
+  isStreaming,
+  peekOpen,
+  browserActive,
+  onExpand,
+  onTogglePeek,
+}: {
+  isStreaming: boolean;
+  peekOpen: boolean;
+  browserActive: boolean;
+  onExpand: () => void;
+  onTogglePeek: () => void;
+}) {
+  const { t } = useTranslation();
+  const lastMsgSignature = useAppStore((s) => {
+    const last = s.messages[s.messages.length - 1];
+    return `${s.activeConversationId ?? ""}:${s.messages.length}:${last?.id ?? ""}:${last?.content?.length ?? 0}`;
+  });
+  const [hasUnread, setHasUnread] = React.useState(false);
+  const lastSeenSigRef = React.useRef(lastMsgSignature);
+  React.useEffect(() => {
+    if (peekOpen) {
+      lastSeenSigRef.current = lastMsgSignature;
+      setHasUnread(false);
+      return;
+    }
+    if (lastMsgSignature !== lastSeenSigRef.current) {
+      lastSeenSigRef.current = lastMsgSignature;
+      setHasUnread(true);
+    }
+  }, [lastMsgSignature, peekOpen]);
+
+  const peekLabel = peekOpen ? t("close_chat_peek") : t("open_chat_peek");
+  return (
+    <aside
+      className="flex h-full shrink-0 flex-col items-center gap-1.5 border-e bg-sidebar/80 py-2"
+      style={{ width: `${CHAT_RAIL_WIDTH_PX}px` }}
+      aria-label={t("chat_collapsed_aria")}
+    >
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-8"
+            onClick={onExpand}
+            aria-label={t("expand")}
+          >
+            <Maximize2 className="size-3.5" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="right">{t("expand")}</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant={peekOpen ? "secondary" : "ghost"}
+            size="icon"
+            className="relative size-8"
+            onClick={onTogglePeek}
+            aria-label={peekLabel}
+            aria-expanded={peekOpen}
+            aria-pressed={peekOpen}
+          >
+            <MessageSquare className={cn("size-4", isStreaming && "text-brand")} />
+            {isStreaming && (
+              <span className="absolute top-1 end-1 size-2 rounded-full bg-brand animate-pulse" />
+            )}
+            {!isStreaming && hasUnread && (
+              <span className="absolute top-1 end-1 size-2 rounded-full bg-brand" />
+            )}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent side="right">
+          {peekLabel}
+        </TooltipContent>
+      </Tooltip>
+
+      <div className="flex-1" />
+
+      {browserActive && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="flex size-7 items-center justify-center rounded-md bg-brand/10 text-brand">
+              <Globe className="size-3.5 animate-pulse" />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="right">{t("browser")}</TooltipContent>
+        </Tooltip>
+      )}
+    </aside>
+  );
+}
+
+function ChatPeekDrawer({
+  isStreaming,
+  sidebarCollapsed,
+  onExpand,
+  onClose,
+}: {
+  isStreaming: boolean;
+  sidebarCollapsed: boolean;
+  onExpand: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { stream, stop } = useChatStreamActions();
+  const messages = useAppStore((s) => s.messages);
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const selectedProvider = useAppStore((s) => s.selectedProvider);
+  const selectedModel = useAppStore((s) => s.selectedModel);
+  const composerMode = useAppStore((s) => s.composerMode);
+  const systemPrompt = useAppStore((s) => s.systemPrompt);
+  const mcpServers = useAppStore((s) => s.mcpServers);
+  const resolvePermissionPrompt = useAppStore((s) => s.resolvePermissionPrompt);
+  const resolveQuestionPrompt = useAppStore((s) => s.resolveQuestionPrompt);
+  const permissionPrompt = useAppStore((s) =>
+    s.activeConversationId
+      ? s.permissionPromptsByConversation[s.activeConversationId] ?? s.permissionPrompt
+      : s.permissionPrompt,
+  );
+  const questionPrompt = useAppStore((s) =>
+    s.activeConversationId
+      ? s.questionPromptsByConversation[s.activeConversationId] ?? s.questionPrompt
+      : s.questionPrompt,
+  );
+
+  const [draft, setDraft] = React.useState("");
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+  const recentMessages = React.useMemo(() => messages.slice(-6), [messages]);
+  const [sidebarWidthPx, setSidebarWidthPx] = React.useState(0);
+
+  React.useEffect(() => {
+    if (sidebarCollapsed) {
+      setSidebarWidthPx(0);
+      return;
+    }
+    const sidebarEl = document.querySelector<HTMLElement>('[data-panel-id="sidebar"]');
+    if (!sidebarEl) return;
+    const updateWidth = () => {
+      const w = sidebarEl.getBoundingClientRect().width;
+      setSidebarWidthPx(w > 0 ? Math.round(w) : 0);
+    };
+    updateWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(sidebarEl);
+    return () => ro.disconnect();
+  }, [sidebarCollapsed]);
+
+  React.useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [recentMessages]);
+
+  const sendQuick = async () => {
+    const value = draft.trim();
+    if (!value) return;
+    setDraft("");
+    const st = useAppStore.getState();
+    let convId = activeConversationId;
+    if (!convId) {
+      await st.createConversation();
+      convId = useAppStore.getState().activeConversationId;
+    }
+    if (!convId) return;
+    const realConvId = await st.ensureRealConversation(convId);
+    if (!realConvId) return;
+    const currentState = useAppStore.getState();
+    const convStreaming =
+      currentState.streamingStateByConversation[realConvId]?.isStreaming ?? isStreaming;
+    if (convStreaming) {
+      const messageId = crypto.randomUUID();
+      currentState.appendUserMessage({
+        id: messageId,
+        role: "user",
+        content: value,
+        createdAt: new Date().toISOString(),
+      });
+      try {
+        await apiPost("/api/agents/chat/queue", {
+          conversationId: realConvId,
+          message: value,
+          messageId,
+        });
+      } catch {
+        useAppStore.getState().removeMessage(messageId, realConvId);
+        setDraft(value);
+        toast.error(t("failed_queue_message"));
+      }
+      return;
+    }
+    await stream(
+      {
+        conversationId: realConvId,
+        message: value,
+        provider: selectedProvider,
+        model: selectedModel,
+        mode: composerMode,
+        systemPrompt,
+        thinkingLevel: currentState.thinkingLevel as import("@/lib/reasoning").ThinkingLevel,
+        mcpServerIds: mcpServers.filter((s) => s.status === "connected").map((s) => s.id),
+        ...(currentState.enabledTools.length > 0 ? { enabledTools: currentState.enabledTools } : {}),
+        contextConfig: currentState.contextConfig,
+      },
+      value,
+    );
+  };
+
+  return (
+    <section
+      aria-label={t("chat_peek")}
+      style={
+        !sidebarCollapsed && sidebarWidthPx > 0
+          ? { insetInlineStart: `${CHAT_RAIL_WIDTH_PX + sidebarWidthPx + 8}px` }
+          : undefined
+      }
+      className={cn(
+        "absolute top-2 bottom-2 z-30 flex flex-col rounded-xl border bg-background/95 backdrop-blur-md shadow-xl overflow-hidden",
+        sidebarCollapsed
+          ? "start-[100px] w-[min(420px,calc(100vw-7rem))]"
+          : "start-[max(calc(25%+52px),312px)] w-[min(420px,calc(100vw-22rem))]",
+      )}
+    >
+      <div className="flex items-center justify-between gap-2 border-b bg-card/80 px-3 py-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <Eye className="size-3.5 text-brand shrink-0" />
+          <span className="text-xs font-semibold truncate">{t("conversations")}</span>
+          {isStreaming && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-brand/10 px-1.5 py-0.5 text-[10px] font-mono text-brand">
+              <span className="size-1.5 rounded-full bg-brand animate-pulse" />
+              {t("running")}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-[11px] gap-1"
+            onClick={onExpand}
+            aria-label={t("expand")}
+          >
+            <Maximize2 className="size-3" />
+            {t("expand")}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="size-6 p-0"
+            onClick={onClose}
+            aria-label={t("close")}
+          >
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
+        {recentMessages.length === 0 ? (
+          <p className="py-8 text-center text-xs text-muted-foreground">
+            {t("no_conversations")}
+          </p>
+        ) : (
+          recentMessages.map((msg) => (
+            <div
+              key={msg.id}
+              className={cn(
+                "rounded-lg border px-2.5 py-2 text-xs",
+                msg.role === "user" ? "bg-card" : "bg-background/60 border-border/50",
+              )}
+            >
+              <MessageRenderer message={msg} variant="subagent" />
+            </div>
+          ))
+        )}
+      </div>
+
+      {(() => {
+        const showPermissionPrompt = Boolean(
+          permissionPrompt &&
+            (!permissionPrompt.conversationId || permissionPrompt.conversationId === activeConversationId),
+        );
+        const showQuestionPrompt = Boolean(
+          !showPermissionPrompt &&
+            questionPrompt &&
+            (!questionPrompt.conversationId || questionPrompt.conversationId === activeConversationId),
+        );
+
+        if (showPermissionPrompt && permissionPrompt) {
+          return (
+            <div
+              data-testid="chat-peek-prompt-wrapper"
+              className="border-t p-2 shrink-0 min-h-0 max-h-[70%] overflow-y-auto"
+            >
+              <PermissionPromptCard
+                prompt={permissionPrompt}
+                onResolve={(decision, opts) => resolvePermissionPrompt(permissionPrompt.id, decision, opts)}
+              />
+            </div>
+          );
+        }
+
+        if (showQuestionPrompt && questionPrompt) {
+          return (
+            <div
+              data-testid="chat-peek-prompt-wrapper"
+              className="border-t p-2 shrink-0 min-h-0 max-h-[70%] overflow-y-auto"
+            >
+              <QuestionPromptCard
+                prompt={questionPrompt}
+                onResolve={(answer) => resolveQuestionPrompt(questionPrompt.id, answer)}
+              />
+            </div>
+          );
+        }
+
+        return null;
+      })()}
+
+      <div className="flex items-center gap-1.5 border-t bg-card/60 p-2 shrink-0">
+        <Input
+          data-chat-peek-input="true"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void sendQuick();
+            }
+          }}
+          placeholder={t("type_message")}
+          className="h-7 text-xs flex-1"
+          aria-label={t("type_message")}
+        />
+        {isStreaming ? (
+          <div className="flex items-center gap-1 shrink-0">
+            {draft.trim().length > 0 && (
+              <Button
+                size="sm"
+                className="size-7 p-0 bg-brand text-brand-foreground hover:bg-brand/90"
+                onClick={() => void sendQuick()}
+                aria-label={t("queue_message")}
+                title={t("queue_message")}
+              >
+                <SendHorizonal className="size-3.5" />
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="size-7 p-0 text-rose-500 hover:bg-rose-500/10"
+              onClick={() => stop(activeConversationId ?? undefined)}
+              aria-label={t("stop_agent")}
+            >
+              <Square className="size-3.5 fill-rose-500" />
+            </Button>
+          </div>
+        ) : (
+          <Button
+            size="sm"
+            className="size-7 p-0 bg-brand text-brand-foreground hover:bg-brand/90"
+            onClick={() => void sendQuick()}
+            disabled={!draft.trim()}
+            aria-label={t("send_message")}
+          >
+            <Send className="size-3.5" />
+          </Button>
+        )}
+      </div>
+    </section>
   );
 }

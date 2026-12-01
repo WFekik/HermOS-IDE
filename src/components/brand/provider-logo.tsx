@@ -401,6 +401,17 @@ export function CompoundLogo({ size = 16, className }: { size?: number; classNam
   );
 }
 
+/** GitHub Copilot — Monochrome Octocat visor emblem */
+export function GitHubCopilotLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={cn("shrink-0 text-slate-900 dark:text-slate-100", className)}>
+      <path d="M12 2.5c-2.65 0-4.9.95-6.18 2.45C4.16 5.25 3 6.62 3 8.4V10c-.62.35-1 .98-1 1.72v3.06c0 .72.37 1.35.98 1.7l.4.22C4.52 19.35 7.73 21 12 21s7.48-1.65 8.62-4.3l.4-.22c.61-.35.98-.98.98-1.7v-3.06c0-.74-.38-1.37-1-1.72V8.4c0-1.78-1.16-3.15-2.82-3.45C16.9 3.45 14.65 2.5 12 2.5zm0 2c2.1 0 3.74.73 4.55 1.88a4.2 4.2 0 0 0-1.95-.48h-5.2a4.2 4.2 0 0 0-1.95.48C8.26 5.23 9.9 4.5 12 4.5zm-2.6 3.4h5.2c1.1 0 1.9.8 1.9 1.9v1.8c0 1.05-.85 1.9-1.9 1.9H9.4c-1.05 0-1.9-.85-1.9-1.9V9.8c0-1.1.8-1.9 1.9-1.9zM6 12.2v4.3c0 1.4 2.45 2.5 6 2.5s6-1.1 6-2.5v-4.3c-.45.55-1.15.9-1.95.9h-1.8c-.75 0-1.45-.35-1.9-.95L12 11.7l-.35.45c-.45.6-1.15.95-1.9.95h-1.8c-.8 0-1.5-.35-1.95-.9z" />
+      <rect x="9.3" y="9.5" width="1.7" height="2.4" rx="0.7" />
+      <rect x="13" y="9.5" width="1.7" height="2.4" rx="0.7" />
+    </svg>
+  );
+}
+
 const BRAND_LOGO = {
   meta: MetaLogo,
   openai: OpenAILogo,
@@ -441,6 +452,7 @@ const BRAND_LOGO = {
   allam: AllamLogo,
   orpheus: OrpheusLogo,
   compound: CompoundLogo,
+  "github-copilot": GitHubCopilotLogo,
 } as const satisfies Record<Exclude<Brand, "neutral">, ComponentType<ProviderLogoProps>>;
 
 /**

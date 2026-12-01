@@ -23,9 +23,6 @@ import {
   MessageSquare,
   Plus,
   Settings as SettingsIcon,
-  Plug,
-  Puzzle,
-  Terminal as TerminalIcon,
   Sun,
   Moon,
   Monitor,
@@ -37,12 +34,13 @@ import {
   Hash,
   Clock,
   Search,
-  ListTree,
-  Globe,
+  Code2,
 } from "lucide-react";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 import { useTheme } from "@/components/theme/theme-provider";
+import { RIGHT_PANEL_TABS } from "@/components/panels/right-panel";
+import { isMacPlatform } from "@/lib/platform";
 import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 import { apiGet, ApiRequestError } from "@/lib/api-client";
@@ -176,10 +174,12 @@ function pushRecentFile(path: string): string[] {
  * so the user lands in the right place.
  * ------------------------------------------------------------------ */
 
-function dispatchOpenFile(path: string) {
+function dispatchOpenFile(path: string, line?: number) {
   if (typeof window === "undefined") return;
   window.dispatchEvent(
-    new CustomEvent<{ path: string }>("hermos:open-file", { detail: { path } }),
+    new CustomEvent<{ path: string; line?: number }>("hermos:open-file", {
+      detail: line ? { path, line } : { path },
+    }),
   );
 }
 
@@ -330,13 +330,13 @@ export function CommandPalette() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogHeader className="sr-only">
-        <DialogTitle>{t("command_palette_title")}</DialogTitle>
-        <DialogDescription>
-          {t("command_palette_description")}
-        </DialogDescription>
-      </DialogHeader>
       <DialogContent className="overflow-hidden p-0" showCloseButton>
+        <DialogHeader className="sr-only">
+          <DialogTitle>{t("command_palette_title")}</DialogTitle>
+          <DialogDescription>
+            {t("command_palette_description")}
+          </DialogDescription>
+        </DialogHeader>
         <Command
           className="[&_[cmdk-group-heading]]:text-muted-foreground **:data-[slot=command-input-wrapper]:h-12 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group]]:px-2 [&_[cmdk-group]:not([hidden])_~[cmdk-group]]:pt-0 [&_[cmdk-input-wrapper]_svg]:h-5 [&_[cmdk-input-wrapper]_svg]:w-5 [&_[cmdk-input]]:h-12 [&_[cmdk-item]]:px-2 [&_[cmdk-item]]:py-3 [&_[cmdk-item]_svg]:h-5 [&_[cmdk-item]_svg]:w-5"
           filter={fuzzyFilter}
@@ -348,6 +348,7 @@ export function CommandPalette() {
 
             <RecentGroup close={close} />
             <ActionsGroup close={close} />
+            <SymbolsGroup close={close} />
             <ConversationsGroup close={close} />
             <FilesGroup close={close} />
           </CommandList>
@@ -476,29 +477,18 @@ function useRecentCommandRegistry(close: () => void): Map<string, RecentCommand>
         close();
       },
     });
-    const panelCmd = (
-      id: string,
-      label: string,
-      icon: React.ElementType,
-      tab: Parameters<typeof setRightPanelTab>[0],
-    ): RecentCommand => ({
-      id,
-      label,
-      icon,
-      run: () => {
-        setRightPanelTab(tab);
-        close();
-      },
-    });
-    const panelCmds: RecentCommand[] = [
-      panelCmd("panel:outline", t("cmd_outline_panel"), ListTree, "outline"),
-      panelCmd("panel:mcp", t("cmd_mcp_servers"), Plug, "mcp"),
-      panelCmd("panel:plugins", t("cmd_plugins"), Puzzle, "plugins"),
-      panelCmd("panel:terminal", t("cmd_terminal"), TerminalIcon, "terminal"),
-      panelCmd("panel:browser", t("cmd_browser_preview"), Globe, "browser"),
-      panelCmd("panel:files", t("cmd_files"), FileText, "files"),
-    ];
-    for (const cmd of panelCmds) m.set(cmd.id, cmd);
+    for (const tab of RIGHT_PANEL_TABS) {
+      const label = t(tab.value) !== tab.value ? t(tab.value) : tab.label;
+      m.set(`panel:${tab.value}`, {
+        id: `panel:${tab.value}`,
+        label,
+        icon: tab.icon,
+        run: () => {
+          setRightPanelTab(tab.value);
+          close();
+        },
+      });
+    }
     m.set("theme:light", {
       id: "theme:light",
       label: `${t("cp_group_theme")}: ${t("cmd_theme_light")}`,
@@ -547,6 +537,10 @@ function ActionsGroup({ close }: { close: () => void }) {
   const { setTheme } = useTheme();
 
   const q = search.trim();
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => setMounted(true), []);
+  const mod = mounted && isMacPlatform() ? "⌘" : "Ctrl+";
+  const shift = mounted && isMacPlatform() ? "⇧" : "Shift+";
 
   return (
     <>
@@ -562,7 +556,7 @@ function ActionsGroup({ close }: { close: () => void }) {
         >
           <Plus className="size-4" />
           <HighlightedText text={t("cmd_new_conversation")} query={q} />
-          <CommandShortcut>⌘N</CommandShortcut>
+          <CommandShortcut>{mod}N</CommandShortcut>
         </CommandItem>
         <CommandItem
           value="action find in files search grep ⌘⇧F"
@@ -574,7 +568,7 @@ function ActionsGroup({ close }: { close: () => void }) {
         >
           <Search className="size-4" />
           <HighlightedText text={t("cmd_find_in_files")} query={q} />
-          <CommandShortcut>⌘⇧F</CommandShortcut>
+          <CommandShortcut>{mod}{shift}F</CommandShortcut>
         </CommandItem>
         <CommandItem
           value="action go to line ⌘L"
@@ -588,7 +582,7 @@ function ActionsGroup({ close }: { close: () => void }) {
         >
           <Hash className="size-4" />
           <HighlightedText text={t("cmd_go_to_line")} query={q} />
-          <CommandShortcut>⌘L</CommandShortcut>
+          <CommandShortcut>{mod}L</CommandShortcut>
         </CommandItem>
         <CommandItem
           value="action open settings preferences"
@@ -607,61 +601,24 @@ function ActionsGroup({ close }: { close: () => void }) {
       <CommandSeparator />
 
       <CommandGroup heading={t("cp_group_right_panel")}>
-        <CommandItem
-          value="panel outline symbols"
-          onSelect={() => {
-            pushRecentCommand("panel:outline");
-            setRightPanelTab("outline");
-            close();
-          }}
-        >
-          <ListTree className="size-4" />
-          <HighlightedText text={t("cmd_outline_panel")} query={q} />
-        </CommandItem>
-        <CommandItem
-          value="panel mcp servers"
-          onSelect={() => {
-            pushRecentCommand("panel:mcp");
-            setRightPanelTab("mcp");
-            close();
-          }}
-        >
-          <Plug className="size-4" />
-          <HighlightedText text={t("cmd_mcp_servers")} query={q} />
-        </CommandItem>
-        <CommandItem
-          value="panel plugins"
-          onSelect={() => {
-            pushRecentCommand("panel:plugins");
-            setRightPanelTab("plugins");
-            close();
-          }}
-        >
-          <Puzzle className="size-4" />
-          <HighlightedText text={t("cmd_plugins")} query={q} />
-        </CommandItem>
-        <CommandItem
-          value="panel terminal shell"
-          onSelect={() => {
-            pushRecentCommand("panel:terminal");
-            setRightPanelTab("terminal");
-            close();
-          }}
-        >
-          <TerminalIcon className="size-4" />
-          <HighlightedText text={t("cmd_terminal")} query={q} />
-        </CommandItem>
-        <CommandItem
-          value="panel browser preview web"
-          onSelect={() => {
-            pushRecentCommand("panel:browser");
-            setRightPanelTab("browser");
-            close();
-          }}
-        >
-          <Globe className="size-4" />
-          <HighlightedText text={t("cmd_browser_preview")} query={q} />
-        </CommandItem>
+        {RIGHT_PANEL_TABS.map((item) => {
+          const Icon = item.icon;
+          const label = t(item.value) !== item.value ? t(item.value) : item.label;
+          return (
+            <CommandItem
+              key={item.value}
+              value={`panel ${item.value} ${item.label} ${label}`}
+              onSelect={() => {
+                pushRecentCommand(`panel:${item.value}`);
+                setRightPanelTab(item.value);
+                close();
+              }}
+            >
+              <Icon className="size-4" />
+              <HighlightedText text={label} query={q} />
+            </CommandItem>
+          );
+        })}
       </CommandGroup>
 
       <CommandSeparator />
@@ -699,6 +656,94 @@ function ActionsGroup({ close }: { close: () => void }) {
           <Monitor className="size-4" />
           <HighlightedText text={t("cmd_theme_system")} query={q} />
         </CommandItem>
+      </CommandGroup>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ * Symbols group — symbols in the active editor file (jump to line).
+ * ------------------------------------------------------------------ */
+
+interface PaletteSymbol {
+  name: string;
+  kind: string;
+  line: number;
+}
+
+function SymbolsGroup({ close }: { close: () => void }) {
+  const { t } = useTranslation();
+  const search = useCommandState((s) => s.search) as string;
+  const activeFileTab = useAppStore((s) => s.activeFileTab);
+  const splitEditorOpen = useAppStore((s) => s.splitEditorOpen);
+  const splitEditorFile = useAppStore((s) => s.splitEditorFile);
+  const splitEditorActive = useAppStore((s) => s.splitEditorActive);
+  const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
+  const pushRecentCommand = useAppStore((s) => s.pushRecentCommand);
+
+  const targetPath =
+    splitEditorOpen && splitEditorActive === "right" && splitEditorFile
+      ? splitEditorFile
+      : activeFileTab;
+
+  const [symbols, setSymbols] = React.useState<PaletteSymbol[]>([]);
+
+  React.useEffect(() => {
+    if (!targetPath) {
+      setSymbols([]);
+      return;
+    }
+    let cancelled = false;
+    apiGet<{ symbols?: PaletteSymbol[] }>("/api/workspace/symbols", {
+      query: { path: targetPath },
+    })
+      .then((res) => {
+        if (!cancelled) setSymbols(Array.isArray(res?.symbols) ? res.symbols : []);
+      })
+      .catch(() => {
+        if (!cancelled) setSymbols([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetPath]);
+
+  const rawQ = search.trim();
+  const q = rawQ.startsWith("@") ? rawQ.slice(1).trim() : rawQ;
+  const visible = React.useMemo(() => {
+    if (symbols.length === 0) return [];
+    if (!q) return symbols.slice(0, 8);
+    const lower = q.toLowerCase();
+    return symbols.filter((s) => s.name.toLowerCase().includes(lower)).slice(0, 12);
+  }, [symbols, q]);
+
+  if (!targetPath || visible.length === 0) return null;
+
+  return (
+    <>
+      <CommandSeparator />
+      <CommandGroup heading={`${t("outline")} · ${targetPath.split("/").pop() ?? targetPath}`}>
+        {visible.map((sym, idx) => (
+          <CommandItem
+            key={`${sym.name}:${sym.line}:${idx}`}
+            value={`symbol @${sym.name} ${sym.name} ${sym.kind}`}
+            onSelect={() => {
+              pushRecentCommand("symbol:goto");
+              setRightPanelTab("files");
+              dispatchOpenFile(targetPath, sym.line);
+              close();
+            }}
+          >
+            <Code2 className="size-4 text-brand shrink-0" />
+            <span className="truncate font-mono text-xs flex-1 min-w-0">
+              <HighlightedText text={sym.name} query={q} />
+            </span>
+            <Badge variant="secondary" className="text-[9px] font-mono px-1 h-4 shrink-0">
+              {sym.kind}
+            </Badge>
+            <CommandShortcut>:{sym.line}</CommandShortcut>
+          </CommandItem>
+        ))}
       </CommandGroup>
     </>
   );

@@ -11,6 +11,7 @@ import {
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 import { RIGHT_PANEL_TABS } from "@/components/panels/right-panel";
+import { isMacPlatform } from "@/lib/platform";
 
 interface ShortcutGroup {
   label: string;
@@ -26,10 +27,15 @@ export function KeyboardShortcuts() {
   const { t } = useTranslation();
   const open = useAppStore((s) => s.shortcutsOpen);
   const setOpen = useAppStore((s) => s.setShortcutsOpen);
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => setMounted(true), []);
+  const mod = mounted && isMacPlatform() ? "⌘" : "Ctrl";
+  const shift = mounted && isMacPlatform() ? "⇧" : "Shift";
+  const enter = mounted && isMacPlatform() ? "↵" : "Enter";
 
   const groups: ShortcutGroup[] = React.useMemo(() => {
     const panelTabItems = RIGHT_PANEL_TABS.slice(0, 9).map((tab, i) => ({
-      keys: ["⌘", String(i + 1)],
+      keys: [mod, String(i + 1)],
       description: t("ks_tab_suffix").replace("{tab}", t(tab.value)),
     }));
 
@@ -37,42 +43,42 @@ export function KeyboardShortcuts() {
       {
         label: t("ks_group_general"),
         items: [
-          { keys: ["⌘", "K"], description: t("ks_open_command_palette") },
-          { keys: ["⌘", "/"], description: t("ks_show_keyboard_shortcuts") },
-          { keys: ["⌘", ","], description: t("ks_open_settings") },
+          { keys: [mod, "K"], description: t("ks_open_command_palette") },
+          { keys: [mod, "/"], description: t("ks_show_keyboard_shortcuts") },
+          { keys: [mod, ","], description: t("ks_open_settings") },
           { keys: ["Esc"], description: t("ks_close_dialog_overlay") },
         ],
       },
       {
         label: t("ks_group_conversation"),
         items: [
-          { keys: ["⌘", "↵"], description: t("ks_send_message") },
-          { keys: ["⌘", "N"], description: t("cmd_new_conversation") },
-          { keys: ["⌘", "E"], description: t("ks_export_as_markdown") },
-          { keys: ["⌘", "⇧", "A"], description: t("ks_select_all_conversations") },
+          { keys: [mod, enter], description: t("ks_send_message") },
+          { keys: [mod, "N"], description: t("cmd_new_conversation") },
+          { keys: [mod, "E"], description: t("ks_export_as_markdown") },
+          { keys: [mod, shift, "A"], description: t("ks_select_all_conversations") },
         ],
       },
       {
         label: t("ks_group_navigation"),
         items: [
-          { keys: ["⌘", "B"], description: t("ks_toggle_sidebar") },
-          { keys: ["⌘", "J"], description: t("ks_toggle_right_panel") },
+          { keys: [mod, "B"], description: t("ks_toggle_sidebar") },
+          { keys: [mod, "J"], description: t("ks_toggle_right_panel") },
           ...panelTabItems,
-          { keys: ["⌘", "⇧", "P"], description: t("ks_command_palette_alias") },
+          { keys: [mod, shift, "P"], description: t("ks_command_palette_alias") },
         ],
       },
       {
         label: t("ks_group_editor"),
         items: [
-          { keys: ["⌘", "↵"], description: t("ks_send_save_edited") },
+          { keys: [mod, enter], description: t("ks_send_save_edited") },
           { keys: ["Esc"], description: t("ks_cancel_edit_mode") },
-          { keys: ["⌘", "⇧", "F"], description: t("cmd_find_in_files") },
-          { keys: ["⌘", "L"], description: t("cmd_go_to_line") },
-          { keys: ["⌘", "\\"], description: t("ks_toggle_split_editor") },
+          { keys: [mod, shift, "F"], description: t("cmd_find_in_files") },
+          { keys: [mod, "L"], description: t("cmd_go_to_line") },
+          { keys: [mod, "\\"], description: t("ks_toggle_split_editor") },
         ],
       },
     ];
-  }, [t]);
+  }, [t, mod, shift, enter]);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>

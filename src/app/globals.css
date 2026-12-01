@@ -255,13 +255,16 @@
   }
 }
 
-/* Compact density — reduces paddings and margins globally */
-.density-compact * {
+/* Compact density — reduces paddings, gaps, and spacing uniformly */
+.density-compact {
   --spacing-base: 0.75rem;
 }
 
+.density-compact .p-2 { padding: 0.375rem !important; }
 .density-compact .p-3 { padding: 0.625rem !important; }
 .density-compact .p-4 { padding: 0.75rem !important; }
+.density-compact .px-3 { padding-inline: 0.625rem !important; }
+.density-compact .py-2 { padding-block: 0.375rem !important; }
 .density-compact .gap-2 { gap: 0.375rem !important; }
 .density-compact .gap-3 { gap: 0.5rem !important; }
 .density-compact .space-y-2 > :not([hidden]) ~ :not([hidden]) { margin-top: 0.375rem !important; }
@@ -274,6 +277,24 @@
   0% { background-position: 0% 0%, 0% 50%; }
   50% { background-position: 0% 0%, 100% 50%; }
   100% { background-position: 0% 0%, 0% 50%; }
+}
+
+@keyframes hermos-dot-wave {
+  0%, 100% { opacity: 0.3; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-1.5px); }
+}
+
+.hermos-dot-wave {
+  animation: hermos-dot-wave 0.85s ease-in-out infinite;
+}
+
+@keyframes hermos-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.hermos-indeterminate {
+  animation: hermos-indeterminate 1.6s ease-in-out infinite;
 }
 
 /* RTL adjustments for Arabic language support */
@@ -363,12 +384,14 @@ body[data-resizing="true"] [data-slot="resizable-handle"],
   transition: none !important;
 }
 
-body[data-resizing="true"] *,
-body[data-resizing="true"] *::before,
-body[data-resizing="true"] *::after,
-[data-resizing="true"] *,
-[data-resizing="true"] *::before,
-[data-resizing="true"] *::after {
+body[data-resizing="true"] [data-slot="resizable-panel"],
+body[data-resizing="true"] [data-slot="resizable-panel"] *,
+body[data-resizing="true"] [data-slot="resizable-panel"] *::before,
+body[data-resizing="true"] [data-slot="resizable-panel"] *::after,
+[data-resizing="true"] [data-slot="resizable-panel"],
+[data-resizing="true"] [data-slot="resizable-panel"] *,
+[data-resizing="true"] [data-slot="resizable-panel"] *::before,
+[data-resizing="true"] [data-slot="resizable-panel"] *::after {
   transition: none !important;
   animation: none !important;
 }

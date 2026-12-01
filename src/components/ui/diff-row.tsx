@@ -86,7 +86,7 @@ export function DiffRow({ line, language = "text" }: { line: SharedDiffLine; lan
     >
       <span
         className={cn(
-          "w-10 shrink-0 select-none border-e border-border/50 px-2 text-end tabular-nums sticky left-0 z-[1] bg-card/95 backdrop-blur-xs",
+          "w-10 shrink-0 select-none border-e border-border/50 px-2 text-end tabular-nums sticky left-0 z-[1] bg-card",
           isDel
             ? "text-red-600/80 dark:text-red-400/80"
             : isAdd
@@ -98,7 +98,7 @@ export function DiffRow({ line, language = "text" }: { line: SharedDiffLine; lan
       </span>
       <span
         className={cn(
-          "w-5 shrink-0 select-none text-center sticky left-10 z-[1] bg-card/95 backdrop-blur-xs",
+          "w-5 shrink-0 select-none text-center sticky left-10 z-[1] bg-card",
           isAdd && "text-emerald-700 dark:text-emerald-400",
           isDel && "text-red-700 dark:text-red-400",
           line.type === "context" && "text-muted-foreground/60",

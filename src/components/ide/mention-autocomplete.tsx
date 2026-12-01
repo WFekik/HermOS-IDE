@@ -299,7 +299,7 @@ export function MentionAutocomplete({
             id: `skill:${s.id}`,
             category: "skill",
             label: s.name,
-            description: getSkillDescription(s.name, s.description, t)?.slice(0, 60) || t("skill_desc"),
+            description: getSkillDescription(s.name, s.description)?.slice(0, 60) || t("skill_desc"),
             insertText: `@skill:${safeName} `,
             icon: Sparkles,
           });

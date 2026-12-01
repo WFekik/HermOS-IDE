@@ -15,6 +15,8 @@ import {
   ChevronDown,
   ChevronRight,
   Sparkles,
+  CheckSquare,
+  Square,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,6 +37,7 @@ import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { isMacPlatform } from "@/lib/platform";
 import { displayConversationTitle } from "@/lib/conversation-title";
 import type { ConversationDTO } from "@/lib/types";
 
@@ -63,12 +66,24 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
   const toggleProjectCollapse = useAppStore((s) => s.toggleProjectCollapse);
   const renameWorkspace = useAppStore((s) => s.renameWorkspace);
   const deleteWorkspace = useAppStore((s) => s.deleteWorkspace);
+  const bulkSelectMode = useAppStore((s) => s.bulkSelectMode);
+  const selectedConversationIds = useAppStore((s) => s.selectedConversationIds);
+  const bulkDeleting = useAppStore((s) => s.bulkDeleting);
+  const setBulkSelectMode = useAppStore((s) => s.setBulkSelectMode);
+  const toggleConversationSelected = useAppStore((s) => s.toggleConversationSelected);
+  const selectAllConversations = useAppStore((s) => s.selectAllConversations);
+  const clearSelectedConversations = useAppStore((s) => s.clearSelectedConversations);
+  const bulkDeleteConversations = useAppStore((s) => s.bulkDeleteConversations);
   const { t } = useTranslation();
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => setMounted(true), []);
+  const isMac = mounted && isMacPlatform();
 
   const [query, setQuery] = React.useState("");
   const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [serverResults, setServerResults] = React.useState<ConversationDTO[] | null>(null);
   const [deleteId, setDeleteId] = React.useState<string | null>(null);
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = React.useState(false);
 
   // Project rename state
   const [renamingProjectId, setRenamingProjectId] = React.useState<string | null>(null);
@@ -183,21 +198,26 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
 
   const isSearching = debouncedQuery.trim().length > 0;
 
-  // Build project groups from ALL workspaces, attaching any matching conversations.
+  // Build project groups from ALL workspaces, plus an orphan bucket for
+  // conversations whose workspaceId is absent or no longer exists.
   const projectsWithConversations = React.useMemo(() => {
+    const workspaceIds = new Set(workspaces.map((w) => w.id));
     const convByWs = new Map<string, ConversationDTO[]>();
+    const orphans: ConversationDTO[] = [];
     for (const c of filtered) {
-      if (c.workspaceId) {
+      if (c.workspaceId && workspaceIds.has(c.workspaceId)) {
         let arr = convByWs.get(c.workspaceId);
         if (!arr) { arr = []; convByWs.set(c.workspaceId, arr); }
         arr.push(c);
+      } else {
+        orphans.push(c);
       }
     }
     const grouped = workspaces.map((w) => ({
       workspace: w,
       conversations: convByWs.get(w.id) ?? [],
     }));
-    return { grouped };
+    return { grouped, orphans };
   }, [filtered, workspaces]);
 
   // Always show all projects — selecting a project only highlights it,
@@ -221,34 +241,98 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
         <ProjectSelector className="flex-1 min-w-0" createOnSwitch={false} />
       </div>
 
-      <div className="px-3 py-1.5">
-        <div className="relative">
-          <Search className="absolute start-2.5 top-1/2 -translate-y-1/2 size-3 text-muted-foreground pointer-events-none" />
-          <Input
-            placeholder={t("search_conversations")}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && query) {
-                e.preventDefault();
-                clearSearch();
-              }
-            }}
-            className="h-7.5 ps-7.5 pe-7 text-xs bg-sidebar-accent/30 border-sidebar-border/50 rounded-lg focus-visible:ring-1"
-            aria-label={t("search_conversations")}
-          />
-          {query && (
+      <div className="px-3 py-1.5 space-y-1.5">
+        <div className="relative flex items-center gap-1">
+          <div className="relative flex-1 min-w-0">
+            <Search className="absolute start-2.5 top-1/2 -translate-y-1/2 size-3 text-muted-foreground pointer-events-none" />
+            <Input
+              placeholder={t("search_conversations")}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  if (query) {
+                    e.preventDefault();
+                    clearSearch();
+                  } else if (bulkSelectMode) {
+                    e.preventDefault();
+                    setBulkSelectMode(false);
+                  }
+                }
+              }}
+              className="h-7.5 ps-7.5 pe-7 text-xs bg-sidebar-accent/30 border-sidebar-border/50 rounded-lg focus-visible:ring-1"
+              aria-label={t("search_conversations")}
+            />
+            {query && (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={t("clear")}
+                onClick={clearSearch}
+                className="absolute end-1 top-1/2 -translate-y-1/2 size-5 p-0 text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-3" />
+              </Button>
+            )}
+          </div>
+          {conversations.length > 0 && (
             <Button
-              variant="ghost"
+              variant={bulkSelectMode ? "secondary" : "ghost"}
               size="sm"
-              aria-label={t("clear")}
-              onClick={clearSearch}
-              className="absolute end-1 top-1/2 -translate-y-1/2 size-5 p-0 text-muted-foreground hover:text-foreground"
+              className="size-7.5 p-0 shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={() => setBulkSelectMode(!bulkSelectMode)}
+              aria-label={bulkSelectMode ? t("cancel") : t("ks_select_all_conversations")}
+              title={t("ks_select_all_conversations")}
             >
-              <X className="size-3" />
+              <CheckSquare className="size-3.5" />
             </Button>
           )}
         </div>
+        {bulkSelectMode && (
+          <div
+            className="flex items-center justify-between gap-1 rounded-md border bg-sidebar-accent/40 px-2 py-1 text-[11px]"
+            role="toolbar"
+            aria-label={t("ks_select_all_conversations")}
+          >
+            <span className="font-mono text-muted-foreground tabular-nums">
+              {selectedConversationIds.size}
+            </span>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-1.5 text-[11px]"
+                onClick={() =>
+                  selectedConversationIds.size === conversations.length
+                    ? clearSelectedConversations()
+                    : selectAllConversations()
+                }
+              >
+                {selectedConversationIds.size === conversations.length
+                  ? t("clear")
+                  : (t("all") !== "all" ? t("all") : "All")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-1.5 text-[11px] text-destructive hover:text-destructive"
+                disabled={selectedConversationIds.size === 0 || bulkDeleting}
+                onClick={() => setBulkDeleteConfirmOpen(true)}
+              >
+                <Trash2 className="size-3 me-1" />
+                {t("delete")}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 px-1.5 text-[11px]"
+                onClick={() => setBulkSelectMode(false)}
+              >
+                {t("cancel")}
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
 
       <ScrollArea className="flex-1 min-h-0">
@@ -381,11 +465,14 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
                               active={active}
                               streaming={streamingStateByConversation[c.id]?.isStreaming ?? false}
                               query={debouncedQuery.trim()}
+                              bulkSelectMode={bulkSelectMode}
+                              selected={selectedConversationIds.has(c.id)}
+                              onToggleSelect={() => toggleConversationSelected(c.id)}
                               onSelect={() => {
                                 selectConversation(c.id);
                                 onNavigate?.();
                               }}
-                              onPin={() => togglePin(c.id)}
+                              onPin={() => void togglePin(c.id)}
                               onDelete={() => setDeleteId(c.id)}
                               onRename={(title) => renameConversation(c.id, title)}
                             />
@@ -397,8 +484,41 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
                 );
               })}
 
+              {/* Orphan conversations (no workspace or deleted workspace) */}
+              {visible.orphans.length > 0 && (
+                <div className="space-y-0.5 pt-1">
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/70">
+                    {t("general")}
+                  </div>
+                  <div className="space-y-0.5">
+                    {visible.orphans.map((c) => {
+                      const active = c.id === activeConversationId;
+                      return (
+                        <MemoizedConversationRow
+                          key={c.id}
+                          conversation={c}
+                          active={active}
+                          streaming={streamingStateByConversation[c.id]?.isStreaming ?? false}
+                          query={debouncedQuery.trim()}
+                          bulkSelectMode={bulkSelectMode}
+                          selected={selectedConversationIds.has(c.id)}
+                          onToggleSelect={() => toggleConversationSelected(c.id)}
+                          onSelect={() => {
+                            selectConversation(c.id);
+                            onNavigate?.();
+                          }}
+                          onPin={() => void togglePin(c.id)}
+                          onDelete={() => setDeleteId(c.id)}
+                          onRename={(title) => renameConversation(c.id, title)}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Empty state */}
-              {visible.grouped.length === 0 && !loading && (
+              {visible.grouped.length === 0 && visible.orphans.length === 0 && !loading && (
                 <div className="px-2 py-6 text-xs text-muted-foreground text-center">
                   {debouncedQuery ? (
                     <div className="flex flex-col items-center gap-1.5">
@@ -427,17 +547,25 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
           variant="outline"
           size="sm"
           className="w-full justify-start text-xs h-8 px-2.5 gap-2 min-w-0"
-          onClick={onOpenCommand}
+          onClick={() => {
+            onNavigate?.();
+            onOpenCommand?.();
+          }}
         >
           <Search className="size-3.5 shrink-0" />
           <span className="truncate flex-1 text-start min-w-0">{t("quick_switch")}</span>
-          <Badge variant="secondary" className="ms-auto text-[10px] font-mono shrink-0">⌘K</Badge>
+          <Badge variant="secondary" className="ms-auto text-[10px] font-mono shrink-0">
+            {isMac ? "⌘K" : "Ctrl K"}
+          </Badge>
         </Button>
         <Button
           variant="ghost"
           size="sm"
           className="w-full justify-start text-xs h-8 px-2.5 gap-2 min-w-0"
-          onClick={onOpenSettings}
+          onClick={() => {
+            onNavigate?.();
+            onOpenSettings?.();
+          }}
         >
           <Settings className="size-3.5 shrink-0" />
           <span className="truncate flex-1 text-start min-w-0">{t("settings")}</span>
@@ -458,9 +586,38 @@ export const Sidebar = React.memo(function Sidebar({ onNavigate, onOpenSettings,
               className="bg-destructive text-white hover:bg-destructive/90"
               onClick={async () => {
                 if (!deleteId) return;
-                await deleteConversation(deleteId);
+                const ok = await deleteConversation(deleteId);
                 setDeleteId(null);
-                toast.success(t("delete"));
+                if (ok) toast.success(t("delete"));
+              }}
+            >
+              {t("delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={bulkDeleteConfirmOpen} onOpenChange={setBulkDeleteConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("delete_conversation_title")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("delete_conversation_desc")} ({selectedConversationIds.size})
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={async () => {
+                const ids = Array.from(selectedConversationIds).filter(
+                  (id) => !id.startsWith("pending-"),
+                );
+                setBulkDeleteConfirmOpen(false);
+                if (ids.length > 0) {
+                  await bulkDeleteConversations(ids);
+                }
+                setBulkSelectMode(false);
               }}
             >
               {t("delete")}
@@ -501,6 +658,9 @@ function ConversationRow({
   active,
   streaming,
   query,
+  bulkSelectMode,
+  selected,
+  onToggleSelect,
   onSelect,
   onPin,
   onDelete,
@@ -510,10 +670,13 @@ function ConversationRow({
   active: boolean;
   streaming: boolean;
   query: string;
+  bulkSelectMode: boolean;
+  selected: boolean;
+  onToggleSelect: () => void;
   onSelect: () => void;
   onPin: () => void;
   onDelete: () => void;
-  onRename: (title: string) => Promise<void>;
+  onRename: (title: string) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
   const generateTitle = useAppStore((s) => s.generateConversationTitle);
@@ -572,9 +735,13 @@ function ConversationRow({
     }
     setSaving(true);
     try {
-      await onRename(next);
-      setEditing(false);
-      toast.success(t("renamed"));
+      const ok = await onRename(next);
+      if (ok) {
+        setEditing(false);
+        toast.success(t("renamed"));
+      } else {
+        cancel();
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("rename_failed"));
       cancel();
@@ -592,24 +759,48 @@ function ConversationRow({
         active
           ? "bg-sidebar-accent text-foreground font-medium"
           : "text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground",
+        bulkSelectMode && selected && "bg-brand/10 text-foreground",
         editing && "cursor-default",
         isPending && "opacity-60 italic",
       )}
-      onClick={() => { if (!editing) onSelect(); }}
+      onClick={() => {
+        if (editing) return;
+        if (bulkSelectMode) {
+          if (!isPending) onToggleSelect();
+          return;
+        }
+        onSelect();
+      }}
       role="button"
       tabIndex={0}
+      aria-pressed={bulkSelectMode ? selected : undefined}
       onKeyDown={(e) => {
         if (editing) return;
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelect(); }
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (bulkSelectMode) {
+            if (!isPending) onToggleSelect();
+          } else {
+            onSelect();
+          }
+        }
       }}
     >
-      <MessageSquare
-        className={cn(
-          "size-3.5 shrink-0 transition-colors",
-          active ? "text-brand" : "text-muted-foreground/60 group-hover:text-foreground",
-          isPending && "text-muted-foreground/40",
-        )}
-      />
+      {bulkSelectMode && !isPending ? (
+        selected ? (
+          <CheckSquare className="size-3.5 shrink-0 text-brand" />
+        ) : (
+          <Square className="size-3.5 shrink-0 text-muted-foreground/60" />
+        )
+      ) : (
+        <MessageSquare
+          className={cn(
+            "size-3.5 shrink-0 transition-colors",
+            active ? "text-brand" : "text-muted-foreground/60 group-hover:text-foreground",
+            isPending && "text-muted-foreground/40",
+          )}
+        />
+      )}
       <div className="flex-1 min-w-0">
         {editing ? (
           <Input
@@ -640,7 +831,7 @@ function ConversationRow({
       </div>
 
       {/* Hover actions */}
-      {!editing && (
+      {!editing && !bulkSelectMode && (
         <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
           {!isPending && (
             <Button
@@ -686,6 +877,8 @@ const MemoizedConversationRow = React.memo(ConversationRow, (prev, next) => {
     prev.active === next.active &&
     prev.streaming === next.streaming &&
     prev.query === next.query &&
+    prev.bulkSelectMode === next.bulkSelectMode &&
+    prev.selected === next.selected &&
     prev.conversation.id === next.conversation.id &&
     prev.conversation.title === next.conversation.title &&
     prev.conversation.pinned === next.conversation.pinned &&

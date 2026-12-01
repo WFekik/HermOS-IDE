@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import { motion } from "framer-motion";
 import {
   Folder,
   FileText,
@@ -10,7 +9,10 @@ import {
   Moon,
   Monitor,
   Scissors,
+  Terminal,
+  Square,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,9 +26,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAppStore } from "@/stores/app-store";
-import { useThemeToggle } from "@/hooks/use-theme-toggle";
 import { useShallow } from "zustand/react/shallow";
+import { useThemeToggle } from "@/hooks/use-theme-toggle";
 import { cn } from "@/lib/utils";
+import { AGENT_MODES } from "@/lib/agent-modes";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { resolveEffectiveMaxInputBudget } from "@/lib/ai/context";
 import { aggregateMessageStats } from "@/lib/message-stats";
@@ -40,9 +43,11 @@ export function StatusBar() {
   const isStreaming = useAppStore((s) => s.isStreaming);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const composerMode = useAppStore((s) => s.composerMode);
+  const setComposerMode = useAppStore((s) => s.setComposerMode);
   const selectedProvider = useAppStore((s) => s.selectedProvider);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const providers = useAppStore((s) => s.providers);
+  const editorCursor = useAppStore((s) => s.editorCursor);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
   const setSettingsTab = useAppStore((s) => s.setSettingsTab);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
@@ -72,13 +77,33 @@ export function StatusBar() {
   // don't report usage; the selector returns only primitives so `useShallow`
   // keeps this stable across streaming flushes that replace `messages`
   // without changing totals.
-  const { tokensIn, tokensOut, totalTokens, lastPromptTokens, lastPromptTokensEstimated, cacheReadsTotal, cacheWritesTotal, costValue, costUnknown } =
-    useAppStore(
-      useShallow((s) =>
-        aggregateMessageStats(s.messages, s.selectedProvider, s.selectedModel, s.providers),
+  const {
+    tokensIn,
+    tokensOut,
+    totalTokens,
+    lastPromptTokens,
+    lastPromptTokensEstimated,
+    cacheReadsTotal,
+    cacheWritesTotal,
+    costValue,
+    costUnknown,
+  } = useAppStore(
+    useShallow((s) =>
+      aggregateMessageStats(
+        s.messages,
+        s.selectedProvider,
+        s.selectedModel,
+        s.providers,
       ),
-    );
+    ),
+  );
   const cost = { value: costValue, unknown: costUnknown };
+
+  const cycleComposerMode = React.useCallback(() => {
+    const idx = AGENT_MODES.findIndex((m) => m.value === composerMode);
+    const next = AGENT_MODES[(idx + 1) % AGENT_MODES.length];
+    if (next) setComposerMode(next.value);
+  }, [composerMode, setComposerMode]);
 
   // Context window: look up the current model's max context window from the
   // provider catalog. Resolves dynamically (selected model, else first
@@ -180,11 +205,31 @@ export function StatusBar() {
               <FileText className="size-3 text-muted-foreground" />
               <span className="max-w-[220px] truncate text-foreground/80">{activeFile}</span>
             </StatusBarItem>
+            {editorCursor && (
+              <>
+                <Separator orientation="vertical" className="h-3 hidden lg:block" />
+                <StatusBarItem
+                  onClick={() => {
+                    setRightPanelTab("files");
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(new CustomEvent("hermos:go-to-line"));
+                    }
+                  }}
+                  tooltip={t("cmd_go_to_line")}
+                  className="hidden lg:flex"
+                >
+                  <span className="tabular-nums text-foreground/80">
+                    {t("status_line_col", { line: editorCursor.line, col: editorCursor.col })}
+                  </span>
+                </StatusBarItem>
+              </>
+            )}
           </>
         )}
 
         <Separator orientation="vertical" className="h-3 hidden lg:block" />
         <StatusBarItem
+          onClick={cycleComposerMode}
           tooltip={t("status_agent_mode_tooltip", { mode: t(composerMode) || composerMode })}
           className="hidden lg:flex"
         >
@@ -219,6 +264,7 @@ export function StatusBar() {
 
       {/* Right group */}
       <div className="flex items-center gap-1.5 min-w-0">
+        <BackgroundCommandsSlot mounted={mounted} />
         <StatusBarItem
           onClick={() => {
             setSettingsTab("providers");
@@ -242,7 +288,7 @@ export function StatusBar() {
           className="hidden lg:flex"
         >
           <span className="text-muted-foreground">Σ</span>
-          <span className="text-foreground/80">{fmtTokens(totalTokens)} tok</span>
+          <span className="text-foreground/80">{t("status_tokens_short", { tokens: fmtTokens(totalTokens) })}</span>
           <span className="text-muted-foreground/60">·</span>
           <span className={costColorClass}>{costStr}</span>
         </StatusBarItem>
@@ -297,16 +343,10 @@ function StreamingDots() {
       aria-label={t("status_agent_working")}
     >
       {[0, 1, 2].map((i) => (
-        <motion.span
+        <span
           key={i}
-          className="size-1 rounded-full bg-brand"
-          animate={{ opacity: [0.35, 1, 0.35], y: [0, -1.5, 0] }}
-          transition={{
-            duration: 0.9,
-            repeat: Infinity,
-            delay: i * 0.18,
-            ease: "easeInOut",
-          }}
+          className="size-1 rounded-full bg-brand hermos-dot-wave"
+          style={{ animationDelay: `${i * 0.18}s` }}
         />
       ))}
     </div>
@@ -352,6 +392,277 @@ function StatusBarItem({
         {tooltip}
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+function formatBgElapsed(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${rem}s`;
+}
+
+const BackgroundCommandsSlot = React.memo(function BackgroundCommandsSlot({
+  mounted,
+}: {
+  mounted: boolean;
+}) {
+  const backgroundCommands = useAppStore((s) => s.backgroundCommands);
+  const fetchBackgroundCommands = useAppStore((s) => s.fetchBackgroundCommands);
+  const stopBackgroundCommand = useAppStore((s) => s.stopBackgroundCommand);
+  const stopAllBackgroundCommands = useAppStore((s) => s.stopAllBackgroundCommands);
+  const clearRecentBackgroundCommands = useAppStore((s) => s.clearRecentBackgroundCommands);
+  const bgToolCacheRef = React.useRef<{
+    convId: string | null;
+    len: number;
+    streamingId: string | null;
+    streamingToolCalls: unknown;
+    recentCompleted: unknown;
+    result: boolean;
+  } | null>(null);
+  const hasUnreconciledBgTool = useAppStore(
+    React.useCallback((s) => {
+      if (s.backgroundCommands.running.length > 0) return false;
+      const lastMsg = s.messages[s.messages.length - 1];
+      const cache = bgToolCacheRef.current;
+      if (
+        cache &&
+        s.isStreaming &&
+        s.streamingMessageId &&
+        cache.convId === s.activeConversationId &&
+        cache.len === s.messages.length &&
+        cache.streamingId === s.streamingMessageId &&
+        lastMsg?.id === s.streamingMessageId &&
+        lastMsg?.liveToolCalls === cache.streamingToolCalls &&
+        cache.recentCompleted === s.backgroundCommands.recentCompleted
+      ) {
+        return cache.result;
+      }
+      const found = s.messages.some((m) =>
+        m.liveToolCalls?.some(
+          (tc) =>
+            tc.result !== undefined &&
+            typeof tc.result === "object" &&
+            tc.result !== null &&
+            ((tc.result as { running?: boolean }).running === true ||
+              (tc.result as { status?: string }).status === "running") &&
+            typeof (tc.result as { commandId?: unknown }).commandId === "string",
+        ),
+      );
+      bgToolCacheRef.current = {
+        convId: s.activeConversationId,
+        len: s.messages.length,
+        streamingId: s.streamingMessageId,
+        streamingToolCalls: lastMsg?.id === s.streamingMessageId ? lastMsg?.liveToolCalls : undefined,
+        recentCompleted: s.backgroundCommands.recentCompleted,
+        result: found,
+      };
+      return found;
+    }, []),
+  );
+
+  // Poll /api/workspace/commands only while background commands are active or
+  // an unreconciled background tool card exists; idle tabs consume 0% CPU.
+  const shouldPollBg = mounted && (backgroundCommands.running.length > 0 || hasUnreconciledBgTool);
+  React.useEffect(() => {
+    if (!shouldPollBg) return;
+    void fetchBackgroundCommands();
+    const id = window.setInterval(() => {
+      void fetchBackgroundCommands();
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [shouldPollBg, fetchBackgroundCommands]);
+
+  if (backgroundCommands.running.length === 0 && backgroundCommands.recentCompleted.length === 0) {
+    return null;
+  }
+
+  return (
+    <>
+      <BackgroundCommandsIndicator
+        running={backgroundCommands.running}
+        recentCompleted={backgroundCommands.recentCompleted}
+        onStop={(cmdId, convId) => void stopBackgroundCommand(cmdId, convId)}
+        onStopAll={() => void stopAllBackgroundCommands()}
+        onClearRecent={() => void clearRecentBackgroundCommands()}
+      />
+      <Separator orientation="vertical" className="h-3" />
+    </>
+  );
+});
+
+function BackgroundCommandsIndicator({
+  running,
+  recentCompleted,
+  onStop,
+  onStopAll,
+  onClearRecent,
+}: {
+  running: import("@/lib/types").BackgroundCommandStatusItem[];
+  recentCompleted: import("@/lib/types").BackgroundCommandStatusItem[];
+  onStop: (commandId: string, conversationId: string) => void;
+  onStopAll: () => void;
+  onClearRecent: () => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = React.useState(false);
+  const [now, setNow] = React.useState(() => Date.now());
+
+  React.useEffect(() => {
+    if (!open || running.length === 0) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [open, running.length]);
+
+  const countLabel = running.length > 0
+    ? t("bg_commands_running_count", { count: running.length })
+    : t("bg_commands_recent_count", { count: recentCompleted.length });
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-testid="bg-commands-trigger"
+              aria-label={t("bg_commands_trigger_aria", { label: countLabel })}
+              className={cn(
+                "flex items-center gap-1.5 px-1.5 py-0.5 rounded transition-colors",
+                "hover:bg-accent/70 hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                running.length > 0 ? "text-emerald-600 dark:text-emerald-400 font-medium" : "text-muted-foreground",
+              )}
+            >
+              <span
+                className={cn(
+                  "size-1.5 rounded-full shrink-0",
+                  running.length > 0 ? "bg-emerald-500 animate-pulse" : "bg-muted-foreground/60",
+                )}
+              />
+              <Terminal className="size-3 shrink-0" />
+              <span>{countLabel}</span>
+            </button>
+          </PopoverTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top" className="text-[11px] font-mono">
+          {t("bg_commands_title")}
+        </TooltipContent>
+      </Tooltip>
+      <PopoverContent side="top" align="end" className="w-80 p-0 text-xs">
+        <div className="flex items-center gap-2 border-b px-3 py-2">
+          <Terminal className="size-3.5 text-brand shrink-0" />
+          <span className="font-semibold">{t("bg_commands_title")}</span>
+          <div className="ms-auto flex items-center gap-1">
+            {running.length > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent"
+                onClick={onStopAll}
+              >
+                {t("bg_commands_stop_all")}
+              </Button>
+            )}
+            {recentCompleted.length > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-2 text-[11px] text-muted-foreground"
+                onClick={onClearRecent}
+              >
+                {t("clear")}
+              </Button>
+            )}
+          </div>
+        </div>
+
+        <div className="max-h-72 overflow-y-auto divide-y">
+          {running.length > 0 && (
+            <div className="p-2 space-y-1.5">
+              <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                {t("bg_commands_running_header", { count: running.length })}
+              </div>
+              {running.map((cmd) => {
+                const liveElapsed = cmd.startedAt > 0 ? Math.max(cmd.elapsedMs, now - cmd.startedAt) : cmd.elapsedMs;
+                return (
+                  <div
+                    key={cmd.commandId}
+                    className="flex items-center gap-2 rounded-md border border-border/50 bg-muted/30 px-2 py-1.5"
+                  >
+                    <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-[11px] truncate text-foreground" title={cmd.command}>
+                        {cmd.command}
+                      </div>
+                      <div className="text-[10px] text-muted-foreground tabular-nums">
+                        {formatBgElapsed(liveElapsed)}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={t("bg_commands_stop_aria", { command: cmd.command })}
+                      className="h-6 px-2 text-[10px] font-mono border border-border/60 bg-background/80 text-foreground/85 hover:bg-accent hover:text-foreground shrink-0"
+                      onClick={() => onStop(cmd.commandId, cmd.conversationId)}
+                    >
+                      <Square className="size-2.5 fill-current me-1" />
+                      {t("stop")}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {recentCompleted.length > 0 && (
+            <div className="p-2 space-y-1.5">
+              <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                {t("bg_commands_recent_header", { count: recentCompleted.length })}
+              </div>
+              {recentCompleted.map((cmd) => {
+                const badgeClass =
+                  cmd.status === "completed"
+                    ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20"
+                    : cmd.status === "failed"
+                      ? "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20"
+                      : "bg-muted text-muted-foreground border-border/50";
+                const statusLabel =
+                  cmd.status === "completed"
+                    ? t("bg_cmd_completed")
+                    : cmd.status === "failed"
+                      ? t("bg_cmd_failed")
+                      : t("bg_cmd_stopped");
+                return (
+                  <div
+                    key={cmd.commandId}
+                    className="flex items-center gap-2 rounded-md px-2 py-1 text-[11px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono truncate text-foreground/85" title={cmd.command}>
+                        {cmd.command}
+                      </div>
+                      {typeof cmd.exitCode === "number" && (
+                        <div className="text-[10px] text-muted-foreground font-mono">
+                          {t("exit_code", { code: cmd.exitCode })}
+                        </div>
+                      )}
+                    </div>
+                    <Badge variant="outline" className={cn("text-[9px] h-4 font-mono shrink-0", badgeClass)}>
+                      {statusLabel}
+                    </Badge>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 

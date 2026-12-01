@@ -23,6 +23,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { useAppStore } from "@/stores/app-store";
+import { baseFileName, isMediaFilePath } from "@/lib/dock-tabs";
 import { useTranslation } from "@/hooks/use-translation";
 import type { LiveToolCall } from "@/stores/app-store";
 import { CodeBlock } from "@/components/ide/code-block";
@@ -50,7 +51,8 @@ import type { UIMessage } from "@/stores/app-store";
  * streaming frame without any behavioural difference.
  */
 const sanitizeCache = new Map<string, string>();
-function cachedSanitize(content: string): string {
+function cachedSanitize(content: string, useCache = true): string {
+  if (!useCache) return sanitizeContent(content);
   const prev = sanitizeCache.get(content);
   if (prev !== undefined) return prev;
   const out = sanitizeContent(content);
@@ -60,7 +62,8 @@ function cachedSanitize(content: string): string {
 }
 
 const sanitizeThinkingCache = new Map<string, string>();
-function cachedSanitizeThinking(content: string): string {
+function cachedSanitizeThinking(content: string, useCache = true): string {
+  if (!useCache) return sanitizeThinkingContent(content);
   const prev = sanitizeThinkingCache.get(content);
   if (prev !== undefined) return prev;
   const out = sanitizeThinkingContent(content);
@@ -200,7 +203,7 @@ export function mergeSegments(
     } else {
       result.push({
         kind: seg.kind,
-        id: seg.id || `${seg.kind}-${Math.random()}`,
+        id: seg.id || `${seg.kind}-${result.length}`,
         content,
       });
     }
@@ -329,11 +332,11 @@ function SegmentedMessageRenderer({
         }
         const seg = item.seg;
         if (seg.kind === "thinking") {
-          const sanitized = cachedSanitizeThinking(seg.content ?? "");
+          const isLiveThinking = streaming && seg === last;
+          const sanitized = cachedSanitizeThinking(seg.content ?? "", !isLiveThinking);
           if (!sanitized && !streaming) {
             return null;
           }
-          const isLiveThinking = streaming && seg === last;
           const isExpanded = thinkingExpanded[seg.id] ?? isLiveThinking;
           return (
             <ThinkingBlock
@@ -347,13 +350,13 @@ function SegmentedMessageRenderer({
           );
         }
         if (seg.kind === "text") {
+          const isLiveText = streaming && seg === last;
           const rawContent = message.role === "user" ? formatUserMessageForDisplay(seg.content ?? "") : (seg.content ?? "");
-          const sanitized = cachedSanitize(rawContent);
-          const showCursor = streaming && seg === last;
+          const sanitized = cachedSanitize(rawContent, !isLiveText);
           return (
             <div key={seg.id} className="overflow-hidden">
-              <MarkdownContent content={sanitized} streaming={streaming && seg === last} />
-              {showCursor && sanitized.trim() !== "" && <StreamingCursor />}
+              <MarkdownContent content={sanitized} streaming={isLiveText} />
+              {isLiveText && sanitized.trim() !== "" && <StreamingCursor />}
             </div>
           );
         }
@@ -382,21 +385,20 @@ function SegmentedMessageRenderer({
 
   return (
     <div className="space-y-2 overflow-hidden">
-      {showTurnBlock ? (
-        <>
-          <AgentWorkBlock
-            open={workOpen}
-            onOpenChange={setWorkOpen}
-            durationMs={message.latencyMs}
-            stepCount={stepCount}
-          >
-            {groupedItems.slice(0, resultIdx).map((item, i) => renderGroupedItem(item, i))}
-          </AgentWorkBlock>
-          {renderGroupedItem(groupedItems[resultIdx], resultIdx)}
-        </>
-      ) : (
-        groupedItems.map((item, idx) => renderGroupedItem(item, idx))
-      )}
+      {showTurnBlock
+        ? [
+            <AgentWorkBlock
+              key="agent-work-trace"
+              open={workOpen}
+              onOpenChange={setWorkOpen}
+              durationMs={message.latencyMs}
+              stepCount={stepCount}
+            >
+              {groupedItems.slice(0, resultIdx).map((item, i) => renderGroupedItem(item, i))}
+            </AgentWorkBlock>,
+            renderGroupedItem(groupedItems[resultIdx], resultIdx),
+          ]
+        : groupedItems.map((item, idx) => renderGroupedItem(item, idx))}
       {(() => {
         const atts = getEffectiveAttachments(message);
         return atts.length > 0 ? (
@@ -577,16 +579,10 @@ function StreamingCursor() {
       aria-hidden
     >
       {[0, 1, 2].map((i) => (
-        <motion.span
+        <span
           key={i}
-          className="inline-block size-[3px] rounded-full bg-brand"
-          animate={{ opacity: [0.3, 1, 0.3], y: [0, -1, 0] }}
-          transition={{
-            duration: 0.85,
-            repeat: Infinity,
-            delay: i * 0.12,
-            ease: "easeInOut",
-          }}
+          className="inline-block size-[3px] rounded-full bg-brand hermos-dot-wave"
+          style={{ animationDelay: `${i * 120}ms` }}
         />
       ))}
     </span>
@@ -632,37 +628,48 @@ export function isSafeMarkdownImageHref(src: unknown): string | null {
 }
 
 const markdownImageRenderer = ({ src, alt }: { src?: unknown; alt?: unknown }) => {
-  // Bounded thumbnail that never blows out the chat column, but links to
-  // the full image so diagrams stay readable (reuses the browser tab
-  // instead of a second lightbox implementation).
   const rawSrc = typeof src === "string" ? src.trim() : "";
   const safeHref = isSafeMarkdownImageHref(rawSrc);
   let resolvedSrc: string | null = null;
+  let relFilePath: string | undefined;
   if (safeHref) {
     const isRemoteOrInternal = /^(https?:|data:|blob:|\/)/i.test(safeHref);
-    resolvedSrc = isRemoteOrInternal
-      ? safeHref
-      : `/api/workspace/file?raw=true&path=${encodeURIComponent(safeHref.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, ""))}`;
+    if (!isRemoteOrInternal) {
+      relFilePath = safeHref.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "");
+      resolvedSrc = `/api/workspace/file?raw=true&path=${encodeURIComponent(relFilePath)}`;
+    } else {
+      resolvedSrc = safeHref;
+    }
   }
   if (!resolvedSrc) return null;
-  const imgEl = (
-    <img
-      src={resolvedSrc}
-      alt={(alt as string) || "Image"}
-      className="max-h-64 w-auto max-w-full object-contain hover:scale-[1.02] transition-transform rounded"
-      loading="lazy"
-    />
-  );
+  const imgTitle =
+    typeof alt === "string" && alt.trim()
+      ? alt.trim()
+      : relFilePath
+        ? baseFileName(relFilePath)
+        : "Image";
   return (
-    <a
-      href={resolvedSrc}
-      target="_blank"
-      rel="noopener noreferrer"
-      title={typeof alt === "string" && alt ? `${alt} — open full size` : "Open full size"}
-      className="inline-block my-1 max-w-sm overflow-hidden rounded-md border border-border/70 shadow-xs hover:border-brand/50 transition-colors"
+    <button
+      type="button"
+      onClick={() => {
+        useAppStore.getState().openMediaDockTab({
+          key: relFilePath ? `file:${relFilePath}` : rawSrc.slice(0, 120),
+          src: resolvedSrc,
+          title: imgTitle,
+          filePath: relFilePath,
+          scope: relFilePath ? "project" : "conversation",
+        });
+      }}
+      title={`${imgTitle} — open in Media tab`}
+      className="inline-block my-1 max-w-sm overflow-hidden rounded-md border border-border/70 shadow-xs hover:border-brand/50 transition-colors cursor-pointer"
     >
-      {imgEl}
-    </a>
+      <img
+        src={resolvedSrc}
+        alt={(alt as string) || "Image"}
+        className="max-h-64 w-auto max-w-full object-contain hover:scale-[1.02] transition-transform rounded"
+        loading="lazy"
+      />
+    </button>
   );
 };
 
@@ -760,6 +767,7 @@ const markdownComponents: Components = {
         cleanPath.includes("walkthrough") ||
         cleanPath.includes("artifacts")
       );
+      const isMedia = isMediaFilePath(cleanPath);
       return (
         <button
           type="button"
@@ -770,6 +778,13 @@ const markdownComponents: Components = {
               store.addArtifact(cleanPath);
               store.setRightPanelTab("artifacts");
               store.setRightPanelOpen(true);
+            } else if (isMedia) {
+              store.openMediaDockTab({
+                key: `file:${cleanPath}`,
+                src: `/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`,
+                title: baseFileName(cleanPath),
+                filePath: cleanPath,
+              });
             } else {
               store.openFileTab(cleanPath);
             }
@@ -1721,34 +1736,33 @@ export function getEffectiveAttachments(message: UIMessage): AttachmentDTO[] {
 }
 
 function AttachmentBlock({ att, isUser }: { att: AttachmentDTO; isUser?: boolean }) {
-  const { t } = useTranslation();
-  const [expanded, setExpanded] = React.useState(false);
-  const closeRef = React.useRef<HTMLButtonElement>(null);
-  const isImage = att.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(att.name || att.path || "");
-  const src = att.path && !att.id
-    ? `/api/workspace/file?raw=true&path=${encodeURIComponent(att.path.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, ""))}`
+  const isImage = att.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/i.test(att.name || att.path || "");
+  const cleanPath = att.path
+    ? att.path.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "")
+    : undefined;
+  const src = cleanPath && !att.id
+    ? `/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`
     : `/api/attachments/${att.id}`;
   const ext = att.name.split(".").pop()?.toLowerCase() ?? "";
-  // Lightbox a11y: Escape closes, initial focus lands on Close, focus
-  // returns to the thumbnail on teardown.
-  React.useEffect(() => {
-    if (!expanded) return;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setExpanded(false);
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [expanded]);
   if (isImage) {
     return (
       <div className={cn("overflow-hidden inline-block", isUser ? "my-1" : "my-2")}>
         <div className="relative group inline-block">
           <button
             type="button"
-            onClick={() => setExpanded(true)}
+            onClick={() => {
+              useAppStore.getState().openMediaDockTab({
+                key: att.id ? `att:${att.id}` : `att:${cleanPath ?? att.name}`,
+                src,
+                title: att.name || "Image",
+                filePath: cleanPath,
+                mimeType: att.type || undefined,
+                sizeBytes: att.size,
+                scope: "conversation",
+              });
+            }}
             className="group relative block rounded-lg overflow-hidden border border-border/70 bg-muted/20 hover:border-brand/50 transition-all cursor-pointer shadow-xs"
-            title={att.name}
+            title={`${att.name} — open in Media tab`}
           >
             <img
               src={src}
@@ -1765,48 +1779,6 @@ function AttachmentBlock({ att, isUser }: { att: AttachmentDTO; isUser?: boolean
           )}
           {isUser && <span className="sr-only">{att.name} ({formatBytes(att.size)})</span>}
         </div>
-
-        {expanded && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
-            onClick={() => setExpanded(false)}
-            role="dialog"
-            aria-modal="true"
-            aria-label={att.name}
-          >
-            <div
-              className="relative max-w-3xl max-h-[85vh] overflow-hidden rounded-xl bg-card p-3 shadow-2xl border border-border"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <img
-                src={src}
-                alt={att.name}
-                className="max-h-[70vh] w-auto object-contain rounded-lg mx-auto"
-              />
-              <div className="flex items-center justify-between px-2 pt-2.5 text-xs text-muted-foreground">
-                <span className="truncate max-w-xs">{att.name} ({formatBytes(att.size)})</span>
-                <div className="flex items-center gap-2">
-                  <a
-                    href={src}
-                    download={att.name}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-muted hover:bg-muted/80 text-foreground transition-colors text-xs font-medium"
-                  >
-                    <Download className="size-3" />
-                    <span>{t("download")}</span>
-                  </a>
-                  <button
-                    ref={closeRef}
-                    type="button"
-                    onClick={() => setExpanded(false)}
-                    className="px-2.5 py-1 rounded-md hover:bg-muted text-foreground transition-colors cursor-pointer text-xs"
-                  >
-                    {t("close")}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     );
   }
@@ -1907,16 +1879,62 @@ const ThinkingMarkdown = React.memo(
   (a, b) => a.content === b.content && !!a.streaming === !!b.streaming,
 );
 
+function splitMarkdownAtSafeBoundary(text: string): [string, string] {
+  if (text.length < 400) return ["", text];
+  const lines = text.split("\n");
+  let inFence = false;
+  let lastSafeLine = -1;
+  for (let i = 0; i < lines.length - 1; i++) {
+    const trimmed = lines[i].trimStart();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+    }
+    if (!inFence && lines[i] === "" && i > 0 && i + 1 < lines.length) {
+      const prev = lines[i - 1];
+      const next = lines[i + 1];
+      const listOrBlock = /^\s*(?:[-*+]|\d+\.|>|\||```|~~~)/;
+      if (!listOrBlock.test(prev) && !listOrBlock.test(next)) {
+        lastSafeLine = i;
+      }
+    }
+  }
+  if (lastSafeLine <= 0) return ["", text];
+  const prefix = lines.slice(0, lastSafeLine).join("\n");
+  const tail = lines.slice(lastSafeLine + 1).join("\n");
+  return [prefix, tail];
+}
+
+const MemoSettledMarkdown = React.memo(
+  function MemoSettledMarkdown({ content, components }: { content: string; components: Components }) {
+    const preprocessed = React.useMemo(() => preprocessContent(content), [content]);
+    return (
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        {preprocessed}
+      </ReactMarkdown>
+    );
+  },
+  (a, b) => a.content === b.content && a.components === b.components,
+);
+
 function StreamingThinkingMarkdown({ trimmed, components }: { trimmed: string; components: Components }) {
   const deferred = React.useDeferredValue(trimmed);
-  const preprocessed = React.useMemo(
-    () => (deferred ? preprocessContent(deferred) : ""),
+  const [prefix, tail] = React.useMemo(
+    () => (deferred ? splitMarkdownAtSafeBoundary(deferred) : ["", ""]),
     [deferred],
   );
+  const preprocessedTail = React.useMemo(
+    () => (tail ? preprocessContent(tail) : ""),
+    [tail],
+  );
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {preprocessed}
-    </ReactMarkdown>
+    <>
+      {prefix ? <MemoSettledMarkdown content={prefix} components={components} /> : null}
+      {preprocessedTail ? (
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+          {preprocessedTail}
+        </ReactMarkdown>
+      ) : null}
+    </>
   );
 }
 
@@ -2039,41 +2057,48 @@ const MarkdownContent = React.memo(
     const components = useMarkdownComponents(isStreaming);
     if (!trimmed) return null;
     return (
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ duration: 0.15 }}
-        className="prose-sm max-w-none text-sm text-foreground/90"
-      >
-        {isStreaming ? (
-          <StreamingMarkdown trimmed={trimmed} components={components} />
-        ) : (
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-            {preprocessContent(trimmed)}
-          </ReactMarkdown>
-        )}
-      </motion.div>
+      <div className="prose-sm max-w-none text-sm text-foreground/90">
+        <StreamingMarkdown trimmed={trimmed} components={components} live={isStreaming} />
+      </div>
     );
   },
   (a, b) => a.content === b.content && !!a.streaming === !!b.streaming,
 );
 
 /**
- * While SSE tokens keep arriving, defer the markdown source so the heavy
- * preprocess + parse pass runs at transition priority and never blocks the
- * main thread (~1 frame lag behind the raw text). Deferred rendering is only
- * used on the streaming path; static content parses synchronously.
+ * While SSE tokens keep arriving, defer the markdown source and split off
+ * already-settled paragraph blocks so each token only re-parses the active tail.
+ * Using the same component structure across `live` -> settled preserves DOM nodes
+ * with zero unmount flicker on turn completion.
  */
-function StreamingMarkdown({ trimmed, components }: { trimmed: string; components: Components }) {
+function StreamingMarkdown({
+  trimmed,
+  components,
+  live = true,
+}: {
+  trimmed: string;
+  components: Components;
+  live?: boolean;
+}) {
   const deferred = React.useDeferredValue(trimmed);
-  const preprocessed = React.useMemo(
-    () => (deferred ? preprocessContent(deferred) : ""),
-    [deferred],
+  const activeSource = live ? deferred : trimmed;
+  const [prefix, tail] = React.useMemo(
+    () => (activeSource ? splitMarkdownAtSafeBoundary(activeSource) : ["", ""]),
+    [activeSource],
+  );
+  const preprocessedTail = React.useMemo(
+    () => (tail ? preprocessContent(tail) : ""),
+    [tail],
   );
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {preprocessed}
-    </ReactMarkdown>
+    <>
+      {prefix ? <MemoSettledMarkdown content={prefix} components={components} /> : null}
+      {preprocessedTail ? (
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+          {preprocessedTail}
+        </ReactMarkdown>
+      ) : null}
+    </>
   );
 }
 
@@ -2086,9 +2111,10 @@ export { MarkdownContent };
  */
 export const FileOpBlock = React.memo(function FileOpBlock({ tc }: { tc: LiveToolCall }) {
   const { t } = useTranslation();
-  const activeWorkspace = useAppStore((s) => s.activeWorkspace);
+  const wsName = useAppStore((s) => s.activeWorkspace?.name || "workspace");
   const setActiveArtifactPath = useAppStore((s) => s.setActiveArtifactPath);
   const addArtifact = useAppStore((s) => s.addArtifact);
+  const openFileTab = useAppStore((s) => s.openFileTab);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
   const setRightPanelOpen = useAppStore((s) => s.setRightPanelOpen);
   const args = React.useMemo(() => tc.parsedArgs ?? safeParse(tc.args), [tc.parsedArgs, tc.args]);
@@ -2099,17 +2125,16 @@ export const FileOpBlock = React.memo(function FileOpBlock({ tc }: { tc: LiveToo
   const displayPath = React.useMemo(() => {
     if (!filePath) return null;
     if (isDir && (filePath === "." || filePath === "./")) {
-      return activeWorkspace?.name || "workspace";
+      return wsName;
     }
     return filePath;
-  }, [filePath, isDir, activeWorkspace?.name]);
+  }, [filePath, isDir, wsName]);
   const ext = React.useMemo(() => {
     const p = filePath ?? "";
     const parts = p.split(".");
     return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : "";
   }, [filePath]);
-  // read_file has no expand toggle — content is shown in the right panel.
-  // It stays collapsed inline and shows the L badge in the collapsed row.
+  // read_file stays collapsed inline; clicking opens the file in the right panel when path is known.
   const isNoToggle = tc.name === "read_file";
   const isArtifactOp = tc.name === "create_artifact";
   const isDelete = tc.name === "remove_file" || tc.name === "delete";
@@ -2139,24 +2164,56 @@ export const FileOpBlock = React.memo(function FileOpBlock({ tc }: { tc: LiveToo
     () => computeDiffStats(tc.name, tc.result, args),
     [tc.name, tc.result, args],
   );
+  const canOpenRead = isNoToggle && !!filePath;
+  const isExpanded = !isNoToggle && !isArtifactOp && open;
   return (
-    <div className="group/file-op my-1">
+    <div className={cn("group/file-op my-1", isExpanded ? "w-full" : "w-fit max-w-full")}>
       <button
         type="button"
-        onClick={isNoToggle ? undefined : isArtifactOp ? () => {
-          const res = typeof tc.result === "object" && tc.result ? (tc.result as Record<string, unknown>) : null;
-          const rawPath = String(res?.path ?? filePath ?? "");
-          setActiveArtifactPath(rawPath);
-          addArtifact(rawPath);
-          setRightPanelTab("artifacts");
-          setRightPanelOpen(true);
-        } : () => setOpen((v) => !v)}
+        disabled={isNoToggle && !canOpenRead}
+        onClick={
+          isNoToggle
+            ? canOpenRead
+              ? () => {
+                  openFileTab(filePath);
+                  setRightPanelTab("files");
+                  setRightPanelOpen(true);
+                  window.dispatchEvent(
+                    new CustomEvent("hermos:open-file", {
+                      detail: { path: filePath, line: lineRange?.start, column: 1, side: "left" },
+                    }),
+                  );
+                }
+              : undefined
+            : isArtifactOp
+              ? () => {
+                  const res = typeof tc.result === "object" && tc.result ? (tc.result as Record<string, unknown>) : null;
+                  const rawPath = String(res?.path ?? filePath ?? "");
+                  setActiveArtifactPath(rawPath);
+                  addArtifact(rawPath);
+                  setRightPanelTab("artifacts");
+                  setRightPanelOpen(true);
+                }
+              : () => setOpen((v) => !v)
+        }
         aria-expanded={isNoToggle || isArtifactOp ? undefined : open}
-        aria-label={isNoToggle || isArtifactOp ? undefined : open ? t("collapse") : t("expand")}
+        aria-label={
+          isNoToggle
+            ? canOpenRead
+              ? t("open_file_aria", { path: filePath })
+              : undefined
+            : isArtifactOp
+              ? filePath
+                ? t("open_file_aria", { path: filePath })
+                : undefined
+              : open
+                ? t("collapse")
+                : t("expand")
+        }
         className={cn(
-          "flex w-full items-center gap-1.5 py-1 text-start text-xs rounded-sm px-1 transition-colors",
-          !isNoToggle && "hover:bg-accent/20 cursor-pointer",
-          isNoToggle && "cursor-default",
+          "flex items-center gap-2 py-1.5 text-start text-xs rounded-full bg-muted/45 px-3 transition-colors",
+          isExpanded ? "w-full rounded-xl" : "w-auto max-w-full",
+          (!isNoToggle || canOpenRead) ? "hover:bg-muted/75 cursor-pointer" : "cursor-default",
         )}
       >
         {isNoToggle ? null : status === "running" ? (
@@ -2174,21 +2231,21 @@ export const FileOpBlock = React.memo(function FileOpBlock({ tc }: { tc: LiveToo
         {isSearch ? (
           <>
             <Search className="size-3.5 text-brand shrink-0" />
-            <code className="font-mono text-[11px] truncate min-w-0 flex-1 text-foreground">
+            <code className={cn("font-mono text-[11px] truncate min-w-0 text-foreground", isExpanded ? "flex-1" : "max-w-[44ch]")}>
               {query || tc.name}
             </code>
           </>
         ) : isDir ? (
           <>
             <Folder className="size-3.5 text-amber-500/90 dark:text-amber-400/90 shrink-0" />
-            <code className="font-mono text-[11px] truncate min-w-0 flex-1 text-foreground font-medium">
+            <code className={cn("font-mono text-[11px] truncate min-w-0 text-foreground font-medium", isExpanded ? "flex-1" : "max-w-[44ch]")}>
               {displayPath || "directory"}
             </code>
           </>
         ) : filePath ? (
           <>
             <FileTypeIcon ext={ext} className="size-4 shrink-0" />
-            <code className={cn("font-mono text-[11px] truncate min-w-0 flex-1", isDelete ? "text-red-500/90 dark:text-red-400/90 line-through" : "text-foreground")}>
+            <code className={cn("font-mono text-[11px] truncate min-w-0", isExpanded ? "flex-1" : "max-w-[44ch]", isDelete ? "text-red-500/90 dark:text-red-400/90 line-through" : "text-foreground")}>
               {filePath}
             </code>
             {isCreatedFile && (
@@ -2222,7 +2279,8 @@ export const FileOpBlock = React.memo(function FileOpBlock({ tc }: { tc: LiveToo
         {!isNoToggle && !isArtifactOp && (
           <ChevronRight
             className={cn(
-              "size-3 text-foreground/70 shrink-0 transition-transform ms-auto",
+              "size-3 text-foreground/70 shrink-0 transition-transform",
+              isExpanded ? "ms-auto" : "ms-1",
               open && "rotate-90",
             )}
           />
@@ -2231,8 +2289,8 @@ export const FileOpBlock = React.memo(function FileOpBlock({ tc }: { tc: LiveToo
       <AnimatePresence initial={false}>
         {!isNoToggle && open && (
           <motion.div
-            initial={false}
-            animate={false}
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.15, ease: "easeOut" }}
             className="overflow-hidden ps-5"
@@ -2253,9 +2311,9 @@ interface SubagentBlockProps {
 
 export function SubagentBlock({ tc }: SubagentBlockProps) {
   const { t } = useTranslation();
-  const subagents = useAppStore((s) => s.subagents);
   const setActiveSubagentId = useAppStore((s) => s.setActiveSubagentId);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
+  const setRightPanelOpen = useAppStore((s) => s.setRightPanelOpen);
 
   const parsedArgs = React.useMemo(() => tc.parsedArgs ?? safeParse(tc.args), [tc.parsedArgs, tc.args]);
   const parsedResult: Record<string, unknown> =
@@ -2273,35 +2331,23 @@ export function SubagentBlock({ tc }: SubagentBlockProps) {
     (parsedResult?.subagentId as string | undefined) ||
     (typeof argsRec?.id === "string" ? argsRec.id : undefined) ||
     (typeof argsRec?.subagentId === "string" ? argsRec.subagentId : undefined);
+  const argsName = typeof argsRec?.name === "string" ? argsRec.name : undefined;
 
-  const subagent = React.useMemo(() => {
-    if (subagentId) {
-      return subagents.find((sa) => sa.id === subagentId) ?? null;
-    }
-    const name = parsedArgs?.name;
-    if (name) {
-      return subagents.find((sa) => sa.name === name) ?? null;
-    }
+  const subagent = useAppStore((s) => {
+    if (subagentId) return s.subagentsById[subagentId] ?? s.subagents.find((sa) => sa.id === subagentId) ?? null;
+    if (argsName) return s.subagents.find((sa) => sa.name === argsName) ?? null;
     return null;
-  }, [subagents, subagentId, parsedArgs]);
+  });
 
-  const argsName =
-    parsedArgs && typeof parsedArgs === "object"
-      ? (parsedArgs as Record<string, unknown>).name
-      : undefined;
-  const name = String(
-    subagent?.name || (typeof argsName === "string" ? argsName : "") || t("subagent"),
-  );
+  const resolvedSubagentId = subagentId || subagent?.id;
+  const name = String(subagent?.name || argsName || t("subagent"));
   const status = subagent?.status || "pending";
 
-  // Subagent polling is handled by SubagentsPanel (single source of truth).
-  // Do NOT poll here — each SubagentBlock would create its own interval,
-  // causing N duplicate requests for N spawned subagents.
-
   const handleClick = () => {
-    if (!subagentId) return;
-    setActiveSubagentId(subagentId);
+    if (!resolvedSubagentId) return;
+    setActiveSubagentId(resolvedSubagentId);
     setRightPanelTab("subagents");
+    setRightPanelOpen(true);
   };
 
   const isExploreOrArchitect = React.useMemo(() => {
@@ -2310,16 +2356,18 @@ export function SubagentBlock({ tc }: SubagentBlockProps) {
   }, [name, subagent?.task, subagent?.systemPrompt]);
 
   return (
-    <div
+    <button
+      type="button"
       onClick={handleClick}
+      disabled={!resolvedSubagentId}
       className={cn(
-        "group relative overflow-hidden flex w-full items-center justify-between rounded-lg border border-border/60 bg-card/80 dark:bg-zinc-950/40 px-3 py-2 text-xs cursor-pointer hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-accent/20 dark:hover:bg-zinc-900/50 transition-all duration-200 my-2 shadow-2xs hover:shadow-xs",
-        status === "failed" && "border-rose-500/30 hover:border-rose-500/50",
-        status === "awaiting_permission" && "border-amber-500/40 hover:border-amber-500/60",
-        status === "completed" && "border-brand/20 hover:border-brand/40"
+        "group relative overflow-hidden flex w-fit max-w-full items-center gap-2 text-start rounded-full border border-transparent bg-muted/50 px-3 py-1.5 text-xs transition-colors my-1",
+        resolvedSubagentId ? "cursor-pointer hover:bg-muted/75" : "cursor-default opacity-80",
+        status === "failed" && "bg-amber-500/[0.08] hover:bg-amber-500/[0.12]",
+        status === "awaiting_permission" && "bg-amber-500/[0.08] hover:bg-amber-500/[0.12]",
       )}
     >
-      <div className="flex items-center gap-2 min-w-0 flex-1">
+      <div className="flex items-center gap-2 min-w-0 max-w-[44ch]">
         {isExploreOrArchitect ? (
           <Compass className="size-3.5 text-brand shrink-0" aria-label={t("explore_architect_agent")} />
         ) : (
@@ -2346,13 +2394,12 @@ export function SubagentBlock({ tc }: SubagentBlockProps) {
 
         <ChevronRight className="size-3.5 text-muted-foreground/40 group-hover:text-muted-foreground group-hover:translate-x-0.5 transition-all shrink-0" />
       </div>
-    </div>
+    </button>
   );
 }
 
 export function SubagentMessageBlock({ tc }: SubagentBlockProps) {
   const { t } = useTranslation();
-  const subagents = useAppStore((s) => s.subagents);
 
   const parsedArgs = React.useMemo(() => tc.parsedArgs ?? safeParse(tc.args), [tc.parsedArgs, tc.args]);
   const parsedResult: Record<string, unknown> =
@@ -2365,12 +2412,15 @@ export function SubagentMessageBlock({ tc }: SubagentBlockProps) {
     parsedArgs && typeof parsedArgs === "object"
       ? String((parsedArgs as Record<string, unknown>).id ?? "")
       : "";
+  const subagent = useAppStore((s) =>
+    subagentId ? (s.subagentsById[subagentId] ?? s.subagents.find((sa) => sa.id === subagentId)) : undefined,
+  );
   const name = React.useMemo(() => {
     const resultName = String(parsedResult?.name ?? "");
     if (resultName) return resultName;
     if (!subagentId) return t("subagent");
-    return subagents.find((sa) => sa.id === subagentId)?.name ?? subagentId;
-  }, [subagents, subagentId, parsedResult?.name, t]);
+    return subagent?.name ?? subagentId;
+  }, [subagent?.name, subagentId, parsedResult?.name, t]);
   const resumed = parsedResult?.status === "resumed";
   const failed =
     tc.ok === false || typeof (parsedResult as { error?: unknown })?.error === "string";
@@ -2488,30 +2538,43 @@ export const ToolBatchBlock = React.memo(function ToolBatchBlock({
   const BatchIcon = kind === "search" ? Search : isDirOnly ? Folder : BookOpen;
 
   return (
-    <div className="my-1 rounded border border-border/40 bg-zinc-500/5 transition-colors overflow-hidden">
+    <div
+      className={cn(
+        "my-1 transition-colors overflow-hidden",
+        open
+          ? "w-full rounded-xl border border-border/45 bg-muted/35"
+          : "w-fit max-w-full rounded-full border border-transparent bg-muted/50 hover:bg-muted/75",
+      )}
+    >
       <button
         type="button"
         onClick={handleToggle}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 px-2.5 py-1 text-start text-xs hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+        className={cn(
+          "flex items-center gap-2 px-3 py-1.5 text-start text-xs transition-colors",
+          open ? "w-full hover:bg-muted/40" : "w-auto max-w-full",
+        )}
       >
         {isRunning ? (
-          <Loader2 className="size-3.5 animate-spin text-brand shrink-0" />
+          <Loader2 className="size-3.5 animate-spin text-muted-foreground shrink-0" />
         ) : (
-          <CheckCircle2 className="size-3.5 text-brand shrink-0" />
+          <BatchIcon className="size-3.5 shrink-0 text-muted-foreground" />
         )}
-        <BatchIcon className={cn("size-3.5 shrink-0", isDirOnly ? "text-amber-500/90 dark:text-amber-400/90" : "text-brand")} />
-        <span className="font-mono text-[11px] font-medium text-foreground shrink-0">{label}</span>
+        <span className="text-xs font-medium text-foreground/85 shrink-0">{label}</span>
         {subLabel && (
-          <span className="font-mono text-[11px] text-foreground/80 truncate min-w-0 flex-1">
-            <span className="text-foreground/40 mx-1">·</span>
+          <span
+            className={cn(
+              "text-xs text-muted-foreground truncate min-w-0",
+              open ? "flex-1" : "max-w-[44ch]",
+            )}
+          >
             {subLabel}
           </span>
         )}
-        <span className="ms-auto flex items-center gap-1.5 shrink-0">
-          <span className="font-mono text-[10px] text-foreground font-medium">{t("items_count", { count: totalCount })}</span>
+        <span className={cn("flex items-center gap-1.5 shrink-0", open ? "ms-auto" : "ms-0.5")}>
+          <span className="text-[11px] text-muted-foreground">{t("items_count", { count: totalCount })}</span>
           <ChevronRight
-            className={cn("size-3 text-foreground/80 transition-transform", open && "rotate-90")}
+            className={cn("size-3.5 text-muted-foreground/70 transition-transform", open && "rotate-90")}
           />
         </span>
       </button>
@@ -2522,7 +2585,7 @@ export const ToolBatchBlock = React.memo(function ToolBatchBlock({
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.15, ease: "easeOut" }}
-            className="overflow-hidden border-t border-border/20 px-2 py-1 space-y-0.5"
+            className="overflow-hidden border-t border-border/35 px-2.5 py-1.5 space-y-0.5"
           >
             {toolCalls.map((tc) => (
               <FileOpBlock key={tc.id} tc={tc} />

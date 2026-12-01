@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Check, ChevronDown, Cpu, KeyRound, Plus, Search, Sparkles, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, KeyRound, Plus, Search, X } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import { ProviderLogo } from "@/components/brand/provider-logo";
 import { useTranslation } from "@/hooks/use-translation";
+import { lookupContextWindow } from "@/lib/model-context-windows";
 import type { ProviderId, ProviderInfo, ProviderKeyDTO } from "@/lib/types";
 
 interface ModelSelectorProps {
@@ -109,18 +110,30 @@ export function ModelSelector(_props: ModelSelectorProps) {
         ? Array.from(new Set(["auto", ...rawList]))
         : [];
 
-      const models = finalModelIds.map((id: string) => ({ id, name: formatModelDisplayName(id, t) }));
+      const models = finalModelIds.map((id: string) => {
+        if (id === "auto") {
+          return { id, name: formatModelDisplayName(id, t) };
+        }
+        const cfgCw = config?.find((m) => m.id === id)?.contextWindow;
+        const catCw = p.models?.find((m) => m.id === id)?.contextWindow;
+        const contextWindow = cfgCw ?? catCw ?? lookupContextWindow(id);
+        return {
+          id,
+          name: formatModelDisplayName(id, t),
+          ...(contextWindow ? { contextWindow } : {}),
+        };
+      });
 
       if (p.free && p.requiresKey) {
         tokenRequired.push({ ...p, models });
       } else if (p.free) {
         free.push({ ...p, models });
-      } else if (keyInfo?.hasKey) {
+      } else if (keyInfo?.hasKey || p.id === selectedProvider) {
         byokConfigured.push({ ...p, models });
       }
     }
     return { free, tokenRequired, byokConfigured };
-  }, [providers, providerKeys, t]);
+  }, [providers, providerKeys, selectedProvider, t]);
 
   // Apply search filter
   const filtered = React.useMemo(() => {
@@ -137,6 +150,7 @@ export function ModelSelector(_props: ModelSelectorProps) {
   }, [grouped, search, t]);
 
   const noResults = search.length > 0 && filtered.free.length === 0 && filtered.tokenRequired.length === 0 && filtered.byokConfigured.length === 0;
+  const activeKeyMissing = Boolean(currentProvider?.requiresKey && !keyFor(selectedProvider)?.hasKey);
 
   const pick = async (p: ProviderInfo, modelId: string) => {
     await useAppStore.getState().applyChatModelSelection(p.id, modelId);
@@ -151,10 +165,11 @@ export function ModelSelector(_props: ModelSelectorProps) {
           size="sm"
           className={cn(
             "h-6.5 px-1.5 gap-1 font-sans text-[11px] min-w-0 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors shrink-0 border-0 font-medium",
+            activeKeyMissing && "text-amber-600 dark:text-amber-400",
             _props.compact ? "max-w-[140px] sm:max-w-[190px]" : "max-w-[180px] sm:max-w-[240px]"
           )}
           aria-label={t("select_provider_and_model")}
-          title={`${currentProvider?.name ?? "Provider"} / ${formatModelDisplayName(selectedModel, t)}`}
+          title={`${currentProvider?.name ?? "Provider"} / ${formatModelDisplayName(selectedModel, t)}${activeKeyMissing ? ` · ${t("no_key_badge")}` : ""}`}
         >
           <ProviderLogo providerId={selectedProvider} modelId={selectedModel} size={14} />
           <span className="hidden xl:inline max-w-[70px] truncate min-w-0 font-medium text-muted-foreground">
@@ -164,6 +179,9 @@ export function ModelSelector(_props: ModelSelectorProps) {
           <span className="max-w-[100px] sm:max-w-[130px] truncate text-foreground font-mono text-[11px] min-w-0">
             {formatModelDisplayName(selectedModel, t)}
           </span>
+          {activeKeyMissing && (
+            <AlertTriangle className="size-3 text-amber-500 shrink-0" aria-label={t("no_key_badge")} />
+          )}
           <ChevronDown className="size-3 opacity-50 shrink-0" />
         </Button>
       </PopoverTrigger>
@@ -174,6 +192,21 @@ export function ModelSelector(_props: ModelSelectorProps) {
         {/* Header */}
         <div className="px-3 py-2 border-b shrink-0 flex items-center justify-between">
           <div className="text-xs font-semibold">{t("provider_and_model")}</div>
+          {activeKeyMissing && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-5 px-1.5 text-[10px] gap-1 text-amber-600 dark:text-amber-400 hover:text-amber-700"
+              onClick={() => {
+                setOpen(false);
+                setSettingsTab("providers");
+                setSettingsOpen(true);
+              }}
+            >
+              <KeyRound className="size-2.5" />
+              {t("add_key")}
+            </Button>
+          )}
         </div>
 
         {/* Search box */}

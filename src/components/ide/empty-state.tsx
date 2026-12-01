@@ -73,8 +73,22 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
   const activeFileTab = useAppStore((s) => s.activeFileTab);
   const hasActiveFile = Boolean(activeFileTab);
   const conversationWidth = useAppStore((s) => s.conversationWidth);
-  const isMac = isMacPlatform();
+  const [mounted, setMounted] = React.useState(false);
+  React.useEffect(() => setMounted(true), []);
+  const isMac = mounted && isMacPlatform();
   const suggestions = SUGGESTIONS;
+
+  const focusComposer = React.useCallback(() => {
+    if (typeof document === "undefined") return;
+    requestAnimationFrame(() => {
+      const el = document.getElementById("hermos-chat-composer") as HTMLTextAreaElement | null;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange?.(len, len);
+      }
+    });
+  }, []);
 
   // Every card fills the composer with a self-sufficient prompt — no
   // dead-ends into file/folder pickers. Explain-code adapts: with a file
@@ -86,18 +100,21 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
         const baseKey = "explain_code_prompt";
         const base = t(baseKey) !== baseKey ? t(baseKey) : fallbackPrompt;
         onPick(`@file:${activeFileTab} ${base}`);
+        focusComposer();
         return;
       }
       if (cardKey === "explain_code" && !hasActiveFile) {
         const noFileKey = "explain_code_prompt_no_file";
         onPick(t(noFileKey) !== noFileKey ? t(noFileKey) : FALLBACK_NO_FILE_PROMPT);
+        focusComposer();
         return;
       }
       const promptKey = `${cardKey}_prompt`;
       const prompt = t(promptKey) !== promptKey ? t(promptKey) : fallbackPrompt;
       onPick(prompt);
+      focusComposer();
     },
-    [hasActiveFile, activeFileTab, onPick, t],
+    [hasActiveFile, activeFileTab, onPick, focusComposer, t],
   );
 
   return (

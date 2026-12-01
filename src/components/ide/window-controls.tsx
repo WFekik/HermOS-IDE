@@ -97,7 +97,7 @@ export function WindowControls() {
         onClick={handleMinimize}
         aria-label="Minimize"
         data-tauri-drag-region="false"
-        className="inline-flex size-8 min-w-11 min-h-11 items-center justify-center px-3 py-3 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex h-8 w-11 pointer-coarse:min-w-11 pointer-coarse:min-h-11 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <Minus className="size-3.5" strokeWidth={1.6} />
       </button>
@@ -106,7 +106,7 @@ export function WindowControls() {
         onClick={handleMaximize}
         aria-label={isMaximized ? "Restore" : "Maximize"}
         data-tauri-drag-region="false"
-        className="inline-flex size-8 min-w-11 min-h-11 items-center justify-center px-3 py-3 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex h-8 w-11 pointer-coarse:min-w-11 pointer-coarse:min-h-11 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         {isMaximized ? <RestoreIcon className="size-3" /> : <Square className="size-3" strokeWidth={1.6} />}
       </button>
@@ -115,7 +115,7 @@ export function WindowControls() {
         onClick={handleClose}
         aria-label="Close"
         data-tauri-drag-region="false"
-        className="inline-flex size-8 min-w-11 min-h-11 items-center justify-center px-3 py-3 text-muted-foreground hover:bg-red-600 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="inline-flex h-8 w-11 pointer-coarse:min-w-11 pointer-coarse:min-h-11 items-center justify-center text-muted-foreground hover:bg-red-600 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <X className="size-3.5" strokeWidth={1.6} />
       </button>

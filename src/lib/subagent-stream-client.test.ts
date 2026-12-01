@@ -1,0 +1,108 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  subscribeSubagentStream,
+  getActiveSubagentStreamCount,
+} from "./subagent-stream-client";
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 2;
+
+  url: string;
+  readyState = MockEventSource.CONNECTING;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  listeners = new Map<string, Set<(ev: MessageEvent) => void>>();
+  closed = false;
+
+  constructor(url: string) {
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(cb);
+  }
+
+  emit(type: string, data: unknown) {
+    const ev = { data: JSON.stringify(data) } as MessageEvent;
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb(ev);
+    }
+  }
+
+  open() {
+    this.readyState = MockEventSource.OPEN;
+    this.onopen?.();
+  }
+
+  close() {
+    this.closed = true;
+    this.readyState = MockEventSource.CLOSED;
+  }
+}
+
+describe("subagent-stream-client", () => {
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    (globalThis as unknown as { window?: unknown }).window = globalThis;
+    (globalThis as unknown as { EventSource?: unknown }).EventSource = MockEventSource;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("multiplexes multiple subscribers onto a single EventSource per conversationId and closes on last unsubscribe", () => {
+    const s1Update = vi.fn();
+    const s2Partial = vi.fn();
+    const s3Wake = vi.fn();
+    const s2Snapshot = vi.fn();
+
+    const unsub1 = subscribeSubagentStream("conv-1", { onUpdate: s1Update });
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(getActiveSubagentStreamCount()).toBe(1);
+
+    const es = MockEventSource.instances[0];
+    es.open();
+    es.emit("snapshot", { subagents: [{ id: "sa-1", status: "running" }] });
+
+    const unsub2 = subscribeSubagentStream("conv-1", {
+      onSnapshot: s2Snapshot,
+      onPartial: s2Partial,
+    });
+    const unsub3 = subscribeSubagentStream("conv-1", { onWake: s3Wake });
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    expect(s2Snapshot).toHaveBeenCalledTimes(1);
+
+    es.emit("update", { subagents: [{ id: "sa-1", status: "completed" }] });
+    es.emit("partial", {
+      sessionId: "sa-1",
+      partial: { content: "hi", toolCalls: [{ id: "t1", name: "read_file", status: "running" }] },
+    });
+    es.emit("wake", { delivered: true });
+
+    expect(s1Update).toHaveBeenCalledTimes(1);
+    expect(s2Partial).toHaveBeenCalledWith("sa-1", {
+      content: "hi",
+      toolCalls: [{ id: "t1", name: "read_file", status: "running" }],
+    });
+    expect(s3Wake).toHaveBeenCalledWith({ delivered: true });
+
+    unsub1();
+    expect(es.closed).toBe(false);
+    unsub2();
+    expect(es.closed).toBe(false);
+    unsub3();
+    expect(es.closed).toBe(true);
+    expect(getActiveSubagentStreamCount()).toBe(0);
+  });
+});
