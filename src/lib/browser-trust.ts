@@ -224,3 +224,13 @@ export function isTrustedLoopbackBrowserOpen(
     return false;
   }
 }
+
+/** True when a live browser session URL points to canonical loopback. */
+export function isTrustedLoopbackUrl(rawUrl: string | null | undefined): boolean {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    return classifyBrowserTrust(rawUrl).tier === "trusted-loopback";
+  } catch {
+    return false;
+  }
+}

@@ -1,0 +1,959 @@
+// @vitest-environment jsdom
+import * as React from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, cleanup, waitFor, fireEvent, act } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { toast } from "sonner";
+import {
+  BrowserPanel,
+  AgentCursorOverlay,
+  computeFittedViewportDimensions,
+  projectCursorToViewport,
+} from "./browser-panel";
+import { openBrowser, sendBrowserInput } from "@/components/browser/types";
+import { useAppStore } from "@/stores/app-store";
+import { apiGet, apiPost } from "@/lib/api-client";
+
+vi.mock("sonner", () => ({
+  toast: {
+    error: vi.fn(),
+    success: vi.fn(),
+  },
+}));
+
+vi.mock("@/lib/api-client", () => ({
+  apiGet: vi.fn(),
+  apiPost: vi.fn(),
+  ApiRequestError: class ApiRequestError extends Error {
+    status = 500;
+  },
+}));
+
+vi.mock("@/hooks/use-translation", () => ({
+  useTranslation: () => ({
+    t: (key: string) => key,
+  }),
+}));
+
+vi.mock("@/lib/browser-client", () => ({
+  subscribeBrowserEvents: vi.fn(() => () => {}),
+}));
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(public url: string) {
+    MockEventSource.instances.push(this);
+    queueMicrotask(() => this.onopen?.());
+  }
+  close() {}
+}
+
+function renderPanel() {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <BrowserPanel />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("BrowserPanel Unified Live Preview", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    MockEventSource.instances = [];
+    vi.stubGlobal("EventSource", MockEventSource);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }))));
+    useAppStore.setState({
+      browserAgentActive: false,
+      browserActivity: { active: false, source: null, tool: null, url: null, conversationId: null },
+      chatLayoutMode: "normal",
+      chatPeekOpen: false,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("renders unified empty state without 3-mode switcher and shows integrated Chromium install card when missing", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") return { session: null } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: false,
+            source: "none",
+            executablePath: null,
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+
+    await waitFor(() => {
+      expect(screen.getByText("Download Integrated Chromium")).toBeTruthy();
+    });
+    expect(screen.queryByText("browser_mirror")).toBeNull();
+    expect(screen.queryByText("browser_snapshot")).toBeNull();
+  });
+
+  it("renders subagent active banner, chat collapse/peek controls, and live stream viewport without blocking shield", async () => {
+    useAppStore.setState({
+      browserAgentActive: true,
+      browserActivity: {
+        active: true,
+        source: "subagent",
+        tool: "browser_click",
+        url: "http://localhost:4200",
+        conversationId: "c1",
+      },
+      chatLayoutMode: "collapsed",
+      chatPeekOpen: false,
+    });
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") {
+        return {
+          session: {
+            id: "s1",
+            url: "http://localhost:4200",
+            title: "Dev App",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url === "/api/browser/downloads") return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+
+    await waitFor(() => {
+      expect(screen.getByText("Subagent is browsing…")).toBeTruthy();
+    });
+    expect(screen.getByText("browser_click")).toBeTruthy();
+
+    // Peek Chat button works when chat is collapsed
+    fireEvent.click(screen.getByText("Peek Chat"));
+    expect(useAppStore.getState().chatPeekOpen).toBe(true);
+
+    // Emit a live stream frame and verify interactive viewport renders
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream");
+    expect(streamEs).toBeDefined();
+    act(() => {
+      streamEs!.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "ZmFrZWpwZWc=",
+          metadata: { deviceWidth: 1280, deviceHeight: 720 },
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Live browser viewport for http://localhost:4200")).toBeTruthy();
+    });
+
+    // Clicking the live viewport forwards pointer input directly (no lock shield!)
+    const viewport = screen.getByLabelText("Live browser viewport for http://localhost:4200");
+    fireEvent.mouseDown(viewport, { button: 0, clientX: 50, clientY: 50 });
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+      "/api/browser/input",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("triggers runtime provisioning via POST /api/browser/runtime", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") return { session: null } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: false,
+            source: "none",
+            executablePath: null,
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      ok: true,
+      status: {
+        ready: true,
+        source: "managed",
+        executablePath: "/tmp/runtime/chrome",
+        managedDir: "/tmp/runtime",
+        installing: false,
+      },
+    } as any);
+
+    renderPanel();
+    const btn = await screen.findByText("Download Integrated Chromium");
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/runtime",
+        {},
+        expect.objectContaining({ timeoutMs: 300000 }),
+      );
+    });
+  });
+
+  it("wraps navigation and action groups cleanly without overlapping and excludes self-port localhost:3000 quick link", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") return { session: null } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system",
+            executablePath: "/usr/bin/chromium",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    const toolbar = await screen.findByTestId("browser-toolbar");
+    const navGroup = screen.getByTestId("browser-toolbar-nav");
+    const actionsGroup = screen.getByTestId("browser-toolbar-actions");
+    const urlInput = screen.getByLabelText("browser_url");
+
+    expect(toolbar.className).toContain("flex-wrap");
+    expect(navGroup.className).toContain("min-w-[260px]");
+    expect(navGroup.className).toContain("max-w-full");
+    expect(navGroup.className).toContain("overflow-hidden");
+    expect(navGroup.className).toContain("flex-1");
+    expect(urlInput.parentElement?.className).toContain("min-w-[80px]");
+    expect(actionsGroup.className).toContain("shrink-0");
+    expect(navGroup.contains(urlInput)).toBe(true);
+    expect(actionsGroup.contains(urlInput)).toBe(false);
+
+    expect(screen.queryByText("localhost:3000")).toBeNull();
+    expect(screen.getByText("localhost:5173")).toBeTruthy();
+  });
+
+  it("displays a dismissible error banner when navigation fails and rejects { ok: false } envelopes defensively", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") return { session: null } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system",
+            executablePath: "/usr/bin/chromium",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    // 1. Defensive check in types.ts openBrowser
+    vi.mocked(apiPost).mockResolvedValueOnce({ ok: false, error: "Target blocked." } as any);
+    await expect(openBrowser("https://blocked.test")).rejects.toThrow("Target blocked.");
+
+    // 2. Visible dismissible alert banner in BrowserPanel
+    vi.mocked(apiPost).mockRejectedValueOnce(new Error("Browser failed to open page."));
+    renderPanel();
+    const urlInput = await screen.findByLabelText("browser_url");
+    fireEvent.change(urlInput, { target: { value: "github.com" } });
+    fireEvent.keyDown(urlInput, { key: "Enter" });
+
+    const banner = await screen.findByTestId("browser-error-banner");
+    expect(banner.textContent).toContain("Browser failed to open page.");
+
+    fireEvent.click(screen.getByLabelText("Dismiss browser error"));
+    expect(screen.queryByTestId("browser-error-banner")).toBeNull();
+  });
+
+  it("attaches wheel listener after liveFrame arrives, projects letterboxed coordinates accurately, sends Enter text, and rejects failed input", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") {
+        return {
+          session: {
+            id: "s-live",
+            url: "http://localhost:5173",
+            title: "Vite App",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url === "/api/browser/downloads") return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream");
+    expect(streamEs).toBeDefined();
+
+    // Emit frame AFTER initial mount (when viewportRef was initially null)
+    act(() => {
+      streamEs!.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "ZmFrZWpwZWc=",
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for http://localhost:5173");
+    const img = viewport.querySelector("img") as HTMLImageElement;
+    expect(img).toBeTruthy();
+
+    // Simulate horizontal letterboxing: 800x400 box for 1280x800 (1.6) frame -> 640x400 image offset +80px left
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 50,
+      width: 800,
+      height: 400,
+      right: 900,
+      bottom: 450,
+      x: 100,
+      y: 50,
+      toJSON: () => ({}),
+    });
+
+    const wheelEvent = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 500, // center of 180..820 -> x = 640
+      clientY: 250, // center of 50..450 -> y = 400
+      deltaY: 120,
+    });
+    viewport.dispatchEvent(wheelEvent);
+    expect(wheelEvent.defaultPrevented).toBe(true);
+
+    // Click at clientX=340 -> (340-180)/640 * 1280 = 320, clientY=150 -> (150-50)/400 * 800 = 200
+    fireEvent.mouseDown(viewport, { button: 0, clientX: 340, clientY: 150 });
+    expect(document.activeElement).toBe(viewport);
+
+    fireEvent.keyDown(viewport, { key: "Enter", code: "Enter" });
+
+    const fetchCalls = vi.mocked(fetch).mock.calls.filter((c) => c[0] === "/api/browser/input");
+    const payloads = fetchCalls.map((c) => JSON.parse((c[1] as { body: string }).body));
+
+    expect(payloads).toContainEqual(
+      expect.objectContaining({ type: "input_mouse", eventType: "mouseWheel", x: 640, y: 400, deltaY: 120 }),
+    );
+    expect(payloads).toContainEqual(
+      expect.objectContaining({ type: "input_mouse", eventType: "mousePressed", x: 320, y: 200 }),
+    );
+    expect(payloads).toContainEqual(
+      expect.objectContaining({ type: "input_keyboard", eventType: "keyDown", key: "Enter", text: "\r" }),
+    );
+
+    // sendBrowserInput rejects failed HTTP/envelope responses
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "No active browser session." }), {
+        status: 422,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await expect(
+      sendBrowserInput({ type: "insert_text", text: "hi" }),
+    ).rejects.toThrow("No active browser session.");
+  });
+
+  it("resets refs and viewport cleanly on sessionKey change and avoids React re-renders on subsequent same-size frames", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session?sessionKey=tab-1")) {
+        return {
+          session: {
+            id: "s1",
+            url: "http://localhost:5173",
+            title: "Tab 1",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/session?sessionKey=tab-2")) {
+        return { session: null } as any;
+      }
+      if (url === "/api/browser/downloads" || url.startsWith("/api/browser/downloads?")) {
+        return { downloads: [] } as any;
+      }
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    let renders = 0;
+    const SpyPanel = ({ sessionKey }: { sessionKey?: string }) => {
+      renders += 1;
+      return <BrowserPanel sessionKey={sessionKey} />;
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <SpyPanel sessionKey="tab-1" />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(MockEventSource.instances.some((i) => i.url.includes("tab-1"))).toBe(true));
+    const stream1 = MockEventSource.instances.find((i) => i.url.includes("tab-1"))!;
+    act(() => {
+      stream1.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "ZnJhbWUx",
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for http://localhost:5173");
+    const img = viewport.querySelector("img") as HTMLImageElement;
+    const rendersAfterFirstFrame = renders;
+
+    act(() => {
+      stream1.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 2,
+          data: "ZnJhbWUy",
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        }),
+      });
+    });
+    await waitFor(() => expect(img.getAttribute("src")).toContain("ZnJhbWUy"));
+    expect(renders).toBe(rendersAfterFirstFrame);
+
+    // Switch sessionKey on the live instance -> old session/frame clears cleanly
+    rerender(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <SpyPanel sessionKey="tab-2" />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Live browser viewport for http://localhost:5173")).toBeNull();
+    });
+  });
+
+  it("auto-opens initialUrl with sessionKey scoping, shows rounded omnibox + google.com quick link, and suppresses 'Opened' toasts", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) return { session: null } as any;
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      ok: true,
+      session: {
+        id: "s-init",
+        url: "https://google.com",
+        title: "Google",
+        createdAt: Date.now(),
+        trust: "public",
+        seq: 1,
+      },
+      title: "Google",
+      snapshot: '- heading "Google"',
+      trust: "public",
+    } as any);
+
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <BrowserPanel sessionKey="tab-omnibox" initialUrl="google.com" />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/open",
+        expect.objectContaining({
+          url: "https://google.com",
+          sessionKey: "tab-omnibox",
+        }),
+        expect.anything(),
+      );
+    });
+
+    // No noisy "Opened ..." toast on navigation
+    expect(vi.mocked(toast.success)).not.toHaveBeenCalled();
+
+    // Rounded pill omnibox & scoped stream query
+    const urlInput = screen.getByLabelText("browser_url");
+    expect(urlInput.parentElement?.className).toContain("rounded-full");
+    await waitFor(() => {
+      expect(
+        MockEventSource.instances.some((i) => i.url === "/api/browser/stream?sessionKey=tab-omnibox"),
+      ).toBe(true);
+    });
+  });
+
+  it("exposes google.com quick link alongside localhost:5173 in empty state", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) return { session: null } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    expect(await screen.findByText("google.com")).toBeTruthy();
+    expect(screen.getByText("localhost:5173")).toBeTruthy();
+  });
+
+  it("blocks non-http(s) hrefs on Open in new tab and deduplicates console feed across events/stream", async () => {
+    const { subscribeBrowserEvents } = await import("@/lib/browser-client");
+    let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
+    vi.mocked(subscribeBrowserEvents).mockImplementation((onEvt) => {
+      emitBrowserEvent = onEvt;
+      return () => {};
+    });
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-sec",
+            url: "javascript:alert(1)",
+            title: "Bad",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url.startsWith("/api/browser/console")) return { console: "", errors: "" } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system", executablePath: null, managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    expect(screen.queryByLabelText("browser_open_new_tab")).toBeNull();
+
+    // Open inspector -> Console tab
+    fireEvent.click(screen.getByRole("button", { name: /Show Elements & Console/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Console$/i }));
+
+    const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream")!;
+    act(() => {
+      emitBrowserEvent?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "console", entry: "hello world" }),
+        }),
+      );
+      streamEs.onmessage?.({
+        data: JSON.stringify({ type: "console", entry: "hello world" }),
+      });
+    });
+
+    expect(screen.getAllByText("hello world")).toHaveLength(1);
+
+    // Clear clears consoleFeed
+    fireEvent.click(screen.getByRole("button", { name: /^Clear$/i }));
+    await waitFor(() => {
+      expect(screen.queryByText("hello world")).toBeNull();
+    });
+  });
+
+  it("connects via direct loopback WebSocket for full-FPS frames and <1ms input dispatch when mode=info succeeds", async () => {
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static instances: MockWebSocket[] = [];
+      readyState = 0;
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        MockWebSocket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = MockWebSocket.OPEN;
+          this.onopen?.();
+        });
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: string) => {
+        if (input.includes("mode=info")) {
+          return new Response(
+            JSON.stringify({ port: 49333, wsUrl: "ws://127.0.0.1:49333/?pacing=ack&maxFps=0" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      }),
+    );
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-ws",
+            url: "http://localhost:5173",
+            title: "WS App",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const ws = MockWebSocket.instances[0];
+    expect(ws.url).toBe("ws://127.0.0.1:49333/?pacing=ack&maxFps=0");
+
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 9,
+          data: "ZmFrZWpwZWc=",
+          metadata: { deviceWidth: 1024, deviceHeight: 768 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for http://localhost:5173");
+    expect(viewport.style.width).toBe("1024px");
+    expect(viewport.style.height).toBe("768px");
+
+    fireEvent.mouseDown(viewport, { button: 0, clientX: 100, clientY: 100 });
+    expect(ws.sent.some((m) => m.includes('"mousePressed"'))).toBe(true);
+    // Input bypassed HTTP POST /api/browser/input when WS is open
+    const inputHttpCalls = vi.mocked(fetch).mock.calls.filter((c) => c[0] === "/api/browser/input");
+    expect(inputHttpCalls).toHaveLength(0);
+  });
+});
+
+describe("computeFittedViewportDimensions", () => {
+  it("preserves exact 1:1 dimensions when outer container is unmeasured or large enough", () => {
+    expect(computeFittedViewportDimensions({ deviceWidth: 1024, deviceHeight: 768 }, null)).toEqual({
+      width: 1024,
+      height: 768,
+    });
+    expect(
+      computeFittedViewportDimensions(
+        { deviceWidth: 1024, deviceHeight: 768 },
+        { width: 1200, height: 900 },
+      ),
+    ).toEqual({
+      width: 1024,
+      height: 768,
+    });
+  });
+
+  it("scales proportionally without distorting aspect ratio when outer container is smaller", () => {
+    expect(
+      computeFittedViewportDimensions(
+        { deviceWidth: 1024, deviceHeight: 768 },
+        { width: 512, height: 768 },
+      ),
+    ).toEqual({
+      width: 512,
+      height: 384,
+    });
+    expect(
+      computeFittedViewportDimensions(
+        { deviceWidth: 1024, deviceHeight: 768 },
+        { width: 1024, height: 384 },
+      ),
+    ).toEqual({
+      width: 512,
+      height: 384,
+    });
+  });
+});
+
+describe("AgentCursorOverlay & projectCursorToViewport", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("projects device coordinates onto scaled viewport dimensions and clamps out-of-bounds values", () => {
+    expect(
+      projectCursorToViewport(
+        { x: 640, y: 400, width: 120, height: 40 },
+        { deviceWidth: 1280, deviceHeight: 800 },
+        { width: 640, height: 400 },
+      ),
+    ).toEqual({ x: 320, y: 200, width: 60, height: 20 });
+
+    expect(
+      projectCursorToViewport(
+        { x: 5000, y: -20 },
+        { deviceWidth: 1280, deviceHeight: 800 },
+        { width: 640, height: 400 },
+      ),
+    ).toEqual({ x: 640, y: 0 });
+  });
+
+  it("renders GPU-composited cursor, target box, click ripple, scroll badge, and auto-hides on idle", () => {
+    vi.useFakeTimers();
+
+    const { rerender } = render(
+      <div className="relative w-[640px] h-[400px]">
+        <AgentCursorOverlay
+          deviceDims={{ deviceWidth: 1280, deviceHeight: 800 }}
+          renderedDims={{ width: 640, height: 400 }}
+          cursor={{
+            action: "click",
+            x: 640,
+            y: 400,
+            width: 100,
+            height: 40,
+            label: "@e1",
+            ts: 1,
+          }}
+        />
+      </div>,
+    );
+
+    const overlay = screen.getByTestId("agent-cursor-overlay");
+    expect(overlay.className).toContain("pointer-events-none");
+    expect(overlay.className).toContain("opacity-100");
+
+    const pointer = screen.getByTestId("agent-cursor-pointer");
+    expect(pointer.style.transform).toBe("translate3d(320px, 200px, 0)");
+
+    const box = screen.getByTestId("agent-cursor-target-box");
+    expect(box.style.width).toBe("50px");
+    expect(box.style.height).toBe("20px");
+
+    expect(screen.getByTestId("agent-cursor-ripple")).toBeTruthy();
+    expect(screen.getByTestId("agent-cursor-badge").textContent).toContain("@e1");
+
+    // Scroll action shows directional badge and removes ripple
+    rerender(
+      <div className="relative w-[640px] h-[400px]">
+        <AgentCursorOverlay
+          deviceDims={{ deviceWidth: 1280, deviceHeight: 800 }}
+          renderedDims={{ width: 640, height: 400 }}
+          cursor={{
+            action: "scroll",
+            x: 1200,
+            y: 780,
+            direction: "down",
+            deltaY: 300,
+            label: "Scroll down",
+            ts: 2,
+          }}
+        />
+      </div>,
+    );
+    expect(screen.queryByTestId("agent-cursor-ripple")).toBeNull();
+    const badge = screen.getByTestId("agent-cursor-badge");
+    expect(badge.textContent).toContain("Scroll down");
+    // Edge-flipping prevents clipping near right/bottom border
+    expect(badge.className).toContain("right-2");
+    expect(badge.className).toContain("bottom-4");
+
+    // Auto-hides cleanly after brief idle
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.getByTestId("agent-cursor-overlay").className).toContain("opacity-0");
+  });
+
+  it("streams cursor SSE events to AgentCursorOverlay without re-rendering BrowserPanel or refetching session", async () => {
+    const { subscribeBrowserEvents } = await import("@/lib/browser-client");
+    let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
+    vi.mocked(subscribeBrowserEvents).mockImplementation((onEvt) => {
+      emitBrowserEvent = onEvt;
+      return () => {};
+    });
+
+    vi.stubGlobal("EventSource", MockEventSource);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }))));
+
+    let sessionGetCount = 0;
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        sessionGetCount += 1;
+        return {
+          session: {
+            id: "s-cur",
+            url: "http://localhost:5173",
+            title: "Cursor App",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    let panelRenders = 0;
+    const SpyPanel = () => {
+      panelRenders += 1;
+      return <BrowserPanel />;
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <SpyPanel />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream")!;
+    act(() => {
+      streamEs.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "ZmFrZQ==",
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        }),
+      });
+    });
+    await screen.findByLabelText("Live browser viewport for http://localhost:5173");
+
+    const rendersBeforeCursor = panelRenders;
+    const sessionCallsBeforeCursor = sessionGetCount;
+
+    act(() => {
+      emitBrowserEvent?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "cursor",
+            sessionKey: "u1",
+            action: "click",
+            x: 420,
+            y: 260,
+            width: 80,
+            height: 30,
+            label: "@e7",
+            ts: Date.now(),
+          }),
+        }),
+      );
+    });
+
+    expect(screen.getByTestId("agent-cursor-pointer").style.transform).toBe(
+      "translate3d(420px, 260px, 0)",
+    );
+    expect(screen.getByTestId("agent-cursor-ripple")).toBeTruthy();
+    expect(panelRenders).toBe(rendersBeforeCursor);
+    expect(sessionGetCount).toBe(sessionCallsBeforeCursor);
+  });
+});

@@ -6,16 +6,75 @@ import {
   browserSnapshot,
   browserClick,
   browserType,
+  browserPress,
+  browserScroll,
+  browserDownload,
+  browserWait,
+  browserConsole,
+  browserErrors,
+  browserReload,
+  browserHover,
+  browserSelect,
+  findAgentBrowserCommand,
+  resolveBrowserDownloadPath,
+  copyDownloadToWorkspace,
+  browserEvents,
+  emitBrowserActivity,
+  emitBrowserCursor,
+  type BrowserCursorEvent,
+  resolveBrowserExecutablePath,
+  getBrowserRuntimeStatus,
+  getManagedBrowserDir,
+  resolveScopedBrowserKey,
+  listBrowserSessions,
+  browserSetViewport,
 } from "./browser";
+import path from "path";
+import os from "os";
+import { mkdtemp, writeFile, rm, readFile } from "fs/promises";
 import { normalizeBrowserUrl } from "@/components/browser/types";
 import { classifyBrowserTrust } from "./browser-trust";
 
-// Mock the CLI transport so the shared-session regression can exercise the
-// full open path without spawning a real headless browser.
+import { EventEmitter } from "events";
+
+// Mock the CLI transport so tests can exercise the full open/action paths
+// without spawning a real headless browser.
 const execFileMock = vi.hoisted(() => vi.fn());
+const spawnMock = vi.hoisted(() => vi.fn());
 vi.mock("child_process", () => ({
   execFile: execFileMock,
+  spawn: spawnMock,
 }));
+
+function makeMockChild(
+  responder: () => { code: number; stdout?: string; stderr?: string; emitClose?: boolean },
+) {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+    stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+    kill: ReturnType<typeof vi.fn>;
+    killed: boolean;
+    exitCode: number | null;
+  };
+  const stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+  const stderr = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+  child.stdout = stdout;
+  child.stderr = stderr;
+  child.kill = vi.fn();
+  child.killed = false;
+  child.exitCode = null;
+  setImmediate(() => {
+    const res = responder();
+    if (res.stdout) stdout.emit("data", res.stdout);
+    if (res.stderr) stderr.emit("data", res.stderr);
+    child.exitCode = res.code;
+    child.emit("exit", res.code, null);
+    if (res.emitClose !== false) {
+      child.emit("close", res.code, null);
+    }
+  });
+  return child;
+}
 
 // SSRF check would fail-closed on DNS failure for example.com in test env
 // (no real DNS). Mock it to allow the test URL while keeping real SSRF
@@ -31,25 +90,23 @@ vi.mock("@/lib/ssrf", async () => {
 
 /** Fake agent-browser CLI results keyed by the invoked subcommand. */
 function mockCliSuccess() {
-  execFileMock.mockImplementation(
-    (_cmd: string, args: string[], _opts: unknown, cb: (e: null, o: string, s: string) => void) => {
+  spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+    makeMockChild(() => {
       const joined = (args ?? []).join(" ");
       let out = "";
       if (joined.includes("get title")) out = "Mock Page Title";
       else if (joined.includes("get url")) out = "https://example.com/final";
       else if (joined.includes("snapshot")) out = '- link "Example Domain"';
-      // Defer like a real process — the caller closes over `child`, which is
-      // only assigned after execFile returns.
-      setImmediate(() => cb(null, out, ""));
-      // Minimal ChildProcess-like handle for the supervisor registry.
-      return { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 0 };
-    },
+      return { code: 0, stdout: out };
+    }),
   );
 }
 
 describe("Browser Session Registry", () => {
   beforeEach(async () => {
     execFileMock.mockReset();
+    spawnMock.mockReset();
+    mockCliSuccess();
     mockCheckUrlHost.mockReset();
     // Default: allow all hosts (tests that need SSRF blocking set their own mock)
     mockCheckUrlHost.mockResolvedValue(null);
@@ -116,7 +173,7 @@ describe("Browser Session Registry", () => {
     // Find the `batch` invocation: every route must be a single command
     // string ("network route <glob> --abort") — JSON-array argv is stdin-only
     // and would silently install nothing.
-    const batchCall = execFileMock.mock.calls.find((c: unknown[]) =>
+    const batchCall = spawnMock.mock.calls.find((c: unknown[]) =>
       (c[1] as string[]).includes("batch"),
     );
     expect(batchCall).toBeDefined();
@@ -136,14 +193,33 @@ describe("Browser Session Registry", () => {
     await browserClose("user_guards");
   });
 
-  it("spawns the browser CLI using process.execPath for portability", async () => {
+  it("resolves native binary directly, configures stream quality 100 + 4K max bounds + HiDPI 2x viewport, and shares state via globalThis", async () => {
     mockCliSuccess();
+    const cmdInfo = findAgentBrowserCommand();
     const opened = await browserOpen("https://example.com", "user_portable");
     expect(opened.ok).toBe(true);
 
-    expect(execFileMock).toHaveBeenCalled();
-    const firstCallArgs = execFileMock.mock.calls[0];
-    expect(firstCallArgs[0]).toBe(process.execPath);
+    expect(spawnMock).toHaveBeenCalled();
+    const firstCallArgs = spawnMock.mock.calls[0];
+    expect(firstCallArgs[0]).toBe(cmdInfo.cmd);
+    const opts = firstCallArgs[2] as { env?: Record<string, string> };
+    expect(opts.env?.AGENT_BROWSER_DOWNLOAD_PATH).toContain("browser-downloads");
+    expect(opts.env?.AGENT_BROWSER_DOWNLOAD_PATH).toContain("user_portable");
+    expect(opts.env?.AGENT_BROWSER_STREAM_FORMAT).toBe("png");
+    expect(opts.env?.AGENT_BROWSER_STREAM_QUALITY).toBe("100");
+    expect(opts.env?.AGENT_BROWSER_STREAM_MAX_WIDTH).toBe("3840");
+    expect(opts.env?.AGENT_BROWSER_STREAM_MAX_HEIGHT).toBe("2160");
+
+    const viewportCall = spawnMock.mock.calls.find((c: unknown[]) => {
+      const a = c[1] as string[];
+      return a.includes("set") && a.includes("viewport") && a.includes("2");
+    });
+    expect(viewportCall).toBeDefined();
+
+    const g = globalThis as { __hermosBrowserSessions?: Map<string, unknown>; __hermosBrowserEvents?: unknown };
+    expect(g.__hermosBrowserSessions?.has("user_portable")).toBe(true);
+    expect(g.__hermosBrowserEvents).toBe(browserEvents);
+
     await browserClose("user_portable");
   });
 });
@@ -179,9 +255,9 @@ describe("Browser URL Normalization & Local Dev Classification", () => {
     expect(normalizeBrowserUrl("news.ycombinator.com")).toBe("https://news.ycombinator.com");
   });
 
-  it("falls back to DuckDuckGo search for queries", () => {
-    expect(normalizeBrowserUrl("react router tutorial")).toBe("https://duckduckgo.com/?q=react%20router%20tutorial");
-    expect(normalizeBrowserUrl("hello world")).toBe("https://duckduckgo.com/?q=hello%20world");
+  it("falls back to Google search for queries", () => {
+    expect(normalizeBrowserUrl("react router tutorial")).toBe("https://www.google.com/search?q=react%20router%20tutorial");
+    expect(normalizeBrowserUrl("hello world")).toBe("https://www.google.com/search?q=hello%20world");
     expect(normalizeBrowserUrl("")).toBe("");
   });
 
@@ -209,36 +285,32 @@ describe("Browser URL Normalization & Local Dev Classification", () => {
 describe("Browser stale-ref recovery (unknown ref)", () => {
   beforeEach(async () => {
     execFileMock.mockReset();
+    spawnMock.mockReset();
     mockCheckUrlHost.mockReset();
     mockCheckUrlHost.mockResolvedValue(null);
     // Install a benign CLI stub BEFORE cleanup: browserClose shells out
-    // when a session exists, and a bare reset mock never calls back (hang).
-    execFileMock.mockImplementation(
-      (_cmd: string, _args: string[], _opts: unknown, cb: (e: null, o: string, s: string) => void) => {
-        setImmediate(() => cb(null, "", ""));
-        return { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 0 };
-      },
-    );
+    // when a session exists, and a bare reset mock never emits exit (hang).
+    spawnMock.mockImplementation(() => makeMockChild(() => ({ code: 0, stdout: "" })));
     await browserClose("user_click");
     await browserClose("default");
   });
 
   /** CLI fails `click`/`fill` with "Unknown ref", succeeds snapshots. */
   function mockCliUnknownRef() {
-    execFileMock.mockImplementation(
-      (_cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, o: string, s: string) => void) => {
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
         const joined = (args ?? []).join(" ");
-        const done = (e: Error | null, out: string) => setImmediate(() => cb(e, out, ""));
         if (/\bclick\b/.test(joined) || /\bfill\b/.test(joined)) {
-          done(new Error("Command failed: agent-browser.js click e234\nUnknown ref: e234\n"), "");
-          return { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 1 };
+          return {
+            code: 1,
+            stderr: "Command failed: agent-browser.js click e234\nUnknown ref: e234\n",
+          };
         }
-        if (joined.includes("get title")) return (done(null, "Mock Page Title"), { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 0 });
-        if (joined.includes("get url")) return (done(null, "https://example.com/final"), { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 0 });
-        if (joined.includes("snapshot")) return (done(null, '- link "Fresh Result" [@e999]'), { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 0 });
-        done(null, "");
-        return { once: () => {}, on: () => {}, kill: () => {}, killed: false, exitCode: 0 };
-      },
+        if (joined.includes("get title")) return { code: 0, stdout: "Mock Page Title" };
+        if (joined.includes("get url")) return { code: 0, stdout: "https://example.com/final" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- link "Fresh Result" [@e999]' };
+        return { code: 0, stdout: "" };
+      }),
     );
   }
 
@@ -271,12 +343,608 @@ describe("Browser stale-ref recovery (unknown ref)", () => {
     expect("snapshot" in res && res.snapshot).toContain("@e999");
   });
 
-  it("rejects malformed refs without touching the CLI", async () => {
+  it("rejects malformed @refs and empty/newline selectors without touching the CLI", async () => {
     mockCliSuccess();
     await browserOpen("https://example.com", "user_click");
-    execFileMock.mockClear();
-    const res = await browserClick("not-a-ref", "user_click");
-    expect(res.ok).toBe(false);
-    expect(execFileMock).not.toHaveBeenCalled();
+    spawnMock.mockClear();
+    expect((await browserClick("@not-a-ref", "user_click")).ok).toBe(false);
+    expect((await browserClick("   ", "user_click")).ok).toBe(false);
+    expect((await browserClick("#ok\nmalicious", "user_click")).ok).toBe(false);
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("supports CSS selectors for click, type, hover, select, and scrollintoview", async () => {
+    mockCliSuccess();
+    await browserOpen("https://example.com", "user_css");
+    spawnMock.mockClear();
+
+    const c = await browserClick("#submit-btn", "user_css");
+    expect(c.ok).toBe(true);
+    expect(spawnMock.mock.calls[0][1]).toContain("#submit-btn");
+
+    const t = await browserType("input[name='q']", "hello", "user_css");
+    expect(t.ok).toBe(true);
+
+    const h = await browserHover(".menu-trigger", "user_css");
+    expect(h.ok).toBe(true);
+
+    const sel = await browserSelect("#country", "FR", "user_css");
+    expect(sel.ok).toBe(true);
+
+    const sc = await browserScroll("down", 250, "user_css", { toElement: "#footer" });
+    expect(sc.ok).toBe(true);
+
+    await browserClose("user_css");
+  });
+
+  it("supports chorded keys in browserPress and falls back to inserttext in browserType", async () => {
+    mockCliSuccess();
+    await browserOpen("https://example.com", "user_keys");
+
+    const p = await browserPress("Control+a", "user_keys");
+    expect(p.ok).toBe(true);
+    expect((await browserPress("Shift+Enter", "user_keys")).ok).toBe(true);
+    expect((await browserPress("Control+Alt+Delete+Extra", "user_keys")).ok).toBe(false);
+
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        if (joined.includes("fill")) {
+          return { code: 1, stderr: "Element is not an <input>" };
+        }
+        if (joined.includes("get title")) return { code: 0, stdout: "Title" };
+        if (joined.includes("get url")) return { code: 0, stdout: "https://example.com/" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- textbox "Editor"' };
+        return { code: 0, stdout: "" };
+      }),
+    );
+
+    const typed = await browserType("[contenteditable='true']", "rich text", "user_keys");
+    expect(typed.ok).toBe(true);
+    const insertCall = spawnMock.mock.calls.find((c: unknown[]) =>
+      (c[1] as string[]).includes("inserttext"),
+    );
+    expect(insertCall).toBeDefined();
+    await browserClose("user_keys");
+  });
+
+  it("supports wait, reload, console, errors, and activity events", async () => {
+    mockCliSuccess();
+    await browserOpen("https://example.com", "user_extra");
+
+    expect((await browserWait({ text: "Loaded" }, "user_extra")).ok).toBe(true);
+    expect((await browserReload("user_extra")).ok).toBe(true);
+    expect((await browserConsole({}, "user_extra")).ok).toBe(true);
+    expect((await browserErrors({}, "user_extra")).ok).toBe(true);
+
+    const seen: unknown[] = [];
+    const fn = (e: unknown) => seen.push(e);
+    browserEvents.on("activity", fn);
+    emitBrowserActivity("user_extra", { active: true, source: "subagent", tool: "browser_open" });
+    browserEvents.off("activity", fn);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ sessionKey: "user_extra", active: true, source: "subagent" });
+
+    await browserClose("user_extra");
+  });
+
+  it("downloads files into isolated dir, blocks traversal, and copies safely to workspace", async () => {
+    const tmpWs = await mkdtemp(path.join(os.tmpdir(), "hermos-dl-ws-"));
+    try {
+      mockCliSuccess();
+      await browserOpen("https://example.com", "user_dl");
+
+      spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+        const dlIdx = (args ?? []).indexOf("download");
+        if (dlIdx >= 0) {
+          const outPath = args[dlIdx + 2];
+          const child = new EventEmitter() as EventEmitter & {
+            stdout: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+            stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+            kill: ReturnType<typeof vi.fn>;
+            killed: boolean;
+            exitCode: number | null;
+          };
+          const stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+          const stderr = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+          child.stdout = stdout;
+          child.stderr = stderr;
+          child.kill = vi.fn();
+          child.killed = false;
+          child.exitCode = null;
+          void writeFile(outPath, "hello-download").then(() => {
+            stdout.emit("data", "saved");
+            child.exitCode = 0;
+            child.emit("exit", 0, null);
+            child.emit("close", 0, null);
+          });
+          return child;
+        }
+        return makeMockChild(() => ({ code: 0, stdout: "" }));
+      });
+
+      const dl = await browserDownload("@e1", "report.txt", "user_dl");
+      expect(dl.ok).toBe(true);
+      if (!dl.ok) return;
+      expect(dl.fileName).toBe("report.txt");
+      expect(dl.sizeBytes).toBe(14);
+
+      const badPath = await resolveBrowserDownloadPath("user_dl", "../secret.txt");
+      expect(badPath.ok).toBe(false);
+
+      const badCopy = await copyDownloadToWorkspace("user_dl", "report.txt", tmpWs, "../../escape.txt");
+      expect(badCopy.ok).toBe(false);
+
+      const goodCopy = await copyDownloadToWorkspace("user_dl", "report.txt", tmpWs, "assets/report.txt");
+      expect(goodCopy.ok).toBe(true);
+      const wsContent = await readFile(path.join(tmpWs, "assets", "report.txt"), "utf8");
+      expect(wsContent).toBe("hello-download");
+
+      await rm(dl.path, { force: true });
+      await browserClose("user_dl");
+    } finally {
+      await rm(tmpWs, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
+  it("prioritizes AGENT_BROWSER_EXECUTABLE_PATH when present", () => {
+    const custom = "C:\\custom\\chromium.exe";
+    const r = resolveBrowserExecutablePath({
+      platform: "win32",
+      env: { AGENT_BROWSER_EXECUTABLE_PATH: custom },
+      exists: (p) => p === custom,
+      readdir: () => [],
+    });
+    expect(r).toEqual({ executablePath: custom, source: "env" });
+  });
+
+  it("prefers managed integrated Chromium over system browsers", () => {
+    const managedDir = getManagedBrowserDir();
+    const managedExe = path.join(managedDir, "chromium-1234", "chrome.exe");
+    const edgeExe = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const r = resolveBrowserExecutablePath({
+      platform: "win32",
+      env: { "PROGRAMFILES(X86)": "C:\\Program Files (x86)" },
+      homeDir: "C:\\Users\\dev",
+      exists: (p) => p === managedDir || p === path.join(managedDir, "chromium-1234") || p === managedExe || p === edgeExe,
+      readdir: (p) => (p === managedDir ? ["chromium-1234"] : p === path.join(managedDir, "chromium-1234") ? ["chrome.exe"] : []),
+    });
+    expect(r).toEqual({ executablePath: managedExe, source: "managed" });
+  });
+
+  it("auto-detects preinstalled Microsoft Edge on Windows and prefers it over external ms-playwright caches", () => {
+    const edgeExe = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const msPlaywrightDir = path.join("C:\\Users\\dev\\AppData\\Local", "ms-playwright");
+    const pwChromiumDir = path.join(msPlaywrightDir, "chromium-1228");
+    const pwChromeExe = path.join(pwChromiumDir, "chrome.exe");
+    const r = resolveBrowserExecutablePath({
+      platform: "win32",
+      env: {
+        "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+        PROGRAMFILES: "C:\\Program Files",
+        LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
+      },
+      homeDir: "C:\\Users\\dev",
+      exists: (p) =>
+        p === edgeExe ||
+        p === msPlaywrightDir ||
+        p === pwChromiumDir ||
+        p === pwChromeExe,
+      readdir: (p) =>
+        p === msPlaywrightDir
+          ? ["chromium-1228"]
+          : p === pwChromiumDir
+            ? ["chrome.exe"]
+            : [],
+    });
+    expect(r).toEqual({ executablePath: edgeExe, source: "system-edge" });
+  });
+
+  it("prefers chrome-headless-shell over chrome in external ms-playwright cache fallback", () => {
+    const msPlaywrightDir = path.join("C:\\Users\\dev\\AppData\\Local", "ms-playwright");
+    const pwChromiumDir = path.join(msPlaywrightDir, "chromium-1228");
+    const pwShellDir = path.join(msPlaywrightDir, "chromium_headless_shell-1228");
+    const pwChromeExe = path.join(pwChromiumDir, "chrome.exe");
+    const pwShellExe = path.join(pwShellDir, "chrome-headless-shell.exe");
+    const r = resolveBrowserExecutablePath({
+      platform: "win32",
+      env: {
+        "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+        PROGRAMFILES: "C:\\Program Files",
+        LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
+      },
+      homeDir: "C:\\Users\\dev",
+      exists: (p) =>
+        p === msPlaywrightDir ||
+        p === pwChromiumDir ||
+        p === pwShellDir ||
+        p === pwChromeExe ||
+        p === pwShellExe,
+      readdir: (p) =>
+        p === msPlaywrightDir
+          ? ["chromium-1228", "chromium_headless_shell-1228"]
+          : p === pwChromiumDir
+            ? ["chrome.exe"]
+            : p === pwShellDir
+              ? ["chrome-headless-shell.exe"]
+              : [],
+    });
+    expect(r).toEqual({ executablePath: pwShellExe, source: "managed" });
+  });
+
+  it("auto-detects system Chromium on Linux and returns none when absent", () => {
+    const rFound = resolveBrowserExecutablePath({
+      platform: "linux",
+      env: {},
+      homeDir: "/home/dev",
+      exists: (p) => p === "/usr/bin/chromium",
+      readdir: () => [],
+    });
+    expect(rFound).toEqual({ executablePath: "/usr/bin/chromium", source: "system-chromium" });
+
+    const rMissing = resolveBrowserExecutablePath({
+      platform: "linux",
+      env: {},
+      homeDir: "/home/dev",
+      exists: () => false,
+      readdir: () => [],
+    });
+    expect(rMissing).toEqual({ executablePath: null, source: "none" });
+    expect(getBrowserRuntimeStatus().managedDir).toBe(getManagedBrowserDir());
+  });
+
+  it("resolves runCli on exit even when Windows daemon keeps stdout/stderr pipes open without close EOF", async () => {
+    mockCheckUrlHost.mockResolvedValue(null);
+    const createdChildren: Array<{
+      stdout: { destroy: ReturnType<typeof vi.fn> };
+      stderr: { destroy: ReturnType<typeof vi.fn> };
+    }> = [];
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const child = makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        let out = "";
+        if (joined.includes("get title")) out = "Unclosed Pipe Title";
+        else if (joined.includes("get url")) out = "https://example.com/live";
+        else if (joined.includes("snapshot")) out = '- heading "Live"';
+        return { code: 0, stdout: out, emitClose: false };
+      });
+      createdChildren.push(child);
+      return child;
+    });
+
+    const t0 = Date.now();
+    const opened = await browserOpen("https://example.com/live", "user_pipe");
+    const elapsedMs = Date.now() - t0;
+
+    expect(opened.ok).toBe(true);
+    if (opened.ok) {
+      expect(opened.title).toBe("Unclosed Pipe Title");
+    }
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(createdChildren.length).toBeGreaterThan(0);
+    for (const c of createdChildren) {
+      expect(c.stdout.destroy).toHaveBeenCalled();
+      expect(c.stderr.destroy).toHaveBeenCalled();
+    }
+    await browserClose("user_pipe");
+  });
+
+  it("enforces resolveScopedBrowserKey confinement, lists only user-scoped sessions, clamps viewport, and includes anti-bot flag in AGENT_BROWSER_ARGS", async () => {
+    expect(resolveScopedBrowserKey("user_A", null)).toBe("user_A");
+    expect(resolveScopedBrowserKey("user_A", "default")).toBe("user_A");
+    expect(resolveScopedBrowserKey("user_A", "sa:sub-1")).toBe("user_A:sa:sub-1");
+    expect(resolveScopedBrowserKey("user_A", "user_A:sa:sub-1")).toBe("user_A:sa:sub-1");
+    expect(resolveScopedBrowserKey("user_A", "user_B:secret")).toBe("user_A:user_B:secret");
+    expect(resolveScopedBrowserKey("user_A", "../evil;rm")).toBe("user_A:.._evil_rm");
+
+    mockCheckUrlHost.mockResolvedValue(null);
+    mockCliSuccess();
+
+    await browserOpen("https://a.example", "user_A");
+    await browserOpen("https://sub.example", "user_A:sa:sub-1");
+    await browserOpen("https://b.example", "user_B:sa:other");
+
+    const spawnEnv = spawnMock.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv | undefined;
+    expect(spawnEnv?.AGENT_BROWSER_ARGS).toContain("--disable-blink-features=AutomationControlled");
+    expect(spawnEnv?.AGENT_BROWSER_STREAM_QUALITY).toBe("100");
+
+    const userASessions = listBrowserSessions("user_A");
+    expect(userASessions.map((s) => s.sessionKey).sort()).toEqual(["user_A", "user_A:sa:sub-1"]);
+
+    // browserSetViewport clamps out-of-range dimensions & DPR (up to 3, preserving fractional DPR) and rejects missing sessions
+    const vpOk = await browserSetViewport(
+      { width: 4000, height: 100, deviceScaleFactor: 4 },
+      "user_A:sa:sub-1",
+    );
+    expect(vpOk.ok).toBe(true);
+    const vpCall = spawnMock.mock.calls.find(
+      (c: unknown[]) =>
+        Array.isArray(c[1]) &&
+        c[1].includes("viewport") &&
+        c[1].includes("1920") &&
+        c[1].includes("240") &&
+        c[1].includes("3"),
+    );
+    expect(vpCall).toBeDefined();
+
+    // Fractional Windows HiDPI (e.g. 1.25 / 1.5) is preserved without rounding blur
+    await browserSetViewport({ width: 1000, height: 700, deviceScaleFactor: 1.5 }, "user_A:sa:sub-1");
+    const fractionalCall = spawnMock.mock.calls.find(
+      (c: unknown[]) =>
+        Array.isArray(c[1]) &&
+        c[1].includes("viewport") &&
+        c[1].includes("1000") &&
+        c[1].includes("700") &&
+        c[1].includes("1.5"),
+    );
+    expect(fractionalCall).toBeDefined();
+
+    const vpMissing = await browserSetViewport({ width: 1280, height: 800 }, "user_A:missing");
+    expect(vpMissing.ok).toBe(false);
+
+    await browserClose("user_A");
+    await browserClose("user_A:sa:sub-1");
+    await browserClose("user_B:sa:other");
+  });
+
+  it("blocks symlink escapes in copyDownloadToWorkspace", async () => {
+    const { symlink, mkdir, realpath, lstat } = await import("fs/promises");
+    const tmpBase = await mkdtemp(path.join(os.tmpdir(), "hermos-dl-sym-"));
+    const wsRoot = path.join(tmpBase, "ws");
+    const outsideDir = path.join(tmpBase, "outside");
+    await mkdir(wsRoot, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    const { getBrowserDownloadDir } = await import("./browser");
+    const userDlDir = getBrowserDownloadDir("user_sym");
+    await mkdir(userDlDir, { recursive: true });
+    const dlFile = path.join(userDlDir, "payload.txt");
+    await writeFile(dlFile, "hello");
+    const linkParent = path.join(wsRoot, "escape-dir");
+    try {
+      let useSimulatedRealpath = false;
+      try {
+        await symlink(outsideDir, linkParent, process.platform === "win32" ? "junction" : "dir");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EPERM") {
+          useSimulatedRealpath = true;
+          await mkdir(linkParent, { recursive: true });
+        } else {
+          throw err;
+        }
+      }
+      const res = await copyDownloadToWorkspace(
+        "user_sym",
+        "payload.txt",
+        wsRoot,
+        "escape-dir/out.txt",
+        useSimulatedRealpath
+          ? {
+              lstat,
+              realpath: async (p) => {
+                if (path.resolve(String(p)) === path.resolve(linkParent)) {
+                  return outsideDir;
+                }
+                return realpath(p);
+              },
+            }
+          : undefined,
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).toMatch(/symlink/i);
+    } finally {
+      await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+      await rm(dlFile, { force: true }).catch(() => {});
+    }
+  });
+
+  it("checks SSRF { blocked } in browserScroll and browserHover", async () => {
+    mockCheckUrlHost.mockResolvedValue(null);
+    mockCliSuccess();
+    await browserOpen("https://example.com", "user_ssrf_act");
+
+    try {
+      // Simulate redirect to blocked URL on next getUrl call after scroll/hover.
+      mockCheckUrlHost.mockResolvedValue("Requests to link-local, metadata, or unspecified addresses are not allowed.");
+      const scrollRes = await browserScroll("down", 200, "user_ssrf_act");
+      expect(scrollRes.ok).toBe(false);
+      if (!scrollRes.ok) expect(scrollRes.error).toMatch(/SSRF policy blocked/i);
+
+      const hoverRes = await browserHover("@e1", "user_ssrf_act");
+      expect(hoverRes.ok).toBe(false);
+      if (!hoverRes.ok) expect(hoverRes.error).toMatch(/SSRF policy blocked/i);
+    } finally {
+      mockCheckUrlHost.mockResolvedValue(null);
+      await browserClose("user_ssrf_act");
+    }
+  });
+
+  it("emits change(null) when pruneStaleSessions evicts an expired session", async () => {
+    mockCheckUrlHost.mockResolvedValue(null);
+    mockCliSuccess();
+    await browserOpen("https://example.com", "user_prune");
+    const sess = getBrowserSession("user_prune");
+    expect(sess).not.toBeNull();
+    // Force expiration past 30min SESSION_TTL_MS.
+    sess!.createdAt = Date.now() - 31 * 60 * 1000;
+
+    const changes: Array<{ sessionKey: string; session: unknown }> = [];
+    const onChange = (ev: { sessionKey: string; session: unknown }) => changes.push(ev);
+    browserEvents.on("change", onChange);
+    try {
+      expect(getBrowserSession("user_prune")).toBeNull();
+      expect(changes.some((c) => c.sessionKey === "user_prune" && c.session === null)).toBe(true);
+    } finally {
+      browserEvents.off("change", onChange);
+    }
+  });
+});
+
+describe("Browser Realtime Cursor Telemetry", () => {
+  beforeEach(async () => {
+    execFileMock.mockReset();
+    spawnMock.mockReset();
+    mockCheckUrlHost.mockReset();
+    mockCheckUrlHost.mockResolvedValue(null);
+    spawnMock.mockImplementation(() => makeMockChild(() => ({ code: 0, stdout: "" })));
+    await browserClose("user_cursor");
+  });
+
+  it("emitBrowserCursor normalizes payload and emits cursor events on browserEvents", () => {
+    const events: BrowserCursorEvent[] = [];
+    const onCursor = (ev: BrowserCursorEvent) => events.push(ev);
+    browserEvents.on("cursor", onCursor);
+    try {
+      emitBrowserCursor(" user_cursor ", {
+        action: "click",
+        x: 123.6,
+        y: 45.4,
+        width: 80.2,
+        height: 32.8,
+        label: "@e1",
+        ts: 1700000000000,
+      });
+      expect(events).toHaveLength(1);
+      expect(events[0]).toEqual({
+        sessionKey: "user_cursor",
+        action: "click",
+        x: 124,
+        y: 45,
+        width: 80,
+        height: 33,
+        label: "@e1",
+        ts: 1700000000000,
+      });
+    } finally {
+      browserEvents.off("cursor", onCursor);
+    }
+  });
+
+  it("emits move -> action cursor telemetry with bounding box center for click, hover, type, and select", async () => {
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        if (joined.includes("get box")) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              success: true,
+              data: { box: { x: 100, y: 200, width: 120, height: 40 } },
+            }),
+          };
+        }
+        if (joined.includes("get title")) return { code: 0, stdout: "Cursor App" };
+        if (joined.includes("get url")) return { code: 0, stdout: "https://example.com/" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- button "Go" [@e1]' };
+        return { code: 0, stdout: "" };
+      }),
+    );
+
+    await browserOpen("https://example.com", "user_cursor");
+
+    const seen: BrowserCursorEvent[] = [];
+    const onCursor = (ev: BrowserCursorEvent) => {
+      if (ev.sessionKey === "user_cursor") seen.push(ev);
+    };
+    browserEvents.on("cursor", onCursor);
+    try {
+      const clickRes = await browserClick("@e1", "user_cursor");
+      expect(clickRes.ok).toBe(true);
+      expect(seen.slice(0, 2)).toMatchObject([
+        { action: "move", x: 160, y: 220, width: 120, height: 40, label: "@e1" },
+        { action: "click", x: 160, y: 220, width: 120, height: 40, label: "@e1" },
+      ]);
+
+      seen.length = 0;
+      const hoverRes = await browserHover("@e1", "user_cursor");
+      expect(hoverRes.ok).toBe(true);
+      expect(seen.slice(0, 2)).toMatchObject([
+        { action: "move", x: 160, y: 220, label: "@e1" },
+        { action: "hover", x: 160, y: 220, label: "@e1" },
+      ]);
+
+      seen.length = 0;
+      const typeRes = await browserType("@e1", "secret-input", "user_cursor", { submit: true });
+      expect(typeRes.ok).toBe(true);
+      expect(seen).toEqual([
+        expect.objectContaining({ action: "move", x: 160, y: 220, label: "@e1" }),
+        expect.objectContaining({ action: "type", x: 160, y: 220, label: "Typing" }),
+        expect.objectContaining({ action: "press", x: 160, y: 220, label: "Enter" }),
+      ]);
+
+      seen.length = 0;
+      const selRes = await browserSelect("@e1", "opt-a", "user_cursor");
+      expect(selRes.ok).toBe(true);
+      expect(seen).toEqual([
+        expect.objectContaining({ action: "move", x: 160, y: 220, label: "@e1" }),
+        expect.objectContaining({ action: "select", x: 160, y: 220, label: "opt-a" }),
+      ]);
+    } finally {
+      browserEvents.off("cursor", onCursor);
+      await browserClose("user_cursor");
+    }
+  });
+
+  it("falls back to viewport center/last coordinates when get box fails or hangs, and emits scroll/press/idle", async () => {
+    mockCliSuccess();
+    await browserOpen("https://example.com", "user_cursor", {
+      viewport: { width: 1000, height: 600 },
+    });
+
+    const seen: BrowserCursorEvent[] = [];
+    const onCursor = (ev: BrowserCursorEvent) => {
+      if (ev.sessionKey === "user_cursor") seen.push(ev);
+    };
+    browserEvents.on("cursor", onCursor);
+    try {
+      // Simulate get box failing while click still succeeds
+      spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+        makeMockChild(() => {
+          const joined = (args ?? []).join(" ");
+          if (joined.includes("get box")) return { code: 1, stderr: "timeout" };
+          if (joined.includes("get title")) return { code: 0, stdout: "Title" };
+          if (joined.includes("get url")) return { code: 0, stdout: "https://example.com/" };
+          if (joined.includes("snapshot")) return { code: 0, stdout: '- button "Ok"' };
+          return { code: 0, stdout: "" };
+        }),
+      );
+
+      const clickRes = await browserClick("#btn", "user_cursor");
+      expect(clickRes.ok).toBe(true);
+      expect(seen).toEqual([
+        expect.objectContaining({ action: "move", x: 500, y: 300, label: "#btn" }),
+        expect.objectContaining({ action: "click", x: 500, y: 300, label: "#btn" }),
+      ]);
+
+      seen.length = 0;
+      const scrollRes = await browserScroll("down", 350, "user_cursor");
+      expect(scrollRes.ok).toBe(true);
+      expect(seen[0]).toMatchObject({
+        action: "scroll",
+        x: 500,
+        y: 300,
+        deltaX: 0,
+        deltaY: 350,
+        direction: "down",
+        label: "Scroll down",
+      });
+
+      seen.length = 0;
+      const pressRes = await browserPress("Escape", "user_cursor");
+      expect(pressRes.ok).toBe(true);
+      expect(seen[0]).toMatchObject({
+        action: "press",
+        x: 500,
+        y: 300,
+        label: "Escape",
+      });
+
+      seen.length = 0;
+      await browserClose("user_cursor");
+      expect(seen.some((e) => e.action === "idle")).toBe(true);
+    } finally {
+      browserEvents.off("cursor", onCursor);
+    }
   });
 });

@@ -1,8 +1,9 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit, getClientIp } from "@/lib/rate-limit";
-import { withErrorHandler, ok, unauthorized, audit } from "@/app/api/_lib/helpers";
+import { parseJson, withErrorHandler, ok, unauthorized, audit } from "@/app/api/_lib/helpers";
 import { browserClose } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +20,9 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   const limited = await withRateLimit(req, `browser:${user.id}`, BROWSER_RATE);
   if (limited) return limited;
 
-  await browserClose(user.id);
+  const body = await parseJson<unknown>(req).catch(() => null);
+  const sessionKey = resolveRequestBrowserKey(req, user.id, body);
+  await browserClose(sessionKey);
   await audit(user.id, "browser_close", undefined, getClientIp(req));
   return ok({ ok: true });
 });

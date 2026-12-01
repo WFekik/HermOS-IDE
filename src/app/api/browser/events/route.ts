@@ -1,7 +1,13 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
-import { browserEvents, type BrowserSession } from "@/lib/browser";
-import { withErrorHandler, unauthorized } from "@/app/api/_lib/helpers";
+import {
+  browserEvents,
+  type BrowserActivityEvent,
+  type BrowserCursorEvent,
+  type BrowserDownloadItem,
+  type BrowserSession,
+} from "@/lib/browser";
+import { withErrorHandler } from "@/app/api/_lib/helpers";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
@@ -14,53 +20,131 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
 
   const encoder = new TextEncoder();
   let heartbeat: ReturnType<typeof setInterval> | null = null;
-  let onEvent: (() => void) | null = null;
+  let onChange: ((payload?: { sessionKey?: string; session?: BrowserSession | null }) => void) | null = null;
+  let onActivity: ((payload?: BrowserActivityEvent) => void) | null = null;
+  let onCursor: ((payload?: BrowserCursorEvent) => void) | null = null;
+  let onDownload: ((payload?: { sessionKey?: string; file?: BrowserDownloadItem }) => void) | null = null;
+  let onConsole: ((payload?: { sessionKey?: string; entry?: unknown }) => void) | null = null;
+
+  const belongsToUser = (sessionKey?: string) => {
+    const key = sessionKey ?? "";
+    return key === user.id || key.startsWith(user.id + ":");
+  };
+
+  const cleanup = () => {
+    if (onChange) {
+      browserEvents.off("change", onChange);
+      onChange = null;
+    }
+    if (onActivity) {
+      browserEvents.off("activity", onActivity);
+      onActivity = null;
+    }
+    if (onCursor) {
+      browserEvents.off("cursor", onCursor);
+      onCursor = null;
+    }
+    if (onDownload) {
+      browserEvents.off("download", onDownload);
+      onDownload = null;
+    }
+    if (onConsole) {
+      browserEvents.off("console", onConsole);
+      onConsole = null;
+    }
+    if (heartbeat !== null) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+  };
 
   const stream = new ReadableStream({
     start(controller) {
-      // Only forward events that belong to this tenant. Sessions are keyed by
-      // bare userId (agent and panel share one browser); the legacy
-      // "userId:convId" prefix match is kept purely as defense-in-depth
-      // against any future composite-key producer.
-      onEvent = (payload?: { sessionKey?: string; session?: BrowserSession | null }) => {
-        const key = payload?.sessionKey ?? "";
-        if (key !== user.id && !key.startsWith(user.id + ":")) return;
+      const enqueueJson = (obj: Record<string, unknown>) => {
         try {
-          // Carry the live url/title/trust/seq in the event itself so the
-          // panel can update instantly without waiting for its next poll.
-          // `seq` is monotonic: the panel ignores events older than the
-          // freshest state it has already applied (stale-poll protection).
-          const s = payload?.session;
-          const body = s
-            ? JSON.stringify({ id: s.id, url: s.url, title: s.title, trust: s.trust, seq: s.seq })
-            : "";
-          controller.enqueue(encoder.encode(body ? `data: ${body}\n\n` : "data: update\n\n"));
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
         } catch {
-          // Stream may already be closed
+          /* stream already closed */
         }
       };
 
-      browserEvents.on("change", onEvent);
+      onChange = (payload) => {
+        if (!belongsToUser(payload?.sessionKey)) return;
+        const s = payload?.session;
+        const sessionKey = payload?.sessionKey ?? user.id;
+        if (s) {
+          enqueueJson({
+            type: "change",
+            sessionKey,
+            id: s.id,
+            url: s.url,
+            title: s.title,
+            trust: s.trust,
+            seq: s.seq,
+          });
+        } else {
+          enqueueJson({ type: "change", sessionKey, closed: true });
+        }
+      };
 
-      // Keepalive: proxies and load-balancers close idle SSE connections
-      // after ~60s without data. Send a comment every 15s to prevent that.
+      onActivity = (payload) => {
+        if (!payload || !belongsToUser(payload.sessionKey)) return;
+        enqueueJson({
+          type: "activity",
+          sessionKey: payload.sessionKey,
+          active: payload.active,
+          source: payload.source,
+          tool: payload.tool,
+          url: payload.url,
+          conversationId: payload.conversationId,
+          parentConversationId: payload.parentConversationId,
+        });
+      };
+
+      onCursor = (payload) => {
+        if (!payload || !belongsToUser(payload.sessionKey)) return;
+        enqueueJson({
+          type: "cursor",
+          sessionKey: payload.sessionKey,
+          action: payload.action,
+          x: payload.x,
+          y: payload.y,
+          ...(payload.width !== undefined ? { width: payload.width } : {}),
+          ...(payload.height !== undefined ? { height: payload.height } : {}),
+          ...(payload.deltaX !== undefined ? { deltaX: payload.deltaX } : {}),
+          ...(payload.deltaY !== undefined ? { deltaY: payload.deltaY } : {}),
+          ...(payload.direction !== undefined ? { direction: payload.direction } : {}),
+          ...(payload.label !== undefined ? { label: payload.label } : {}),
+          ts: payload.ts,
+        });
+      };
+
+      onDownload = (payload) => {
+        if (!payload || !belongsToUser(payload.sessionKey) || !payload.file) return;
+        enqueueJson({ type: "download", sessionKey: payload.sessionKey, file: payload.file });
+      };
+
+      onConsole = (payload) => {
+        if (!payload || !belongsToUser(payload.sessionKey)) return;
+        enqueueJson({ type: "console", sessionKey: payload.sessionKey, entry: payload.entry });
+      };
+
+      browserEvents.on("change", onChange);
+      browserEvents.on("activity", onActivity);
+      browserEvents.on("cursor", onCursor);
+      browserEvents.on("download", onDownload);
+      browserEvents.on("console", onConsole);
+
       heartbeat = setInterval(() => {
         try {
           controller.enqueue(encoder.encode(": keepalive\n\n"));
         } catch {
-          // Stream already closed; interval will be cleared by cancel()
+          /* stream closed */
         }
       }, 15_000);
 
       req.signal.addEventListener("abort", () => {
-        if (onEvent) {
-          browserEvents.off("change", onEvent);
-          onEvent = null;
-        }
-        if (heartbeat !== null) {
-          clearInterval(heartbeat);
-          heartbeat = null;
-        }
+        cleanup();
         try {
           controller.close();
         } catch {
@@ -69,17 +153,7 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
       });
     },
     cancel() {
-      // Called when the client closes the connection cleanly (not via abort).
-      // Ensures the event listener is always cleaned up regardless of how
-      // the stream terminates.
-      if (onEvent) {
-        browserEvents.off("change", onEvent);
-        onEvent = null;
-      }
-      if (heartbeat !== null) {
-        clearInterval(heartbeat);
-        heartbeat = null;
-      }
+      cleanup();
     },
   });
 

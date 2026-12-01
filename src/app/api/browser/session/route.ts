@@ -2,7 +2,8 @@ import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { withErrorHandler, ok, unauthorized } from "@/app/api/_lib/helpers";
-import { getBrowserSession } from "@/lib/browser";
+import { getBrowserSession, listBrowserSessions } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +20,8 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   const limited = await withRateLimit(req, `browser:${user.id}`, BROWSER_RATE);
   if (limited) return limited;
 
-  const session = getBrowserSession(user.id);
-  return ok({ session });
+  const sessionKey = resolveRequestBrowserKey(req, user.id);
+  const session = getBrowserSession(sessionKey);
+  const sessions = listBrowserSessions(user.id);
+  return ok({ session, sessions });
 });

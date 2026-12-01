@@ -8,8 +8,9 @@ import {
 } from "@tanstack/react-query";
 import {
   Globe,
+  ArrowLeft,
   ArrowRight,
-  RefreshCw,
+  RotateCw,
   Camera,
   X,
   MousePointerClick,
@@ -21,19 +22,20 @@ import {
   Loader2,
   AlertTriangle,
   ExternalLink,
-  Eye,
   ListTree,
-  Info,
-  Monitor,
   ShieldCheck,
+  Download,
+  Terminal,
+  FolderInput,
+  Code2,
+  MessageSquare,
+  Cpu,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Skeleton } from "@/components/ui/skeleton";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   Tooltip,
   TooltipContent,
@@ -47,175 +49,677 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { SnapshotView } from "@/components/browser/snapshot-view";
 import { ScreenshotDialog } from "@/components/browser/screenshot-dialog";
 import {
   browserKeys,
   openBrowser,
+  setBrowserViewport,
   fetchSnapshot,
   fetchSession,
   clickElement,
   typeIntoElement,
   pressKey,
   scrollBrowser,
+  goBackBrowser,
+  goForwardBrowser,
+  reloadBrowser,
   fetchScreenshot,
+  fetchDownloads,
+  copyDownloadToWorkspace,
+  fetchBrowserConsole,
+  fetchBrowserRuntime,
+  provisionBrowserRuntime,
+  sendBrowserInput,
   closeBrowser,
   normalizeBrowserUrl,
   toErrorMessage,
   PRESSABLE_KEYS,
   type ScrollDirection,
   type BrowserSession,
+  type BrowserRuntimeStatus,
+  type BrowserViewportConfig,
 } from "@/components/browser/types";
-import {
-  sandboxForTier,
-  classifyBrowserTrust,
-  type BrowserTrustTier,
-} from "@/lib/browser-trust";
+import { subscribeBrowserEvents } from "@/lib/browser-client";
+import { type BrowserTrustTier } from "@/lib/browser-trust";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 
 /* ------------------------------------------------------------------ *
- * BrowserPanel — exported entry point.
+ * BrowserPanel — Unified real-time interactive browser viewport.
  *
- * Uses the global QueryClient from <Providers> so browser state cache
- * persists across tab switches.
+ * Streams live CDP frames into an imperative rAF-painted viewport at up
+ * to 60fps with ResizeObserver-backed viewport matching and isolated
+ * per-tab `sessionKey` support for parallel user/agent sessions.
  * ------------------------------------------------------------------ */
 
-export function BrowserPanel() {
-  return <BrowserPanelInner />;
+export interface BrowserPanelProps {
+  sessionKey?: string | null;
+  initialUrl?: string | null;
+}
+
+export type AgentCursorAction =
+  | "move"
+  | "click"
+  | "type"
+  | "scroll"
+  | "press"
+  | "hover"
+  | "select"
+  | "idle";
+
+export interface AgentCursorState {
+  action: AgentCursorAction;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  deltaX?: number;
+  deltaY?: number;
+  direction?: ScrollDirection;
+  label?: string;
+  ts: number;
+}
+
+export interface AgentCursorOverlayHandle {
+  pushCursor: (cursor: AgentCursorState) => void;
+  reset: () => void;
+}
+
+export function projectCursorToViewport(
+  point: { x: number; y: number; width?: number; height?: number },
+  deviceDims: { deviceWidth: number; deviceHeight: number },
+  renderedDims: { width: number; height: number },
+): { x: number; y: number; width?: number; height?: number } {
+  const dw = Math.max(1, deviceDims.deviceWidth);
+  const dh = Math.max(1, deviceDims.deviceHeight);
+  const rw = Math.max(1, renderedDims.width);
+  const rh = Math.max(1, renderedDims.height);
+  const scaleX = rw / dw;
+  const scaleY = rh / dh;
+  const clampedX = Math.max(0, Math.min(dw, point.x));
+  const clampedY = Math.max(0, Math.min(dh, point.y));
+  return {
+    x: Number((clampedX * scaleX).toFixed(1)),
+    y: Number((clampedY * scaleY).toFixed(1)),
+    ...(typeof point.width === "number"
+      ? { width: Number((Math.max(0, point.width) * scaleX).toFixed(1)) }
+      : {}),
+    ...(typeof point.height === "number"
+      ? { height: Number((Math.max(0, point.height) * scaleY).toFixed(1)) }
+      : {}),
+  };
+}
+
+/**
+ * Fits a remote browser frame into the outer panel while preserving its exact aspect ratio
+ * and avoiding fractional scaling when the container is large enough for a 1:1 pixel match.
+ */
+export function computeFittedViewportDimensions(
+  frameDims: { deviceWidth: number; deviceHeight: number },
+  outerSize: { width: number; height: number } | null,
+): { width: number; height: number } {
+  const dw = Math.max(1, frameDims.deviceWidth);
+  const dh = Math.max(1, frameDims.deviceHeight);
+  if (!outerSize || outerSize.width <= 0 || outerSize.height <= 0) {
+    return { width: dw, height: dh };
+  }
+  if (outerSize.width >= dw && outerSize.height >= dh) {
+    return { width: dw, height: dh };
+  }
+  const scale = Math.min(outerSize.width / dw, outerSize.height / dh);
+  return {
+    width: Math.max(1, Math.floor(dw * scale)),
+    height: Math.max(1, Math.floor(dh * scale)),
+  };
+}
+
+export function BrowserPanel({ sessionKey, initialUrl }: BrowserPanelProps) {
+  return <BrowserPanelInner sessionKey={sessionKey} initialUrl={initialUrl} />;
 }
 
 const QUICK_LINKS = [
+  "google.com",
+  "localhost:5173",
   "github.com",
-  "news.ycombinator.com",
   "developer.mozilla.org",
 ];
 
-/* localStorage key for the Snapshot/Preview toggle. Persisted across
- * sessions so the user's preferred mode is restored on next open. */
-const MODE_STORAGE_KEY = "hermos:browser-mode";
-
-type BrowserMode = "snapshot" | "preview" | "mirror";
-
-function loadMode(): BrowserMode {
-  if (typeof window === "undefined") return "snapshot";
-  try {
-    const raw = window.localStorage.getItem(MODE_STORAGE_KEY);
-    if (raw === "preview" || raw === "mirror") return raw;
-    return "snapshot";
-  } catch {
-    return "snapshot";
-  }
+interface StreamFrameDims {
+  deviceWidth: number;
+  deviceHeight: number;
 }
 
-function saveMode(mode: BrowserMode) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(MODE_STORAGE_KEY, mode);
-  } catch {
-    // ignore quota / private mode errors
-  }
+function canUseBitmapCanvas(): boolean {
+  return typeof window !== "undefined" && typeof createImageBitmap === "function";
 }
 
-function BrowserPanelInner() {
+function sniffFrameMime(b64: string): "image/png" | "image/webp" | "image/jpeg" {
+  if (b64.startsWith("iVBOR")) return "image/png";
+  if (b64.startsWith("UklGR")) return "image/webp";
+  return "image/jpeg";
+}
+
+function base64ToBlob(b64: string, mime: string): Blob {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+function isLoopbackClientHost(): boolean {
+  if (typeof window === "undefined" || typeof WebSocket === "undefined") return false;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === "127.0.0.1" ||
+    host === "localhost" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host === "tauri.localhost"
+  );
+}
+
+function matchesSessionScope(
+  eventSessionKey: string | undefined,
+  panelSessionKey?: string | null,
+): boolean {
+  const panelKey = panelSessionKey?.trim();
+  if (!panelKey || panelKey === "default") {
+    return !eventSessionKey || !eventSessionKey.includes(":");
+  }
+  if (!eventSessionKey) return false;
+  return eventSessionKey === panelKey || eventSessionKey.endsWith(`:${panelKey}`);
+}
+
+type InspectorTab = "elements" | "console";
+
+function mapMouseButton(btn: number): "left" | "middle" | "right" | "none" {
+  if (btn === 0) return "left";
+  if (btn === 1) return "middle";
+  if (btn === 2) return "right";
+  return "none";
+}
+
+function eventModifiers(e: {
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+}): number {
+  let mod = 0;
+  if (e.altKey) mod |= 1;
+  if (e.ctrlKey) mod |= 2;
+  if (e.metaKey) mod |= 4;
+  if (e.shiftKey) mod |= 8;
+  return mod;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function safeHttpHref(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const browserAgentActive = useAppStore((s: any) => s.browserAgentActive);
-  const setBrowserAgentActive = useAppStore((s: any) => s.setBrowserAgentActive);
+  const normalizedSessionKey = sessionKey?.trim() || undefined;
+  const sessionKeySet = React.useMemo(
+    () => ({
+      session: normalizedSessionKey
+        ? browserKeys.sessionScoped(normalizedSessionKey)
+        : browserKeys.session,
+      snapshot: normalizedSessionKey
+        ? browserKeys.snapshotScoped(normalizedSessionKey)
+        : browserKeys.snapshot,
+      downloads: normalizedSessionKey
+        ? browserKeys.downloadsScoped(normalizedSessionKey)
+        : browserKeys.downloads,
+      console: normalizedSessionKey
+        ? browserKeys.consoleScoped(normalizedSessionKey)
+        : browserKeys.console,
+      screenshot: normalizedSessionKey
+        ? (["browser", "screenshot", normalizedSessionKey] as const)
+        : (["browser", "screenshot"] as const),
+    }),
+    [normalizedSessionKey],
+  );
+  const browserActivity = useAppStore((s) => s.browserActivity);
+  const browserAgentActive = useAppStore((s) => s.browserAgentActive);
+  const chatLayoutMode = useAppStore((s) => s.chatLayoutMode);
+  const chatPeekOpen = useAppStore((s) => s.chatPeekOpen);
+  const setChatPeekOpen = useAppStore((s) => s.setChatPeekOpen);
+  const activityMatchesThisTab = matchesSessionScope(
+    browserActivity.sessionKey ?? undefined,
+    normalizedSessionKey,
+  );
+  const activeAgentBusy =
+    (browserActivity.active && activityMatchesThisTab) ||
+    (!normalizedSessionKey && browserAgentActive);
 
-  // Local UI state.
+  // Core session & address bar state
   const [session, setSession] = React.useState<BrowserSession | null>(null);
-  const [urlInput, setUrlInput] = React.useState("");
+  const [urlInput, setUrlInput] = React.useState(initialUrl ?? "");
+  const [sseConnected, setSseConnected] = React.useState(false);
+
+  // Live stream frame state (dimensions only trigger React render when changed; frames paint via rAF)
+  const [frameDims, setFrameDims] = React.useState<StreamFrameDims | null>(null);
+  const [outerSize, setOuterSize] = React.useState<{ width: number; height: number } | null>(null);
+  const lastQualityUpgradeAtRef = React.useRef<number>(0);
+  const [streamConnected, setStreamConnected] = React.useState(false);
+  const [streamError, setStreamError] = React.useState<string | null>(null);
+  const [actionError, setActionError] = React.useState<string | null>(null);
+
+  const reportError = React.useCallback((e: unknown) => {
+    const msg = toErrorMessage(e);
+    setActionError(msg);
+    toast.error(msg);
+  }, []);
+
+  // Inspector drawer (optional dev view — Elements & Console)
+  const [inspectorOpen, setInspectorOpen] = React.useState(false);
+  const [inspectorTab, setInspectorTab] = React.useState<InspectorTab>("elements");
   const [selectedRef, setSelectedRef] = React.useState<string | null>(null);
   const [busyRef, setBusyRef] = React.useState<string | null>(null);
-  const [shotOpen, setShotOpen] = React.useState(false);
   const [refDraft, setRefDraft] = React.useState("");
   const [textDraft, setTextDraft] = React.useState("");
-  // Snapshot vs Preview toggle. Persisted to localStorage.
-  const [mode, setMode] = React.useState<BrowserMode>("snapshot");
-  React.useEffect(() => {
-    setMode(loadMode());
-  }, []);
-  const handleModeChange = (next: BrowserMode) => {
-    setMode(next);
-    saveMode(next);
-  };
-  // Nonce that increments on each manual reload while in Preview mode.
-  // Bumping it forces the iframe to remount (its `key` includes the
-  // nonce), which is the only reliable way to re-fetch the URL without
-  // giving the iframe a same-origin src.
-  const [previewNonce, setPreviewNonce] = React.useState(0);
+  const [consoleFeed, setConsoleFeed] = React.useState<string[]>([]);
+  const [shotOpen, setShotOpen] = React.useState(false);
 
-  // Snapshot query — only enabled once a session exists. SSE is primary;
-  // polling is fallback-only while SSE is disconnected (tracked below).
-  const [sseConnected, setSseConnected] = React.useState(false);
-  const snapshotQuery = useQuery({
-    queryKey: browserKeys.snapshot,
-    queryFn: ({ signal }) => fetchSnapshot(signal),
-    enabled: !!session,
-    refetchInterval: browserAgentActive && !sseConnected ? 2500 : false,
-  });
-
-  const sessionQuery = useQuery({
-    queryKey: browserKeys.session,
-    queryFn: ({ signal }) => fetchSession(signal),
-    refetchInterval: browserAgentActive && !sseConnected ? 4000 : false,
-  });
-
-  // While the user is editing the URL bar, incoming session syncs must not
-  // clobber what they are typing.
   const urlInputFocusedRef = React.useRef(false);
-  // Freshest server state applied outside polling, keyed by session id +
-  // monotonic seq. A response (SSE or poll) for an already-applied session
-  // with an older seq must never revert it (URL flap during rapid agent
-  // navigation). A different session id always wins (fresh open / restart).
+  const viewportOuterRef = React.useRef<HTMLDivElement | null>(null);
+  const viewportRef = React.useRef<HTMLDivElement | null>(null);
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const imgRef = React.useRef<HTMLImageElement | null>(null);
+  const cursorOverlayRef = React.useRef<AgentCursorOverlayHandle | null>(null);
+  const pendingCursorRef = React.useRef<AgentCursorState | null>(null);
+  const streamWsRef = React.useRef<WebSocket | null>(null);
+  const pendingBitmapRef = React.useRef<{
+    bitmap: ImageBitmap;
+    seq?: number;
+    deviceWidth: number;
+    deviceHeight: number;
+  } | null>(null);
+  const decodeTicketRef = React.useRef(0);
+  const paintedTicketRef = React.useRef(0);
+  const frameSrcRef = React.useRef<string>("");
+  const pendingFrameSrcRef = React.useRef<string | null>(null);
+  const framePaintRafRef = React.useRef<number | null>(null);
+  const frameDimsRef = React.useRef<StreamFrameDims | null>(null);
+  const measuredViewportRef = React.useRef<BrowserViewportConfig | null>(null);
+  const appliedViewportRef = React.useRef<string>("");
+  const lastMouseMoveAtRef = React.useRef(0);
+  const pendingMoveRef = React.useRef<{ x: number; y: number; modifiers: number } | null>(null);
+  const moveRafRef = React.useRef<number | null>(null);
   const liveIdRef = React.useRef<string | null>(null);
   const liveSeqRef = React.useRef(0);
-  // Wall-clock of the last live apply — only used to forgive a stale NULL
-  // poll (fetched before an open completed). Existence is server truth.
   const liveAppliedAtRef = React.useRef(0);
-  // Consecutive forgiven nulls — at most one stale null is ever forgiven, so
-  // a genuine close always lands on the next poll instead of sticking.
   const liveNullStreakRef = React.useRef(0);
-  // Current view mode for event handlers (auto-reload preview on nav).
-  // Synced every render next to the activeMode computation below.
-  const modeRef = React.useRef<BrowserMode>("snapshot");
-
-  // Subscribe to real-time browser events to avoid polling.
+  const autoOpenedInitialRef = React.useRef<string | null>(null);
+  const prevPolledRef = React.useRef<BrowserSession | null>(null);
+  const prevSessionKeyPropRef = React.useRef<string | undefined>(normalizedSessionKey);
+  const urlInputRef = React.useRef(urlInput);
   React.useEffect(() => {
-    let es: EventSource | null = null;
+    urlInputRef.current = urlInput;
+  }, [urlInput]);
+  const lastConsoleEntryRef = React.useRef<{ source: "events" | "stream"; line: string; at: number } | null>(null);
+
+  const appendConsoleEntry = React.useCallback((source: "events" | "stream", entry: unknown) => {
+    const line = typeof entry === "string" ? entry : JSON.stringify(entry);
+    const now = Date.now();
+    const prev = lastConsoleEntryRef.current;
+    if (prev && prev.source !== source && prev.line === line && now - prev.at < 1000) {
+      return;
+    }
+    lastConsoleEntryRef.current = { source, line, at: now };
+    setConsoleFeed((list) => [...list.slice(-199), line]);
+  }, []);
+
+  const clearFrameBuffers = React.useCallback(() => {
+    decodeTicketRef.current += 1;
+    paintedTicketRef.current = decodeTicketRef.current;
+    if (pendingBitmapRef.current) {
+      try {
+        pendingBitmapRef.current.bitmap.close();
+      } catch {
+        /* ignore */
+      }
+      pendingBitmapRef.current = null;
+    }
+    frameDimsRef.current = null;
+    frameSrcRef.current = "";
+    pendingFrameSrcRef.current = null;
+    if (framePaintRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(framePaintRafRef.current);
+      framePaintRafRef.current = null;
+    }
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext("2d");
+      ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+    if (imgRef.current) {
+      imgRef.current.removeAttribute("src");
+    }
+  }, []);
+
+  // Reset all per-tab refs & state cleanly if normalizedSessionKey switches on a live instance
+  React.useEffect(() => {
+    if (prevSessionKeyPropRef.current === normalizedSessionKey) return;
+    prevSessionKeyPropRef.current = normalizedSessionKey;
+    liveIdRef.current = null;
+    liveSeqRef.current = 0;
+    liveAppliedAtRef.current = 0;
+    liveNullStreakRef.current = 0;
+    appliedViewportRef.current = "";
+    autoOpenedInitialRef.current = null;
+    prevPolledRef.current = null;
+    pendingCursorRef.current = null;
+    cursorOverlayRef.current?.reset();
+    clearFrameBuffers();
+    if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    setSession(null);
+    setFrameDims(null);
+    setStreamConnected(false);
+    setStreamError(null);
+    setActionError(null);
+    setConsoleFeed([]);
+    setSelectedRef(null);
+    setBusyRef(null);
+    setTextDraft("");
+    setRefDraft("");
+    setUrlInput(initialUrl ?? "");
+    lastConsoleEntryRef.current = null;
+  }, [normalizedSessionKey, initialUrl, clearFrameBuffers]);
+
+  const paintBitmapPending = React.useCallback((ticket?: number) => {
+    const canvas = canvasRef.current;
+    const pending = pendingBitmapRef.current;
+    if (!canvas || !pending) return false;
+    pendingBitmapRef.current = null;
+    if (canvas.width !== pending.bitmap.width) {
+      canvas.width = pending.bitmap.width;
+    }
+    if (canvas.height !== pending.bitmap.height) {
+      canvas.height = pending.bitmap.height;
+    }
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (ctx) {
+      ctx.imageSmoothingEnabled =
+        canvas.width !== pending.bitmap.width || canvas.height !== pending.bitmap.height;
+      ctx.drawImage(pending.bitmap, 0, 0);
+    }
+    if (ticket !== undefined) {
+      paintedTicketRef.current = Math.max(paintedTicketRef.current, ticket);
+    }
     try {
-      es = new EventSource("/api/browser/events");
-      es.onmessage = (ev) => {
-        // Navigation events carry { id, url, title, trust, seq } — apply
-        // instantly instead of waiting for the next poll round-trip.
+      pending.bitmap.close();
+    } catch {
+      /* ignore */
+    }
+    if (pending.seq !== undefined && streamWsRef.current?.readyState === WebSocket.OPEN) {
+      try {
+        streamWsRef.current.send(JSON.stringify({ type: "ack", seq: pending.seq }));
+      } catch {
+        /* ignore ack send failure */
+      }
+    }
+    return true;
+  }, []);
+
+  const scheduleFramePaint = React.useCallback(
+    (b64Data: string, deviceWidth: number, deviceHeight: number, seq?: number) => {
+      const mime = sniffFrameMime(b64Data);
+      const nextSrc = `data:${mime};base64,${b64Data}`;
+      frameSrcRef.current = nextSrc;
+      const curDims = frameDimsRef.current;
+      if (!curDims || curDims.deviceWidth !== deviceWidth || curDims.deviceHeight !== deviceHeight) {
+        const nextDims = { deviceWidth, deviceHeight };
+        frameDimsRef.current = nextDims;
+        setFrameDims(nextDims);
+      }
+
+      if (canUseBitmapCanvas()) {
+        const ticket = ++decodeTicketRef.current;
+        void createImageBitmap(base64ToBlob(b64Data, mime))
+          .then((bitmap) => {
+            if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
+              bitmap.close();
+              return;
+            }
+            if (pendingBitmapRef.current) {
+              try {
+                pendingBitmapRef.current.bitmap.close();
+              } catch {
+                /* ignore */
+              }
+            }
+            pendingBitmapRef.current = { bitmap, seq, deviceWidth, deviceHeight };
+            if (framePaintRafRef.current !== null) return;
+            const flushCanvasPaint = () => {
+              framePaintRafRef.current = null;
+              // If <canvas> isn't mounted yet (first frame), useLayoutEffect([frameDims]) paints & acks it.
+              paintBitmapPending(ticket);
+            };
+            if (typeof requestAnimationFrame === "function") {
+              framePaintRafRef.current = requestAnimationFrame(flushCanvasPaint);
+            } else {
+              flushCanvasPaint();
+            }
+          })
+          .catch(() => {
+            pendingFrameSrcRef.current = nextSrc;
+            if (imgRef.current && imgRef.current.src !== nextSrc) {
+              imgRef.current.src = nextSrc;
+            }
+          });
+        return;
+      }
+
+      pendingFrameSrcRef.current = nextSrc;
+      if (framePaintRafRef.current !== null) return;
+      const flushPaint = () => {
+        framePaintRafRef.current = null;
+        const src = pendingFrameSrcRef.current;
+        pendingFrameSrcRef.current = null;
+        if (src && imgRef.current && imgRef.current.src !== src) {
+          imgRef.current.src = src;
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        framePaintRafRef.current = requestAnimationFrame(flushPaint);
+      } else {
+        flushPaint();
+      }
+    },
+    [paintBitmapPending],
+  );
+
+  React.useLayoutEffect(() => {
+    if (pendingCursorRef.current && cursorOverlayRef.current) {
+      cursorOverlayRef.current.pushCursor(pendingCursorRef.current);
+      pendingCursorRef.current = null;
+    }
+    if (canUseBitmapCanvas()) {
+      paintBitmapPending(decodeTicketRef.current);
+      return;
+    }
+    if (frameDims && imgRef.current && frameSrcRef.current && imgRef.current.src !== frameSrcRef.current) {
+      imgRef.current.src = frameSrcRef.current;
+    }
+  }, [frameDims, paintBitmapPending]);
+
+  React.useEffect(() => {
+    return () => {
+      clearFrameBuffers();
+      if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(moveRafRef.current);
+      }
+    };
+  }, [clearFrameBuffers]);
+
+  const sessionQuery = useQuery({
+    queryKey: sessionKeySet.session,
+    queryFn: ({ signal }) => fetchSession(signal, normalizedSessionKey),
+    refetchInterval: activeAgentBusy && !sseConnected ? 4000 : false,
+  });
+
+  const snapshotQuery = useQuery({
+    queryKey: sessionKeySet.snapshot,
+    queryFn: ({ signal }) => fetchSnapshot(signal, normalizedSessionKey),
+    enabled: !!session && inspectorOpen && inspectorTab === "elements",
+    refetchInterval:
+      !!session && inspectorOpen && inspectorTab === "elements" && activeAgentBusy && !sseConnected
+        ? 2500
+        : false,
+  });
+
+  const downloadsQuery = useQuery({
+    queryKey: sessionKeySet.downloads,
+    queryFn: ({ signal }) => fetchDownloads(signal, normalizedSessionKey),
+    enabled: !!session,
+  });
+
+  const consoleQuery = useQuery({
+    queryKey: sessionKeySet.console,
+    queryFn: () => fetchBrowserConsole(false, normalizedSessionKey),
+    enabled: !!session && inspectorOpen && inspectorTab === "console",
+  });
+
+  const runtimeQuery = useQuery({
+    queryKey: browserKeys.runtime,
+    queryFn: ({ signal }) => fetchBrowserRuntime(signal),
+    staleTime: 30_000,
+  });
+
+  const provisionRuntimeMut = useMutation({
+    mutationFn: () => provisionBrowserRuntime(),
+    onSuccess: (res) => {
+      queryClient.setQueryData(browserKeys.runtime, { status: res.status });
+      if (res.ok && res.status?.ready) {
+        toast.success("Integrated Chromium runtime is ready.");
+      } else {
+        toast.error(res.error || "Failed to provision integrated Chromium runtime.");
+      }
+    },
+    onError: (e) => toast.error(toErrorMessage(e)),
+  });
+
+  const screenshotQuery = useQuery({
+    queryKey: sessionKeySet.screenshot,
+    queryFn: () => fetchScreenshot(normalizedSessionKey),
+    enabled: false,
+  });
+
+  // Subscribe to shared /api/browser/events SSE (session sync, downloads, console)
+  React.useEffect(() => {
+    const unsub = subscribeBrowserEvents(
+      (ev) => {
         if (ev.data && ev.data !== "update") {
           try {
             const payload = JSON.parse(ev.data) as {
+              type?: string;
+              sessionKey?: string;
               id?: string;
               url?: string;
               title?: string;
               trust?: BrowserTrustTier;
               seq?: number;
+              closed?: boolean;
+              file?: { fileName: string; sizeBytes: number; modifiedAt: number };
+              entry?: unknown;
+              action?: AgentCursorAction;
+              x?: number;
+              y?: number;
+              width?: number;
+              height?: number;
+              deltaX?: number;
+              deltaY?: number;
+              direction?: ScrollDirection;
+              label?: string;
+              ts?: number;
             };
+            if (payload.type === "activity") {
+              return;
+            }
+            if (!matchesSessionScope(payload.sessionKey, normalizedSessionKey)) {
+              return;
+            }
+            if (payload.type === "cursor" && payload.action && typeof payload.x === "number" && typeof payload.y === "number") {
+              const nextCursor: AgentCursorState = {
+                action: payload.action,
+                x: payload.x,
+                y: payload.y,
+                width: payload.width,
+                height: payload.height,
+                deltaX: payload.deltaX,
+                deltaY: payload.deltaY,
+                direction: payload.direction,
+                label: payload.label,
+                ts: typeof payload.ts === "number" ? payload.ts : Date.now(),
+              };
+              if (cursorOverlayRef.current) {
+                cursorOverlayRef.current.pushCursor(nextCursor);
+              } else {
+                pendingCursorRef.current = nextCursor;
+              }
+              return;
+            }
+            if (payload.type === "download" && payload.file) {
+              void queryClient.invalidateQueries({ queryKey: sessionKeySet.downloads });
+              toast.success(`Downloaded ${payload.file.fileName}`);
+              return;
+            }
+            if (payload.type === "console" && payload.entry !== undefined) {
+              appendConsoleEntry("events", payload.entry);
+              return;
+            }
+            if (payload.closed) {
+              liveIdRef.current = null;
+              liveSeqRef.current = 0;
+              frameDimsRef.current = null;
+              frameSrcRef.current = "";
+              pendingCursorRef.current = null;
+              cursorOverlayRef.current?.reset();
+              setSession(null);
+              setFrameDims(null);
+              if (!urlInputFocusedRef.current) setUrlInput("");
+              void queryClient.invalidateQueries({ queryKey: sessionKeySet.session });
+              return;
+            }
             if (payload.url) {
               const seq = typeof payload.seq === "number" ? payload.seq : 0;
-              const sameSession =
-                !!payload.id && payload.id === liveIdRef.current;
+              const sameSession = !!payload.id && payload.id === liveIdRef.current;
               if (!sameSession || seq > liveSeqRef.current) {
                 if (payload.id) liveIdRef.current = payload.id;
-                // A new session id resets the version baseline (server
-                // restarts reset the counter) — never max() across ids or a
-                // stale high-water mark would freeze updates forever.
-                liveSeqRef.current = sameSession
-                  ? Math.max(liveSeqRef.current, seq)
-                  : seq;
+                liveSeqRef.current = sameSession ? Math.max(liveSeqRef.current, seq) : seq;
                 liveAppliedAtRef.current = Date.now();
                 liveNullStreakRef.current = 0;
-                // Abort any poll fetched during the transition gap so its
-                // stale null cannot wipe this fresh state on arrival.
-                void queryClient.cancelQueries({ queryKey: browserKeys.session });
+                void queryClient.cancelQueries({ queryKey: sessionKeySet.session });
                 const nextUrl = payload.url;
                 const nextTitle = payload.title ?? "";
                 const nextTrust = payload.trust ?? "public";
@@ -230,9 +734,6 @@ function BrowserPanelInner() {
                       }
                     : payload.id
                       ? {
-                          // No local session yet (fresh panel load, agent
-                          // opened first): seed a minimal one so the view is
-                          // instant; the poll backfill completes it.
                           id: payload.id,
                           url: nextUrl,
                           title: nextTitle,
@@ -243,176 +744,261 @@ function BrowserPanelInner() {
                       : cur,
                 );
                 if (!urlInputFocusedRef.current) setUrlInput(nextUrl);
-                // Agent navigated while the user watches Preview — reload the
-                // iframe so it tracks the live page (Snapshot/Mirror update
-                // via query invalidation below).
-                if (modeRef.current === "preview") {
-                  setPreviewNonce((n) => n + 1);
-                }
               }
             }
           } catch {
-            /* legacy opaque tick */
+            /* ignore malformed payload */
           }
         }
-        void queryClient.invalidateQueries({ queryKey: browserKeys.session });
-        void queryClient.invalidateQueries({ queryKey: browserKeys.snapshot });
-      };
-      es.onerror = () => {
-        // EventSource reconnects automatically with backoff; polling covers
-        // the gap while the stream is down.
-        setSseConnected(false);
-        console.warn("[BrowserPanel] SSE stream error — relying on polling until it recovers.");
-      };
-      es.onopen = () => setSseConnected(true);
-    } catch (err) {
-      console.warn("[BrowserPanel] SSE unavailable — relying on query polling:", err);
+        void queryClient.invalidateQueries({ queryKey: sessionKeySet.session });
+        if (inspectorOpen && inspectorTab === "elements") {
+          void queryClient.invalidateQueries({ queryKey: sessionKeySet.snapshot });
+        }
+      },
+      setSseConnected,
+    );
+    return unsub;
+  }, [queryClient, inspectorOpen, inspectorTab, normalizedSessionKey, sessionKeySet, appendConsoleEntry]);
+
+  // Connect to live CDP frame stream while a browser session is active:
+  // prefer direct loopback WebSocket (0-hop, renderer ack-paced, uncapped FPS)
+  // and fall back automatically to EventSource SSE for remote/test clients.
+  React.useEffect(() => {
+    if (!session?.id) {
+      clearFrameBuffers();
+      setFrameDims(null);
+      setStreamConnected(false);
+      setStreamError(null);
+      return;
     }
+
+    let cancelled = false;
+    let es: EventSource | null = null;
+    let ws: WebSocket | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let receivedFrame = false;
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+    const triggerFallbackFrame = () => {
+      if (cancelled || receivedFrame) return;
+      void fetchScreenshot(normalizedSessionKey)
+        .then((res) => {
+          if (cancelled || receivedFrame || !res.dataUrl) return;
+          const b64 = res.dataUrl.replace(/^data:image\/\w+;base64,/, "");
+          scheduleFramePaint(
+            b64,
+            measuredViewportRef.current?.width || 1280,
+            measuredViewportRef.current?.height || 720,
+          );
+        })
+        .catch(() => {});
+    };
+
+    const handleStreamPayload = (raw: string) => {
+      try {
+        const msg = JSON.parse(raw) as {
+          type?: string;
+          seq?: number;
+          data?: string;
+          metadata?: { deviceWidth?: number; deviceHeight?: number };
+          url?: string;
+          streaming?: boolean;
+          message?: string;
+          entry?: unknown;
+        };
+        if (msg.type === "frame" && msg.data) {
+          if (msg.data.startsWith("/9j/")) {
+            const now = Date.now();
+            if (now - lastQualityUpgradeAtRef.current >= 2500) {
+              lastQualityUpgradeAtRef.current = now;
+              const infoUrl = normalizedSessionKey
+                ? `/api/browser/stream?mode=info&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
+                : "/api/browser/stream?mode=info";
+              void fetch(infoUrl).catch(() => {});
+            }
+          }
+          receivedFrame = true;
+          setStreamError(null);
+          scheduleFramePaint(
+            msg.data,
+            msg.metadata?.deviceWidth || 1280,
+            msg.metadata?.deviceHeight || 720,
+            typeof msg.seq === "number" ? msg.seq : undefined,
+          );
+        } else if (msg.type === "url" && msg.url) {
+          const nextUrl = msg.url;
+          setSession((cur) => (cur ? { ...cur, url: nextUrl } : cur));
+          if (!urlInputFocusedRef.current) setUrlInput(nextUrl);
+        } else if (msg.type === "console" && msg.entry !== undefined) {
+          appendConsoleEntry("stream", msg.entry);
+        } else if (msg.type === "error" && msg.message) {
+          setStreamError(msg.message);
+          triggerFallbackFrame();
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const startEventSource = () => {
+      if (cancelled || es) return;
+      const streamUrl = normalizedSessionKey
+        ? `/api/browser/stream?sessionKey=${encodeURIComponent(normalizedSessionKey)}`
+        : "/api/browser/stream";
+      try {
+        es = new EventSource(streamUrl);
+        es.onopen = () => {
+          setStreamConnected(true);
+          setStreamError(null);
+        };
+        es.onmessage = (ev) => handleStreamPayload(ev.data);
+        es.onerror = () => {
+          setStreamConnected(false);
+          triggerFallbackFrame();
+        };
+        fallbackTimer = setTimeout(triggerFallbackFrame, 1800);
+      } catch {
+        setStreamConnected(false);
+        triggerFallbackFrame();
+      }
+    };
+
+    const startDirectWebSocket = async () => {
+      if (!isLoopbackClientHost()) {
+        startEventSource();
+        return;
+      }
+      try {
+        const infoUrl = normalizedSessionKey
+          ? `/api/browser/stream?mode=info&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
+          : "/api/browser/stream?mode=info";
+        const res = await fetch(infoUrl, { signal: ac?.signal });
+        if (cancelled) return;
+        const payload = res.ok ? ((await res.json()) as { wsUrl?: string }) : null;
+        const wsUrl = typeof payload?.wsUrl === "string" ? payload.wsUrl : null;
+        if (!wsUrl || !wsUrl.startsWith("ws://127.0.0.1:")) {
+          startEventSource();
+          return;
+        }
+        if (cancelled) return;
+        let wsOpened = false;
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        const connectTimeout = setTimeout(() => {
+          if (!wsOpened && !cancelled) {
+            try { socket.close(); } catch {}
+            startEventSource();
+          }
+        }, 2500);
+        socket.onopen = () => {
+          clearTimeout(connectTimeout);
+          if (cancelled) {
+            socket.close();
+            return;
+          }
+          wsOpened = true;
+          streamWsRef.current = socket;
+          setStreamConnected(true);
+          setStreamError(null);
+        };
+        socket.onmessage = (ev) => {
+          if (typeof ev.data === "string") handleStreamPayload(ev.data);
+        };
+        socket.onerror = () => {
+          clearTimeout(connectTimeout);
+          if (streamWsRef.current === socket) streamWsRef.current = null;
+          if (!cancelled) startEventSource();
+        };
+        socket.onclose = () => {
+          clearTimeout(connectTimeout);
+          if (streamWsRef.current === socket) streamWsRef.current = null;
+          if (!cancelled) {
+            setStreamConnected(false);
+            startEventSource();
+          }
+        };
+      } catch {
+        if (!cancelled) startEventSource();
+      }
+    };
+
+    void startDirectWebSocket();
+
     return () => {
+      cancelled = true;
+      ac?.abort();
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (ws) {
+        if (streamWsRef.current === ws) streamWsRef.current = null;
+        try { ws.close(); } catch {}
+      }
       es?.close();
     };
-  }, [queryClient]);
+  }, [session?.id, normalizedSessionKey, scheduleFramePaint, appendConsoleEntry, clearFrameBuffers]);
 
-  // When the agent's browser session changes (different url / closed)
-  // sync the panel to match. Defined below, after openMut/closeMut.
+  // Dynamic HiDPI viewport resize sync matching actual panel dimensions 1:1
+  React.useEffect(() => {
+    const outer = viewportOuterRef.current;
+    if (!outer || typeof ResizeObserver === "undefined") return;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const snapshot: string =
-    (snapshotQuery.data?.snapshot as string | undefined) ?? "";
-
-  // Mutations
-
-  const openMut = useMutation({
-    mutationFn: (url: string) => openBrowser(url),
-    onSuccess: (data) => {
-      liveIdRef.current = data.session.id;
-      liveSeqRef.current = data.session.seq ?? 0;
-      liveAppliedAtRef.current = Date.now();
-      liveNullStreakRef.current = 0;
-      // Abort any in-flight session poll fetched before this open completed
-      // so its stale null cannot wipe the fresh session on arrival.
-      void queryClient.cancelQueries({ queryKey: browserKeys.session });
-      setSession(data.session);
-      setUrlInput(data.session.url);
-      queryClient.setQueryData(browserKeys.snapshot, { snapshot: data.snapshot });
-      toast.success(t("browser_opened_url", { url: data.session.url }));
-    },
-    onError: (e) => {
-      toast.error(toErrorMessage(e));
-    },
-  });
-
-  const refreshMut = useMutation({
-    mutationFn: () => fetchSnapshot(),
-    onSuccess: (data) => {
-      queryClient.setQueryData(browserKeys.snapshot, data);
-      toast.success(t("browser_snapshot_refreshed"));
-    },
-    onError: (e) => {
-      toast.error(toErrorMessage(e));
-    },
-  });
-
-  const closeMut = useMutation({
-    mutationFn: () => closeBrowser(),
-    onSuccess: () => {
-      liveIdRef.current = null;
-      liveSeqRef.current = 0;
-      liveNullStreakRef.current = 0;
-      lastMirrorKeyRef.current = "";
-      setSession(null);
-      setUrlInput("");
-      setSelectedRef(null);
-      setBusyRef(null);
-      setTextDraft("");
-      setRefDraft("");
-      queryClient.setQueryData(browserKeys.snapshot, { snapshot: "" });
-      toast.success(t("browser_session_closed"));
-    },
-    onError: (e) => {
-      toast.error(toErrorMessage(e));
-    },
-  });
-
-  const clickMut = useMutation({
-    mutationFn: (ref: string) => clickElement(ref),
-    onMutate: (ref) => setBusyRef(ref),
-    onSuccess: (data) => {
-      queryClient.setQueryData(browserKeys.snapshot, { snapshot: data.snapshot });
-      setSelectedRef(null);
-    },
-    onError: (e) => toast.error(toErrorMessage(e)),
-    onSettled: () => setBusyRef(null),
-  });
-
-  const typeMut = useMutation({
-    mutationFn: ({ ref, text }: { ref: string; text: string }) =>
-      typeIntoElement(ref, text),
-    onMutate: (vars) => setBusyRef(vars.ref),
-    onSuccess: (data) => {
-      queryClient.setQueryData(browserKeys.snapshot, { snapshot: data.snapshot });
-      setTextDraft("");
-      setSelectedRef(null);
-    },
-    onError: (e) => toast.error(toErrorMessage(e)),
-    onSettled: () => setBusyRef(null),
-  });
-
-  const pressMut = useMutation({
-    mutationFn: (key: string) => pressKey(key),
-    onSuccess: (data, key) => {
-      queryClient.setQueryData(browserKeys.snapshot, {
-        snapshot: data.snapshot,
+    const measureAndSync = () => {
+      const outerRect = outer.getBoundingClientRect();
+      const outerW = Math.floor(outerRect.width);
+      const outerH = Math.floor(outerRect.height);
+      setOuterSize((prev) => {
+        if (outerW <= 0 || outerH <= 0) return prev === null ? prev : null;
+        if (prev && prev.width === outerW && prev.height === outerH) return prev;
+        return { width: outerW, height: outerH };
       });
-      toast.success(t("browser_pressed_key", { key }));
-    },
-    onError: (e) => toast.error(toErrorMessage(e)),
-  });
+      const rect = outer.getBoundingClientRect();
+      if (rect.width < 320 || rect.height < 240) return;
+      const width = Math.max(320, Math.min(1920, Math.floor(rect.width)));
+      const height = Math.max(240, Math.min(1440, Math.floor(rect.height)));
+      const deviceScaleFactor =
+        typeof window !== "undefined"
+          ? Math.min(3, Math.max(1, Number((window.devicePixelRatio || 1).toFixed(2))))
+          : 1;
+      measuredViewportRef.current = { width, height, deviceScaleFactor };
+      if (!session?.id) return;
+      const nextKey = `${width}x${height}x${deviceScaleFactor}`;
+      if (appliedViewportRef.current === nextKey) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        appliedViewportRef.current = nextKey;
+        void setBrowserViewport({ width, height, deviceScaleFactor }, normalizedSessionKey).catch(() => {});
+      }, 80);
+    };
 
-  const scrollMut = useMutation({
-    mutationFn: (dir: ScrollDirection) => scrollBrowser(dir, 400),
-    onSuccess: (data) => {
-      queryClient.setQueryData(browserKeys.snapshot, {
-        snapshot: data.snapshot,
-      });
-    },
-    onError: (e) => toast.error(toErrorMessage(e)),
-  });
+    measureAndSync();
+    const ro = new ResizeObserver(measureAndSync);
+    ro.observe(outer);
+    return () => {
+      ro.disconnect();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  }, [session?.id, normalizedSessionKey]);
 
-  // The panel and the agent share ONE server-side browser session (keyed by
-  // userId). Mirror its state into the panel — never re-navigate here, that
-  // would double-load the page the agent is already driving.
-  const prevPolledRef = React.useRef<BrowserSession | null>(null);
+  // Reconcile polled session truth
   const polledSession = sessionQuery.data?.session ?? null;
   const sessionFetchedAt = sessionQuery.dataUpdatedAt;
   React.useEffect(() => {
     const prev = prevPolledRef.current;
     prevPolledRef.current = polledSession;
     if (polledSession) {
-      // A live update (SSE payload / successful open) for the same session
-      // with a newer-or-equal seq is authoritative — don't let a stale
-      // in-flight poll response revert it. A new session id resets the
-      // baseline (server restarts reset the counter).
       const seq = polledSession.seq ?? 0;
-      const sameSession =
-        !!liveIdRef.current && polledSession.id === liveIdRef.current;
+      const sameSession = !!liveIdRef.current && polledSession.id === liveIdRef.current;
       if (sameSession && liveSeqRef.current > 0 && seq <= liveSeqRef.current) {
         return;
       }
       liveIdRef.current = polledSession.id;
-      liveSeqRef.current = sameSession
-        ? Math.max(liveSeqRef.current, seq)
-        : seq;
+      liveSeqRef.current = sameSession ? Math.max(liveSeqRef.current, seq) : seq;
       liveNullStreakRef.current = 0;
       setSession(polledSession);
-      if (!urlInputFocusedRef.current && polledSession.url !== urlInput) {
+      if (!urlInputFocusedRef.current && polledSession.url !== urlInputRef.current) {
         setUrlInput(polledSession.url);
       }
     } else if (prev) {
-      // Server session disappeared (agent closed it or TTL eviction) —
-      // reset the panel locally; no API call needed. Forgiven only when the
-      // null was clearly fetched BEFORE our live apply (stale in-flight
-      // poll racing a just-completed open) — and at most once in a row, so
-      // a genuine close always lands on the following poll.
       if (
         liveIdRef.current &&
         prev.id === liveIdRef.current &&
@@ -425,100 +1011,244 @@ function BrowserPanelInner() {
       liveIdRef.current = null;
       liveSeqRef.current = 0;
       liveNullStreakRef.current = 0;
+      frameDimsRef.current = null;
+      frameSrcRef.current = "";
+      pendingCursorRef.current = null;
+      cursorOverlayRef.current?.reset();
       setSession(null);
+      setFrameDims(null);
       setSelectedRef(null);
       setBusyRef(null);
       setTextDraft("");
       setRefDraft("");
       if (!urlInputFocusedRef.current) setUrlInput("");
-      queryClient.setQueryData(browserKeys.snapshot, { snapshot: "" });
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: "" });
     }
-  }, [polledSession, sessionFetchedAt, urlInput, queryClient]);
+  }, [polledSession, sessionFetchedAt, queryClient, sessionKeySet]);
 
-  // While the agent drives the shared session, show the view that reflects
-  // ITS page truthfully: the accessibility snapshot. Exception — localhost
-  // URLs load directly in the iframe (no proxy), an accurate mirror of dev
-  // servers. An explicit toggle by the user wins over the heuristic.
-  const [agentViewOverride, setAgentViewOverride] = React.useState<BrowserMode | null>(null);
-  React.useEffect(() => {
-    if (!browserAgentActive) setAgentViewOverride(null);
-  }, [browserAgentActive]);
-  // Trust tier is server-classified per live URL; fall back to a local
-  // classification for pre-1.1 payloads that lack it.
-  const sessionTrust: BrowserTrustTier =
-    session?.trust ??
-    (session?.url ? classifyBrowserTrust(session.url).tier : "public");
-  const isLocalSession = !!session?.url && sessionTrust !== "public";
-  const activeMode: BrowserMode = browserAgentActive
-    ? agentViewOverride ?? (isLocalSession ? "preview" : "snapshot")
-    : mode;
-  React.useEffect(() => {
-    modeRef.current = activeMode;
-  });
-
-  // Screenshot is fetched on-demand when the dialog opens, and drives the
-  // Mirror view (live pixels of the agent's headless browser).
-  const screenshotQuery = useQuery({
-    queryKey: ["browser", "screenshot"] as const,
-    queryFn: () => fetchScreenshot(),
-    enabled: false, // manual only
-  });
-
-  // Mirror auto-refresh: every new server state (agent action) pulls a fresh
-  // frame while Mirror is visible. Throttled to one frame per 1.5s so rapid
-  // action bursts don't queue screenshot storms; a throttled-behind state is
-  // retried via timer so the mirror never sticks on an old frame. Skipped
-  // while a capture is already in flight (single CLI capture at a time).
-  // Keyed by session id + seq: seq alone resets on server restart, so an
-  // id-less key could collide with a previously rendered frame.
-  const lastMirrorAtRef = React.useRef(0);
-  const lastMirrorKeyRef = React.useRef("");
-  const mirrorTimerRef = React.useRef<number | null>(null);
-  const [mirrorTick, setMirrorTick] = React.useState(0);
-  React.useEffect(() => {
-    return () => {
-      if (mirrorTimerRef.current) {
-        window.clearTimeout(mirrorTimerRef.current);
-        mirrorTimerRef.current = null;
-      }
+  const projectCoords = React.useCallback((clientX: number, clientY: number) => {
+    const frame = frameDimsRef.current;
+    const w = frame?.deviceWidth || 1280;
+    const h = frame?.deviceHeight || 720;
+    const target = canvasRef.current ?? imgRef.current ?? viewportRef.current;
+    if (!target) return { x: 0, y: 0 };
+    const rect = target.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    const targetAspect = w / h;
+    const boxAspect = rect.width / rect.height;
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (boxAspect > targetAspect) {
+      renderW = rect.height * targetAspect;
+      offsetX = (rect.width - renderW) / 2;
+    } else if (boxAspect < targetAspect) {
+      renderH = rect.width / targetAspect;
+      offsetY = (rect.height - renderH) / 2;
+    }
+    const relX = (clientX - (rect.left + offsetX)) / renderW;
+    const relY = (clientY - (rect.top + offsetY)) / renderH;
+    return {
+      x: Math.max(0, Math.min(w, Math.round(relX * w))),
+      y: Math.max(0, Math.min(h, Math.round(relY * h))),
     };
   }, []);
-  React.useEffect(() => {
-    if (activeMode !== "mirror" || !session) return;
-    const key = `${session.id}:${session.seq ?? 0}`;
-    if (key === lastMirrorKeyRef.current) return;
-    if (screenshotQuery.isFetching) {
-      // A capture is running long — retry shortly after instead of
-      // dropping this state (nothing else re-triggers the effect).
-      if (mirrorTimerRef.current) window.clearTimeout(mirrorTimerRef.current);
-      mirrorTimerRef.current = window.setTimeout(
-        () => setMirrorTick((tick) => tick + 1),
-        500,
-      );
-      return;
-    }
-    const wait =
-      lastMirrorKeyRef.current === ""
-        ? 0
-        : Math.max(0, 1500 - (Date.now() - lastMirrorAtRef.current));
-    if (wait > 0) {
-      if (mirrorTimerRef.current) window.clearTimeout(mirrorTimerRef.current);
-      mirrorTimerRef.current = window.setTimeout(
-        () => setMirrorTick((tick) => tick + 1),
-        wait,
-      );
-      return;
-    }
-    if (mirrorTimerRef.current) {
-      window.clearTimeout(mirrorTimerRef.current);
-      mirrorTimerRef.current = null;
-    }
-    lastMirrorKeyRef.current = key;
-    lastMirrorAtRef.current = Date.now();
-    void screenshotQuery.refetch();
-  }, [activeMode, session?.id, session?.seq, mirrorTick]);
 
-  // Handlers
+  const dispatchLiveInput = React.useCallback(
+    (payload: Parameters<typeof sendBrowserInput>[0]) => {
+      const ws = streamWsRef.current;
+      if (
+        payload.type !== "insert_text" &&
+        ws &&
+        ws.readyState === WebSocket.OPEN
+      ) {
+        try {
+          ws.send(JSON.stringify(payload));
+          return;
+        } catch {
+          /* fall through to HTTP */
+        }
+      }
+      void sendBrowserInput(payload, normalizedSessionKey).catch(() => {});
+    },
+    [normalizedSessionKey],
+  );
+
+  const hasLiveFrame = Boolean(frameDims);
+  React.useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || !session || !hasLiveFrame) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const { x, y } = projectCoords(e.clientX, e.clientY);
+      dispatchLiveInput({
+        type: "input_mouse",
+        eventType: "mouseWheel",
+        x,
+        y,
+        deltaX: Number(e.deltaX.toFixed(2)),
+        deltaY: Number(e.deltaY.toFixed(2)),
+        modifiers: eventModifiers(e),
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [session, hasLiveFrame, projectCoords, dispatchLiveInput]);
+
+  // Mutations
+  const openMut = useMutation({
+    mutationFn: (url: string) =>
+      openBrowser(
+        url,
+        undefined,
+        normalizedSessionKey || measuredViewportRef.current
+          ? {
+              ...(normalizedSessionKey ? { sessionKey: normalizedSessionKey } : {}),
+              ...(measuredViewportRef.current ? { viewport: measuredViewportRef.current } : {}),
+            }
+          : undefined,
+      ),
+    onMutate: () => setActionError(null),
+    onSuccess: (data) => {
+      liveIdRef.current = data.session.id;
+      liveSeqRef.current = data.session.seq ?? 0;
+      liveAppliedAtRef.current = Date.now();
+      liveNullStreakRef.current = 0;
+      if (measuredViewportRef.current) {
+        const { width, height, deviceScaleFactor = 1 } = measuredViewportRef.current;
+        appliedViewportRef.current = `${width}x${height}x${deviceScaleFactor}`;
+      }
+      void queryClient.cancelQueries({ queryKey: sessionKeySet.session });
+      setSession(data.session);
+      setUrlInput(data.session.url);
+      setConsoleFeed([]);
+      lastConsoleEntryRef.current = null;
+      setActionError(null);
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
+    },
+    onError: reportError,
+  });
+
+  // Auto-open initialUrl when launched from Dock Omnibox (New Tab + Enter URL/search)
+  const { mutate: triggerOpenBrowser } = openMut;
+  React.useEffect(() => {
+    const trimmed = initialUrl?.trim();
+    if (!trimmed || autoOpenedInitialRef.current === trimmed || session || sessionQuery.isLoading) {
+      return;
+    }
+    autoOpenedInitialRef.current = trimmed;
+    const targetUrl = normalizeBrowserUrl(trimmed);
+    setUrlInput(targetUrl);
+    triggerOpenBrowser(targetUrl);
+  }, [initialUrl, session, sessionQuery.isLoading, triggerOpenBrowser]);
+
+  const onNavSuccess = React.useCallback(
+    (data: { snapshot: string }) => {
+      setConsoleFeed([]);
+      lastConsoleEntryRef.current = null;
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
+      void queryClient.invalidateQueries({ queryKey: sessionKeySet.session });
+    },
+    [queryClient, sessionKeySet],
+  );
+
+  const backMut = useMutation({
+    mutationFn: () => goBackBrowser(normalizedSessionKey),
+    onMutate: () => setActionError(null),
+    onSuccess: onNavSuccess,
+    onError: reportError,
+  });
+
+  const forwardMut = useMutation({
+    mutationFn: () => goForwardBrowser(normalizedSessionKey),
+    onMutate: () => setActionError(null),
+    onSuccess: onNavSuccess,
+    onError: reportError,
+  });
+
+  const reloadMut = useMutation({
+    mutationFn: () => reloadBrowser(normalizedSessionKey),
+    onMutate: () => setActionError(null),
+    onSuccess: onNavSuccess,
+    onError: reportError,
+  });
+
+  const closeMut = useMutation({
+    mutationFn: () => closeBrowser(normalizedSessionKey),
+    onMutate: () => setActionError(null),
+    onSuccess: () => {
+      liveIdRef.current = null;
+      liveSeqRef.current = 0;
+      liveNullStreakRef.current = 0;
+      frameDimsRef.current = null;
+      frameSrcRef.current = "";
+      pendingCursorRef.current = null;
+      cursorOverlayRef.current?.reset();
+      setSession(null);
+      setFrameDims(null);
+      setUrlInput("");
+      setSelectedRef(null);
+      setBusyRef(null);
+      setTextDraft("");
+      setRefDraft("");
+      setConsoleFeed([]);
+      setActionError(null);
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: "" });
+      toast.success(t("browser_session_closed"));
+    },
+    onError: reportError,
+  });
+
+  const clickMut = useMutation({
+    mutationFn: (ref: string) => clickElement(ref, normalizedSessionKey),
+    onMutate: (ref) => {
+      setActionError(null);
+      setBusyRef(ref);
+    },
+    onSuccess: (data) => {
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
+      setSelectedRef(null);
+    },
+    onError: reportError,
+    onSettled: () => setBusyRef(null),
+  });
+
+  const typeMut = useMutation({
+    mutationFn: ({ ref, text }: { ref: string; text: string }) =>
+      typeIntoElement(ref, text, { sessionKey: normalizedSessionKey }),
+    onMutate: (vars) => {
+      setActionError(null);
+      setBusyRef(vars.ref);
+    },
+    onSuccess: (data) => {
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
+      setTextDraft("");
+      setSelectedRef(null);
+    },
+    onError: reportError,
+    onSettled: () => setBusyRef(null),
+  });
+
+  const pressMut = useMutation({
+    mutationFn: (key: string) => pressKey(key, normalizedSessionKey),
+    onMutate: () => setActionError(null),
+    onSuccess: (data, key) => {
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
+      toast.success(t("browser_pressed_key", { key }));
+    },
+    onError: reportError,
+  });
+
+  const scrollMut = useMutation({
+    mutationFn: (dir: ScrollDirection) => scrollBrowser(dir, 400, normalizedSessionKey),
+    onMutate: () => setActionError(null),
+    onSuccess: (data) => {
+      queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
+    },
+    onError: reportError,
+  });
 
   const handleGo = () => {
     const url = normalizeBrowserUrl(urlInput);
@@ -531,423 +1261,742 @@ function BrowserPanelInner() {
   };
 
   const handleQuickLink = (host: string) => {
-    setUrlInput(host);
-    void openMut.mutate(`https://${host}/`);
+    const normalized = normalizeBrowserUrl(host);
+    setUrlInput(normalized);
+    void openMut.mutate(normalized);
   };
 
-  const handleQuickClick = (ref: string) => {
-    if (browserAgentActive) return; // lock shield also blocks mouse; gate keyboard too
-    void clickMut.mutate(ref);
+  const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!session) return;
+    const { x, y } = projectCoords(e.clientX, e.clientY);
+    pendingMoveRef.current = { x, y, modifiers: eventModifiers(e) };
+    if (moveRafRef.current !== null) return;
+    const flushMove = () => {
+      moveRafRef.current = null;
+      const now = performance.now();
+      const hasDirectWs = streamWsRef.current?.readyState === WebSocket.OPEN;
+      if (!hasDirectWs && now - lastMouseMoveAtRef.current < 24) return;
+      const next = pendingMoveRef.current;
+      pendingMoveRef.current = null;
+      if (!next) return;
+      lastMouseMoveAtRef.current = now;
+      dispatchLiveInput({
+        type: "input_mouse",
+        eventType: "mouseMoved",
+        x: next.x,
+        y: next.y,
+        modifiers: next.modifiers,
+      });
+    };
+    if (typeof requestAnimationFrame === "function") {
+      moveRafRef.current = requestAnimationFrame(flushMove);
+    } else {
+      flushMove();
+    }
   };
 
-  const handleQuickType = (ref: string) => {
-    if (browserAgentActive) return;
-    setSelectedRef(ref);
-    setRefDraft(ref);
-    setTextDraft("");
+  const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!session) return;
+    viewportRef.current?.focus({ preventScroll: true });
+    const { x, y } = projectCoords(e.clientX, e.clientY);
+    dispatchLiveInput({
+      type: "input_mouse",
+      eventType: "mousePressed",
+      x,
+      y,
+      button: mapMouseButton(e.button),
+      clickCount: e.detail || 1,
+      modifiers: eventModifiers(e),
+    });
   };
 
-  const handleActionBarClick = () => {
-    const ref = (refDraft || selectedRef || "").trim();
-    if (!ref) {
-      toast.error(t("browser_enter_ref_error"));
+  const handleViewportMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!session) return;
+    const { x, y } = projectCoords(e.clientX, e.clientY);
+    dispatchLiveInput({
+      type: "input_mouse",
+      eventType: "mouseReleased",
+      x,
+      y,
+      button: mapMouseButton(e.button),
+      clickCount: e.detail || 1,
+      modifiers: eventModifiers(e),
+    });
+  };
+
+  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!session) return;
+    // Preserve global IDE shortcuts (Cmd/Ctrl + K, J, B, L, \, comma, /)
+    const meta = e.metaKey || e.ctrlKey;
+    if (meta && ["k", "j", "b", "l", "\\", ",", "/", "?"].includes(e.key.toLowerCase())) {
       return;
     }
-    void clickMut.mutate(ref);
+    // Allow paste event to handle Cmd/Ctrl+V cleanly via insert_text
+    if (meta && e.key.toLowerCase() === "v") return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    const isChar = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+    const keyText = isChar ? e.key : e.key === "Enter" ? "\r" : undefined;
+    dispatchLiveInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: e.key,
+      code: e.code,
+      ...(keyText !== undefined ? { text: keyText, unmodifiedText: keyText } : {}),
+      modifiers: eventModifiers(e),
+    });
   };
 
-  const handleActionBarType = () => {
-    const ref = (refDraft || selectedRef || "").trim();
-    if (!ref) {
-      toast.error(t("browser_enter_ref_error"));
+  const handleViewportKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!session) return;
+    const meta = e.metaKey || e.ctrlKey;
+    if (meta && ["k", "j", "b", "l", "\\", ",", "/", "?"].includes(e.key.toLowerCase())) {
       return;
     }
-    void typeMut.mutate({ ref, text: textDraft });
+    e.preventDefault();
+    e.stopPropagation();
+    dispatchLiveInput({
+      type: "input_keyboard",
+      eventType: "keyUp",
+      key: e.key,
+      code: e.code,
+      modifiers: eventModifiers(e),
+    });
   };
 
-  const handlePress = (key: string) => {
-    void pressMut.mutate(key);
+  const handleViewportPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (!session) return;
+    const text = e.clipboardData.getData("text");
+    if (!text) return;
+    e.preventDefault();
+    void sendBrowserInput({ type: "insert_text", text }, normalizedSessionKey).catch(() => {});
   };
 
-  const handleScroll = (dir: ScrollDirection) => {
-    void scrollMut.mutate(dir);
-  };
-
-  const handleScreenshot = () => {
-    setShotOpen(true);
-    void screenshotQuery.refetch();
-  };
-
+  const snapshot = (snapshotQuery.data?.snapshot as string | undefined) ?? "";
+  const downloads = downloadsQuery.data?.downloads ?? [];
+  const runtimeStatus = runtimeQuery.data?.status;
   const anyLoading =
     openMut.isPending ||
+    backMut.isPending ||
+    forwardMut.isPending ||
+    reloadMut.isPending ||
     clickMut.isPending ||
     typeMut.isPending ||
     pressMut.isPending ||
     scrollMut.isPending ||
-    refreshMut.isPending ||
-    snapshotQuery.isFetching;
-
-  // Render
+    provisionRuntimeMut.isPending;
 
   return (
-    <div className={cn("flex h-full flex-col bg-card relative", browserAgentActive && "border-2 border-blue-500 rounded-md transition-all duration-300")}>
-      {browserAgentActive && (
-        <>
-          <div className="bg-brand text-white text-[10px] py-1 px-3 flex items-center justify-between font-medium tracking-wide border-b border-brand/40 shadow-sm shrink-0 z-10">
-            <div className="flex items-center gap-1.5">
-              <Loader2 className="size-3 animate-spin text-white" />
-              <span>{t("browser_agent_controlling")}</span>
-            </div>
-            <div className="flex items-center gap-2">
+    <div
+      className={cn(
+        "flex h-full flex-col bg-card relative",
+        activeAgentBusy && "ring-1 ring-inset ring-brand/40",
+      )}
+    >
+      {/* Non-blocking agent/subagent status strip (user can still interact freely) */}
+      {activeAgentBusy && (
+        <div className="bg-brand/10 text-brand text-[11px] py-1 px-2.5 flex items-center justify-between gap-2 font-medium border-b border-brand/25 shrink-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Loader2 className="size-3 animate-spin shrink-0" />
+            <span className="truncate">
+              {browserActivity.source === "subagent"
+                ? "Subagent is browsing…"
+                : t("browser_agent_controlling")}
+            </span>
+            {browserActivity.tool && (
+              <span className="rounded bg-brand/15 px-1.5 py-px font-mono text-[10px] shrink-0">
+                {browserActivity.tool}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {chatLayoutMode === "collapsed" && (
               <button
                 type="button"
-                onClick={() => setBrowserAgentActive(false)}
-                className="text-[10px] font-sans font-bold bg-white/20 hover:bg-white/30 text-white border border-white/30 rounded px-1.5 py-0.5 transition-colors cursor-pointer"
+                onClick={() => setChatPeekOpen(!chatPeekOpen)}
+                className="inline-flex items-center gap-1 rounded border border-brand/30 bg-background/70 px-1.5 py-0.5 text-[10px] text-brand hover:bg-background transition-colors"
               >
-                {t("browser_unlock")}
+                <MessageSquare className="size-2.5" />
+                {chatPeekOpen ? "Hide Chat" : "Peek Chat"}
               </button>
-              <Badge variant="outline" className="text-[10px] h-4 text-white border-white/40">{t("live")}</Badge>
-            </div>
+            )}
+            <Badge
+              variant="outline"
+              className="text-[10px] h-4 border-brand/40 text-brand shrink-0"
+            >
+              {t("live")}
+            </Badge>
           </div>
-          <div className="absolute inset-x-0 bottom-0 top-[28px] z-[5] bg-transparent pointer-events-auto cursor-not-allowed" />
-        </>
-      )}
-      {/* Toolbar — kept above the agent lock-shield (z-10 vs z-[5]) so the
-          view toggle stays reachable while the agent drives; interactive
-          controls are individually disabled/gated instead. Both stay below
-          app modals (dialog overlay/content are z-50). */}
-      <div className="relative z-10 flex h-10 shrink-0 items-center gap-1.5 border-b px-2">
-        <Input
-          value={urlInput}
-          onChange={(e) => setUrlInput(e.target.value)}
-          onFocus={() => {
-            urlInputFocusedRef.current = true;
-          }}
-          onBlur={() => {
-            urlInputFocusedRef.current = false;
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              handleGo();
-            }
-          }}
-          disabled={browserAgentActive}
-          placeholder={t("browser_url_placeholder")}
-          className="h-7 flex-1 font-mono text-xs"
-          aria-label={t("browser_url")}
-          spellCheck={false}
-          autoComplete="off"
-        />
-        <Button
-          size="sm"
-          className="h-7 gap-1 bg-brand px-2 text-[11px] text-brand-foreground hover:bg-brand/90"
-          onClick={handleGo}
-          disabled={openMut.isPending || browserAgentActive}
-          aria-label={t("browser_open")}
-        >
-          {openMut.isPending ? (
-            <Loader2 className="size-3 animate-spin" />
-          ) : (
-            <ArrowRight className="size-3" />
-          )}
-          {t("browser_go")}
-        </Button>
-        {/* Snapshot / Preview / Mirror toggle */}
-        <ToggleGroup
-          type="single"
-          value={activeMode}
-          onValueChange={(v) => {
-            if (v === "snapshot" || v === "preview" || v === "mirror") {
-              handleModeChange(v);
-              // Explicit user choice wins over the agent-mirroring heuristic.
-              setAgentViewOverride(v);
-            }
-          }}
-          className="h-7 rounded-md border bg-background px-0.5"
-          aria-label={t("browser_view_mode")}
-        >
-          <ToggleGroupItem
-            value="snapshot"
-            className="h-6 px-1.5 text-[11px] gap-1 data-[state=on]:bg-accent"
-            aria-label={t("browser_snapshot_view_aria")}
-          >
-            <ListTree className="size-3" />
-            <span className="hidden xl:inline">{t("browser_snapshot")}</span>
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="preview"
-            className="h-6 px-1.5 text-[11px] gap-1 data-[state=on]:bg-accent"
-            aria-label={t("browser_preview_view_aria")}
-          >
-            <Eye className="size-3" />
-            <span className="hidden xl:inline">{t("browser_preview")}</span>
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="mirror"
-            className="h-6 px-1.5 text-[11px] gap-1 data-[state=on]:bg-accent"
-            aria-label={t("browser_mirror_view_aria")}
-          >
-            <Monitor className="size-3" />
-            <span className="hidden xl:inline">{t("browser_mirror")}</span>
-          </ToggleGroupItem>
-        </ToggleGroup>
-        <ToolbarIconButton
-          label={
-            activeMode === "snapshot"
-              ? t("browser_refresh_snapshot")
-              : activeMode === "preview"
-                ? t("browser_reload_preview")
-                : t("browser_reload_mirror")
-          }
-          onClick={() =>
-            activeMode === "snapshot"
-              ? void refreshMut.mutate()
-              : activeMode === "preview"
-                ? setPreviewNonce((n) => n + 1)
-                : void screenshotQuery.refetch()
-          }
-          disabled={
-            !session ||
-            refreshMut.isPending ||
-            (activeMode === "mirror" && screenshotQuery.isFetching)
-          }
-        >
-          <RefreshCw
-            className={cn(
-              "size-3.5",
-              refreshMut.isPending && "animate-spin",
-            )}
-          />
-        </ToolbarIconButton>
-        <ToolbarIconButton
-          label={t("browser_screenshot")}
-          onClick={handleScreenshot}
-          disabled={!session}
-        >
-          <Camera className="size-3.5" />
-        </ToolbarIconButton>
-        <ToolbarIconButton
-          label={t("browser_close_session")}
-          onClick={() => void closeMut.mutate()}
-          disabled={!session || closeMut.isPending || browserAgentActive}
-        >
-          {closeMut.isPending ? (
-            <Loader2 className="size-3.5 animate-spin" />
-          ) : (
-            <X className="size-3.5" />
-          )}
-        </ToolbarIconButton>
-      </div>
-
-      {/* Body — Snapshot (accessibility tree), Preview (live iframe), or
-          Mirror (agent-browser pixels, immune to framing blocks) */}
-      <div className="min-h-0 flex-1">
-        {!session ? (
-          openMut.isPending ? (
-            <SnapshotSkeleton />
-          ) : (
-            <EmptyState onQuickLink={handleQuickLink} />
-          )
-        ) : activeMode === "preview" ? (
-          <PreviewView url={session.url} nonce={previewNonce} trust={session.trust} />
-        ) : activeMode === "mirror" ? (
-          <MirrorView
-            url={session.url}
-            trust={session.trust}
-            dataUrl={screenshotQuery.data?.dataUrl ?? null}
-            loading={screenshotQuery.isFetching}
-            error={
-              screenshotQuery.isError
-                ? toErrorMessage(screenshotQuery.error)
-                : null
-            }
-            onRetry={() => void screenshotQuery.refetch()}
-          />
-        ) : snapshotQuery.isLoading && !snapshot ? (
-          <SnapshotSkeleton />
-        ) : snapshotQuery.isError && !snapshot ? (
-          <ErrorState
-            message={toErrorMessage(snapshotQuery.error)}
-            onRetry={() => void snapshotQuery.refetch()}
-          />
-        ) : (
-          <ScrollArea className="h-full">
-            <SnapshotView
-              snapshot={snapshot}
-              selectedRef={selectedRef}
-              onSelectRef={(ref) => {
-                setSelectedRef((cur) => (cur === ref ? null : ref));
-                if (ref) setRefDraft(ref);
-              }}
-              onQuickClick={handleQuickClick}
-              onQuickType={handleQuickType}
-              busyRef={busyRef}
-            />
-          </ScrollArea>
-        )}
-      </div>
-
-      {/* Action bar — hidden in Preview/Mirror mode (click/type/press only
-          work in Snapshot mode). Shows a hint instead. */}
-      {(activeMode === "preview" || activeMode === "mirror") && session ? (
-        <div className="flex h-10 shrink-0 items-center gap-2 border-t px-3 text-[11px] text-muted-foreground">
-          <Info className="size-3 text-brand" />
-          <span>{t("browser_switch_to_snapshot")}</span>
-          <Button
-            size="sm"
-            variant="outline"
-            className="ms-auto h-7 gap-1 text-[11px]"
-            onClick={() => {
-              handleModeChange("snapshot");
-              setAgentViewOverride("snapshot");
-            }}
-          >
-            <ListTree className="size-3" />
-            {t("browser_snapshot")}
-          </Button>
         </div>
-      ) : (
-        <div className="flex h-10 shrink-0 items-center gap-1.5 border-t px-2">
-          <Input
-            value={refDraft}
-            onChange={(e) => setRefDraft(e.target.value)}
-            disabled={browserAgentActive}
-            placeholder="@e1"
-            className="h-7 w-20 font-mono text-xs"
-            aria-label={t("browser_element_ref")}
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <Input
-            value={textDraft}
-            onChange={(e) => setTextDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                handleActionBarType();
-              }
-            }}
-            disabled={browserAgentActive}
-            placeholder={t("browser_type_text_placeholder")}
-            className="h-7 flex-1 font-mono text-xs"
-            aria-label={t("browser_text_to_type")}
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1 px-2 text-[11px]"
-            onClick={handleActionBarClick}
-            disabled={!session || clickMut.isPending || !refDraft || browserAgentActive}
-            aria-label={t("browser_click_element")}
+      )}
+
+      {/* Clean Antigravity-inspired browser navigation & omnibox chrome */}
+      <div
+        data-testid="browser-toolbar"
+        className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-border/60 bg-background/95 px-2.5 py-1.5"
+      >
+        <div
+          data-testid="browser-toolbar-nav"
+          className="flex min-w-[260px] max-w-full flex-1 items-center gap-1 overflow-hidden"
+        >
+          <ToolbarIconButton
+            label="Back"
+            onClick={() => void backMut.mutate()}
+            disabled={!session || backMut.isPending}
           >
-            {clickMut.isPending ? (
-              <Loader2 className="size-3 animate-spin" />
-            ) : (
-              <MousePointerClick className="size-3" />
-            )}
-            {t("click")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1 px-2 text-[11px]"
-            onClick={handleActionBarType}
-            disabled={!session || typeMut.isPending || !refDraft || browserAgentActive}
-            aria-label={t("browser_type_into_element")}
+            <ArrowLeft className="size-3.5" />
+          </ToolbarIconButton>
+          <ToolbarIconButton
+            label="Forward"
+            onClick={() => void forwardMut.mutate()}
+            disabled={!session || forwardMut.isPending}
           >
-            {typeMut.isPending ? (
-              <Loader2 className="size-3 animate-spin" />
-            ) : (
-              <Keyboard className="size-3" />
+            <ArrowRight className="size-3.5" />
+          </ToolbarIconButton>
+          <ToolbarIconButton
+            label="Reload"
+            onClick={() => void reloadMut.mutate()}
+            disabled={!session || reloadMut.isPending}
+          >
+            <RotateCw className={cn("size-3.5", reloadMut.isPending && "animate-spin")} />
+          </ToolbarIconButton>
+
+          <div className="relative flex min-w-[80px] flex-1 items-center rounded-full border border-border/70 bg-muted/40 transition-colors focus-within:border-foreground/30 focus-within:bg-background">
+            {session && (
+              <div className="pointer-events-none flex items-center ps-2.5 shrink-0">
+                <TrustBadge trust={session.trust} compact />
+              </div>
             )}
-            {t("type")}
-          </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
+            <Input
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              onFocus={() => {
+                urlInputFocusedRef.current = true;
+              }}
+              onBlur={() => {
+                urlInputFocusedRef.current = false;
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleGo();
+                }
+              }}
+              placeholder={t("browser_url_placeholder")}
+              className="h-7 w-full border-0 bg-transparent px-2.5 text-[12.5px] shadow-none focus-visible:ring-0"
+              aria-label={t("browser_url")}
+              spellCheck={false}
+              autoComplete="off"
+            />
+            <button
+              type="button"
+              onClick={handleGo}
+              disabled={openMut.isPending}
+              aria-label={t("browser_open")}
+              className="me-1 inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
+            >
+              {openMut.isPending ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <ArrowRight className="size-3" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Right-aligned utility controls */}
+        <div
+          data-testid="browser-toolbar-actions"
+          className="ms-auto flex shrink-0 items-center gap-0.5"
+        >
+          {safeHttpHref(session?.url) && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <a
+                  href={safeHttpHref(session?.url)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+                  aria-label={t("browser_open_new_tab")}
+                >
+                  <ExternalLink className="size-3.5" />
+                </a>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{t("browser_open_new_tab")}</TooltipContent>
+            </Tooltip>
+          )}
+
+          {/* Downloads Popover */}
+          <Popover>
+            <PopoverTrigger asChild>
               <Button
                 size="sm"
-                variant="outline"
-                className="h-7 gap-1 px-2 text-[11px]"
-                disabled={!session || pressMut.isPending || browserAgentActive}
-                aria-label={t("browser_press_key")}
+                variant="ghost"
+                className="relative size-7 rounded-full p-0"
+                disabled={!session}
+                aria-label="Downloads"
+                title="Downloads"
               >
-                {pressMut.isPending ? (
-                  <Loader2 className="size-3 animate-spin" />
-                ) : (
-                  <Keyboard className="size-3" />
+                <Download className="size-3.5" />
+                {downloads.length > 0 && (
+                  <span className="absolute -top-0.5 -end-0.5 flex size-3.5 items-center justify-center rounded-full bg-foreground text-[9px] font-mono text-background">
+                    {downloads.length > 9 ? "9+" : downloads.length}
+                  </span>
                 )}
-                {t("browser_press")}
               </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuLabel>{t("browser_press_key")}</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {PRESSABLE_KEYS.map((k) => (
-                <DropdownMenuItem
-                  key={k.value}
-                  onSelect={() => handlePress(k.value)}
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-72 p-2">
+              <div className="flex items-center justify-between border-b pb-1.5 mb-1.5">
+                <span className="text-xs font-medium">Downloads</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-1.5 text-[10px]"
+                  onClick={() => void downloadsQuery.refetch()}
                 >
-                  {k.label}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <div className="mx-0.5 flex items-center overflow-hidden rounded-md border">
-            <ScrollBtn
-              label={t("scroll_left")}
-              onClick={() => handleScroll("left")}
-              disabled={!session || scrollMut.isPending || browserAgentActive}
+                  Refresh
+                </Button>
+              </div>
+              {downloads.length === 0 ? (
+                <p className="py-4 text-center text-xs text-muted-foreground">
+                  No downloaded files yet.
+                </p>
+              ) : (
+                <ul className="max-h-60 space-y-1 overflow-y-auto">
+                  {downloads.map((d) => {
+                    const dlHref = normalizedSessionKey
+                      ? `/api/browser/downloads/${encodeURIComponent(d.fileName)}?sessionKey=${encodeURIComponent(normalizedSessionKey)}`
+                      : `/api/browser/downloads/${encodeURIComponent(d.fileName)}`;
+                    return (
+                      <li
+                        key={d.fileName}
+                        className="flex items-center justify-between gap-2 rounded border px-2 py-1.5 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-mono text-[11px]">{d.fileName}</p>
+                          <p className="text-[10px] text-muted-foreground">{formatBytes(d.sizeBytes)}</p>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <a
+                            href={dlHref}
+                            download={d.fileName}
+                            className="inline-flex size-6 items-center justify-center rounded hover:bg-accent"
+                            title="Save to device"
+                          >
+                            <Download className="size-3" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyDownloadToWorkspace(d.fileName, undefined, normalizedSessionKey)
+                                .then((res) =>
+                                  toast.success(`Saved to workspace: ${res.destPath ?? d.fileName}`),
+                                )
+                                .catch((err) => toast.error(toErrorMessage(err)));
+                            }}
+                            className="inline-flex size-6 items-center justify-center rounded hover:bg-accent"
+                            title="Copy to workspace"
+                          >
+                            <FolderInput className="size-3" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </PopoverContent>
+          </Popover>
+
+          {chatLayoutMode === "collapsed" && (
+            <ToolbarIconButton
+              label={chatPeekOpen ? "Hide Chat Peek" : "Peek Chat"}
+              onClick={() => setChatPeekOpen(!chatPeekOpen)}
+              active={chatPeekOpen}
             >
-              <ChevronLeft className="size-3" />
-            </ScrollBtn>
-            <ScrollBtn
-              label={t("scroll_up")}
-              onClick={() => handleScroll("up")}
-              disabled={!session || scrollMut.isPending || browserAgentActive}
-            >
-              <ChevronUp className="size-3" />
-            </ScrollBtn>
-            <ScrollBtn
-              label={t("scroll_down")}
-              onClick={() => handleScroll("down")}
-              disabled={!session || scrollMut.isPending || browserAgentActive}
-            >
-              <ChevronDown className="size-3" />
-            </ScrollBtn>
-            <ScrollBtn
-              label={t("scroll_right")}
-              onClick={() => handleScroll("right")}
-              disabled={!session || scrollMut.isPending || browserAgentActive}
-            >
-              <ChevronRight className="size-3" />
-            </ScrollBtn>
-          </div>
+              <MessageSquare className="size-3.5" />
+            </ToolbarIconButton>
+          )}
+
+          <ToolbarIconButton
+            label={inspectorOpen ? "Hide Inspector" : "Show Elements & Console"}
+            onClick={() => setInspectorOpen((v) => !v)}
+            disabled={!session}
+            active={inspectorOpen}
+          >
+            <Code2 className="size-3.5" />
+          </ToolbarIconButton>
+
+          <ToolbarIconButton
+            label={t("browser_screenshot")}
+            onClick={() => {
+              setShotOpen(true);
+              void screenshotQuery.refetch();
+            }}
+            disabled={!session}
+          >
+            <Camera className="size-3.5" />
+          </ToolbarIconButton>
+
+          <ToolbarIconButton
+            label={t("browser_close_session")}
+            onClick={() => void closeMut.mutate()}
+            disabled={!session || closeMut.isPending}
+          >
+            {closeMut.isPending ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <X className="size-3.5" />
+            )}
+          </ToolbarIconButton>
         </div>
-      )}
+      </div>
 
       {/* Loading bar */}
       {anyLoading && (
         <div
-          className="h-0.5 w-full bg-brand/40"
+          className="h-0.5 w-full bg-brand/60 animate-pulse shrink-0"
           role="status"
           aria-label={t("browser_action_in_progress")}
         />
       )}
+
+      {/* Dismissible navigation / action error banner */}
+      {actionError && (
+        <div
+          role="alert"
+          data-testid="browser-error-banner"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span className="truncate">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Dismiss browser error"
+            className="shrink-0 rounded p-0.5 hover:bg-destructive/15"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Main Live Interactive Viewport (edge-to-edge full bleed) */}
+      <div
+        ref={viewportOuterRef}
+        className="relative min-h-0 flex-1 flex flex-col overflow-hidden bg-muted/15"
+      >
+        {!session ? (
+          openMut.isPending ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="size-6 animate-spin text-brand" />
+              <span>Launching live browser session…</span>
+            </div>
+          ) : (
+            <EmptyState
+              onQuickLink={handleQuickLink}
+              runtime={runtimeStatus}
+              provisioning={provisionRuntimeMut.isPending}
+              onProvision={() => void provisionRuntimeMut.mutate()}
+            />
+          )
+        ) : (
+          <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-0">
+            {frameDims ? (() => {
+              const fittedViewport = computeFittedViewportDimensions(frameDims, outerSize);
+              return (
+              <div
+                ref={viewportRef}
+                tabIndex={0}
+                onMouseMove={handleViewportMouseMove}
+                onMouseDown={handleViewportMouseDown}
+                onMouseUp={handleViewportMouseUp}
+                onContextMenu={(e) => e.preventDefault()}
+                onKeyDown={handleViewportKeyDown}
+                onKeyUp={handleViewportKeyUp}
+                onPaste={handleViewportPaste}
+                style={{
+                  width: `${fittedViewport.width}px`,
+                  height: `${fittedViewport.height}px`,
+                  maxWidth: "100%",
+                  maxHeight: "100%",
+                  aspectRatio: `${frameDims.deviceWidth} / ${frameDims.deviceHeight}`,
+                }}
+                className="relative overflow-hidden bg-white select-none cursor-default focus:outline-none"
+                aria-label={`Live browser viewport for ${session.url}`}
+              >
+                {canUseBitmapCanvas() ? (
+                  <canvas
+                    ref={canvasRef}
+                    aria-label={session.title || session.url}
+                    className="block size-full object-contain pointer-events-none"
+                  />
+                ) : (
+                  <img
+                    ref={imgRef}
+                    width={frameDims.deviceWidth}
+                    height={frameDims.deviceHeight}
+                    alt={session.title || session.url}
+                    className="block size-full object-contain pointer-events-none"
+                    draggable={false}
+                  />
+                )}
+                <AgentCursorOverlay
+                  ref={cursorOverlayRef}
+                  deviceDims={frameDims}
+                  renderedDims={fittedViewport}
+                />
+                {!streamConnected && (
+                  <div className="absolute bottom-2 end-2 flex items-center gap-1 rounded-full bg-background/85 px-2 py-0.5 text-[10px] text-muted-foreground border backdrop-blur-xs">
+                    <Loader2 className="size-2.5 animate-spin" />
+                    <span>Syncing live stream…</span>
+                  </div>
+                )}
+              </div>
+              );
+            })() : streamError ? (
+              <div className="flex flex-col items-center justify-center gap-2 p-6 text-center">
+                <AlertTriangle className="size-5 text-amber-500" />
+                <p className="max-w-sm text-xs text-amber-600 dark:text-amber-400">
+                  {streamError}
+                </p>
+                <Button size="sm" variant="outline" onClick={() => void reloadMut.mutate()}>
+                  {t("retry")}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-5 animate-spin text-brand" />
+                <span>Connecting live preview…</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Developer Inspector Drawer (Elements + Console) */}
+        {session && inspectorOpen && (
+          <div className="flex h-64 shrink-0 flex-col border-t bg-card">
+            <div className="flex h-8 shrink-0 items-center justify-between border-b bg-muted/30 px-2">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab("elements")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    inspectorTab === "elements"
+                      ? "bg-background text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <ListTree className="size-3" />
+                  Elements
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectorTab("console")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    inspectorTab === "console"
+                      ? "bg-background text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Terminal className="size-3" />
+                  Console
+                </button>
+              </div>
+              <div className="flex items-center gap-1">
+                {inspectorTab === "console" && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-[10px]"
+                    onClick={() => {
+                      setConsoleFeed([]);
+                      lastConsoleEntryRef.current = null;
+                      void fetchBrowserConsole(true, normalizedSessionKey)
+                        .then(() => queryClient.invalidateQueries({ queryKey: sessionKeySet.console }))
+                        .catch(() => {});
+                    }}
+                  >
+                    Clear
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-1.5 text-[10px]"
+                  onClick={() => {
+                    if (inspectorTab === "elements") {
+                      void snapshotQuery.refetch();
+                    } else {
+                      setConsoleFeed([]);
+                      lastConsoleEntryRef.current = null;
+                      void consoleQuery.refetch();
+                    }
+                  }}
+                >
+                  Refresh
+                </Button>
+              </div>
+            </div>
+
+            {inspectorTab === "elements" ? (
+              <>
+                <ScrollArea className="min-h-0 flex-1">
+                  <SnapshotView
+                    snapshot={snapshot}
+                    selectedRef={selectedRef}
+                    onSelectRef={(ref) => {
+                      setSelectedRef((cur) => (cur === ref ? null : ref));
+                      if (ref) setRefDraft(ref);
+                    }}
+                    onQuickClick={(ref) => void clickMut.mutate(ref)}
+                    onQuickType={(ref) => {
+                      setSelectedRef(ref);
+                      setRefDraft(ref);
+                      setTextDraft("");
+                    }}
+                    busyRef={busyRef}
+                  />
+                </ScrollArea>
+                <div className="flex h-9 shrink-0 items-center gap-1 border-t px-2">
+                  <Input
+                    value={refDraft}
+                    onChange={(e) => setRefDraft(e.target.value)}
+                    placeholder="@e1 or #id"
+                    className="h-6 w-24 font-mono text-[11px]"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <Input
+                    value={textDraft}
+                    onChange={(e) => setTextDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && refDraft.trim()) {
+                        e.preventDefault();
+                        void typeMut.mutate({ ref: refDraft.trim(), text: textDraft });
+                      }
+                    }}
+                    placeholder={t("browser_type_text_placeholder")}
+                    className="h-6 flex-1 font-mono text-[11px]"
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 gap-1 px-2 text-[10px]"
+                    onClick={() => refDraft.trim() && void clickMut.mutate(refDraft.trim())}
+                    disabled={clickMut.isPending || !refDraft.trim()}
+                  >
+                    <MousePointerClick className="size-3" />
+                    {t("click")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 gap-1 px-2 text-[10px]"
+                    onClick={() =>
+                      refDraft.trim() &&
+                      void typeMut.mutate({ ref: refDraft.trim(), text: textDraft })
+                    }
+                    disabled={typeMut.isPending || !refDraft.trim()}
+                  >
+                    <Keyboard className="size-3" />
+                    {t("type")}
+                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="sm" variant="outline" className="h-6 px-2 text-[10px]">
+                        {t("browser_press")}
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuLabel>{t("browser_press_key")}</DropdownMenuLabel>
+                      <DropdownMenuSeparator />
+                      {PRESSABLE_KEYS.map((k) => (
+                        <DropdownMenuItem
+                          key={k.value}
+                          onSelect={() => void pressMut.mutate(k.value)}
+                        >
+                          {k.label}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                  <div className="flex items-center overflow-hidden rounded border">
+                    <ScrollBtn label={t("scroll_left")} onClick={() => void scrollMut.mutate("left")}>
+                      <ChevronLeft className="size-3" />
+                    </ScrollBtn>
+                    <ScrollBtn label={t("scroll_up")} onClick={() => void scrollMut.mutate("up")}>
+                      <ChevronUp className="size-3" />
+                    </ScrollBtn>
+                    <ScrollBtn label={t("scroll_down")} onClick={() => void scrollMut.mutate("down")}>
+                      <ChevronDown className="size-3" />
+                    </ScrollBtn>
+                    <ScrollBtn label={t("scroll_right")} onClick={() => void scrollMut.mutate("right")}>
+                      <ChevronRight className="size-3" />
+                    </ScrollBtn>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <ScrollArea className="min-h-0 flex-1 p-2 font-mono text-[11px]">
+                {consoleQuery.data?.errors && (
+                  <pre className="mb-2 rounded border border-red-500/30 bg-red-500/10 p-1.5 text-red-500 whitespace-pre-wrap">
+                    {consoleQuery.data.errors}
+                  </pre>
+                )}
+                {consoleQuery.data?.console && (
+                  <pre className="mb-2 whitespace-pre-wrap text-foreground/85">
+                    {consoleQuery.data.console}
+                  </pre>
+                )}
+                {consoleFeed.length > 0 && (
+                  <div className="space-y-0.5 text-muted-foreground">
+                    {consoleFeed.map((line, i) => (
+                      <div key={i} className="truncate">
+                        {line}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {!consoleQuery.data?.errors &&
+                  !consoleQuery.data?.console &&
+                  consoleFeed.length === 0 && (
+                    <p className="py-6 text-center text-xs text-muted-foreground font-sans">
+                      No console output recorded.
+                    </p>
+                  )}
+              </ScrollArea>
+            )}
+          </div>
+        )}
+      </div>
 
       <ScreenshotDialog
         open={shotOpen}
         onOpenChange={setShotOpen}
         dataUrl={screenshotQuery.data?.dataUrl ?? null}
         loading={screenshotQuery.isFetching}
-        error={
-          screenshotQuery.isError
-            ? toErrorMessage(screenshotQuery.error)
-            : null
-        }
+        error={screenshotQuery.isError ? toErrorMessage(screenshotQuery.error) : null}
         onRetry={() => void screenshotQuery.refetch()}
+        onOpenInTab={() => {
+          const dataUrl = screenshotQuery.data?.dataUrl;
+          if (!dataUrl) return;
+          setShotOpen(false);
+          useAppStore.getState().openMediaDockTab({
+            key: `screenshot-${session?.id ?? "browser"}-${Date.now()}`,
+            src: dataUrl,
+            title: `screenshot-${new Date().toISOString().slice(11, 19).replace(/:/g, "-")}.png`,
+            mimeType: "image/png",
+            scope: "conversation",
+          });
+        }}
       />
     </div>
   );
@@ -955,7 +2004,224 @@ function BrowserPanelInner() {
 
 /* --------------------------- Sub-components ---------------------------- */
 
-function TrustBadge({ trust }: { trust?: BrowserTrustTier }) {
+const CURSOR_IDLE_HIDE_MS = 2800;
+const CURSOR_RIPPLE_MS = 520;
+
+interface AgentCursorOverlayProps {
+  deviceDims: { deviceWidth: number; deviceHeight: number };
+  renderedDims: { width: number; height: number };
+  cursor?: AgentCursorState | null;
+}
+
+export const AgentCursorOverlay = React.memo(
+  React.forwardRef<AgentCursorOverlayHandle, AgentCursorOverlayProps>(function AgentCursorOverlay(
+    { deviceDims, renderedDims, cursor: controlledCursor },
+    ref,
+  ) {
+    const [internalCursor, setInternalCursor] = React.useState<AgentCursorState | null>(null);
+    const [visible, setVisible] = React.useState(false);
+    const [rippleSeq, setRippleSeq] = React.useState(0);
+    const [rippleActive, setRippleActive] = React.useState(false);
+    const idleTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const rippleTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const clearTimers = React.useCallback(() => {
+      if (idleTimerRef.current !== null) {
+        clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      if (rippleTimerRef.current !== null) {
+        clearTimeout(rippleTimerRef.current);
+        rippleTimerRef.current = null;
+      }
+    }, []);
+
+    const applyCursor = React.useCallback(
+      (next: AgentCursorState | null) => {
+        clearTimers();
+        if (!next) {
+          setInternalCursor(null);
+          setVisible(false);
+          setRippleActive(false);
+          return;
+        }
+        setInternalCursor(next);
+        if (next.action === "idle") {
+          setVisible(false);
+          setRippleActive(false);
+          return;
+        }
+        setVisible(true);
+        if (next.action === "click") {
+          setRippleSeq((s) => s + 1);
+          setRippleActive(true);
+          rippleTimerRef.current = setTimeout(() => {
+            rippleTimerRef.current = null;
+            setRippleActive(false);
+          }, CURSOR_RIPPLE_MS);
+        } else {
+          setRippleActive(false);
+        }
+        idleTimerRef.current = setTimeout(() => {
+          idleTimerRef.current = null;
+          setVisible(false);
+        }, CURSOR_IDLE_HIDE_MS);
+      },
+      [clearTimers],
+    );
+
+    React.useImperativeHandle(
+      ref,
+      () => ({
+        pushCursor: (next) => applyCursor(next),
+        reset: () => applyCursor(null),
+      }),
+      [applyCursor],
+    );
+
+    React.useEffect(() => {
+      if (controlledCursor !== undefined) {
+        applyCursor(controlledCursor);
+      }
+    }, [controlledCursor, applyCursor]);
+
+    React.useEffect(() => () => clearTimers(), [clearTimers]);
+
+    const active = controlledCursor !== undefined ? controlledCursor : internalCursor;
+    if (!active) return null;
+
+    const projected = projectCursorToViewport(active, deviceDims, renderedDims);
+    const flipLeft = projected.x > Math.max(160, renderedDims.width - 140);
+    const flipTop = projected.y > Math.max(80, renderedDims.height - 44);
+    const showBox =
+      visible &&
+      typeof projected.width === "number" &&
+      typeof projected.height === "number" &&
+      projected.width > 0 &&
+      projected.height > 0 &&
+      (active.action === "move" ||
+        active.action === "click" ||
+        active.action === "hover" ||
+        active.action === "type" ||
+        active.action === "select");
+
+    const badgeText =
+      active.action === "scroll"
+        ? active.label || (active.direction ? `Scroll ${active.direction}` : "Scroll")
+        : active.action === "type"
+          ? active.label || "Typing"
+          : active.action === "press"
+            ? active.label || "Key"
+            : active.action === "hover"
+              ? active.label || "Hover"
+              : active.action === "select"
+                ? active.label || "Select"
+                : active.action === "click"
+                  ? active.label || "Click"
+                  : active.label;
+
+    const ScrollDirIcon =
+      active.action === "scroll"
+        ? active.direction === "up"
+          ? ChevronUp
+          : active.direction === "left"
+            ? ChevronLeft
+            : active.direction === "right"
+              ? ChevronRight
+              : ChevronDown
+        : null;
+
+    return (
+      <div
+        data-testid="agent-cursor-overlay"
+        aria-hidden="true"
+        className={cn(
+          "pointer-events-none absolute inset-0 z-20 overflow-hidden transition-opacity duration-200",
+          visible ? "opacity-100" : "opacity-0",
+        )}
+      >
+        {showBox && (
+          <div
+            data-testid="agent-cursor-target-box"
+            style={{
+              width: `${projected.width}px`,
+              height: `${projected.height}px`,
+              transform: `translate3d(${Math.max(0, projected.x - projected.width! / 2)}px, ${Math.max(0, projected.y - projected.height! / 2)}px, 0)`,
+              transition:
+                "transform 140ms cubic-bezier(0.22, 1, 0.36, 1), width 140ms ease-out, height 140ms ease-out, opacity 180ms ease-out",
+              willChange: "transform, opacity",
+            }}
+            className="absolute left-0 top-0 rounded-md border border-brand/55 bg-brand/10"
+          />
+        )}
+
+        {rippleActive && rippleSeq > 0 && (
+          <div
+            key={rippleSeq}
+            data-testid="agent-cursor-ripple"
+            style={{
+              transform: `translate3d(${projected.x}px, ${projected.y}px, 0)`,
+            }}
+            className="absolute left-0 top-0"
+          >
+            <span className="block size-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-brand/85 bg-brand/20 animate-ping" />
+          </div>
+        )}
+
+        <div
+          data-testid="agent-cursor-pointer"
+          style={{
+            transform: `translate3d(${projected.x}px, ${projected.y}px, 0)`,
+            transition: "transform 140ms cubic-bezier(0.22, 1, 0.36, 1)",
+            willChange: "transform",
+          }}
+          className="absolute left-0 top-0"
+        >
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 20 20"
+            fill="none"
+            className={cn(
+              "drop-shadow-[0_1px_3px_rgba(0,0,0,0.45)] transition-transform duration-100",
+              active.action === "click" && rippleActive && "scale-90",
+            )}
+          >
+            <path
+              d="M3.2 2.2L16.4 9.1L10.3 11.1L7.8 17.1L3.2 2.2Z"
+              className="fill-brand stroke-white"
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+            />
+          </svg>
+
+          {badgeText && (
+            <div
+              data-testid="agent-cursor-badge"
+              className={cn(
+                "absolute flex items-center gap-1 whitespace-nowrap rounded-full border border-brand/40 bg-background/90 px-2 py-0.5 text-[10px] font-medium text-foreground shadow-sm backdrop-blur-xs",
+                flipLeft ? "right-2" : "left-4",
+                flipTop ? "bottom-4" : "top-4",
+              )}
+            >
+              {ScrollDirIcon && <ScrollDirIcon className="size-3 text-brand shrink-0" />}
+              {active.action === "type" && <Keyboard className="size-2.5 text-brand shrink-0" />}
+              <span className="max-w-[120px] truncate">{badgeText}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }),
+);
+
+function TrustBadge({
+  trust,
+  compact = false,
+}: {
+  trust?: BrowserTrustTier;
+  compact?: boolean;
+}) {
   const { t } = useTranslation();
   const tier: BrowserTrustTier = trust ?? "public";
   const label =
@@ -967,228 +2233,16 @@ function TrustBadge({ trust }: { trust?: BrowserTrustTier }) {
   return (
     <span
       className={cn(
-        // Theme-synced tiers: trusted-loopback follows the success token,
-        // local-network the warning token, and public/isolated follows the
-        // active theme accent (brand) — never a hardcoded blue/sky.
-        "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-px text-[10px] font-medium",
+        "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-px text-[10px] font-medium bg-background/80",
         tier === "trusted-loopback" && "border-emerald-500/40 text-emerald-600 dark:text-emerald-400",
         tier === "local-network" && "border-amber-500/40 text-amber-600 dark:text-amber-400",
         tier === "public" && "border-brand/40 text-brand",
       )}
-      title={tier}
+      title={label}
     >
       <ShieldCheck className="size-2.5" />
-      {label}
+      {!compact && label}
     </span>
-  );
-}
-
-/* PreviewView — live iframe of the current browser session URL.
- *
- * Sandboxing: the iframe ALWAYS carries a `sandbox` attribute derived from
- * the server-classified trust tier (see src/lib/browser-trust.ts). Local
- * tiers keep `allow-same-origin` so dev apps work (localStorage, HMR,
- * same-origin fetch); the public tier renders with an opaque origin. No
- * tier ever allows top-navigation or downloads, so framed content — even a
- * compromised or attacker-controlled page the agent was tricked into
- * opening — cannot navigate or script the IDE window.
- *
- * Routing: public URLs render through /api/browser/proxy (which strips
- * upstream framing headers and re-serves with an opaque-origin CSP);
- * local URLs load directly so HMR/websockets keep working. Sites that send
- * X-Frame-Options/CSP frame-ancestors (like a hardened local app) still
- * refuse the iframe — Mirror mode covers exactly that case.
- *
- * Many sites block iframe embedding via X-Frame-Options or
- * frame-ancestors CSP. The iframe still renders in those cases, but
- * shows the browser's own "refused to connect" error. We can't detect
- * the block from JS (the iframe's onLoad fires even for blocked
- * loads), so we render a small, always-visible notice bar above the
- * iframe with trust badge + "Open in new tab" link. If the iframe is still
- * blank after 6 seconds, we additionally overlay a fallback panel
- * with the same guidance.
- */
-function PreviewView({
-  url,
-  nonce,
-  trust,
-}: {
-  url: string;
-  nonce: number;
-  trust?: BrowserTrustTier;
-}) {
-  const { t } = useTranslation();
-  const [showFallback, setShowFallback] = React.useState(false);
-  const timerRef = React.useRef<number | null>(null);
-
-  // Reset the fallback timer whenever the URL or nonce (manual reload /
-  // agent navigation) changes. If onLoad hasn't fired within 6s, we surface
-  // the fallback.
-  React.useEffect(() => {
-    setShowFallback(false);
-    if (timerRef.current) {
-      window.clearTimeout(timerRef.current);
-    }
-    timerRef.current = window.setTimeout(() => {
-      setShowFallback(true);
-    }, 6000);
-    return () => {
-      if (timerRef.current) {
-        window.clearTimeout(timerRef.current);
-      }
-    };
-  }, [url, nonce]);
-
-  const handleLoad = () => {
-    if (timerRef.current) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    setShowFallback(false);
-  };
-
-  // Fail closed when the tier is unknown (pre-1.1 session payloads): proxy +
-  // strict sandbox.
-  const tier: BrowserTrustTier = trust ?? "public";
-  const iframeSrc =
-    tier === "public" ? `/api/browser/proxy?url=${encodeURIComponent(url)}` : url;
-
-  return (
-    <div className="relative flex h-full flex-col bg-background">
-      {/* Small notice bar — always visible so the user has the trust badge
-          and "open in new tab" affordance regardless of load state. */}
-      <div className="flex shrink-0 items-center gap-1.5 border-b bg-muted/30 px-2 py-1 text-[10px] text-muted-foreground">
-        <Info className="size-2.5 shrink-0 text-brand" />
-        <span className="truncate font-mono">{url}</span>
-        <TrustBadge trust={tier} />
-        <a
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          className="ms-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-brand hover:bg-accent transition-colors"
-          aria-label={t("browser_open_new_tab")}
-        >
-          <ExternalLink className="size-2.5" />
-          <span>{t("open")}</span>
-        </a>
-      </div>
-      <div className="relative min-h-0 flex-1">
-        <iframe
-          key={`${tier}:${url}-${nonce}`}
-          src={iframeSrc}
-          title={`Preview of ${url}`}
-          className="size-full border-0 bg-white"
-          sandbox={sandboxForTier(tier)}
-          referrerPolicy="no-referrer"
-          onLoad={handleLoad}
-        />
-        {/* Overlay fallback — shown only after the 6s timer fires with
-            no onLoad. Covers the iframe so the user isn't staring at a
-            blank rectangle. */}
-        {showFallback && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/95 p-6 text-center backdrop-blur-sm">
-            <AlertTriangle className="size-6 text-amber-500" />
-            <p className="text-sm font-medium">{t("browser_cant_preview")}</p>
-            <p className="max-w-sm text-xs text-muted-foreground">
-              {t("browser_cant_preview_desc")}
-            </p>
-            <div className="mt-2 flex items-center gap-2">
-              <a
-                href={url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-brand px-3 text-xs font-medium text-white hover:bg-brand/90 transition-colors"
-              >
-                <ExternalLink className="size-3" />
-                {t("browser_open_new_tab")}
-              </a>
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* MirrorView — live pixels of the agent's headless browser.
- *
- * Unlike Preview (a second renderer: direct iframe or proxy re-fetch), the
- * mirror shows EXACTLY what the agent sees, because it is a screenshot of
- * the agent's own page. It is immune to X-Frame-Options / frame-ancestors
- * blocks (no framing involved) and to cookie/storage divergence. View-only
- * by design: interaction stays in Snapshot mode.
- */
-function MirrorView({
-  url,
-  trust,
-  dataUrl,
-  loading,
-  error,
-  onRetry,
-}: {
-  url: string;
-  trust?: BrowserTrustTier;
-  dataUrl: string | null;
-  loading: boolean;
-  error: string | null;
-  onRetry: () => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <div className="relative flex h-full flex-col bg-background">
-      <div className="flex shrink-0 items-center gap-1.5 border-b bg-muted/30 px-2 py-1 text-[10px] text-muted-foreground">
-        <Monitor className="size-2.5 shrink-0 text-brand" />
-        <span className="truncate font-mono">{url}</span>
-        <TrustBadge trust={trust} />
-        <a
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          className="ms-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-brand hover:bg-accent transition-colors"
-          aria-label={t("browser_open_new_tab")}
-        >
-          <ExternalLink className="size-2.5" />
-          <span>{t("open")}</span>
-        </a>
-      </div>
-      {/* Fit-width (not contain): the screenshot is viewport-sized, so
-          stretching it to the panel width + vertical scroll reads like a
-          real browser tab. object-contain letterboxed it into a small
-          centered frame with dead space on all sides. */}
-      <div className="relative flex min-h-0 flex-1 items-start justify-center overflow-auto bg-muted/20 p-2">
-        {error && !dataUrl ? (
-          <div className="flex flex-col items-center gap-2 text-center self-center">
-            <AlertTriangle className="size-5 text-amber-500" />
-            <p className="max-w-sm text-xs text-amber-600 dark:text-amber-400">{error}</p>
-            <Button size="sm" variant="outline" onClick={onRetry}>
-              {t("retry")}
-            </Button>
-          </div>
-        ) : !dataUrl && loading ? (
-          <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground self-center">
-            <Loader2 className="size-5 animate-spin" />
-            <span>{t("browser_mirror_desc")}</span>
-          </div>
-        ) : dataUrl ? (
-          <img
-            src={dataUrl}
-            alt={`Mirror of ${url}`}
-            className="h-auto w-full rounded border shadow-sm"
-            draggable={false}
-          />
-        ) : (
-          <p className="max-w-sm px-4 text-center text-xs text-muted-foreground self-center">
-            {t("browser_mirror_desc")}
-          </p>
-        )}
-        {loading && dataUrl && (
-          <div className="absolute end-3 top-3 flex items-center gap-1 rounded bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground backdrop-blur-sm">
-            <Loader2 className="size-2.5 animate-spin" />
-            <span>{t("live")}</span>
-          </div>
-        )}
-      </div>
-    </div>
   );
 }
 
@@ -1196,11 +2250,13 @@ function ToolbarIconButton({
   label,
   onClick,
   disabled,
+  active,
   children,
 }: {
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  active?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -1208,8 +2264,8 @@ function ToolbarIconButton({
       <TooltipTrigger asChild>
         <Button
           size="sm"
-          variant="ghost"
-          className="size-7 p-0"
+          variant={active ? "secondary" : "ghost"}
+          className="size-7 rounded-full p-0"
           onClick={onClick}
           disabled={disabled}
           aria-label={label}
@@ -1255,26 +2311,31 @@ function ScrollBtn({
   );
 }
 
-function SnapshotSkeleton() {
-  return (
-    <div className="space-y-1.5 p-2">
-      {Array.from({ length: 12 }).map((_, i) => (
-        <Skeleton
-          key={i}
-          className="h-3.5"
-          style={{ width: `${40 + ((i * 13) % 50)}%` }}
-        />
-      ))}
-    </div>
-  );
-}
-
 function EmptyState({
   onQuickLink,
+  runtime,
+  provisioning,
+  onProvision,
 }: {
   onQuickLink: (host: string) => void;
+  runtime?: BrowserRuntimeStatus;
+  provisioning?: boolean;
+  onProvision: () => void;
 }) {
   const { t } = useTranslation();
+  const runtimeLabel =
+    runtime?.source === "managed"
+      ? "Integrated Chromium"
+      : runtime?.source === "system-edge"
+        ? "Integrated Edge Chromium"
+        : runtime?.source === "system-chromium"
+          ? "System Chromium"
+          : runtime?.source === "system-chrome"
+            ? "System Chrome"
+            : runtime?.source === "env"
+              ? "Custom Chromium"
+              : null;
+
   return (
     <div className="flex h-full flex-col items-center justify-center p-6 text-center">
       <Globe className="size-9 text-muted-foreground/40" />
@@ -1288,34 +2349,49 @@ function EmptyState({
             key={host}
             size="sm"
             variant="outline"
-            className="h-6 px-2 font-mono text-[11px]"
+            className="h-6 rounded-full px-2.5 text-[11px] font-normal text-muted-foreground hover:text-foreground"
             onClick={() => onQuickLink(host)}
           >
             {host}
           </Button>
         ))}
       </div>
-    </div>
-  );
-}
 
-function ErrorState({
-  message,
-  onRetry,
-}: {
-  message: string;
-  onRetry: () => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
-      <AlertTriangle className="size-5 text-amber-500" />
-      <p className="max-w-sm text-xs text-amber-600 dark:text-amber-400">
-        {message}
-      </p>
-      <Button size="sm" variant="outline" onClick={onRetry}>
-        {t("retry")}
-      </Button>
+      {runtime && !runtime.ready && (
+        <div className="mt-5 max-w-xs rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-center">
+          <p className="text-xs font-medium text-foreground">
+            Integrated Chromium runtime required
+          </p>
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            Download the managed headless Chromium binary once — no Google Chrome installation required.
+          </p>
+          {runtime.lastError && (
+            <p className="mt-1 text-[10px] text-amber-600 dark:text-amber-400 break-words">
+              {runtime.lastError}
+            </p>
+          )}
+          <Button
+            size="sm"
+            className="mt-2.5 h-7 gap-1.5 bg-brand px-3 text-[11px] text-brand-foreground hover:bg-brand/90"
+            onClick={onProvision}
+            disabled={provisioning}
+          >
+            {provisioning ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Download className="size-3" />
+            )}
+            {provisioning ? "Downloading Chromium…" : "Download Integrated Chromium"}
+          </Button>
+        </div>
+      )}
+
+      {runtime?.ready && runtimeLabel && (
+        <div className="mt-4 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] text-muted-foreground">
+          <Cpu className="size-3 text-emerald-500" />
+          <span>{runtimeLabel} ready</span>
+        </div>
+      )}
     </div>
   );
 }

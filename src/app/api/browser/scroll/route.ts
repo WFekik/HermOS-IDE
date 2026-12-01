@@ -9,6 +9,7 @@ import {
   unauthorized,
 } from "@/app/api/_lib/helpers";
 import { browserScroll } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -17,8 +18,10 @@ export const dynamic = "force-dynamic";
 const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
 const scrollSchema = z.object({
-  direction: z.enum(["up", "down", "left", "right"]),
+  direction: z.enum(["up", "down", "left", "right"]).default("down"),
   px: z.number().int().min(1).max(10000).optional(),
+  selector: z.string().trim().min(1).max(500).optional(),
+  toElement: z.string().trim().min(1).max(500).optional(),
 });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
@@ -38,7 +41,11 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     return apiError("Invalid scroll payload.", 400, { details: parsed.error.flatten() });
   }
 
-  const r = await browserScroll(parsed.data.direction, parsed.data.px, user.id);
-  if (!r.ok) return ok({ ok: false, error: r.error });
-  return ok({ ok: true, snapshot: r.snapshot });
+  const sessionKey = resolveRequestBrowserKey(req, user.id, body);
+  const r = await browserScroll(parsed.data.direction, parsed.data.px, sessionKey, {
+    selector: parsed.data.selector,
+    toElement: parsed.data.toElement,
+  });
+  if (!r.ok) return apiError(r.error || "Browser scroll failed.", 422);
+  return ok({ ok: true, snapshot: r.snapshot, scroll: r.scroll });
 });

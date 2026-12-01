@@ -25,6 +25,7 @@ export function ScreenshotDialog({
   loading,
   error,
   onRetry,
+  onOpenInTab,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
@@ -32,6 +33,7 @@ export function ScreenshotDialog({
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  onOpenInTab?: () => void;
 }) {
   const { t } = useTranslation();
   const fileName = React.useMemo(() => {
@@ -80,6 +82,17 @@ export function ScreenshotDialog({
         </div>
 
         <DialogFooter className="border-t px-4 py-2.5">
+          {dataUrl && !error && onOpenInTab && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={onOpenInTab}
+            >
+              Open in Tab
+            </Button>
+          )}
           {dataUrl && !error && (
             <a
               href={dataUrl}

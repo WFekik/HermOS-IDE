@@ -1,0 +1,291 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  subscribeBrowserStream,
+  sendBrowserInput,
+  closeBrowserStream,
+  type BrowserStreamEvent,
+} from "./browser-stream";
+
+const runBrowserCliMock = vi.hoisted(() => vi.fn());
+const getBrowserSessionMock = vi.hoisted(() => vi.fn());
+const syncSessionStateMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+const emitBrowserConsoleMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@/lib/browser", async () => {
+  const { EventEmitter } = await import("events");
+  return {
+    browserEvents: new EventEmitter(),
+    getCleanSessionKey: (k = "default") => k.trim() || "default",
+    runBrowserCli: runBrowserCliMock,
+    getBrowserSession: getBrowserSessionMock,
+    syncSessionState: syncSessionStateMock,
+    emitBrowserConsole: emitBrowserConsoleMock,
+  };
+});
+
+class FakeWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
+  readyState = 0;
+  sent: string[] = [];
+  private listeners = new Map<string, Set<(ev: any) => void>>();
+  constructor(public url: string) {
+    FakeWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      this.readyState = FakeWebSocket.OPEN;
+      this.emit("open", {});
+    });
+  }
+  addEventListener(type: string, fn: (ev: any) => void) {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(fn);
+  }
+  emit(type: string, ev: any) {
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+  send(data: string) {
+    this.sent.push(data);
+  }
+  close() {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.emit("close", {});
+  }
+}
+
+describe("browser-stream", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    runBrowserCliMock.mockReset();
+    getBrowserSessionMock.mockReset();
+    syncSessionStateMock.mockClear();
+    emitBrowserConsoleMock.mockClear();
+  });
+
+  afterEach(() => {
+    closeBrowserStream("user_stream");
+    closeBrowserStream("u1:sa:1");
+    closeBrowserStream("u1:sa:2");
+    closeBrowserStream("u1:cancel");
+    vi.unstubAllGlobals();
+  });
+
+  it("enables stream, acks frames, forwards input, and syncs url updates", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-1",
+      url: "http://localhost:3000",
+      title: "App",
+      createdAt: Date.now(),
+      trust: "trusted-loopback",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) => {
+      if (args[0] === "stream" && args[1] === "status") {
+        return { ok: true, stdout: JSON.stringify({ enabled: false }), stderr: "" };
+      }
+      if (args[0] === "stream" && args[1] === "enable") {
+        return { ok: true, stdout: JSON.stringify({ port: 49152 }), stderr: "" };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    });
+
+    const received: BrowserStreamEvent[] = [];
+    const unsub = subscribeBrowserStream("user_stream", (e) => received.push(e));
+
+    // Wait for async connect + open microtask
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0];
+    expect(ws.url).toBe("ws://127.0.0.1:49152/?pacing=ack&maxFps=0");
+
+    ws.emit("message", {
+      data: JSON.stringify({
+        type: "frame",
+        seq: 7,
+        data: "abc123",
+        metadata: { deviceWidth: 1280, deviceHeight: 720 },
+      }),
+    });
+
+    expect(ws.sent).toContain(JSON.stringify({ type: "ack", seq: 7 }));
+    expect(received.some((e) => e.type === "frame" && e.seq === 7)).toBe(true);
+
+    const inputRes = await sendBrowserInput("user_stream", {
+      type: "input_mouse",
+      eventType: "mouseWheel",
+      x: 100,
+      y: 200,
+      deltaX: 0,
+      deltaY: 120,
+    });
+    expect(inputRes.ok).toBe(true);
+    expect(ws.sent.some((m) => m.includes('"mouseWheel"'))).toBe(true);
+
+    const pasteRes = await sendBrowserInput("user_stream", {
+      type: "insert_text",
+      text: "hello world",
+    });
+    expect(pasteRes.ok).toBe(true);
+    expect(runBrowserCliMock).toHaveBeenCalledWith(
+      ["keyboard", "inserttext", "hello world"],
+      "user_stream",
+    );
+
+    unsub();
+  });
+
+  it("refuses input when no browser session is active", async () => {
+    getBrowserSessionMock.mockReturnValue(null);
+    const res = await sendBrowserInput("user_stream", {
+      type: "input_mouse",
+      eventType: "mousePressed",
+      x: 10,
+      y: 10,
+      button: "left",
+    });
+    expect(res.ok).toBe(false);
+  });
+
+  it("isolates simultaneous multi-session streams on separate WebSocket ports and aborts connecting socket when closed", async () => {
+    getBrowserSessionMock.mockImplementation((k: string) => ({
+      id: `sess-${k}`,
+      url: "https://example.com",
+      title: k,
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    }));
+    runBrowserCliMock.mockImplementation(async (args: string[], sessionKey?: string) => {
+      const port = sessionKey === "u1:sa:1" ? 49201 : sessionKey === "u1:sa:2" ? 49202 : 49203;
+      if (args[0] === "stream" && args[1] === "status") {
+        return { ok: true, stdout: JSON.stringify({ enabled: true, port }), stderr: "" };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    });
+
+    const s1: BrowserStreamEvent[] = [];
+    const s2: BrowserStreamEvent[] = [];
+    const unsub1 = subscribeBrowserStream("u1:sa:1", (e) => s1.push(e));
+    const unsub2 = subscribeBrowserStream("u1:sa:2", (e) => s2.push(e));
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const ws1 = FakeWebSocket.instances.find((w) => w.url.includes(":49201/"))!;
+    const ws2 = FakeWebSocket.instances.find((w) => w.url.includes(":49202/"))!;
+    expect(ws1).toBeDefined();
+    expect(ws2).toBeDefined();
+
+    ws1.emit("message", {
+      data: JSON.stringify({ type: "frame", seq: 1, data: "f1", metadata: { deviceWidth: 1280, deviceHeight: 800 } }),
+    });
+    ws2.emit("message", {
+      data: JSON.stringify({ type: "frame", seq: 2, data: "f2", metadata: { deviceWidth: 1280, deviceHeight: 800 } }),
+    });
+
+    expect(s1.some((e) => e.type === "frame" && e.data === "f1")).toBe(true);
+    expect(s1.some((e) => e.type === "frame" && e.data === "f2")).toBe(false);
+    expect(s2.some((e) => e.type === "frame" && e.data === "f2")).toBe(true);
+
+    unsub1();
+    unsub2();
+
+    // Closing while ensureStreamPort is still pending does not leak a WebSocket
+    let resolvePort!: (v: { ok: boolean; stdout: string; stderr: string }) => void;
+    runBrowserCliMock.mockImplementationOnce(
+      () => new Promise((r) => { resolvePort = r; }),
+    );
+    const beforeCount = FakeWebSocket.instances.length;
+    const unsubCancel = subscribeBrowserStream("u1:cancel", () => {});
+    closeBrowserStream("u1:cancel");
+    resolvePort({ ok: true, stdout: JSON.stringify({ enabled: true, port: 49204 }), stderr: "" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(FakeWebSocket.instances).toHaveLength(beforeCount);
+    unsubCancel();
+  });
+});
+
+describe("configureHighQualityScreencast", () => {
+  it("sends lossless png screencast_start over daemon IPC and retries after stop when already active", async () => {
+    const fs = await import("node:fs");
+    const net = (await import("node:net")).default;
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { EventEmitter } = await import("node:events");
+    const { configureHighQualityScreencast } = await import("./browser-stream");
+
+    const prevSocketDir = process.env.AGENT_BROWSER_SOCKET_DIR;
+    const prevFormat = process.env.AGENT_BROWSER_STREAM_FORMAT;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermos-sc-test-"));
+    const received: Array<Record<string, unknown>> = [];
+    const connectedTargets: Array<unknown> = [];
+    let respondAlreadyActiveOnce = true;
+
+    const createConnSpy = vi.spyOn(net, "createConnection").mockImplementation((target: unknown) => {
+      connectedTargets.push(target);
+      const sock = new EventEmitter() as EventEmitter & {
+        setTimeout: (ms: number) => void;
+        write: (data: string) => boolean;
+        destroy: () => void;
+      };
+      sock.setTimeout = () => {};
+      sock.destroy = () => {};
+      sock.write = (raw: string) => {
+        const msg = JSON.parse(raw.trim()) as Record<string, unknown>;
+        received.push(msg);
+        queueMicrotask(() => {
+          if (msg.action === "screencast_start" && respondAlreadyActiveOnce) {
+            respondAlreadyActiveOnce = false;
+            sock.emit(
+              "data",
+              Buffer.from(
+                `${JSON.stringify({ id: msg.id, success: false, error: "Screencast already active" })}\n`,
+              ),
+            );
+            return;
+          }
+          sock.emit("data", Buffer.from(`${JSON.stringify({ id: msg.id, success: true })}\n`));
+        });
+        return true;
+      };
+      queueMicrotask(() => sock.emit("connect"));
+      return sock as unknown as ReturnType<typeof net.createConnection>;
+    });
+
+    try {
+      process.env.AGENT_BROWSER_SOCKET_DIR = tempDir;
+      delete process.env.AGENT_BROWSER_STREAM_FORMAT;
+      fs.writeFileSync(path.join(tempDir, "sc-session.port"), "54321", "utf8");
+
+      const ok = await configureHighQualityScreencast("sc-session", { force: true });
+      expect(ok).toBe(true);
+      expect(connectedTargets).toHaveLength(3);
+      expect(received.map((m) => m.action)).toEqual([
+        "screencast_start",
+        "screencast_stop",
+        "screencast_start",
+      ]);
+      expect(received[2]).toMatchObject({
+        action: "screencast_start",
+        format: "png",
+        maxWidth: 3840,
+        maxHeight: 2160,
+        everyNthFrame: 1,
+      });
+      expect(received[2]).not.toHaveProperty("quality");
+
+      expect(await configureHighQualityScreencast("../unsafe", { force: true })).toBe(false);
+      expect(await configureHighQualityScreencast("missing-session", { force: true })).toBe(false);
+    } finally {
+      createConnSpy.mockRestore();
+      if (prevSocketDir === undefined) delete process.env.AGENT_BROWSER_SOCKET_DIR;
+      else process.env.AGENT_BROWSER_SOCKET_DIR = prevSocketDir;
+      if (prevFormat === undefined) delete process.env.AGENT_BROWSER_STREAM_FORMAT;
+      else process.env.AGENT_BROWSER_STREAM_FORMAT = prevFormat;
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});

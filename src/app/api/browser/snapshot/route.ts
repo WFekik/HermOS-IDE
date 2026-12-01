@@ -1,8 +1,9 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
-import { withErrorHandler, ok, unauthorized } from "@/app/api/_lib/helpers";
+import { withErrorHandler, ok, apiError, unauthorized } from "@/app/api/_lib/helpers";
 import { browserSnapshot } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +20,8 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   const limited = await withRateLimit(req, `browser:${user.id}`, BROWSER_RATE);
   if (limited) return limited;
 
-  const r = await browserSnapshot(user.id);
-  if (!r.ok) return ok({ ok: false, error: r.error });
+  const sessionKey = resolveRequestBrowserKey(req, user.id);
+  const r = await browserSnapshot(sessionKey);
+  if (!r.ok) return apiError(r.error || "Failed to read page snapshot.", 422);
   return ok({ snapshot: r.snapshot });
 });

@@ -9,6 +9,7 @@ import {
   unauthorized,
 } from "@/app/api/_lib/helpers";
 import { browserClick } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -16,9 +17,14 @@ export const dynamic = "force-dynamic";
 // See open/route.ts — sized to cover live polling without 429 starvation.
 const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
-const clickSchema = z.object({
-  ref: z.string().trim().min(1).max(20),
-});
+const clickSchema = z
+  .object({
+    ref: z.string().trim().min(1).max(500).optional(),
+    selector: z.string().trim().min(1).max(500).optional(),
+  })
+  .refine((v) => Boolean(v.ref || v.selector), {
+    message: "Provide ref or selector.",
+  });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
   let user;
@@ -37,10 +43,14 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     return apiError("Invalid click payload.", 400, { details: parsed.error.flatten() });
   }
 
-  const r = await browserClick(parsed.data.ref, user.id);
+  const target = parsed.data.ref ?? parsed.data.selector ?? "";
+  const sessionKey = resolveRequestBrowserKey(req, user.id, body);
+  const r = await browserClick(target, sessionKey);
   if (!r.ok) {
-    return ok(
-      "snapshot" in r && r.snapshot ? { ok: false, error: r.error, snapshot: r.snapshot } : { ok: false, error: r.error },
+    return apiError(
+      r.error || "Browser click failed.",
+      422,
+      "snapshot" in r && r.snapshot ? { snapshot: r.snapshot } : undefined,
     );
   }
   return ok({ ok: true, snapshot: r.snapshot });

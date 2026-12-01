@@ -19,9 +19,18 @@ export interface BrowserSession {
   trust?: "trusted-loopback" | "local-network" | "public";
   /** Monotonic state version (server). Absent on pre-1.1 payloads. */
   seq?: number;
+  sessionKey?: string;
+}
+
+export interface BrowserViewportConfig {
+  width: number;
+  height: number;
+  deviceScaleFactor?: number;
 }
 
 export interface BrowserOpenResponse {
+  ok?: boolean;
+  error?: string;
   session: BrowserSession;
   title?: string;
   snapshot: string;
@@ -29,29 +38,104 @@ export interface BrowserOpenResponse {
 }
 
 export interface BrowserSnapshotResponse {
+  ok?: boolean;
+  error?: string;
   snapshot: string;
 }
 
 export interface BrowserActionResponse {
   ok: boolean;
+  error?: string;
   snapshot: string;
 }
 
 export interface BrowserScreenshotResponse {
+  ok?: boolean;
+  error?: string;
   dataUrl: string;
 }
 
 export interface BrowserExtractResponse {
+  ok?: boolean;
+  error?: string;
   text: string;
 }
 
 export interface BrowserSessionResponse {
   session: BrowserSession | null;
+  sessions?: Array<BrowserSession & { sessionKey?: string }>;
 }
 
 export interface BrowserCloseResponse {
   ok: boolean;
+  error?: string;
 }
+
+export interface BrowserDownloadItem {
+  fileName: string;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
+export interface BrowserDownloadsResponse {
+  downloads: BrowserDownloadItem[];
+}
+
+export interface BrowserConsoleResponse {
+  ok: boolean;
+  console: string;
+  errors: string;
+}
+
+export type BrowserRuntimeSource =
+  | "env"
+  | "managed"
+  | "system-edge"
+  | "system-chromium"
+  | "system-chrome"
+  | "none";
+
+export interface BrowserRuntimeStatus {
+  ready: boolean;
+  source: BrowserRuntimeSource;
+  executablePath: string | null;
+  managedDir: string;
+  installing: boolean;
+  lastError?: string;
+}
+
+export interface BrowserRuntimeResponse {
+  status: BrowserRuntimeStatus;
+  ok?: boolean;
+  error?: string;
+}
+
+export type BrowserInputPayload =
+  | {
+      type: "input_mouse";
+      eventType: "mouseMoved" | "mousePressed" | "mouseReleased" | "mouseWheel";
+      x: number;
+      y: number;
+      button?: "left" | "right" | "middle" | "none";
+      buttons?: number;
+      clickCount?: number;
+      deltaX?: number;
+      deltaY?: number;
+      modifiers?: number;
+    }
+  | {
+      type: "input_keyboard";
+      eventType: "keyDown" | "keyUp" | "rawKeyDown" | "char";
+      key?: string;
+      code?: string;
+      text?: string;
+      unmodifiedText?: string;
+      modifiers?: number;
+    }
+  | {
+      type: "insert_text";
+      text: string;
+    };
 
 export type ScrollDirection = "up" | "down" | "left" | "right";
 
@@ -59,66 +143,284 @@ export const browserKeys = {
   all: ["browser"] as const,
   session: ["browser", "session"] as const,
   snapshot: ["browser", "snapshot"] as const,
+  downloads: ["browser", "downloads"] as const,
+  console: ["browser", "console"] as const,
+  runtime: ["browser", "runtime"] as const,
+  sessionScoped: (sessionKey?: string | null) =>
+    ["browser", "session", sessionKey || "default"] as const,
+  snapshotScoped: (sessionKey?: string | null) =>
+    ["browser", "snapshot", sessionKey || "default"] as const,
+  downloadsScoped: (sessionKey?: string | null) =>
+    ["browser", "downloads", sessionKey || "default"] as const,
+  consoleScoped: (sessionKey?: string | null) =>
+    ["browser", "console", sessionKey || "default"] as const,
 } as const;
 
 /* ----------------------------- API helpers ----------------------------- */
 
-export async function openBrowser(url: string): Promise<BrowserOpenResponse> {
+function withSessionQuery(url: string, sessionKey?: string | null): string {
+  const key = sessionKey?.trim();
+  if (!key || key === "default") return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}sessionKey=${encodeURIComponent(key)}`;
+}
+
+function withSessionBody(
+  payload: Record<string, unknown>,
+  sessionKey?: string | null,
+): Record<string, unknown> {
+  const key = sessionKey?.trim();
+  if (!key || key === "default") return payload;
+  return { ...payload, sessionKey: key };
+}
+
+function assertBrowserOk<T extends { ok?: boolean; error?: string }>(
+  res: T,
+  fallbackError: string,
+): T {
+  if (res && res.ok === false) {
+    throw new ApiRequestError(res.error || fallbackError);
+  }
+  return res;
+}
+
+export async function openBrowser(
+  url: string,
+  ignoreHttpsErrors?: boolean,
+  opts?: { sessionKey?: string | null; viewport?: BrowserViewportConfig },
+): Promise<BrowserOpenResponse> {
   // Cold browser spawn can exceed the 30s default.
-  return apiPost<BrowserOpenResponse>("/api/browser/open", { url }, { timeoutMs: 2 * 60_000 });
+  const body = withSessionBody(
+    {
+      url,
+      ...(ignoreHttpsErrors ? { ignoreHttpsErrors } : {}),
+      ...(opts?.viewport ? { viewport: opts.viewport } : {}),
+    },
+    opts?.sessionKey,
+  );
+  const res = assertBrowserOk(
+    await apiPost<BrowserOpenResponse>(
+      "/api/browser/open",
+      body,
+      { timeoutMs: 2 * 60_000 },
+    ),
+    "Failed to open URL in browser.",
+  );
+  if (!res.session?.id) {
+    throw new ApiRequestError(res.error || "Browser failed to start a session.");
+  }
+  return res;
+}
+
+export async function setBrowserViewport(
+  viewport: BrowserViewportConfig,
+  sessionKey?: string | null,
+): Promise<BrowserCloseResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserCloseResponse>(
+      "/api/browser/viewport",
+      withSessionBody({ ...viewport }, sessionKey),
+    ),
+    "Failed to update browser viewport.",
+  );
 }
 
 export async function fetchSnapshot(
   signal?: AbortSignal,
+  sessionKey?: string | null,
 ): Promise<BrowserSnapshotResponse> {
-  return apiGet<BrowserSnapshotResponse>("/api/browser/snapshot", {
-    signal,
-    timeoutMs: 2 * 60_000,
-  });
+  return assertBrowserOk(
+    await apiGet<BrowserSnapshotResponse>(withSessionQuery("/api/browser/snapshot", sessionKey), {
+      signal,
+      timeoutMs: 2 * 60_000,
+    }),
+    "Failed to read page snapshot.",
+  );
 }
 
-export async function clickElement(ref: string): Promise<BrowserActionResponse> {
-  return apiPost<BrowserActionResponse>("/api/browser/click", { ref });
+export async function clickElement(
+  refOrSelector: string,
+  sessionKey?: string | null,
+): Promise<BrowserActionResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>(
+      "/api/browser/click",
+      withSessionBody({ ref: refOrSelector }, sessionKey),
+    ),
+    "Browser click failed.",
+  );
 }
 
 export async function typeIntoElement(
-  ref: string,
+  refOrSelector: string,
   text: string,
+  opts?: { append?: boolean; submit?: boolean; sessionKey?: string | null },
 ): Promise<BrowserActionResponse> {
-  return apiPost<BrowserActionResponse>("/api/browser/type", { ref, text });
+  const { sessionKey, ...rest } = opts ?? {};
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>(
+      "/api/browser/type",
+      withSessionBody({ ref: refOrSelector, text, ...rest }, sessionKey),
+    ),
+    "Browser input failed.",
+  );
 }
 
-export async function pressKey(key: string): Promise<BrowserActionResponse> {
-  return apiPost<BrowserActionResponse>("/api/browser/press", { key });
+export async function pressKey(
+  key: string,
+  sessionKey?: string | null,
+): Promise<BrowserActionResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>(
+      "/api/browser/press",
+      withSessionBody({ key }, sessionKey),
+    ),
+    "Key press failed.",
+  );
 }
 
 export async function scrollBrowser(
   direction: ScrollDirection,
   px?: number,
+  sessionKey?: string | null,
 ): Promise<BrowserActionResponse> {
-  return apiPost<BrowserActionResponse>("/api/browser/scroll", {
-    direction,
-    px,
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>(
+      "/api/browser/scroll",
+      withSessionBody({ direction, px }, sessionKey),
+    ),
+    "Browser scroll failed.",
+  );
+}
+
+export async function goBackBrowser(sessionKey?: string | null): Promise<BrowserActionResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>("/api/browser/back", withSessionBody({}, sessionKey)),
+    "Failed to navigate back.",
+  );
+}
+
+export async function goForwardBrowser(sessionKey?: string | null): Promise<BrowserActionResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>("/api/browser/forward", withSessionBody({}, sessionKey)),
+    "Failed to navigate forward.",
+  );
+}
+
+export async function reloadBrowser(sessionKey?: string | null): Promise<BrowserActionResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserActionResponse>("/api/browser/reload", withSessionBody({}, sessionKey)),
+    "Failed to reload page.",
+  );
+}
+
+export async function fetchDownloads(
+  signal?: AbortSignal,
+  sessionKey?: string | null,
+): Promise<BrowserDownloadsResponse> {
+  return apiGet<BrowserDownloadsResponse>(withSessionQuery("/api/browser/downloads", sessionKey), {
+    signal,
   });
 }
 
-export async function fetchScreenshot(): Promise<BrowserScreenshotResponse> {
-  // Screenshots of large pages can take a while.
-  return apiGet<BrowserScreenshotResponse>("/api/browser/screenshot", { timeoutMs: 2 * 60_000 });
+export async function copyDownloadToWorkspace(
+  fileName: string,
+  destPath?: string,
+  sessionKey?: string | null,
+): Promise<{ ok: boolean; error?: string; destPath?: string }> {
+  return assertBrowserOk(
+    await apiPost<{ ok: boolean; error?: string; destPath?: string }>(
+      "/api/browser/downloads",
+      withSessionBody(
+        { action: "copy_to_workspace", fileName, ...(destPath ? { destPath } : {}) },
+        sessionKey,
+      ),
+    ),
+    "Failed to copy downloaded file to workspace.",
+  );
 }
 
-export async function extractText(): Promise<BrowserExtractResponse> {
-  return apiGet<BrowserExtractResponse>("/api/browser/extract");
+export async function fetchBrowserConsole(
+  clear = false,
+  sessionKey?: string | null,
+): Promise<BrowserConsoleResponse> {
+  const base = clear ? "/api/browser/console?clear=true" : "/api/browser/console";
+  return assertBrowserOk(
+    await apiGet<BrowserConsoleResponse & { error?: string }>(withSessionQuery(base, sessionKey)),
+    "Failed to fetch browser console.",
+  );
+}
+
+export async function fetchBrowserRuntime(
+  signal?: AbortSignal,
+): Promise<BrowserRuntimeResponse> {
+  return apiGet<BrowserRuntimeResponse>("/api/browser/runtime", { signal });
+}
+
+export async function provisionBrowserRuntime(): Promise<BrowserRuntimeResponse> {
+  return apiPost<BrowserRuntimeResponse>(
+    "/api/browser/runtime",
+    {},
+    { timeoutMs: 5 * 60_000 },
+  );
+}
+
+export async function sendBrowserInput(
+  payload: BrowserInputPayload,
+  sessionKey?: string | null,
+): Promise<void> {
+  const res = await fetch("/api/browser/input", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify(withSessionBody(payload as Record<string, unknown>, sessionKey)),
+  });
+  let data: { ok?: boolean; error?: string } | null = null;
+  try {
+    data = (await res.json()) as { ok?: boolean; error?: string };
+  } catch {
+    /* non-JSON error body handled below */
+  }
+  if (!res.ok || data?.ok === false) {
+    throw new ApiRequestError(
+      data?.error || `HTTP ${res.status} ${res.statusText}`.trim(),
+      undefined,
+      res.status,
+    );
+  }
+}
+
+export async function fetchScreenshot(sessionKey?: string | null): Promise<BrowserScreenshotResponse> {
+  // Screenshots of large pages can take a while.
+  return assertBrowserOk(
+    await apiGet<BrowserScreenshotResponse>(withSessionQuery("/api/browser/screenshot", sessionKey), {
+      timeoutMs: 2 * 60_000,
+    }),
+    "Failed to capture screenshot.",
+  );
+}
+
+export async function extractText(sessionKey?: string | null): Promise<BrowserExtractResponse> {
+  return assertBrowserOk(
+    await apiGet<BrowserExtractResponse>(withSessionQuery("/api/browser/extract", sessionKey)),
+    "Failed to extract page text.",
+  );
 }
 
 export async function fetchSession(
   signal?: AbortSignal,
+  sessionKey?: string | null,
 ): Promise<BrowserSessionResponse> {
-  return apiGet<BrowserSessionResponse>("/api/browser/session", { signal });
+  return apiGet<BrowserSessionResponse>(withSessionQuery("/api/browser/session", sessionKey), {
+    signal,
+  });
 }
 
-export async function closeBrowser(): Promise<BrowserCloseResponse> {
-  return apiPost<BrowserCloseResponse>("/api/browser/close", {});
+export async function closeBrowser(sessionKey?: string | null): Promise<BrowserCloseResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserCloseResponse>("/api/browser/close", withSessionBody({}, sessionKey)),
+    "Failed to close browser session.",
+  );
 }
 
 /* ----------------------------- URL helpers ----------------------------- */
@@ -152,7 +454,7 @@ export function normalizeBrowserUrl(raw: string): string {
     return `https://${trimmed}`;
   }
   // Treat as a search query.
-  return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
+  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
 }
 
 /* --------------------------- Snapshot parsing --------------------------- */

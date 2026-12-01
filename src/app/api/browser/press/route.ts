@@ -9,6 +9,7 @@ import {
   unauthorized,
 } from "@/app/api/_lib/helpers";
 import { browserPress } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +18,7 @@ export const dynamic = "force-dynamic";
 const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
 const pressSchema = z.object({
-  key: z.string().trim().min(1).max(40),
+  key: z.string().trim().min(1).max(80),
 });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
@@ -37,7 +38,8 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     return apiError("Invalid press payload.", 400, { details: parsed.error.flatten() });
   }
 
-  const r = await browserPress(parsed.data.key, user.id);
-  if (!r.ok) return ok({ ok: false, error: r.error });
+  const sessionKey = resolveRequestBrowserKey(req, user.id, body);
+  const r = await browserPress(parsed.data.key, sessionKey);
+  if (!r.ok) return apiError(r.error || "Key press failed.", 422);
   return ok({ ok: true, snapshot: r.snapshot });
 });

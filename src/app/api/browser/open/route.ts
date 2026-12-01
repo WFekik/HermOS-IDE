@@ -10,6 +10,7 @@ import {
   audit,
 } from "@/app/api/_lib/helpers";
 import { browserOpen } from "@/lib/browser";
+import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -21,6 +22,14 @@ const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
 const openSchema = z.object({
   url: z.string().trim().min(1).max(2000),
+  ignoreHttpsErrors: z.boolean().optional(),
+  viewport: z
+    .object({
+      width: z.number().int().min(320).max(1920),
+      height: z.number().int().min(240).max(1440),
+      deviceScaleFactor: z.number().min(1).max(3).optional(),
+    })
+    .optional(),
 });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
@@ -40,9 +49,13 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     return apiError("Invalid open payload.", 400, { details: parsed.error.flatten() });
   }
 
-  const r = await browserOpen(parsed.data.url, user.id);
+  const sessionKey = resolveRequestBrowserKey(req, user.id, body);
+  const r = await browserOpen(parsed.data.url, sessionKey, {
+    ignoreHttpsErrors: parsed.data.ignoreHttpsErrors,
+    viewport: parsed.data.viewport,
+  });
   if (!r.ok) {
-    return ok({ ok: false, error: r.error });
+    return apiError(r.error || "Failed to open URL in browser.", 422);
   }
   await audit(
     user.id,
