@@ -1,17 +1,27 @@
 "use client";
 
 import * as React from "react";
-import { Download, Loader2, RotateCcw, ExternalLink, Power } from "lucide-react";
+import { Download, Loader2, RotateCcw, ExternalLink, Power, Store } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useUpdateStore, shouldShowUpdateButton } from "@/stores/update-store";
-import { checkForUpdates, isTauriDesktop, isStoreDistributed, releaseTagUrl, MSSTORE_URL, InstallBlockedError } from "@/lib/updater";
+import {
+  checkForUpdates,
+  isTauriDesktop,
+  isStoreDistributed,
+  isMsixPackage,
+  releaseTagUrl,
+  MSSTORE_URL,
+  MSSTORE_PDP_URI,
+  InstallBlockedError,
+} from "@/lib/updater";
 import { useTranslation } from "@/hooks/use-translation";
 
 function formatMb(bytes: number): string {
@@ -24,9 +34,8 @@ function formatMb(bytes: number): string {
  * known it stays until the user updates, restarts, or explicitly defers
  * ("Not now") — downloading is always the user's choice.
  *
- * Styling is theme-aware (muted/accent/foreground tokens only, no hardcoded
- * colors) so it follows light/dark/system automatically. Hovering shows the
- * "Update to v{version}" tooltip with the exact pending version.
+ * Uses Popover (not DropdownMenu) so interactive buttons, scrollable release
+ * notes, Tab navigation, and Tooltip hover work without pointer/focus races.
  */
 export function UpdateButton() {
   const { t } = useTranslation();
@@ -48,7 +57,11 @@ export function UpdateButton() {
   const dismiss = useUpdateStore((s) => s.dismiss);
   const reset = useUpdateStore((s) => s.reset);
 
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const [tooltipOpen, setTooltipOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const [launchError, setLaunchError] = React.useState<string | null>(null);
+  const [msixInstalled, setMsixInstalled] = React.useState<boolean | null>(null);
   // True only when the last failure was lock-blocked (InstallBlockedError):
   // quitting helps there (quit fully, then retry/manual-install), but not
   // for signature/download failures — so the Quit button must not ride on
@@ -57,6 +70,30 @@ export function UpdateButton() {
   // Single desktop detector (same one the installer flow branches on) —
   // styling and flow must never disagree about the environment.
   const tauriDesktop = isTauriDesktop();
+  const storeDistributed = isStoreDistributed();
+
+  React.useEffect(() => {
+    if (!storeDistributed) return;
+    let cancelled = false;
+    isMsixPackage()
+      .then((res) => {
+        if (!cancelled) setMsixInstalled(res);
+      })
+      .catch(() => {
+        if (!cancelled) setMsixInstalled(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storeDistributed]);
+
+  const handleOpenChange = React.useCallback((nextOpen: boolean) => {
+    setMenuOpen(nextOpen);
+    if (nextOpen) {
+      setTooltipOpen(false);
+      setLaunchError(null);
+    }
+  }, []);
 
   const percent =
     totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : null;
@@ -79,33 +116,80 @@ export function UpdateButton() {
             ? (error ?? t("update_failed"))
             : t("update_to_version", { version: latestVersion });
 
-  const openExternal = React.useCallback((url: string) => {
-    import("@/lib/open-external")
-      .then(({ openExternalUrl }) => openExternalUrl(url))
-      .catch(() => false)
-      .then((ok) => {
-        if (!ok) window.open(url, "_blank", "noopener");
-      });
-  }, []);
+  const openExternalWithFeedback = React.useCallback(
+    async (primaryUrl: string, fallbackUrl?: string, kind: "store" | "release" = "release") => {
+      setLaunchError(null);
+      let opened = false;
+      try {
+        const { openExternalUrl } = await import("@/lib/open-external");
+        opened = await openExternalUrl(primaryUrl);
+        if (!opened && fallbackUrl && fallbackUrl !== primaryUrl) {
+          opened = await openExternalUrl(fallbackUrl);
+        }
+      } catch {
+        opened = false;
+      }
+
+      if (!opened) {
+        const target = fallbackUrl || primaryUrl;
+        if (!target.toLowerCase().startsWith("ms-windows-store:")) {
+          try {
+            const win = window.open(target, "_blank", "noopener,noreferrer");
+            if (win) opened = true;
+          } catch {
+            opened = false;
+          }
+        }
+      }
+
+      if (opened) {
+        setMenuOpen(false);
+        toast.info(
+          kind === "store"
+            ? t("update_opening_msstore")
+            : t("update_opening_release"),
+          { id: "app-update-open" },
+        );
+      } else {
+        const errMsg =
+          kind === "store"
+            ? t("update_open_store_failed")
+            : t("update_open_release_failed");
+        toast.error(errMsg, { id: "app-update-open" });
+        if (kind === "store") {
+          // Keep the Store popup in "available" state with inline guidance so
+          // the browser fallback link stays directly clickable.
+          setLaunchError(errMsg);
+        } else {
+          markFailed(errMsg);
+        }
+      }
+    },
+    [t, markFailed],
+  );
 
   const manualUrl = React.useMemo(
-    () => releaseUrl ?? (isStoreDistributed() ? MSSTORE_URL : releaseTagUrl(latestVersion)),
-    [releaseUrl, latestVersion],
+    () => releaseUrl ?? (storeDistributed ? MSSTORE_URL : releaseTagUrl(latestVersion)),
+    [releaseUrl, storeDistributed, latestVersion],
   );
 
   // Ref-based in-flight lock: `busy` state only flips after re-render, so
   // two clicks in the same tick would both pass a state guard and start two
-  // concurrent update.install() flows racing for file locks (with a possible
-  // success-overwritten-by-failure end state). The ref flips synchronously.
+  // concurrent update.install() flows racing for file locks.
   const inflightRef = React.useRef(false);
   const handleUpdateNow = React.useCallback(async () => {
     if (inflightRef.current || status === "downloading" || status === "installing") return;
-    // Web/dev builds and Store-distributed platforms have no in-app installer
-    // — the release/Store page is the flow.
-    if (!isTauriDesktop() || isStoreDistributed()) {
-      openExternal(manualUrl);
+    // Store-distributed Windows builds open Microsoft Store (PDP URI with HTTPS fallback).
+    if (storeDistributed) {
+      await openExternalWithFeedback(MSSTORE_PDP_URI, MSSTORE_URL, "store");
       return;
     }
+    // Web/dev builds have no in-app installer — open the release page.
+    if (!isTauriDesktop()) {
+      await openExternalWithFeedback(manualUrl, undefined, "release");
+      return;
+    }
+    setMenuOpen(false);
     inflightRef.current = true;
     setBusy(true);
     setQuitOffer(false);
@@ -118,8 +202,7 @@ export function UpdateButton() {
         },
       });
       if (result.status === "downloaded") {
-        // Windows self-terminated into the installer; macOS/Linux lands here
-        // and either relaunched already or needs the restart prompt.
+        // macOS/Linux lands here and either relaunched already or needs restart prompt.
         markReadyRestart();
       } else if (result.status === "available") {
         // Native check blipped but the remote confirms an update exists —
@@ -130,6 +213,7 @@ export function UpdateButton() {
           releaseName: result.releaseName,
           releaseNotes: result.releaseNotes,
           releaseUrl: result.releaseUrl,
+          source: result.source,
         });
       } else if (result.status === "error") {
         markFailed(result.message);
@@ -144,22 +228,30 @@ export function UpdateButton() {
       inflightRef.current = false;
       setBusy(false);
     }
-  }, [status, manualUrl, openExternal, markAvailable, markDownloading, markInstalling, markReadyRestart, markFailed, reset]);
+  }, [
+    status,
+    storeDistributed,
+    manualUrl,
+    openExternalWithFeedback,
+    markAvailable,
+    markDownloading,
+    markInstalling,
+    markReadyRestart,
+    markFailed,
+    reset,
+  ]);
 
   const handleRestartNow = React.useCallback(() => {
+    setMenuOpen(false);
     import("@tauri-apps/plugin-process")
       .then(({ relaunch }) => relaunch())
       .catch(() => {
-        openExternal(manualUrl);
+        void openExternalWithFeedback(manualUrl, undefined, storeDistributed ? "store" : "release");
       });
-  }, [manualUrl, openExternal]);
+  }, [manualUrl, openExternalWithFeedback, storeDistributed]);
 
-  // One-click quit for the locked-files failure state: the guidance tells
-  // the user to quit fully (all windows) before retrying/installing
-  // manually, so offer it as a button next to Retry. Needs the
-  // `process:allow-exit` capability; without it the click is a no-op and
-  // the user quits via the OS.
   const handleQuitNow = React.useCallback(() => {
+    setMenuOpen(false);
     import("@tauri-apps/plugin-process")
       .then(({ exit }) => exit(0))
       .catch(() => {
@@ -169,12 +261,16 @@ export function UpdateButton() {
 
   if (!visible) return null;
 
-  // Defensive: no caller drives markFailed before markAvailable today, but a
-  // version-less state must never render "Update to v" or a ".../tag/v"
-  // garbage link — degrade to the error text and hide version actions.
+  // Defensive: a version-less state must never render "Update to v" or a
+  // ".../tag/v" garbage link — degrade to the error text and hide version actions.
   const hasVersion = latestVersion !== "";
   const inFlight = status === "downloading" || status === "installing" || busy;
   const Icon = inFlight ? Loader2 : status === "failed" ? RotateCcw : Download;
+
+  const storePrimaryLabel =
+    msixInstalled === false
+      ? t("update_migrate_msstore")
+      : t("update_in_msstore");
 
   return (
     <div
@@ -182,15 +278,17 @@ export function UpdateButton() {
       style={tauriDesktop ? ({ WebkitAppRegion: "no-drag" } as React.CSSProperties) : undefined}
       className="shrink-0"
     >
-      <DropdownMenu>
-        <Tooltip>
+      <Popover open={menuOpen} onOpenChange={handleOpenChange}>
+        <Tooltip open={tooltipOpen && !menuOpen} onOpenChange={setTooltipOpen}>
           <TooltipTrigger asChild>
-            <DropdownMenuTrigger asChild>
+            <PopoverTrigger asChild>
               <Button
+                type="button"
                 variant="ghost"
                 size="icon"
                 className="size-8 relative inline-flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
                 aria-label={tooltipText}
+                aria-expanded={menuOpen}
               >
                 <Icon className={`size-3.5 ${inFlight ? "animate-spin" : ""}`} strokeWidth={1.8} />
                 {status === "available" && (
@@ -200,12 +298,12 @@ export function UpdateButton() {
                   />
                 )}
               </Button>
-            </DropdownMenuTrigger>
+            </PopoverTrigger>
           </TooltipTrigger>
           <TooltipContent>{tooltipText}</TooltipContent>
         </Tooltip>
 
-        <DropdownMenuContent align="end" className="w-80 p-0" sideOffset={8}>
+        <PopoverContent align="end" className="w-80 p-0" sideOffset={8}>
           <div className="px-3 pt-3 pb-2">
             <p className="text-sm font-semibold">
               {hasVersion
@@ -217,6 +315,13 @@ export function UpdateButton() {
                 {releaseName || `v${currentVersion} → v${latestVersion}`}
               </p>
             )}
+            {storeDistributed && hasVersion && (
+              <p className="text-xs text-muted-foreground mt-1.5">
+                {msixInstalled === false
+                  ? t("update_migrate_msstore_desc")
+                  : t("update_msstore_desc")}
+              </p>
+            )}
             {releaseNotes && (
               <p className="text-xs text-muted-foreground mt-2 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
                 {releaseNotes.slice(0, 600)}
@@ -224,7 +329,7 @@ export function UpdateButton() {
             )}
           </div>
 
-          {(status === "downloading") && (
+          {status === "downloading" && (
             <div className="px-3 pb-2">
               <div
                 className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
@@ -260,9 +365,11 @@ export function UpdateButton() {
             </div>
           )}
 
-          {status === "failed" && (
+          {(status === "failed" || launchError) && (
             <div className="px-3 pb-2">
-              <p className="text-xs text-destructive break-words">{error ?? t("update_failed")}</p>
+              <p className="text-xs text-destructive break-words">
+                {launchError ?? error ?? t("update_failed")}
+              </p>
             </div>
           )}
 
@@ -272,22 +379,28 @@ export function UpdateButton() {
             </div>
           )}
 
-          <DropdownMenuSeparator />
+          <Separator />
 
           <div className="flex flex-col gap-1 p-2">
             {(status === "available" || status === "failed") && (
               <Button
+                type="button"
                 size="sm"
                 className="w-full justify-start gap-2"
                 disabled={inFlight}
                 onClick={() => void handleUpdateNow()}
               >
-                <Download className="size-3.5" />
-                {status === "failed" ? t("update_retry_update") : t("update_now")}
+                {storeDistributed ? <Store className="size-3.5" /> : <Download className="size-3.5" />}
+                {status === "failed"
+                  ? t("update_retry_update")
+                  : storeDistributed
+                    ? storePrimaryLabel
+                    : t("update_now")}
               </Button>
             )}
             {status === "failed" && quitOffer && tauriDesktop && (
               <Button
+                type="button"
                 variant="ghost"
                 size="sm"
                 className="w-full justify-start gap-2"
@@ -298,35 +411,50 @@ export function UpdateButton() {
               </Button>
             )}
             {status === "ready-restart" && tauriDesktop && (
-              <Button size="sm" className="w-full justify-start gap-2" onClick={handleRestartNow}>
+              <Button type="button" size="sm" className="w-full justify-start gap-2" onClick={handleRestartNow}>
                 <RotateCcw className="size-3.5" />
                 {t("update_restart_now")}
               </Button>
             )}
             {hasVersion && (
               <Button
+                type="button"
                 variant="ghost"
                 size="sm"
                 className="w-full justify-start gap-2"
-                onClick={() => openExternal(manualUrl)}
+                onClick={() =>
+                  void openExternalWithFeedback(
+                    storeDistributed ? MSSTORE_URL : manualUrl,
+                    undefined,
+                    storeDistributed ? "store" : "release",
+                  )
+                }
               >
                 <ExternalLink className="size-3.5" />
-                {releaseUrl ? t("update_view_release") : t("update_install_manually")}
+                {storeDistributed
+                  ? t("update_view_in_browser")
+                  : releaseUrl
+                    ? t("update_view_release")
+                    : t("update_install_manually")}
               </Button>
             )}
             {(status === "available" || status === "failed") && (
               <Button
+                type="button"
                 variant="ghost"
                 size="sm"
                 className="w-full justify-start text-muted-foreground"
-                onClick={dismiss}
+                onClick={() => {
+                  setMenuOpen(false);
+                  dismiss();
+                }}
               >
                 {t("update_not_now")}
               </Button>
             )}
           </div>
-        </DropdownMenuContent>
-      </DropdownMenu>
+        </PopoverContent>
+      </Popover>
     </div>
   );
 }

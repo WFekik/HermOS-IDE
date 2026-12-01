@@ -14,7 +14,12 @@ import {
   isFileLockError,
   installWithRetries,
   InstallBlockedError,
+  isMsixPackage,
+  openMicrosoftStorePage,
+  MSSTORE_URL,
+  MSSTORE_PDP_URI,
 } from './updater';
+import * as openExternal from './open-external';
 import { getAppVersion } from './version';
 
 vi.mock('@tauri-apps/plugin-updater', () => ({ check: vi.fn() }));
@@ -374,6 +379,129 @@ describe('updater', () => {
       mockInvoke.mockResolvedValue(true);
       const result = await checkForUpdates(true, { quiet: true });
       expect(result).toMatchObject({ status: 'downloaded', version: '9.9.9' });
+    });
+  });
+
+  describe('Windows Store source routing & MSIX detection', () => {
+    const mockCheck = vi.mocked(check);
+    const mockInvoke = vi.mocked(invoke);
+    let originalUserAgent: PropertyDescriptor | undefined;
+
+    beforeEach(() => {
+      originalUserAgent = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      mockCheck.mockReset();
+      mockInvoke.mockReset();
+    });
+
+    afterEach(() => {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      if (originalUserAgent) {
+        Object.defineProperty(navigator, 'userAgent', originalUserAgent);
+      }
+      vi.unstubAllGlobals();
+    });
+
+    it('Windows desktop queries /api/version?checkRemote=true&source=msstore and skips Tauri updater', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          version: '1.1.5',
+          update: {
+            hasUpdate: true,
+            latestVersion: '1.2.0',
+            releaseUrl: MSSTORE_URL,
+            source: 'msstore',
+          },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const res = await checkForUpdates(false);
+      expect(mockCheck).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/version?checkRemote=true&source=msstore',
+        expect.any(Object),
+      );
+      expect(res).toMatchObject({
+        status: 'available',
+        latestVersion: '1.2.0',
+        releaseUrl: MSSTORE_URL,
+        source: 'msstore',
+      });
+    });
+
+    it('macOS/Linux desktop continues using Tauri native updater and non-msstore fallback', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        configurable: true,
+      });
+      mockCheck.mockResolvedValue(null as unknown as Awaited<ReturnType<typeof check>>);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ version: '1.1.5', update: { hasUpdate: false, latestVersion: '1.1.5' } }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const res = await checkForUpdates(false);
+      expect(mockCheck).toHaveBeenCalledTimes(1);
+      expect(mockFetch).toHaveBeenCalledWith('/api/version?checkRemote=true', expect.any(Object));
+      expect(res.status).toBe('up-to-date');
+    });
+
+    it('isMsixPackage delegates to Rust is_msix_package command on Windows desktop', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      mockInvoke.mockResolvedValueOnce(true);
+      await expect(isMsixPackage()).resolves.toBe(true);
+      expect(mockInvoke).toHaveBeenCalledWith('is_msix_package');
+
+      mockInvoke.mockRejectedValueOnce(new Error('missing'));
+      await expect(isMsixPackage()).resolves.toBe(false);
+    });
+
+    it('openMicrosoftStorePage tries ms-windows-store:// PDP URI first then falls back to HTTPS URL', async () => {
+      const openSpy = vi
+        .spyOn(openExternal, 'openExternalUrl')
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true);
+
+      await expect(openMicrosoftStorePage()).resolves.toBe(true);
+      expect(openSpy).toHaveBeenNthCalledWith(1, MSSTORE_PDP_URI);
+      expect(openSpy).toHaveBeenNthCalledWith(2, MSSTORE_URL);
+    });
+
+    it('checkForUpdates(true) on Windows Store opens Microsoft Store directly when update is available', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      const openSpy = vi.spyOn(openExternal, 'openExternalUrl').mockResolvedValueOnce(true);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({
+            version: '1.1.5',
+            update: {
+              hasUpdate: true,
+              latestVersion: '1.2.0',
+              releaseUrl: MSSTORE_URL,
+              source: 'msstore',
+            },
+          }),
+        }),
+      );
+
+      const res = await checkForUpdates(true);
+      expect(openSpy).toHaveBeenCalledWith(MSSTORE_PDP_URI);
+      expect(res).toMatchObject({ status: 'available', latestVersion: '1.2.0', source: 'msstore' });
     });
   });
 });

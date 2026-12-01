@@ -69,9 +69,10 @@ describe('update-store (persistent titlebar update state)', () => {
     s = useUpdateStore.getState();
     expect(shouldShowUpdateButton(s)).toBe(false);
     // …but a NEWER version re-appears and clears the dismissal.
-    useUpdateStore.getState().markAvailable({ ...info, latestVersion: '1.2.0' });
+    useUpdateStore.getState().markAvailable({ ...info, latestVersion: '1.2.0', source: 'msstore' });
     s = useUpdateStore.getState();
     expect(s.status).toBe('available');
+    expect(s.source).toBe('msstore');
     expect(s.dismissedVersion).toBeNull();
     expect(shouldShowUpdateButton(s)).toBe(true);
   });

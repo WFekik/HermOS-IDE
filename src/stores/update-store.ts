@@ -16,6 +16,7 @@ export interface AvailableUpdateInfo {
   releaseName?: string;
   releaseNotes?: string;
   releaseUrl?: string;
+  source?: "github" | "msstore";
 }
 
 interface UpdateUiState {
@@ -25,6 +26,7 @@ interface UpdateUiState {
   releaseName?: string;
   releaseNotes?: string;
   releaseUrl?: string;
+  source?: "github" | "msstore";
   downloadedBytes: number;
   totalBytes: number;
   error: string | null;
@@ -70,6 +72,7 @@ export const useUpdateStore = create<UpdateUiState>()((set) => ({
   releaseName: undefined,
   releaseNotes: undefined,
   releaseUrl: undefined,
+  source: undefined,
 
   markAvailable: (info) =>
     set((s) => {
@@ -103,7 +106,7 @@ export const useUpdateStore = create<UpdateUiState>()((set) => ({
       error: null,
     })),
 
-  reset: () => set({ ...initial, releaseName: undefined, releaseNotes: undefined, releaseUrl: undefined }),
+  reset: () => set({ ...initial, releaseName: undefined, releaseNotes: undefined, releaseUrl: undefined, source: undefined }),
 }));
 
 /** True when the titlebar update affordance should be visible. */

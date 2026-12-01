@@ -50,7 +50,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
     let idleHandle: number | undefined;
 
     import("@/lib/updater")
-      .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, isStoreDistributed, MSSTORE_URL }) => {
+      .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, isStoreDistributed, openMicrosoftStorePage }) => {
         // Verify-on-launch: if a previous update was staged but we are still
         // on the old version, the installer did not apply — say so loudly
         // with retry + manual fallback instead of failing silently again.
@@ -75,9 +75,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
                     onClick: () => {
                       clearPendingUpdate();
                       // Store-distributed platforms have no in-app installer;
-                      // the Store listing is the update source.
+                      // open the native Store app (with HTTPS fallback).
                       if (isStoreDistributed()) {
-                        void openExternalUrl(MSSTORE_URL);
+                        void openMicrosoftStorePage();
                         return;
                       }
                       // Desktop auto-install toasts internally and can throw;
@@ -89,7 +89,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
                     label: (t as (k: string, l: string) => string)("update_install_manually", lang),
                     onClick: () => {
                       clearPendingUpdate();
-                      void openExternalUrl(isStoreDistributed() ? MSSTORE_URL : releaseTagUrl(stale.to));
+                      if (isStoreDistributed()) {
+                        void openMicrosoftStorePage();
+                        return;
+                      }
+                      void openExternalUrl(releaseTagUrl(stale.to));
                     },
                   },
                 });
@@ -113,6 +117,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
                   releaseName: result.releaseName,
                   releaseNotes: result.releaseNotes,
                   releaseUrl: result.releaseUrl,
+                  source: result.source,
                 });
               }
             }).catch(() => {});

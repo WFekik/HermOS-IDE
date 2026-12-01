@@ -50,6 +50,7 @@ export type UpdateCheckResult =
       releaseName?: string;
       releaseNotes?: string;
       releaseUrl?: string;
+      source?: 'github' | 'msstore';
     }
   | { status: 'downloaded'; version: string }
   | { status: 'error'; message: string };
@@ -65,16 +66,42 @@ const RELEASE_REPO = "https://github.com/WFekik/HermOS-IDE";
  * artifacts are published anymore). Also the migration target for legacy
  * NSIS/MSI installs. */
 export const MSSTORE_URL = "https://apps.microsoft.com/detail/9NJXKNSS00WQ";
+export const MSSTORE_PDP_URI = "ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ";
 
 /** True when running as a desktop app on a Store-distributed platform
  * (Windows). Such builds never use the Tauri updater: availability is
- * surfaced from the GitHub release check and the action points at the Store. */
+ * surfaced from the Microsoft Store catalog check and the action opens the Store. */
 export function isStoreDistributed(): boolean {
   return (
     isTauriDesktop() &&
     typeof navigator !== "undefined" &&
     /windows/i.test(navigator.userAgent)
   );
+}
+
+/** True when the Windows desktop app is running with MSIX package identity
+ * (Microsoft Store install) rather than a legacy NSIS/MSI install. */
+export async function isMsixPackage(): Promise<boolean> {
+  if (!isStoreDistributed()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const res = await invoke<unknown>("is_msix_package");
+    return res === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Open the Microsoft Store listing via native ms-windows-store:// protocol
+ * first, falling back to the HTTPS web listing if unavailable. */
+export async function openMicrosoftStorePage(): Promise<boolean> {
+  try {
+    const { openExternalUrl } = await import("@/lib/open-external");
+    if (await openExternalUrl(MSSTORE_PDP_URI)) return true;
+    return await openExternalUrl(MSSTORE_URL);
+  } catch {
+    return false;
+  }
 }
 
 /** Manual-install fallback URL for a given version (used when auto-install can't finish). */
@@ -356,6 +383,7 @@ export async function checkForUpdates(
       releaseName?: string;
       releaseNotes?: string;
       releaseUrl?: string;
+      source?: "github" | "msstore";
     };
   }): UpdateCheckResult | null => {
     if (data?.update?.hasUpdate) {
@@ -366,13 +394,18 @@ export async function checkForUpdates(
         releaseName: data.update.releaseName,
         releaseNotes: data.update.releaseNotes,
         releaseUrl: data.update.releaseUrl,
+        source: data.update.source,
       };
     }
     return { status: "up-to-date", currentVersion: data?.version || currentVersion };
   };
-  const queryRemoteFallback = async (): Promise<UpdateCheckResult | null> => {
+  const queryRemoteFallback = async (source?: "msstore"): Promise<UpdateCheckResult | null> => {
     try {
-      const res = await fetch("/api/version?checkRemote=true", {
+      const endpoint =
+        source === "msstore"
+          ? "/api/version?checkRemote=true&source=msstore"
+          : "/api/version?checkRemote=true";
+      const res = await fetch(endpoint, {
         signal: versionCheckSignal(),
       });
       if (!res.ok) return null;
@@ -384,12 +417,14 @@ export async function checkForUpdates(
   };
 
   if (isStoreDistributed()) {
-    // Windows: no Tauri updater artifacts exist anymore — compare against
-    // the GitHub release and point at the Store listing when newer. This is
-    // also the migration path for legacy NSIS/MSI installs.
-    const remote = await queryRemoteFallback();
+    // Windows: no Tauri updater artifacts exist anymore — query the Microsoft
+    // Store catalog (never GitHub) and point at the Store listing when newer.
+    const remote = await queryRemoteFallback("msstore");
     if (remote?.status === "available") {
-      return { ...remote, releaseUrl: MSSTORE_URL };
+      if (autoInstall) {
+        await openMicrosoftStorePage();
+      }
+      return { ...remote, releaseUrl: MSSTORE_URL, source: "msstore" };
     }
     return remote ?? { status: "up-to-date", currentVersion };
   }
