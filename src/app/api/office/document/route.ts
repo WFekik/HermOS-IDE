@@ -5,13 +5,14 @@ import { existsSync } from "fs";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { resolveWorkspace, ensureDefaultWorkspace, safePath } from "@/lib/workspace";
-import { readOfficeManifest, extractOfficeText } from "@/lib/office/generator";
-import type { OfficeDocManifest } from "@/lib/office/types";
+import { parseOfficeRealView, extractOfficeText } from "@/lib/office/ooxml-viewer";
+import { inferOfficeDocType, type OfficeDocType } from "@/lib/office/types";
 import { apiError, unauthorized, ok, withErrorHandler } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
 
-const OFFICE_EXTS = new Set([".pptx", ".docx", ".pdf"]);
+const OFFICE_EXTS = new Set([".pptx", ".docx", ".xlsx", ".xlsm", ".csv", ".tsv", ".pdf"]);
+const MAX_OFFICE_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_LIST_SCAN_FILES = 500;
 const MAX_LIST_RESULTS = 200;
 
@@ -81,23 +82,16 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
       path: string;
       relPath: string;
       name: string;
-      type: "presentation" | "document" | "pdf";
+      type: OfficeDocType;
       size: number;
       updatedAt: number;
-      manifest?: OfficeDocManifest | null;
     }> = [];
 
     for (const file of absFiles) {
       try {
         const stat = await fs.stat(file);
         const rel = path.relative(rootDir, file).replace(/\\/g, "/");
-        const ext = path.extname(file).toLowerCase();
-        const type = ext === ".pptx" ? "presentation" : ext === ".pdf" ? "pdf" : "document";
-        const rawManifest = await readOfficeManifest(file);
-        // Normalize manifest.path to workspace-relative so the frontend can
-        // reliably match `documents[].path` against `activeOfficeDoc.path`.
-        // Companion manifests on disk historically stored absolute paths.
-        const manifest = rawManifest ? { ...rawManifest, path: rel } : rawManifest;
+        const type = inferOfficeDocType(file);
 
         docs.push({
           path: rel,
@@ -105,8 +99,7 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
           name: path.basename(file),
           type,
           size: stat.size,
-          updatedAt: manifest?.updatedAt || Math.round(stat.mtimeMs),
-          manifest: manifest ?? undefined,
+          updatedAt: Math.round(stat.mtimeMs),
         });
       } catch {
         /* skip unreadable file */
@@ -118,7 +111,7 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
     return ok({ ok: true, documents: docs.slice(0, MAX_LIST_RESULTS) });
   }
 
-  // 2. Fetch specific document details / manifest
+  // 2. Fetch specific document real OOXML/PDF view
   if (!docPath) {
     return apiError("Missing document path parameter.", 400);
   }
@@ -129,16 +122,23 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
   }
 
   const stat = await fs.stat(abs);
-  const ext = path.extname(abs).toLowerCase();
-  const type = ext === ".pptx" ? "presentation" : ext === ".pdf" ? "pdf" : "document";
-  const rawManifest = await readOfficeManifest(abs);
-  // Always return workspace-relative paths — the stored manifest may contain
-  // a legacy absolute path which breaks frontend doc matching / polling.
+  if (!stat.isFile()) {
+    return apiError("Document not found.", 404);
+  }
+  if (stat.size > MAX_OFFICE_FILE_BYTES) {
+    return apiError("Office file exceeds maximum preview size.", 413);
+  }
+  const type = inferOfficeDocType(abs);
   const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
-  const manifest = rawManifest ? { ...rawManifest, path: rel } : rawManifest;
+
+  const realView = await parseOfficeRealView(abs);
 
   let fallbackText: string | undefined;
-  if (!manifest) {
+  if (realView.kind === "pdf" && realView.extractedText) {
+    fallbackText = realView.extractedText;
+  } else if (realView.kind === "error" && realView.extractedText) {
+    fallbackText = realView.extractedText;
+  } else {
     const extracted = await extractOfficeText(abs);
     fallbackText = extracted.text;
   }
@@ -150,9 +150,9 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
       name: path.basename(abs),
       type,
       size: stat.size,
-      updatedAt: manifest?.updatedAt || Math.round(stat.mtimeMs),
-      manifest: manifest ?? null,
+      updatedAt: Math.round(stat.mtimeMs),
       fallbackText,
+      realView,
     },
   });
 });

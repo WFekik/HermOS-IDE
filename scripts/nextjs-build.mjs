@@ -329,6 +329,71 @@ function bundleAgentBrowserIntoStandalone() {
   );
 }
 
+// [fix: bundle runtime typescript (with lib.*.d.ts) and adm-zip into standalone]
+// Next's file tracer only follows JS requires and skips `typescript/lib/*.d.ts`
+// needed by `src/lib/lsp/ts-service.ts` for standard library resolution, and
+// may omit `adm-zip` (used by `ooxml-viewer.ts`, `skills/loader.ts`, `plugins/installer.ts`).
+function bundleRuntimeLibsIntoStandalone() {
+  const repoNodeModules = fileURLToPath(
+    new URL("../node_modules", import.meta.url),
+  );
+  const standaloneNodeModules = join(
+    fileURLToPath(new URL("../.next-build/standalone", import.meta.url)),
+    "node_modules",
+  );
+
+  // 1. TypeScript runtime + standard library declarations (pruned of unused CLI/LSP bundles).
+  const tsSrc = join(repoNodeModules, "typescript");
+  const tsDst = join(standaloneNodeModules, "typescript");
+  if (existsSync(tsSrc)) {
+    const tsLibSrc = join(tsSrc, "lib");
+    const tsLibDst = join(tsDst, "lib");
+    mkdirSync(tsLibDst, { recursive: true });
+    for (const metaFile of ["package.json", "LICENSE.txt"]) {
+      const srcFile = join(tsSrc, metaFile);
+      if (existsSync(srcFile)) cpSync(srcFile, join(tsDst, metaFile));
+    }
+    const runtimeJs = join(tsLibSrc, "typescript.js");
+    if (existsSync(runtimeJs)) {
+      cpSync(runtimeJs, join(tsLibDst, "typescript.js"));
+    }
+    let dtsCount = 0;
+    if (existsSync(tsLibSrc)) {
+      for (const entry of readdirSync(tsLibSrc)) {
+        if (/^lib(?:\..+)?\.d\.ts$/.test(entry)) {
+          cpSync(join(tsLibSrc, entry), join(tsLibDst, entry));
+          dtsCount++;
+        }
+      }
+    }
+    console.log(
+      `[nextjs-build] bundled typescript runtime + ${dtsCount} lib.*.d.ts files into standalone`,
+    );
+  }
+
+  // 2. adm-zip (zero runtime dependencies; skips devDependencies/test files).
+  const admSrc = join(repoNodeModules, "adm-zip");
+  const admDst = join(standaloneNodeModules, "adm-zip");
+  if (existsSync(admSrc)) {
+    rmSync(admDst, { recursive: true, force: true });
+    mkdirSync(admDst, { recursive: true });
+    for (const item of [
+      "package.json",
+      "LICENSE",
+      "adm-zip.js",
+      "zipEntry.js",
+      "zipFile.js",
+      "headers",
+      "methods",
+      "util",
+    ]) {
+      const p = join(admSrc, item);
+      if (existsSync(p)) cpSync(p, join(admDst, item), { recursive: true });
+    }
+    console.log("[nextjs-build] bundled adm-zip into standalone");
+  }
+}
+
 // [fix: prune server sourcemaps from the installer bundle]
 // Client maps are already suppressed (productionBrowserSourceMaps defaults
 // to false); this removes leftover SERVER *.map files from the standalone
@@ -389,6 +454,8 @@ try {
   bundlePrismaClientIntoStandalone();
   // [fix: bundle agent-browser native binaries into standalone]
   bundleAgentBrowserIntoStandalone();
+  // [fix: bundle typescript runtime/libs + adm-zip into standalone]
+  bundleRuntimeLibsIntoStandalone();
   // [fix: copy public assets into standalone]
   copyPublicIntoStandalone();
   // [fix: copy client static assets into standalone]

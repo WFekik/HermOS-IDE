@@ -113,16 +113,14 @@ const nextConfig: NextConfig = {
             value: [
               "default-src 'self'",
               "frame-ancestors 'self'",
+              "frame-src 'self' http://localhost:* http://127.0.0.1:* http://[::1]:*",
               "base-uri 'self'",
               "form-action 'self'",
               // Local-first IDE note: the app is served over loopback HTTP and
               // the CSP must keep working inside the Tauri WebView
               // (http://tauri.localhost / tauri://localhost) as well as a
-              // plain browser tab. `report-uri`/`report-to` are deliberately
-              // OMITTED — there is no remote CSP-report collector, and a
-              // loopback reporter would only swallow telemetry; violations
-              // are observable in the WebView/browser console instead.
-              "upgrade-insecure-requests",
+              // plain browser tab. `upgrade-insecure-requests` is omitted so
+              // loopback HTTP dev servers are never rewritten to broken HTTPS.
               // blob: required for Monaco editor and local resource previews
               isProd ? "img-src 'self' data: blob:" : "img-src 'self' data: blob: https:",
               // prod: providers are only ever called from the server (API
