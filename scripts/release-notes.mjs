@@ -8,13 +8,15 @@ export function getReleaseBody(tag) {
   if (tag === "v1.1.6" || tag === "1.1.6") {
     return `### HermOS IDE ${tag}
 
-Local-first desktop IDE with autonomous subagent execution, native OOXML editing, and integrated browser control.
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
 
 #### Highlights
-- **Native Office OOXML Engine & Offline Skill**: Upgraded DOCX, XLSX, and PPTX editing with template cloning, row cloning, cell merging, table-cell images, header/footer text replacement, native spreadsheet charts, and the offline \`office-documents\` skill.
-- **Realtime Browser & Unified Permission**: Consolidated browser actions into a single session-scoped \`browser.use\` permission and added HiDPI canvas streaming with a realtime visible agent cursor overlay.
-- **Local/Offline Resilience & Leaner Agent Core**: Added keyless local provider endpoints, offline catalog fallbacks, tighter system guidance, calibrated turn reasoning, and TypeScript/LSP workspace services.
-- **UI & Prompt Fixes**: Fixed \`ask_question\` scrolling and sticky Submit Answer actions, unified dock panel fullscreen controls, and streamlined Store update detection and automated Microsoft Store release notes.
+- **Plugins, Skills & MCP Upgrades**: Added Skills catalog/import/management APIs, offline bundled skill loading, Plugin & MCP registry catalogs, \`\${VAR}\` server env interpolation, and cached offline-resilient catalog panels.
+- **Native Office OOXML & Offline Skill**: Upgraded DOCX/XLSX/PPTX editing with template & row cloning, cell merges, table-cell images, header/footer replacement, native XLSX charts, XLSX viewer UI, and the bundled \`office-documents\` skill.
+- **Realtime Browser & Unified \`browser.use\`**: Consolidated browser actions into session-scoped \`browser.use\` approval, added HiDPI canvas streaming with a realtime visible agent cursor, and kept chat interactive during browser runs.
+- **TypeScript LSP, Git & Workspace Dock**: Added LSP diagnostics/definitions/references/completions, interactive Git stage/commit/pull/push/discard actions, Dock Launcher, unified panel fullscreen toggle, and Media panel.
+- **Local/Offline Mode & Leaner Agent Core**: Added Copilot device auth, keyless local endpoints, offline fallbacks, tighter scope-focused guidance, calibrated turn reasoning, and resilient subagent idle/error handling.
+- **UI & Microsoft Store Pipeline**: Fixed \`ask_question\` scrolling and sticky Submit Answer actions, neutralized stop controls, and added automated Partner Center Store release notes and Azure env validation.
 
 #### Downloads & Verification
 Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;

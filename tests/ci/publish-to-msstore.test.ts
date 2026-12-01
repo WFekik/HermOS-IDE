@@ -140,7 +140,9 @@ describe("Microsoft Store submission helper (publish-to-msstore.mjs)", () => {
       const notes = getStoreReleaseNotes("v1.1.6");
       expect(notes.length).toBeGreaterThan(50);
       expect(notes.length).toBeLessThanOrEqual(1500);
-      expect(notes).toContain("Native Office OOXML Engine & Offline Skill:");
+      expect(notes).toContain("Plugins, Skills & MCP Upgrades:");
+      expect(notes).toContain("Native Office OOXML & Offline Skill:");
+      expect(notes).toContain("UI & Microsoft Store Pipeline:");
       expect(notes).not.toContain("**");
       expect(notes).not.toContain("####");
       expect(notes).not.toContain("Downloads & Verification");
