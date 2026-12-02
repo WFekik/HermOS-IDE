@@ -1157,6 +1157,107 @@ describe("BrowserPanel Unified Live Preview", () => {
 
     Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
   });
+
+  it("paints lossless PNG HiDPI frames cleanly without upgrade polling and retries failed viewport syncs", async () => {
+    const drawImage = vi.fn();
+    const ctxMock = {
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: "low" as ImageSmoothingQuality,
+      drawImage,
+      clearRect: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctxMock as any);
+    const mockBitmap = { width: 2000, height: 1400, close: vi.fn() };
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(mockBitmap));
+
+    const origDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 2, configurable: true });
+    let resizeCb: (() => void) | null = null;
+    class MockResizeObserver {
+      constructor(cb: () => void) {
+        resizeCb = cb;
+      }
+      observe() {
+        resizeCb?.();
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 1000,
+      height: 700,
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 700,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-png-retry",
+            url: "https://example.com",
+            title: "Example",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+    vi.mocked(apiPost)
+      .mockRejectedValueOnce(new Error("transient launch error"))
+      .mockResolvedValue({ ok: true } as any);
+
+    renderPanel();
+
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith("/api/browser/viewport", {
+        width: 1000,
+        height: 700,
+        deviceScaleFactor: 2,
+      });
+    });
+
+    // Trigger ResizeObserver again after transient failure -> retries instead of sticking at appliedViewportRef
+    act(() => {
+      resizeCb?.();
+    });
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledTimes(2);
+    });
+
+    const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream")!;
+    expect(streamEs).toBeDefined();
+    act(() => {
+      streamEs.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "iVBORw0KGgo=",
+          metadata: { deviceWidth: 1000, deviceHeight: 700 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for https://example.com");
+    const canvas = viewport.querySelector("canvas") as HTMLCanvasElement;
+    await waitFor(() => expect(drawImage).toHaveBeenCalledWith(mockBitmap, 0, 0));
+    expect(canvas.width).toBe(2000);
+    expect(canvas.height).toBe(1400);
+    expect(vi.mocked(fetch)).not.toHaveBeenCalledWith(expect.stringContaining("upgrade=1"));
+
+    Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
+  });
 });
 
 describe("computeFittedViewportDimensions", () => {

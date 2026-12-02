@@ -312,6 +312,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const [frameDims, setFrameDims] = React.useState<StreamFrameDims | null>(null);
   const [outerSize, setOuterSize] = React.useState<{ width: number; height: number } | null>(null);
   const lastQualityUpgradeAtRef = React.useRef<number>(0);
+  const upgradeAttemptsRef = React.useRef<number>(0);
   const [streamConnected, setStreamConnected] = React.useState(false);
   const [streamError, setStreamError] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<string | null>(null);
@@ -447,6 +448,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     setLiveDownloadsDir(undefined);
     setViewportFocused(false);
     isComposingRef.current = false;
+    upgradeAttemptsRef.current = 0;
     lastConsoleEntryRef.current = null;
   }, [normalizedSessionKey, initialUrl, clearFrameBuffers]);
 
@@ -833,13 +835,19 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         if (msg.type === "frame" && msg.data) {
           if (msg.data.startsWith("/9j/")) {
             const now = Date.now();
-            if (now - lastQualityUpgradeAtRef.current >= 2500) {
+            if (
+              upgradeAttemptsRef.current < 3 &&
+              now - lastQualityUpgradeAtRef.current >= 2500
+            ) {
               lastQualityUpgradeAtRef.current = now;
+              upgradeAttemptsRef.current += 1;
               const infoUrl = normalizedSessionKey
                 ? `/api/browser/stream?mode=info&upgrade=1&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
                 : "/api/browser/stream?mode=info&upgrade=1";
               void fetch(infoUrl).catch(() => {});
             }
+          } else {
+            upgradeAttemptsRef.current = 0;
           }
           receivedFrame = true;
           setStreamError(null);
@@ -990,7 +998,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         appliedViewportRef.current = nextKey;
-        void setBrowserViewport({ width, height, deviceScaleFactor }, normalizedSessionKey).catch(() => {});
+        void setBrowserViewport({ width, height, deviceScaleFactor }, normalizedSessionKey).catch(() => {
+          if (appliedViewportRef.current === nextKey) {
+            appliedViewportRef.current = "";
+          }
+        });
       }, 60);
     };
 
