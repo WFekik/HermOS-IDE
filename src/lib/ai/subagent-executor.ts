@@ -60,11 +60,9 @@ import {
   actionForTool,
   isReadOnlyTool,
   isWriteTool,
-  isTrustedLoopbackBrowserAction,
   type PermissionAction,
   type PermissionMode,
 } from "@/lib/permissions";
-import { getBrowserSession, resolveScopedBrowserKey } from "@/lib/browser";
 import {
   buildPermissionTarget,
   browserConversationScopeKey,
@@ -982,36 +980,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         const isBrowserCall = tc.name.startsWith("browser_") || action === "browser.use";
         const saBrowserScopeKey = browserSubagentScopeKey(session.userId, sessionId);
         const parentBrowserScopeKey = browserConversationScopeKey(session.userId, session.parentConversationId);
-        if (outcome === "ask" && isBrowserCall) {
-          let parsed: unknown = {};
-          try {
-            parsed = JSON.parse(tc.arguments || "{}");
-          } catch {
-            /* unparseable args — still check live session URL / session grant */
-          }
-          const liveBrowserUrl = getBrowserSession(
-            resolveScopedBrowserKey(session.userId || "default", `sa:${sessionId}`),
-          )?.url;
-          if (isTrustedLoopbackBrowserAction(tc.name, parsed, liveBrowserUrl)) {
-            outcome = "allow";
-            try {
-              await audit(
-                session.userId,
-                "browser_trusted_local",
-                JSON.stringify({
-                  subagent: sessionId,
-                  tool: tc.name,
-                  url: String(
-                    (parsed as Record<string, unknown> | null)?.url ?? liveBrowserUrl ?? "",
-                  ).slice(0, 200),
-                }),
-              );
-            } catch {
-              /* ignore audit failures */
-            }
-          } else if (hasBrowserUseSession(saBrowserScopeKey, parentBrowserScopeKey)) {
-            outcome = "allow";
-          }
+        if (outcome === "ask" && isBrowserCall && hasBrowserUseSession(saBrowserScopeKey, parentBrowserScopeKey)) {
+          outcome = "allow";
         }
 
         if (outcome === "allow") {

@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import {
   classifyBrowserTrust,
   sandboxForTier,
-  isTrustedLoopbackBrowserOpen,
 } from "./browser-trust";
 
 describe("classifyBrowserTrust", () => {
@@ -112,27 +111,5 @@ describe("sandboxForTier", () => {
     expect(sandboxForTier("trusted-loopback")).toContain("allow-same-origin");
     expect(sandboxForTier("local-network")).toContain("allow-same-origin");
     expect(sandboxForTier("public")).not.toContain("allow-same-origin");
-  });
-});
-
-describe("isTrustedLoopbackBrowserOpen", () => {
-  it("exempts only browser_open on loopback", () => {
-    expect(
-      isTrustedLoopbackBrowserOpen("browser_open", { url: "http://localhost:3000" }),
-    ).toBe(true);
-    expect(
-      isTrustedLoopbackBrowserOpen("browser_open", { url: "http://127.0.0.1:5173/x" }),
-    ).toBe(true);
-    expect(
-      isTrustedLoopbackBrowserOpen("browser_open", { url: "https://example.com" }),
-    ).toBe(false);
-    expect(
-      isTrustedLoopbackBrowserOpen("browser_open", { url: "http://192.168.1.1/" }),
-    ).toBe(false);
-    expect(
-      isTrustedLoopbackBrowserOpen("browser_click", { ref: "@e1" }),
-    ).toBe(false);
-    expect(isTrustedLoopbackBrowserOpen("browser_open", {})).toBe(false);
-    expect(isTrustedLoopbackBrowserOpen("browser_open", null)).toBe(false);
   });
 });

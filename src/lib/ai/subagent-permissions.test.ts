@@ -19,6 +19,7 @@ import {
   grantBrowserUseSession,
   hasBrowserUseSession,
   clearBrowserUseSessionForConversation,
+  clearBrowserUseSessionForUser,
   __clearBrowserUseSessionsForTests,
 } from "./subagent-permissions";
 import { spawnSubagentSchema } from "./tools";
@@ -316,6 +317,16 @@ describe("browser.use session grants and permission targets", () => {
 
     grantBrowserUseSession(saKey);
     expect(hasBrowserUseSession(saKey)).toBe(true);
+
+    grantBrowserUseSession(convKey);
+    grantBrowserUseSession(otherConvKey);
+    const otherUserConv = browserConversationScopeKey("u2", "conv-1");
+    grantBrowserUseSession(otherUserConv);
+    clearBrowserUseSessionForUser("u1");
+    expect(hasBrowserUseSession(convKey)).toBe(false);
+    expect(hasBrowserUseSession(otherConvKey)).toBe(false);
+    expect(hasBrowserUseSession(saKey)).toBe(false);
+    expect(hasBrowserUseSession(otherUserConv)).toBe(true);
   });
 
   it("formats crisp permission targets for all browser tools", () => {

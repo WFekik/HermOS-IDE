@@ -813,6 +813,198 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     }
   });
 
+  it("enforces browser.use ask/allow/deny even on loopback localhost URLs and clears session grants on setPermissions", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const toolsMod = await import("@/lib/ai/tools");
+    const permissionsMod = await import("@/lib/permissions");
+    const promptMod = await import("@/lib/permissions-prompt");
+    const { executeChat, clearConversationCache } = await import("@/lib/ai/executor");
+
+    const uid = `u-brw-loop-${Date.now()}`;
+    const convId = `conv-brw-loop-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Browser loopback perm", mode: "agent" },
+    });
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "openai",
+      apiKey: "test-key",
+      baseUrl: "https://api.openai.com/v1",
+      row: {
+        id: "pk-brw-loop",
+        userId: uid,
+        provider: "openai",
+        encryptedKey: "enc",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "gpt-4o", enabled: true }]),
+        isActive: true,
+      } as never,
+    });
+
+    const runToolSpy = vi.spyOn(toolsMod, "runTool").mockResolvedValue({
+      ok: true,
+      result: { snapshot: "@e1 button" },
+    });
+
+    const makeOpenAiFetch = () => {
+      let chatCall = 0;
+      return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/chat/completions") && !url.includes("/responses")) {
+          return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        chatCall++;
+        const ssePayload =
+          chatCall === 1
+            ? 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-l1","type":"function","function":{"name":"browser_open","arguments":"{\\"url\\":\\"http://localhost:3000\\"}"}},{"index":1,"id":"tc-l2","type":"function","function":{"name":"browser_click","arguments":"{\\"ref\\":\\"@e1\\"}"}}]}}]}\n\ndata: [DONE]\n\n'
+            : 'data: {"choices":[{"delta":{"content":"Done."}}]}\n\ndata: [DONE]\n\n';
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(ssePayload));
+            controller.close();
+          },
+        });
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      });
+    };
+
+    try {
+      // 1) "ask": localhost:3000 MUST prompt and block when denied.
+      await permissionsMod.setPermissions(uid, {
+        rules: [{ action: "browser.use", mode: "ask" }],
+        autoAllowReadonly: true,
+      });
+      let fetchSpy = makeOpenAiFetch();
+      const deniedPrompts: string[] = [];
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "open localhost",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => {
+          if (e.type === "tool_call_permission" && e.approvalId) {
+            deniedPrompts.push(e.action ?? "");
+            promptMod.resolvePendingApproval(uid, e.approvalId, "deny");
+          }
+        },
+      });
+      fetchSpy.mockRestore();
+      expect(deniedPrompts).toEqual(["browser.use", "browser.use"]);
+      expect(runToolSpy).not.toHaveBeenCalled();
+
+      // 2) "ask" approved once, then reset to "ask" via setPermissions -> prompts again.
+      fetchSpy = makeOpenAiFetch();
+      const approvedOncePrompts: string[] = [];
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "open localhost again",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => {
+          if (e.type === "tool_call_permission" && e.approvalId) {
+            approvedOncePrompts.push(e.action ?? "");
+            promptMod.resolvePendingApproval(uid, e.approvalId, "allow");
+          }
+        },
+      });
+      fetchSpy.mockRestore();
+      expect(approvedOncePrompts).toEqual(["browser.use"]);
+      expect(runToolSpy).toHaveBeenCalledTimes(2);
+
+      runToolSpy.mockClear();
+      await permissionsMod.setPermissions(uid, {
+        rules: [{ action: "browser.use", mode: "ask" }],
+        autoAllowReadonly: true,
+      });
+      fetchSpy = makeOpenAiFetch();
+      const rePromptAfterSave: string[] = [];
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "open localhost after saving ask",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => {
+          if (e.type === "tool_call_permission" && e.approvalId) {
+            rePromptAfterSave.push(e.action ?? "");
+            promptMod.resolvePendingApproval(uid, e.approvalId, "deny");
+          }
+        },
+      });
+      fetchSpy.mockRestore();
+      expect(rePromptAfterSave).toEqual(["browser.use", "browser.use"]);
+      expect(runToolSpy).not.toHaveBeenCalled();
+
+      // 3) "allow": executes without prompting.
+      await permissionsMod.setPermissions(uid, {
+        rules: [{ action: "browser.use", mode: "allow" }],
+        autoAllowReadonly: true,
+      });
+      fetchSpy = makeOpenAiFetch();
+      const allowPrompts: string[] = [];
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "open localhost with allow",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => {
+          if (e.type === "tool_call_permission") allowPrompts.push(e.action ?? "");
+        },
+      });
+      fetchSpy.mockRestore();
+      expect(allowPrompts).toHaveLength(0);
+      expect(runToolSpy).toHaveBeenCalledTimes(2);
+
+      // 4) "deny": blocks without prompting or running tools.
+      runToolSpy.mockClear();
+      await permissionsMod.setPermissions(uid, {
+        rules: [{ action: "browser.use", mode: "deny" }],
+        autoAllowReadonly: true,
+      });
+      fetchSpy = makeOpenAiFetch();
+      const denyPrompts: string[] = [];
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "open localhost with deny",
+          provider: "openai",
+          model: "gpt-4o",
+          thinkingLevel: "off",
+        },
+        emit: (e) => {
+          if (e.type === "tool_call_permission") denyPrompts.push(e.action ?? "");
+        },
+      });
+      fetchSpy.mockRestore();
+      expect(denyPrompts).toHaveLength(0);
+      expect(runToolSpy).not.toHaveBeenCalled();
+    } finally {
+      clearConversationCache(convId);
+      runToolSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("nudges once instead of dumping thinking-only output into prose and steps default down to low on retry", async () => {
     const { db } = await import("@/lib/db");
     const providerAuth = await import("@/lib/ai/provider-auth");

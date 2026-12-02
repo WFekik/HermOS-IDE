@@ -3,8 +3,6 @@
  *
  * Single source of truth for answering "is this browser target the user's own
  * app or a stranger's page?" Used by:
- * - the agent permission gate (trusted-loopback `browser_open` is auto-allowed,
- *   everything else keeps asking),
  * - the Browser panel (iframe `sandbox` strength + direct-vs-proxy rendering),
  * - audit logging.
  *
@@ -202,35 +200,5 @@ export function sandboxForTier(tier: BrowserTrustTier): string {
       return "allow-scripts allow-forms allow-modals allow-popups allow-same-origin";
     case "public":
       return "allow-scripts allow-forms allow-popups";
-  }
-}
-
-/**
- * Permission-gate helper: true only for `browser_open` whose configured URL
- * is a canonical loopback literal. Pure/sync so the gate never performs DNS
- * (no rebinding oracle). The SSRF policy inside `browserOpen` still applies.
- */
-export function isTrustedLoopbackBrowserOpen(
-  toolName: string,
-  args: unknown,
-): boolean {
-  if (toolName !== "browser_open") return false;
-  if (!args || typeof args !== "object") return false;
-  const url = (args as Record<string, unknown>).url;
-  if (typeof url !== "string" || !url.trim()) return false;
-  try {
-    return classifyBrowserTrust(url).tier === "trusted-loopback";
-  } catch {
-    return false;
-  }
-}
-
-/** True when a live browser session URL points to canonical loopback. */
-export function isTrustedLoopbackUrl(rawUrl: string | null | undefined): boolean {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
-  try {
-    return classifyBrowserTrust(rawUrl).tier === "trusted-loopback";
-  } catch {
-    return false;
   }
 }

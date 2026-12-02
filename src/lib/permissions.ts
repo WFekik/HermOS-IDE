@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { audit } from "@/app/api/_lib/helpers";
+import { clearBrowserUseSessionForUser } from "@/lib/ai/subagent-permissions";
 import {
   DEFAULT_PERMISSIONS,
   PERMISSION_ACTIONS,
@@ -149,12 +150,16 @@ export async function getPermissions(
         })
         .filter((r) => {
           // Drop v<3 read-only "allow" rules that shadow the auto-allow switch,
-          // including legacy browser.read so it doesn't implicitly allow mutating browser use.
+          // and drop legacy v<4 browser.read "allow" rules so read-only browser
+          // access never silently upgrades into full mutating browser.use: "allow".
+          if (parsedVersion < 4 && (r.action as string) === "browser.read" && r.mode === "allow") {
+            return false;
+          }
           if (
             parsedVersion < 3 &&
             autoAllowReadonly &&
             r.mode === "allow" &&
-            (isReadOnlyAction(r.action) || (r.action as string) === "browser.read")
+            isReadOnlyAction(r.action)
           ) {
             return false;
           }
@@ -227,7 +232,13 @@ export function setPermissions(
   userId: string,
   config: PermissionsConfig,
 ): Promise<PermissionsConfig> {
-  return enqueueUserWrite(userId, () => persistPermissions(userId, config));
+  return enqueueUserWrite(userId, async () => {
+    const normalized = await persistPermissions(userId, config);
+    // Invalidate ephemeral allow-once browser.use grants so switching browser.use
+    // back to "ask" or "deny" in Settings takes effect immediately in open chats.
+    clearBrowserUseSessionForUser(userId);
+    return normalized;
+  });
 }
 
 async function persistPermissions(

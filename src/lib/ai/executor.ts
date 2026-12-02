@@ -32,7 +32,7 @@ import {
 } from "@/lib/ai/provider-auth";
 import { getIntegrationsVersion } from "@/lib/integrations-cache";
 import { runPluginHooks } from "@/lib/plugins/plugin-runtime";
-import { getBrowserSession, resolveScopedBrowserKey } from "@/lib/browser";
+import { resolveScopedBrowserKey } from "@/lib/browser";
 import { loadSkillInstructions } from "@/lib/skills/loader";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
@@ -60,7 +60,6 @@ import {
   applyAlwaysAllowToConfig,
   actionForTool,
   isWriteTool,
-  isTrustedLoopbackBrowserAction,
   type PermissionAction,
   type PermissionMode,
 } from "@/lib/permissions";
@@ -7184,39 +7183,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
           }
 
-          // Trusted-loopback exemption: opening the user's OWN dev server
-          // (canonical loopback literal — pure sync check, no DNS, so no
-          // rebinding oracle) skips the permission prompt. This only fires
-          // when evaluation says "ask": explicit user deny rules and
-          // architect-mode deny ("deny") are never overridden, and the SSRF
-          // policy inside browserOpen still applies.
           const isBrowserCall = tc.toolName.startsWith("browser_") || action === "browser.use";
           const browserScopeKey = browserConversationScopeKey(user.id, conversation.id);
-          const liveBrowserUrl = isBrowserCall
-            ? getBrowserSession(
-                resolveScopedBrowserKey(user.id || "default", `conv:${conversation.id}`),
-              )?.url
-            : undefined;
-          if (
-            permissionMode === "ask" &&
-            isTrustedLoopbackBrowserAction(tc.toolName, tc.args, liveBrowserUrl)
-          ) {
-            permissionMode = "allow";
-            try {
-              await audit(
-                user.id,
-                "browser_trusted_local",
-                JSON.stringify({
-                  tool: tc.toolName,
-                  url: String(
-                    (tc.args as Record<string, unknown> | null)?.url ?? liveBrowserUrl ?? "",
-                  ).slice(0, 200),
-                }),
-              );
-            } catch {
-              /* ignore audit failures */
-            }
-          } else if (permissionMode === "ask" && isBrowserCall && hasBrowserUseSession(browserScopeKey)) {
+          if (permissionMode === "ask" && isBrowserCall && hasBrowserUseSession(browserScopeKey)) {
             permissionMode = "allow";
           }
 

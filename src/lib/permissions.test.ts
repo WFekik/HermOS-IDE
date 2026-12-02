@@ -8,7 +8,6 @@ import {
   evaluatePermission,
   actionForTool,
   isReadOnlyAction,
-  isTrustedLoopbackBrowserAction,
   DEFAULT_PERMISSIONS,
   PERMISSION_ACTIONS,
   PERMISSIONS_PLUGIN_NAME,
@@ -1125,28 +1124,84 @@ describe("evaluateToolPermission — outside-workspace commands", () => {
   });
 });
 
-describe("isTrustedLoopbackBrowserAction", () => {
-  it("allows browser_open only for canonical loopback URLs", () => {
-    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "http://localhost:3000" })).toBe(true);
-    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "http://127.0.0.1:5173/app" })).toBe(true);
-    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "https://example.com" })).toBe(false);
-    expect(isTrustedLoopbackBrowserAction("browser_open", { url: "https://example.com" }, "http://localhost:3000")).toBe(false);
+import {
+  browserConversationScopeKey,
+  browserSubagentScopeKey,
+  grantBrowserUseSession,
+  hasBrowserUseSession,
+  __clearBrowserUseSessionsForTests,
+} from "@/lib/ai/subagent-permissions";
+
+describe("browser.use permissions — ask vs allow vs deny & migration hardening", () => {
+  it("never upgrades legacy v3 browser.read allow into browser.use allow", async () => {
+    const { db } = await import("@/lib/db");
+    await db.plugin.upsert({
+      where: { userId_name: { userId: "user-v3-browser-read", name: PERMISSIONS_PLUGIN_NAME } },
+      update: {
+        config: JSON.stringify({
+          v: 3,
+          rules: [{ action: "browser.read", mode: "allow" }],
+          autoAllowReadonly: false,
+        }),
+        type: "plugin",
+      },
+      create: {
+        userId: "user-v3-browser-read",
+        name: PERMISSIONS_PLUGIN_NAME,
+        type: "plugin",
+        source: "system",
+        enabled: true,
+        config: JSON.stringify({
+          v: 3,
+          rules: [{ action: "browser.read", mode: "allow" }],
+          autoAllowReadonly: false,
+        }),
+      },
+    });
+    const cfg = await getPermissions("user-v3-browser-read");
+    expect(evaluatePermission(cfg, "browser.use")).toBe("ask");
   });
 
-  it("auto-allows interactive browser actions when live session is loopback, keeping external and download gated", () => {
-    for (const tool of [
+  it("maps any browser_* tool to browser.use and honors ask, allow, and deny in agent mode", async () => {
+    expect(actionForTool("browser_future_tool")).toBe("browser.use");
+
+    const tools = [
+      "browser_open",
       "browser_click",
       "browser_type",
-      "browser_press",
-      "browser_scroll",
-      "browser_reload",
-      "browser_hover",
-      "browser_select",
-    ]) {
-      expect(isTrustedLoopbackBrowserAction(tool, {}, "http://localhost:3000"), tool).toBe(true);
-      expect(isTrustedLoopbackBrowserAction(tool, {}, "https://external.example"), tool).toBe(false);
-      expect(isTrustedLoopbackBrowserAction(tool, {}, null), tool).toBe(false);
+      "browser_screenshot",
+      "browser_download",
+      "browser_close",
+    ];
+    for (const mode of ["ask", "allow", "deny"] as const) {
+      const cfg: PermissionsConfig = {
+        rules: [{ action: "browser.use", mode }],
+        autoAllowReadonly: true,
+      };
+      for (const tool of tools) {
+        expect(await evaluateToolPermission("u1", tool, "agent", cfg), `${mode}:${tool}`).toBe(mode);
+      }
     }
-    expect(isTrustedLoopbackBrowserAction("browser_download", {}, "http://localhost:3000")).toBe(false);
+  });
+
+  it("clears user browser.use session grants when setPermissions saves a new config", async () => {
+    __clearBrowserUseSessionsForTests();
+    const u1Conv = browserConversationScopeKey("u-clear-1", "conv-1");
+    const u1Sa = browserSubagentScopeKey("u-clear-1", "sa-1");
+    const u2Conv = browserConversationScopeKey("u-clear-2", "conv-2");
+
+    grantBrowserUseSession(u1Conv);
+    grantBrowserUseSession(u1Sa);
+    grantBrowserUseSession(u2Conv);
+
+    await setPermissions("u-clear-1", {
+      rules: [{ action: "browser.use", mode: "ask" }],
+      autoAllowReadonly: true,
+    });
+
+    expect(hasBrowserUseSession(u1Conv)).toBe(false);
+    expect(hasBrowserUseSession(u1Sa)).toBe(false);
+    expect(hasBrowserUseSession(u2Conv)).toBe(true);
+    __clearBrowserUseSessionsForTests();
   });
 });

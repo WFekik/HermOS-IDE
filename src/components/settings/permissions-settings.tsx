@@ -76,6 +76,7 @@ function PermissionsSettingsInner() {
       const serialized = JSON.stringify(data.config);
       setDraft(data.config);
       setLastLoaded(serialized);
+      queryClient.setQueryData(permissionsKeys.all, data);
       toast.success(t("permissions_saved"));
       void queryClient.invalidateQueries({ queryKey: permissionsKeys.all });
     },

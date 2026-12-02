@@ -100,6 +100,18 @@ export function clearBrowserUseSessionForConversation(conversationId: string): v
   }
 }
 
+/** Clears all session-level `browser.use` grants for a user (e.g. when permission rules are updated). */
+export function clearBrowserUseSessionForUser(userId: string): void {
+  const uid = userId || "default";
+  const convPrefix = `conv:${uid}:`;
+  const saPrefix = `sa:${uid}:`;
+  for (const key of browserUseSessionGrants) {
+    if (key.startsWith(convPrefix) || key.startsWith(saPrefix)) {
+      browserUseSessionGrants.delete(key);
+    }
+  }
+}
+
 /** Clears a specific session-level `browser.use` grant. */
 export function clearBrowserUseSession(scopeKey: string): void {
   if (scopeKey) browserUseSessionGrants.delete(scopeKey);

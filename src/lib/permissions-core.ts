@@ -1,5 +1,3 @@
-import { isTrustedLoopbackUrl } from "@/lib/browser-trust";
-
 /**
  * Pure permission classification core — dependency-free and safe for client bundles.
  * `@/lib/permissions` re-exports everything from here and adds the DB persistence layer.
@@ -240,6 +238,9 @@ export function actionForTool(toolName: string): PermissionAction | null {
       // Non-mutating, so it's classified read-only and allowed in Architect mode.
       return "question.ask";
     default:
+      if (toolName.startsWith("browser_")) {
+        return "browser.use";
+      }
       if (toolName.startsWith("mcp_")) {
         // Dynamic MCP tools exposed with prefixed names — gate under mcp.call.
         return "mcp.call";
@@ -275,36 +276,4 @@ export function isReadOnlyTool(toolName: string): boolean {
 export function isWriteTool(toolName: string): boolean {
   const action = actionForTool(toolName);
   return action === "file.write" || action === "command.run" || toolName === "create_artifact";
-}
-
-const TRUSTED_LOOPBACK_INTERACTION_TOOLS: ReadonlySet<string> = new Set([
-  "browser_click",
-  "browser_type",
-  "browser_press",
-  "browser_scroll",
-  "browser_reload",
-  "browser_hover",
-  "browser_select",
-]);
-
-/**
- * Pure sync gate exemption for local dev-server browser workflows: auto-allows
- * `browser_open` targeting a canonical loopback URL and subsequent interactive
- * actions while the session remains on a trusted loopback origin, keeping
- * external pages and `browser_download` gated.
- */
-export function isTrustedLoopbackBrowserAction(
-  toolName: string,
-  args: unknown,
-  currentSessionUrl?: string | null,
-): boolean {
-  if (toolName === "browser_open") {
-    if (!args || typeof args !== "object") return false;
-    const url = (args as Record<string, unknown>).url;
-    return isTrustedLoopbackUrl(typeof url === "string" ? url : null);
-  }
-  if (TRUSTED_LOOPBACK_INTERACTION_TOOLS.has(toolName)) {
-    return isTrustedLoopbackUrl(currentSessionUrl);
-  }
-  return false;
 }
