@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import path from "path";
+import os from "os";
 import fs from "fs/promises";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
@@ -11,6 +12,7 @@ import {
   extractXlsxSheetWindow,
 } from "@/lib/office/ooxml-viewer";
 import { inferOfficeDocType, type OfficeDocType } from "@/lib/office/types";
+import { renderOfficePagesToPng } from "@/lib/office/libreoffice";
 import { apiError, unauthorized, withErrorHandler } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
@@ -193,6 +195,56 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
   const windowSizeParam = parseOptionalInt(searchParams.get("windowSize"));
   const windowedParam = searchParams.get("windowed") === "1";
   const includeTextParam = searchParams.get("includeText") === "1";
+
+  if (action === "render-pages") {
+    const maxPages = Math.min(8, Math.max(1, parseOptionalInt(searchParams.get("maxPages")) ?? 4));
+    const dpi = Math.min(200, Math.max(72, parseOptionalInt(searchParams.get("dpi")) ?? 120));
+    const pageRange = searchParams.get("pageRange") ?? undefined;
+    const renderEtag = `W/"render-${stat.size.toString(36)}-${updatedAt.toString(36)}-${maxPages}-${dpi}-${pageRange ?? "all"}"`;
+    if (req.headers.get("if-none-match") === renderEtag) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: { ETag: renderEtag, "Cache-Control": "private, max-age=0, must-revalidate" },
+      });
+    }
+
+    const renderDir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-api-render-"));
+    try {
+      const rendered = await renderOfficePagesToPng(abs, { outputDir: renderDir, maxPages, dpi, pageRange });
+      const pages: Array<{ pageNumber: number; dataUrl: string; widthPx?: number; heightPx?: number; sizeBytes: number }> = [];
+      let totalBytes = 0;
+      const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+      for (const p of rendered.pages) {
+        try {
+          const pngBuf = await fs.readFile(p.imagePath);
+          if (totalBytes + pngBuf.length > MAX_TOTAL_BYTES) break;
+          totalBytes += pngBuf.length;
+          pages.push({
+            pageNumber: p.pageNumber,
+            widthPx: p.widthPx,
+            heightPx: p.heightPx,
+            sizeBytes: pngBuf.length,
+            dataUrl: `data:image/png;base64,${pngBuf.toString("base64")}`,
+          });
+        } catch {
+          // Ignore missing/unreadable page output
+        }
+      }
+      return jsonWithEtag(
+        {
+          ok: rendered.ok,
+          method: rendered.method,
+          totalPagesHint: rendered.totalPagesHint,
+          renderedPages: pages,
+          ...(rendered.error ? { error: rendered.error } : {}),
+        },
+        renderEtag,
+        req,
+      );
+    } finally {
+      await fs.rm(renderDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
 
   if (action === "sheet-window") {
     const sheetIdx = Math.max(0, sheetIndexParam ?? 0);

@@ -1005,4 +1005,107 @@ describe("ooxml-viewer", () => {
     expect(coldMs).toBeLessThan(3000);
     expect(warmMs).toBeLessThan(50);
   });
+
+  it("parses PDF /Pages /Kids order, TJ kerning, UTF-16BE title, DOCX docDefaults/gridBefore/tracked-changes, and PPTX theme fonts/diagnostics", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-ooxml-"));
+    tempDirs.push(dir);
+    const { default: JSZip } = await import("jszip");
+    // 1. PDF with out-of-object-order /Pages -> /Kids, TJ kerning, and UTF-16BE /Title
+    const pdfRaw = [
+      "%PDF-1.4",
+      "5 0 obj << /Type /Catalog /Pages 4 0 R >> endobj",
+      "4 0 obj << /Type /Pages /Kids [3 0 R 2 0 R] /Count 2 >> endobj",
+      "2 0 obj << /Type /Page /Parent 4 0 R /Contents 6 0 R >> endobj",
+      "3 0 obj << /Type /Page /Parent 4 0 R /Contents 7 0 R >> endobj",
+      "6 0 obj << /Length 44 >> stream\nBT /F1 12 Tf [(Second) -250 (Page)] TJ ET\nendstream endobj",
+      "7 0 obj << /Length 43 >> stream\nBT /F1 12 Tf [(First) -250 (Page)] TJ ET\nendstream endobj",
+      "8 0 obj << /Title <FEFF005200650070006F00720074> >> endobj",
+      "%%EOF",
+    ].join("\n");
+    const pdfPath = path.join(dir, "ordered.pdf");
+    await fs.writeFile(pdfPath, pdfRaw, "latin1");
+    const pdfView = await parseOfficeRealView(pdfPath);
+    expect(pdfView.kind).toBe("pdf");
+    if (pdfView.kind === "pdf") {
+      expect(pdfView.title).toBe("Report");
+      expect(pdfView.pages.map((p) => p.text)).toEqual(["First Page", "Second Page"]);
+    }
+
+    // 2. DOCX with docDefaults, rStyle, w:ins tracked change, and w:gridBefore
+    const docxZip = new JSZip();
+    docxZip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`);
+    docxZip.file(
+      "word/styles.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Georgia"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
+        <w:style w:type="character" w:styleId="AccentChar"><w:rPr><w:b/><w:color w:val="1D4ED8"/></w:rPr></w:style>
+      </w:styles>`,
+    );
+    docxZip.file(
+      "word/document.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p>
+            <w:r><w:t>Base</w:t></w:r>
+            <w:ins w:id="1"><w:r><w:rPr><w:rStyle w:val="AccentChar"/></w:rPr><w:t> Added</w:t></w:r></w:ins>
+          </w:p>
+          <w:tbl>
+            <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>
+            <w:tr>
+              <w:trPr><w:gridBefore w:val="1"/></w:trPr>
+              <w:tc><w:p><w:r><w:t>OffsetCell</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+        </w:body>
+      </w:document>`,
+    );
+    const docxPath = path.join(dir, "styled.docx");
+    await fs.writeFile(docxPath, await docxZip.generateAsync({ type: "nodebuffer" }));
+    const docxView = await parseOfficeRealView(docxPath);
+    expect(docxView.kind).toBe("docx");
+    if (docxView.kind === "docx") {
+      const p = docxView.blocks[0];
+      expect(p.kind).toBe("paragraph");
+      if (p.kind === "paragraph") {
+        expect(p.runs[0].kind === "text" ? p.runs[0].style?.fontFamily : undefined).toBe("Georgia");
+        expect(p.runs[1].kind === "text" ? p.runs[1].text : undefined).toBe(" Added");
+        expect(p.runs[1].kind === "text" ? p.runs[1].style?.bold : undefined).toBe(true);
+      }
+      const tbl = docxView.blocks[1];
+      expect(tbl.kind).toBe("table");
+      if (tbl.kind === "table") {
+        expect(tbl.rows[0].cells).toHaveLength(1);
+        expect(tbl.rows[0].cells[0].colIndex).toBe(1);
+      }
+    }
+
+    // 3. PPTX diagnostics: lowContrast & textOverflow
+    const pptxPath = path.join(dir, "diag.pptx");
+    await editPptxDeck(pptxPath, [
+      { type: "append_slide" },
+      {
+        type: "add_shape",
+        slideIndex: 1,
+        leftPct: 10,
+        topPct: 10,
+        widthPct: 20,
+        heightPct: 4,
+        fillColor: "#FFFFFF",
+        textColor: "#F3F4F6",
+        fontSizePt: 18,
+        text: "Overflow text repeated many times to exceed the tiny box capacity! ".repeat(3),
+      },
+    ]);
+    const pptxView = await parseOfficeRealView(pptxPath);
+    expect(pptxView.kind).toBe("pptx");
+    if (pptxView.kind === "pptx") {
+      const summary = summarizeOfficeRealView(pptxView, "diag.pptx") as {
+        slides: Array<{ diagnostics?: { lowContrast?: unknown[]; textOverflow?: unknown[] } }>;
+      };
+      expect(summary.slides[0].diagnostics?.lowContrast?.length).toBeGreaterThan(0);
+      expect(summary.slides[0].diagnostics?.textOverflow?.length).toBeGreaterThan(0);
+    }
+  });
 });

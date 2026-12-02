@@ -35,14 +35,37 @@ vi.mock("@/lib/office/ooxml-viewer", async () => {
   };
 });
 
-vi.mock("fs/promises", () => ({
-  stat: statMock,
-  readdir: vi.fn().mockResolvedValue([]),
-  default: {
-    stat: statMock,
-    readdir: vi.fn().mockResolvedValue([]),
-  },
+vi.mock("@/lib/office/libreoffice", () => ({
+  renderOfficePagesToPng: vi.fn().mockResolvedValue({
+    ok: true,
+    method: "pdftoppm",
+    libreOfficeAvailable: true,
+    pdfRasterizerAvailable: true,
+    totalPagesHint: 1,
+    pages: [{ pageNumber: 1, imagePath: "C:/tmp/page-1.png", widthPx: 100, heightPx: 100, sizeBytes: 12 }],
+  }),
 }));
+
+vi.mock("fs/promises", () => {
+  const mkdtemp = vi.fn().mockResolvedValue("C:/tmp/render-dir");
+  const readFile = vi.fn().mockResolvedValue(Buffer.from("fake-png-bytes"));
+  const rm = vi.fn().mockResolvedValue(undefined);
+  const readdir = vi.fn().mockResolvedValue([]);
+  return {
+    stat: statMock,
+    readdir,
+    mkdtemp,
+    readFile,
+    rm,
+    default: {
+      stat: statMock,
+      readdir,
+      mkdtemp,
+      readFile,
+      rm,
+    },
+  };
+});
 
 import { GET } from "./route";
 
@@ -200,5 +223,14 @@ describe("GET /api/office/document", () => {
     expect(sliceBody.cells[0].row).toBe(1);
     expect(sliceBody.cells[1].row).toBe(201);
     expect(sliceBody.cells[50].row).toBe(250);
+
+    const renderRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/office/document?path=big.xlsx&action=render-pages&maxPages=2"),
+    );
+    expect(renderRes.status).toBe(200);
+    const renderBody = await renderRes.json();
+    expect(typeof renderBody.ok).toBe("boolean");
+    expect(typeof renderBody.method).toBe("string");
+    expect(Array.isArray(renderBody.renderedPages)).toBe(true);
   });
 });

@@ -429,4 +429,36 @@ describe("xlsx-engine", () => {
     expect(nextSlice.hasMore).toBe(true);
     expect(nextSlice.cells.every((c) => c.row >= 201 && c.row <= 400)).toBe(true);
   });
+
+  it("preserves leading-zero strings in CSV, evaluates shared formulas & _XLFN.SWITCH/ISERROR, and honors date1904", async () => {
+    const csv = parseDelimitedSpreadsheet(Buffer.from("zip,amount\n00123,42.5\n", "utf8"));
+    const zipCell = csv.sheets[0].cells.find((c) => c.ref === "A2");
+    expect(zipCell?.valueType).toBe("string");
+    expect(zipCell?.formattedValue).toBe("00123");
+
+    const { default: JSZip } = await import("jszip");
+    const wbZip = new JSZip();
+    wbZip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`);
+    wbZip.file("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="1"/><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+    wbZip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+    wbZip.file("xl/styles.xml", `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs></styleSheet>`);
+    wbZip.file(
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <sheetData>
+          <row r="1"><c r="A1"><v>10</v></c><c r="B1"><f t="shared" ref="B1:B2" si="0">A1*2</f><v>20</v></c><c r="C1" s="1"><v>0</v></c></row>
+          <row r="2"><c r="A2"><v>15</v></c><c r="B2"><f t="shared" si="0"/><v>30</v></c><c r="C2"><f>_XLFN.SWITCH(2,1,"one",2,"two","other")</f></c></row>
+        </sheetData>
+      </worksheet>`,
+    );
+    const parsed = await parseXlsxBuffer(await wbZip.generateAsync({ type: "nodebuffer" }));
+    const b2 = parsed.sheets[0].cells.find((c) => c.ref === "B2");
+    const c1 = parsed.sheets[0].cells.find((c) => c.ref === "C1");
+    const c2 = parsed.sheets[0].cells.find((c) => c.ref === "C2");
+    expect(b2?.formula).toBe("=A2*2");
+    expect(b2?.evaluatedValue).toBe(30);
+    expect(c1?.formattedValue).toBe("1904-01-01");
+    expect(c2?.evaluatedValue).toBe("two");
+  });
 });

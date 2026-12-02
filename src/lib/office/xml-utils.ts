@@ -417,6 +417,14 @@ export function findBalancedElementSpans(
   return spans;
 }
 
+function decodeXmlBuffer(data: Buffer): string {
+  if (data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) {
+    return data.subarray(2).toString("utf16le");
+  }
+  const text = data.toString("utf8");
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 export function readZipEntryText(
   zip: AdmZip,
   entryPath: string,
@@ -428,18 +436,19 @@ export function readZipEntryText(
   if (entry.header.size > maxBytes) return null;
   const data = entry.getData();
   if (data.length > maxBytes) return null;
-  return data.toString("utf8");
+  return decodeXmlBuffer(data);
 }
 
 export function resolveZipTarget(basePartPath: string, target: string): string | null {
   if (!target || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return null;
-  if (target.startsWith("/")) {
-    const normAbs = path.posix.normalize(target.slice(1));
+  const cleanTarget = target.replace(/\\/g, "/");
+  if (cleanTarget.startsWith("/")) {
+    const normAbs = path.posix.normalize(cleanTarget.slice(1));
     if (normAbs.startsWith("..")) return null;
     return normAbs;
   }
   const baseDir = path.posix.dirname(basePartPath);
-  const joined = baseDir === "." ? target : path.posix.join(baseDir, target);
+  const joined = baseDir === "." ? cleanTarget : path.posix.join(baseDir, cleanTarget);
   const norm = path.posix.normalize(joined);
   if (norm.startsWith("..")) return null;
   return norm;
@@ -486,15 +495,16 @@ export function loadSafeMediaDataUri(
   archivePath: string,
   state: MediaLoaderState,
 ): string | null {
-  if (state.cache.has(archivePath)) return state.cache.get(archivePath)!;
+  const normalized = archivePath.replace(/^\/+/, "");
+  if (state.cache.has(normalized)) return state.cache.get(normalized)!;
   if (state.count >= MAX_MEDIA_COUNT) return null;
 
-  const ext = path.posix.extname(archivePath).toLowerCase();
+  const ext = path.posix.extname(normalized).toLowerCase();
   const mime = SAFE_IMAGE_MIME[ext];
   // Block SVG and unsupported vector/scriptable formats explicitly.
   if (!mime) return null;
 
-  const entry = zip.getEntry(archivePath);
+  const entry = zip.getEntry(normalized);
   if (!entry || entry.isDirectory || entry.header.size > MAX_MEDIA_ENTRY_BYTES) {
     return null;
   }
@@ -502,7 +512,7 @@ export function loadSafeMediaDataUri(
   if (buf.length > MAX_MEDIA_ENTRY_BYTES) return null;
 
   const dataUri = `data:${mime};base64,${buf.toString("base64")}`;
-  state.cache.set(archivePath, dataUri);
+  state.cache.set(normalized, dataUri);
   state.count++;
   return dataUri;
 }
@@ -759,7 +769,7 @@ export function readZipEntryTextStrict(
   if (data.length > maxBytes) {
     throw new Error(`Invalid OOXML file: ${normalized} exceeds maximum supported size.`);
   }
-  return data.toString("utf8");
+  return decodeXmlBuffer(data);
 }
 
 /**
@@ -879,6 +889,13 @@ export interface ParsedDrawingChart {
   series: ParsedDrawingChartSeries[];
 }
 
+function sortChartPointsByIdx(pts: XmlNode[]): XmlNode[] {
+  if (pts.length <= 1) return pts;
+  const hasIdx = pts.every((pt) => numAttr(pt, "idx") !== undefined);
+  if (!hasIdx) return pts;
+  return pts.slice().sort((a, b) => (numAttr(a, "idx") ?? 0) - (numAttr(b, "idx") ?? 0));
+}
+
 export function parseDrawingChartXml(
   zip: AdmZip,
   chartPath: string,
@@ -895,90 +912,101 @@ export function parseDrawingChartXml(
     ? collectDescendants(titleNode, "t")
         .map((t) => t.text)
         .join("")
-        .trim() || undefined
+        .trim() ||
+      collectDescendants(titleNode, "v")[0]?.text.trim() ||
+      undefined
     : undefined;
 
   const plotArea = firstChild(chartEl, "plotArea");
   if (!plotArea) return null;
 
-  let chartNode: XmlNode | undefined;
+  const chartNodes: XmlNode[] = [];
   let chartType: ParsedDrawingChart["chartType"] = "other";
 
   for (const child of childElements(plotArea)) {
+    let detected: ParsedDrawingChart["chartType"] | null = null;
     switch (child.local) {
       case "barChart":
       case "bar3DChart": {
-        chartNode = child;
         const barDir = attrVal(firstChild(child, "barDir"), "val");
-        chartType = barDir === "bar" ? "bar" : "col";
+        detected = barDir === "bar" ? "bar" : "col";
         break;
       }
       case "lineChart":
       case "line3DChart":
-        chartNode = child;
-        chartType = "line";
+        detected = "line";
         break;
       case "pieChart":
       case "pie3DChart":
-        chartNode = child;
-        chartType = "pie";
+        detected = "pie";
         break;
       case "doughnutChart":
-        chartNode = child;
-        chartType = "doughnut";
+        detected = "doughnut";
         break;
       case "areaChart":
       case "area3DChart":
-        chartNode = child;
-        chartType = "area";
+        detected = "area";
         break;
       case "scatterChart":
-        chartNode = child;
-        chartType = "scatter";
+        detected = "scatter";
         break;
     }
-    if (chartNode) break;
+    if (detected) {
+      if (chartNodes.length === 0) chartType = detected;
+      chartNodes.push(child);
+    }
   }
 
-  if (!chartNode) return null;
+  if (chartNodes.length === 0) return null;
 
   const categories: string[] = [];
   const series: ParsedDrawingChartSeries[] = [];
 
-  for (const ser of childElements(chartNode, "ser")) {
-    const txNode = firstChild(ser, "tx");
-    const name =
-      collectDescendants(txNode, "v")[0]?.text.trim() ||
-      `Series ${series.length + 1}`;
-    const spPr = firstChild(ser, "spPr");
-    const color =
-      resolveDrawingColor(firstChild(spPr, "solidFill"), themeColors) ??
-      resolveDrawingColor(firstChild(firstChild(spPr, "ln"), "solidFill"), themeColors);
+  for (const chartNode of chartNodes) {
+    for (const ser of childElements(chartNode, "ser")) {
+      const txNode = firstChild(ser, "tx");
+      const name =
+        collectDescendants(txNode, "v")[0]?.text.trim() ||
+        collectDescendants(txNode, "t")
+          .map((t) => t.text)
+          .join("")
+          .trim() ||
+        `Series ${series.length + 1}`;
+      const spPr = firstChild(ser, "spPr");
+      const color =
+        resolveDrawingColor(firstChild(spPr, "solidFill"), themeColors) ??
+        resolveDrawingColor(firstChild(firstChild(spPr, "ln"), "solidFill"), themeColors);
 
-    const catNode = firstChild(ser, "cat") ?? firstChild(ser, "xVal");
-    const catFormula = catNode ? collectDescendants(catNode, "f")[0]?.text.trim() : undefined;
-    if (categories.length === 0 && catNode) {
-      for (const pt of collectDescendants(catNode, "pt")) {
-        categories.push(firstChild(pt, "v")?.text ?? "");
+      const catNode = firstChild(ser, "cat") ?? firstChild(ser, "xVal");
+      const catFormula = catNode ? collectDescendants(catNode, "f")[0]?.text.trim() : undefined;
+      if (categories.length === 0 && catNode) {
+        const multiLvls = collectDescendants(catNode, "lvl");
+        const ptSource =
+          multiLvls.length > 0
+            ? sortChartPointsByIdx(childElements(multiLvls[0], "pt"))
+            : sortChartPointsByIdx(collectDescendants(catNode, "pt"));
+        for (const pt of ptSource) {
+          categories.push(firstChild(pt, "v")?.text ?? "");
+        }
       }
+
+      const valNode = firstChild(ser, "val") ?? firstChild(ser, "yVal");
+      const formula = valNode ? collectDescendants(valNode, "f")[0]?.text.trim() : undefined;
+      const values = valNode
+        ? sortChartPointsByIdx(collectDescendants(valNode, "pt")).map((pt) => {
+            const n = Number(firstChild(pt, "v")?.text ?? "0");
+            return Number.isFinite(n) ? n : 0;
+          })
+        : [];
+
+      series.push({
+        name,
+        values,
+        ...(color ? { color } : {}),
+        ...(formula ? { formula } : {}),
+        ...(catFormula ? { catFormula } : {}),
+      });
     }
-
-    const valNode = firstChild(ser, "val") ?? firstChild(ser, "yVal");
-    const formula = valNode ? collectDescendants(valNode, "f")[0]?.text.trim() : undefined;
-    const values = valNode
-      ? collectDescendants(valNode, "pt").map((pt) => {
-          const n = Number(firstChild(pt, "v")?.text ?? "0");
-          return Number.isFinite(n) ? n : 0;
-        })
-      : [];
-
-    series.push({
-      name,
-      values,
-      ...(color ? { color } : {}),
-      ...(formula ? { formula } : {}),
-      ...(catFormula ? { catFormula } : {}),
-    });
   }
 
   return {

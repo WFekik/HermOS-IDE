@@ -1,5 +1,6 @@
 import { z } from "zod";
 import path from "path";
+import os from "os";
 import fs from "fs/promises";
 
 /**
@@ -88,6 +89,10 @@ import {
   type PptxEditOperation,
   type XlsxEditOperation,
 } from "@/lib/office/ooxml-viewer";
+import {
+  detectOfficeToolchain,
+  renderOfficePagesToPng,
+} from "@/lib/office/libreoffice";
 import {
   createSubagent,
   getSubagent,
@@ -651,7 +656,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     idempotentHint: true,
     openWorldHint: false,
     description:
-      "Inspect structure, indices, merges, styles, formulas, charts, diagnostics, and content of an Office file or PDF and open it in the Office viewer.",
+      "Inspect structure, indices, merges, styles, formulas, charts, layout diagnostics, and content of an Office file or PDF and open it in the Office viewer. Pass visual=true to render pages/slides to PNG images for visual inspection (via LibreOffice/PDF rasterizer) and probe available Python Office libraries (python-docx, openpyxl, python-pptx, pymupdf).",
     inputSchema: {
       type: "object",
       properties: {
@@ -662,7 +667,19 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
         sheet: { type: "string", description: "Worksheet name" },
         range: { type: "string", description: "A1 range filter (e.g. 'A1:F30')" },
         slideIndex: { type: "number", description: "1-based slide number" },
-        pageRange: { type: "string", description: "1-based PDF page range (e.g. '1-3')" },
+        pageRange: { type: "string", description: "1-based PDF/render page range (e.g. '1-3')" },
+        visual: {
+          type: "boolean",
+          description: "When true, render pages/slides to PNG screenshots so you can inspect layout, overlap, clipping, and typography visually, and include Python/LibreOffice toolchain availability.",
+        },
+        maxPages: {
+          type: "number",
+          description: "Max pages/slides to render when visual=true (1-8, default 4).",
+        },
+        dpi: {
+          type: "number",
+          description: "Rasterization DPI when visual=true (72-200, default 120).",
+        },
       },
       required: ["path"],
     },
@@ -1640,6 +1657,9 @@ const officeInspectSchema = z.object({
   range: z.string().trim().min(1).max(60).optional(),
   slideIndex: z.number().int().min(1).optional(),
   pageRange: z.string().trim().min(1).max(40).optional(),
+  visual: z.boolean().optional(),
+  maxPages: z.number().int().min(1).max(8).optional(),
+  dpi: z.number().int().min(72).max(200).optional(),
 });
 
 const docxHeadingLevelSchema = z
@@ -4244,15 +4264,70 @@ async function runToolImpl(
             panel: "office",
             officePath: relPath,
           });
-          return {
-            ok: true,
-            result: summarizeOfficeRealView(view, relPath, {
-              sheet: parsed.data.sheet,
-              range: parsed.data.range,
-              slideIndex: parsed.data.slideIndex,
-              pageRange: parsed.data.pageRange,
-            }),
-          };
+          const summary = summarizeOfficeRealView(view, relPath, {
+            sheet: parsed.data.sheet,
+            range: parsed.data.range,
+            slideIndex: parsed.data.slideIndex,
+            pageRange: parsed.data.pageRange,
+          });
+          if (!parsed.data.visual) {
+            return { ok: true, result: summary };
+          }
+          const renderRange =
+            parsed.data.pageRange ??
+            (parsed.data.slideIndex !== undefined ? String(parsed.data.slideIndex) : undefined);
+          const renderDir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-tool-render-"));
+          try {
+            const [toolchain, rendered] = await Promise.all([
+              detectOfficeToolchain(),
+              renderOfficePagesToPng(abs, {
+                outputDir: renderDir,
+                maxPages: parsed.data.maxPages ?? 4,
+                dpi: parsed.data.dpi ?? 120,
+                pageRange: renderRange,
+              }),
+            ]);
+            const renderedPages: Array<{ pageNumber: number; dataUrl: string; widthPx?: number; heightPx?: number; sizeBytes: number }> = [];
+            let totalImageBytes = 0;
+            const MAX_RENDER_BYTES = 4 * 1024 * 1024;
+            for (const page of rendered.pages) {
+              const pngBuf = await fs.readFile(page.imagePath).catch(() => null);
+              if (!pngBuf) continue;
+              if (totalImageBytes + pngBuf.length > MAX_RENDER_BYTES) break;
+              totalImageBytes += pngBuf.length;
+              renderedPages.push({
+                pageNumber: page.pageNumber,
+                widthPx: page.widthPx,
+                heightPx: page.heightPx,
+                sizeBytes: pngBuf.length,
+                dataUrl: `data:image/png;base64,${pngBuf.toString("base64")}`,
+              });
+            }
+            return {
+              ok: true,
+              result: {
+                ...summary,
+                renderedPages,
+                visualRender: {
+                  ok: rendered.ok,
+                  method: rendered.method,
+                  libreOfficeAvailable: rendered.libreOfficeAvailable,
+                  pdfRasterizerAvailable: rendered.pdfRasterizerAvailable,
+                  totalPagesHint: rendered.totalPagesHint,
+                  renderedCount: renderedPages.length,
+                  ...(rendered.error ? { error: rendered.error } : {}),
+                },
+                toolchain: {
+                  libreOfficeAvailable: Boolean(toolchain.libreOfficePath),
+                  pdfRasterizer: toolchain.pdfRasterizer,
+                  pythonAvailable: Boolean(toolchain.pythonCommand),
+                  pythonPackages: toolchain.pythonPackages,
+                },
+              },
+            };
+          } finally {
+            await fs.rm(renderDir, { recursive: true, force: true }).catch(() => undefined);
+          }
         } catch (e) {
           return { ok: false, result: { error: e instanceof Error ? e.message : "office_inspect failed" } };
         }

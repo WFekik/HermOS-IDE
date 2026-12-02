@@ -420,6 +420,10 @@ const BUILTIN_NUM_FMTS: Record<number, string> = {
   2: "0.00",
   3: "#,##0",
   4: "#,##0.00",
+  5: "$#,##0;($#,##0)",
+  6: "$#,##0;[Red]($#,##0)",
+  7: "$#,##0.00;($#,##0.00)",
+  8: "$#,##0.00;[Red]($#,##0.00)",
   9: "0%",
   10: "0.00%",
   11: "0.00E+00",
@@ -438,10 +442,14 @@ const BUILTIN_NUM_FMTS: Record<number, string> = {
   38: "#,##0 ;[Red](#,##0)",
   39: "#,##0.00;(#,##0.00)",
   40: "#,##0.00;[Red](#,##0.00)",
+  41: "#,##0 ;(#,##0)",
+  42: "$#,##0 ;($#,##0)",
+  43: "#,##0.00;(#,##0.00)",
   44: "$#,##0.00",
   45: "mm:ss",
   46: "[h]:mm:ss",
   47: "mmss.0",
+  48: "##0.0E+0",
   49: "@",
 };
 
@@ -636,10 +644,13 @@ export function isDateNumFmt(numFmt: string | undefined): boolean {
   return isDate;
 }
 
-export function excelSerialToDate(serial: number): Date {
-  // Excel 1900 system has a bogus leap day at serial 60 (1900-02-29)
+export function excelSerialToDate(serial: number, date1904 = false): Date {
   const wholeDays = Math.floor(serial);
   const frac = serial - wholeDays;
+  if (date1904) {
+    return new Date(Date.UTC(1904, 0, 1) + wholeDays * 86_400_000 + Math.round(frac * 86_400_000));
+  }
+  // Excel 1900 system has a bogus leap day at serial 60 (1900-02-29)
   const baseMs =
     wholeDays >= 60 ? Date.UTC(1899, 11, 30) : Date.UTC(1899, 11, 31);
   return new Date(baseMs + wholeDays * 86_400_000 + Math.round(frac * 86_400_000));
@@ -666,30 +677,42 @@ const FULL_MONTHS = [
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December",
 ];
+const SHORT_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const FULL_WEEKDAYS = [
+  "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
 
-function formatExcelDate(serial: number, fmtRaw: string): string {
-  if (!Number.isFinite(serial) || serial < 0) return String(serial);
-  const d = excelSerialToDate(serial);
+function formatExcelDate(serial: number, fmtRaw: string, date1904 = false): string {
+  if (!Number.isFinite(serial) || serial < 0 || serial > 2_958_465) return String(serial);
+  const d = excelSerialToDate(serial, date1904);
   const yr = d.getUTCFullYear();
   const mo = d.getUTCMonth() + 1;
   const day = d.getUTCDate();
+  const dow = d.getUTCDay();
   const hr24 = d.getUTCHours();
   const min = d.getUTCMinutes();
   const sec = d.getUTCSeconds();
 
+  const hasElapsedHours = /\[h{1,2}\]/i.test(fmtRaw);
   const fmt = fmtRaw
+    .replace(/\[(h{1,2})\]/gi, "$1")
     .replace(/\[[^\]]*\]/g, "")
     .replace(/"([^"]*)"/g, "$1")
     .trim();
 
   const hasAmPm = /AM\/PM|A\/P/i.test(fmt);
-  const hr = hasAmPm ? hr24 % 12 || 12 : hr24;
+  const hr = hasElapsedHours ? Math.floor(serial * 24) : hasAmPm ? hr24 % 12 || 12 : hr24;
   const ampm = hr24 >= 12 ? "PM" : "AM";
 
   // Detect whether m/mm means minute (immediately after h or before s) vs month
   let out = "";
   let i = 0;
   while (i < fmt.length) {
+    if (fmt[i] === "\\") {
+      if (i + 1 < fmt.length) out += fmt[i + 1];
+      i += 2;
+      continue;
+    }
     const rest = fmt.slice(i);
     if (/^AM\/PM/i.test(rest)) {
       out += ampm;
@@ -711,7 +734,9 @@ function formatExcelDate(serial: number, fmtRaw: string): string {
       if (lower === "y") {
         out += run <= 2 ? String(yr).slice(-2) : String(yr).padStart(4, "0");
       } else if (lower === "d") {
-        out += run === 1 ? String(day) : String(day).padStart(2, "0");
+        if (run === 3) out += SHORT_WEEKDAYS[dow];
+        else if (run >= 4) out += FULL_WEEKDAYS[dow];
+        else out += run === 1 ? String(day) : String(day).padStart(2, "0");
       } else if (lower === "h") {
         out += run === 1 ? String(hr) : String(hr).padStart(2, "0");
       } else if (lower === "s") {
@@ -826,6 +851,7 @@ function getParsedSectionFmt(activeFmt: string, useAbsForNeg: boolean): ParsedSe
 export function formatExcelValue(
   val: string | number | boolean | null | undefined,
   numFmt?: string,
+  date1904 = false,
 ): string {
   if (val === null || val === undefined) return "";
   if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
@@ -853,7 +879,13 @@ export function formatExcelValue(
 
   const spec = getParsedSectionFmt(activeFmt, useAbsForNeg);
   if (spec.isDate) {
-    return formatExcelDate(val, activeFmt);
+    return formatExcelDate(val, activeFmt, date1904);
+  }
+
+  // Literal-only section (e.g. accounting zero section `_(* "-"??_)`)
+  if (!/[#0?E+]/i.test(stripFmtLiteralsAndCodes(activeFmt))) {
+    const lit = activeFmt.match(/"([^"]*)"/);
+    if (lit) return lit[1];
   }
 
   if (spec.isSci) {
@@ -1402,7 +1434,16 @@ function matchesExcelCriteria(val: EvalPrimitive, criteriaRaw: EvalPrimitive): b
   return String(val ?? "").toLowerCase() === crit.toLowerCase();
 }
 
-export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] {
+export interface EvaluateSheetFormulasOptions {
+  preserveCachedOnUnsupported?: boolean;
+  date1904?: boolean;
+}
+
+export function evaluateSheetFormulas(
+  sheets: XlsxSheetView[],
+  options: EvaluateSheetFormulasOptions = {},
+): XlsxSheetView[] {
+  const { preserveCachedOnUnsupported = false, date1904 = false } = options;
   // Index cells per sheet by "row:col" for O(1) lookup
   const cellMaps = sheets.map((s) => {
     const m = new Map<string, XlsxCellView>();
@@ -1434,7 +1475,11 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
       result = evalExpression(cell.formula ?? "", sheetIdx);
     } catch (err) {
       if (err instanceof FormulaError) {
-        result = err.code;
+        if (preserveCachedOnUnsupported && err.code === "#NAME?" && cell.evaluatedValue !== undefined) {
+          result = cell.evaluatedValue;
+        } else {
+          result = err.code;
+        }
       } else {
         result = "#VALUE!";
       }
@@ -1446,7 +1491,7 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
     cell.formattedValue =
       typeof result === "string" && isErrorCode(result)
         ? result
-        : formatExcelValue(result, cell.style?.numFmt);
+        : formatExcelValue(result, cell.style?.numFmt, date1904);
     memo.set(key, result);
     return result;
   };
@@ -1600,7 +1645,7 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
       }
       if (t.kind === "ident") {
         consume();
-        const fnName = t.value;
+        const fnName = t.value.replace(/^_XLFN\./, "");
         const next = peek();
         if (!next || next.kind !== "paren" || next.value !== "(") {
           throw new FormulaError("#NAME?");
@@ -1608,7 +1653,16 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
         consume(); // "("
 
         // Lazy control-flow functions require unevaluated argument subtrees
-        if (fnName === "IF" || fnName === "IFS" || fnName === "IFERROR" || fnName === "IFNA") {
+        if (
+          fnName === "IF" ||
+          fnName === "IFS" ||
+          fnName === "IFERROR" ||
+          fnName === "IFNA" ||
+          fnName === "ISERROR" ||
+          fnName === "ISNA" ||
+          fnName === "CHOOSE" ||
+          fnName === "SWITCH"
+        ) {
           const lazyArgs: number[] = [];
           const skipSubExpr = (): void => {
             let depth = 0;
@@ -1689,6 +1743,35 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
               }
               throw err;
             }
+          }
+          if (fnName === "ISERROR" || fnName === "ISNA") {
+            try {
+              const res = evalArgAt(0);
+              return isErrorCode(res) && (fnName === "ISERROR" || res === "#N/A");
+            } catch (err) {
+              if (err instanceof FormulaError) {
+                return fnName === "ISERROR" || err.code === "#N/A";
+              }
+              return false;
+            }
+          }
+          if (fnName === "CHOOSE") {
+            const idx = Math.trunc(toEvalNumber(evalArgAt(0)));
+            if (idx < 1 || idx >= lazyArgs.length) throw new FormulaError("#VALUE!");
+            return evalArgAt(idx);
+          }
+          if (fnName === "SWITCH") {
+            if (lazyArgs.length < 3) throw new FormulaError("#VALUE!");
+            const target = evalArgAt(0);
+            for (let ai = 1; ai + 1 < lazyArgs.length; ai += 2) {
+              if (compareEvalPrimitives(target, evalArgAt(ai)) === 0) {
+                return evalArgAt(ai + 1);
+              }
+            }
+            if (lazyArgs.length % 2 === 0) {
+              return evalArgAt(lazyArgs.length - 1);
+            }
+            throw new FormulaError("#N/A");
           }
         }
 
@@ -2076,6 +2159,24 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
           }
           return cnt;
         }
+        case "MAXIFS":
+        case "MINIFS": {
+          if (args.length < 3 || args.length % 2 === 0) throw new FormulaError("#VALUE!");
+          const targetVals = flattenRange(args[0]);
+          const pairs: Array<{ vals: EvalPrimitive[]; crit: EvalPrimitive }> = [];
+          for (let i = 1; i < args.length; i += 2) {
+            pairs.push({ vals: flattenRange(args[i]), crit: toScalar(args[i + 1]) });
+          }
+          const matched: number[] = [];
+          for (let idx = 0; idx < targetVals.length; idx++) {
+            if (pairs.every((p) => matchesExcelCriteria(p.vals[idx] ?? null, p.crit))) {
+              const tv = targetVals[idx];
+              if (typeof tv === "number" && Number.isFinite(tv)) matched.push(tv);
+            }
+          }
+          if (matched.length === 0) return 0;
+          return fn === "MAXIFS" ? Math.max(...matched) : Math.min(...matched);
+        }
         case "CONCAT":
         case "CONCATENATE": {
           return args
@@ -2391,6 +2492,35 @@ export function evaluateSheetFormulas(sheets: XlsxSheetView[]): XlsxSheetView[] 
 // .xlsx / .xlsm Parser
 // ---------------------------------------------------------------------------
 
+function shiftSharedFormulaOffset(
+  baseFormula: string,
+  rowOffset: number,
+  colOffset: number,
+): string {
+  if (rowOffset === 0 && colOffset === 0) return baseFormula;
+  const tokenRe =
+    /"(?:""|[^"])*"|('(?:''|[^'])*'!|[A-Za-z0-9_.$]+!)?(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})/g;
+  return baseFormula.replace(
+    tokenRe,
+    (
+      full,
+      sheetPrefix: string | undefined,
+      absCol: string,
+      colStr: string,
+      absRow: string,
+      rowStr: string,
+    ) => {
+      if (full.startsWith('"')) return full;
+      const c = colLettersToIndex(colStr);
+      const r = Number.parseInt(rowStr, 10);
+      if (c < 1 || r < 1) return full;
+      const nextCol = absCol === "$" ? c : Math.max(1, c + colOffset);
+      const nextRow = absRow === "$" ? r : Math.max(1, r + rowOffset);
+      return `${sheetPrefix ?? ""}${absCol}${colIndexToLetters(nextCol)}${absRow}${nextRow}`;
+    },
+  );
+}
+
 export function parseXlsxBuffer(
   buf: Buffer,
   ext: ".xlsx" | ".xlsm" = ".xlsx",
@@ -2404,6 +2534,10 @@ export function parseXlsxBuffer(
   if (!wbDoc) {
     throw new Error("Invalid xl/workbook.xml.");
   }
+
+  const wbPr = firstChild(wbDoc, "workbookPr");
+  const date1904Raw = attrVal(wbPr, "date1904");
+  const date1904 = date1904Raw === "1" || date1904Raw === "true";
 
   const core = parseCoreProps(zip);
   const wbRels = parseRelationships(zip, "xl/_rels/workbook.xml.rels");
@@ -2537,6 +2671,7 @@ export function parseXlsxBuffer(
 
     const sheetData = firstChild(sheetDoc, "sheetData");
     const rowNodes = childElements(sheetData, "row");
+    const sharedFormulas = new Map<string, { formula: string; baseRow: number; baseCol: number }>();
     let seqRowNum = 0;
 
     for (const rEl of rowNodes) {
@@ -2587,12 +2722,36 @@ export function parseXlsxBuffer(
         let evaluatedValue: XlsxCellView["evaluatedValue"];
         let formattedValue = "";
 
-        if (fNode && fNode.text.trim()) {
+        let resolvedFormulaText = fNode?.text.trim() ?? "";
+        if (fNode) {
+          const fType = attrVal(fNode, "t");
+          const si = attrVal(fNode, "si");
+          if (fType === "shared" && si !== undefined) {
+            if (resolvedFormulaText) {
+              sharedFormulas.set(si, {
+                formula: resolvedFormulaText,
+                baseRow: row,
+                baseCol: col,
+              });
+            } else {
+              const master = sharedFormulas.get(si);
+              if (master) {
+                resolvedFormulaText = shiftSharedFormulaOffset(
+                  master.formula,
+                  row - master.baseRow,
+                  col - master.baseCol,
+                );
+              }
+            }
+          }
+        }
+
+        if (resolvedFormulaText) {
           formulaCount++;
           valueType = "formula";
-          formula = fNode.text.trim().startsWith("=")
-            ? fNode.text.trim()
-            : `=${fNode.text.trim()}`;
+          formula = resolvedFormulaText.startsWith("=")
+            ? resolvedFormulaText
+            : `=${resolvedFormulaText}`;
           if (vText !== undefined && vText !== "") {
             if (tAttr === "b") {
               evaluatedValue = vText === "1" || vText.toLowerCase() === "true";
@@ -2604,7 +2763,7 @@ export function parseXlsxBuffer(
             }
             formattedValue = isErrorCode(evaluatedValue)
               ? String(evaluatedValue)
-              : formatExcelValue(evaluatedValue, style?.numFmt);
+              : formatExcelValue(evaluatedValue, style?.numFmt, date1904);
           } else {
             needsFormulaEval = true;
           }
@@ -2643,7 +2802,7 @@ export function parseXlsxBuffer(
           if (Number.isFinite(num)) {
             raw = num;
             valueType = isDateFmtCell ? "date" : "number";
-            formattedValue = formatExcelValue(num, style?.numFmt);
+            formattedValue = formatExcelValue(num, style?.numFmt, date1904);
           } else {
             raw = vText;
             valueType = "string";
@@ -2783,7 +2942,7 @@ export function parseXlsxBuffer(
   }
 
   if (needsFormulaEval) {
-    evaluateSheetFormulas(sheets);
+    evaluateSheetFormulas(sheets, { preserveCachedOnUnsupported: true, date1904 });
   }
 
   return {
@@ -2804,11 +2963,23 @@ export function parseXlsxBuffer(
 function detectDelimiter(text: string): "," | "\t" | ";" {
   const sampleLines = text.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, 10);
   if (sampleLines.length === 0) return ",";
-  const countChar = (ch: string) =>
-    sampleLines.reduce((acc, line) => acc + (line.split(ch).length - 1), 0);
-  const tabs = countChar("\t");
-  const commas = countChar(",");
-  const semis = countChar(";");
+  let tabs = 0;
+  let commas = 0;
+  let semis = 0;
+  for (const line of sampleLines) {
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') i++;
+        else inQuotes = !inQuotes;
+      } else if (!inQuotes) {
+        if (ch === "\t") tabs++;
+        else if (ch === ",") commas++;
+        else if (ch === ";") semis++;
+      }
+    }
+  }
   if (tabs > commas && tabs >= semis && tabs > 0) return "\t";
   if (semis > commas && semis > 0) return ";";
   return ",";
@@ -2906,7 +3077,7 @@ function classifyDelimitedCell(rawStr: string, row: number, col: number): XlsxCe
     const b = upper === "TRUE";
     return { row, col, ref, raw: b, valueType: "boolean", formattedValue: upper };
   }
-  if (/^-?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
+  if (/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed) && !/^-?0\d+$/.test(trimmed)) {
     const num = Number(trimmed);
     if (Number.isFinite(num)) {
       return {
@@ -4081,9 +4252,13 @@ function serializeWorksheetXml(
           .join("")}</hyperlinks>`
       : "";
 
-  const tailXml = drawingRelId
-    ? (sheet.preservedTailXml ?? "").replace(/<drawing\b[^>]*\/>/g, "")
-    : (sheet.preservedTailXml ?? "");
+  const rawTail = sheet.preservedTailXml ?? "";
+  const preDrawingRe = /<(?:pageMargins|pageSetup|headerFooter)\b[^>]*?(?:\/>|>[\s\S]*?<\/(?:pageMargins|pageSetup|headerFooter)>)/g;
+  const preDrawingTail = (rawTail.match(preDrawingRe) ?? []).join("");
+  let postDrawingTail = rawTail.replace(preDrawingRe, "");
+  if (drawingRelId) {
+    postDrawingTail = postDrawingTail.replace(/<drawing\b[^>]*\/>/g, "");
+  }
   const drawingXml = drawingRelId ? `<drawing r:id="${drawingRelId}"/>` : "";
 
   return (
@@ -4098,8 +4273,9 @@ function serializeWorksheetXml(
     autoFilterXml +
     mergesXml +
     hlXml +
+    preDrawingTail +
     drawingXml +
-    tailXml +
+    postDrawingTail +
     `</worksheet>`
   );
 }
@@ -4135,9 +4311,10 @@ const DEFAULT_THEME_XML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"
 </a:theme>`;
 
 function extractPreservedSheetTail(sheetXml: string): string {
-  // Preserve drawing / legacyDrawing / tableParts tags on existing sheets (e.g., .xlsm / charts)
+  // Preserve print/headerFooter/drawing/tableParts tags in OOXML schema order on existing sheets
   const tags: string[] = [];
-  const re = /<(drawing|legacyDrawing|tableParts|extLst)\b[^>]*?(?:\/>|>[\s\S]*?<\/\1>)/g;
+  const re =
+    /<(pageMargins|pageSetup|headerFooter|drawing|legacyDrawing|tableParts|extLst)\b[^>]*?(?:\/>|>[\s\S]*?<\/\1>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(sheetXml)) !== null) {
     tags.push(m[0]);
@@ -5372,10 +5549,14 @@ export async function editXlsxWorkbook(
 
     zip.addFile("xl/_rels/workbook.xml.rels", Buffer.from(nextWbRelsXml, "utf8"));
 
-    // Preserve workbookPr / definedNames if present on existing workbook (e.g. .xlsm codeName)
+    // Preserve workbookPr / definedNames / calcPr if present on existing workbook
     const existingWbXml = readZipEntryText(zip, "xl/workbook.xml") || "";
     const wbPrMatch = existingWbXml.match(/<workbookPr\b[^>]*\/>/);
     const wbPrXml = wbPrMatch ? wbPrMatch[0] : "";
+    const definedNamesMatch = existingWbXml.match(/<definedNames\b[^>]*>[\s\S]*?<\/definedNames>/);
+    const definedNamesXml = definedNamesMatch ? definedNamesMatch[0] : "";
+    const calcPrMatch = existingWbXml.match(/<calcPr\b[^>]*\/>/);
+    const calcPrXml = calcPrMatch ? calcPrMatch[0] : "";
     const wbXml =
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
       `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ` +
@@ -5383,6 +5564,8 @@ export async function editXlsxWorkbook(
       wbPrXml +
       `<bookViews><workbookView activeTab="${Math.max(0, Math.min(activeSheetIndex, sheets.length - 1))}"/></bookViews>` +
       `<sheets>${sheetTags.join("")}</sheets>` +
+      definedNamesXml +
+      calcPrXml +
       `</workbook>`;
     zip.addFile("xl/workbook.xml", Buffer.from(wbXml, "utf8"));
 

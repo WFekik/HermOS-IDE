@@ -34,6 +34,7 @@ import { getIntegrationsVersion } from "@/lib/integrations-cache";
 import { runPluginHooks } from "@/lib/plugins/plugin-runtime";
 import { resolveScopedBrowserKey } from "@/lib/browser";
 import { loadSkillInstructions } from "@/lib/skills/loader";
+import { extractToolVisionAttachments, type ToolVisionImage } from "@/lib/ai/vision-attachments";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
 import { PROVIDERS, resolveModel, getProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired, isLocalProvider } from "@/lib/ai/providers";
@@ -656,15 +657,20 @@ function toOpenAIMessagesWithTools(
   imageData?: ResolvedImageData,
   supportsVision?: boolean,
   reasoningEcho = false,
-  toolImages?: ResolvedImageData,
+  toolImages?: Map<string, ToolVisionImage[]>,
 ): OpenAIMessage[] {
   const out: OpenAIMessage[] = [{ role: "system", content: systemPrompt }];
-  let pendingToolImages: Array<{ toolCallId: string; mediaType: string; base64: string }> = [];
+  let pendingToolImages: Array<{ toolCallId: string; image: ToolVisionImage }> = [];
   const flushToolImages = () => {
     if (pendingToolImages.length === 0) return;
-    const blocks: OpenAIContentBlock[] = pendingToolImages.flatMap((img) => [
-      { type: "text" as const, text: `[Browser screenshot from tool ${img.toolCallId}:]` },
-      { type: "image_url" as const, image_url: { url: `data:${img.mediaType};base64,${img.base64}` } },
+    const blocks: OpenAIContentBlock[] = pendingToolImages.flatMap(({ toolCallId, image }) => [
+      {
+        type: "text" as const,
+        text: image.label
+          ? `[Visual attachment (${image.label}) from tool ${toolCallId}:]`
+          : `[Visual attachment from tool ${toolCallId}:]`,
+      },
+      { type: "image_url" as const, image_url: { url: `data:${image.mediaType};base64,${image.base64}` } },
     ]);
     out.push({ role: "user", content: blocks });
     pendingToolImages = [];
@@ -706,13 +712,14 @@ function toOpenAIMessagesWithTools(
         tool_call_id: m.toolCallId ?? "",
       });
       if (supportsVision && toolImages && m.toolCallId) {
-        const shot = toolImages.get(m.toolCallId);
-        if (shot) {
-          pendingToolImages.push({
-            toolCallId: m.toolCallId,
-            mediaType: shot.mediaType,
-            base64: shot.base64,
-          });
+        const shots = toolImages.get(m.toolCallId);
+        if (shots && shots.length > 0) {
+          for (const image of shots) {
+            pendingToolImages.push({
+              toolCallId: m.toolCallId,
+              image,
+            });
+          }
         }
       }
       continue;
@@ -3019,7 +3026,7 @@ function toAnthropicMessages(
   history: LoadedMessage[],
   imageData?: ResolvedImageData,
   supportsVision?: boolean,
-  toolImages?: ResolvedImageData,
+  toolImages?: Map<string, ToolVisionImage[]>,
 ): AnthropicMessage[] {
   const out: AnthropicMessage[] = [];
 
@@ -3038,19 +3045,23 @@ function toAnthropicMessages(
       if (!m.toolCallId || !emittedToolUseIds.has(m.toolCallId)) {
         continue; // Skip orphan, pre-order, or unmatched tool result
       }
-      const shot = supportsVision && toolImages && m.toolCallId ? toolImages.get(m.toolCallId) : undefined;
+      const shots = supportsVision && toolImages && m.toolCallId ? toolImages.get(m.toolCallId) : undefined;
       out.push({
         role: "user",
         content: [
           {
             type: "tool_result",
             tool_use_id: m.toolCallId ?? "",
-            content: shot
-              ? [
-                  { type: "text", text: m.content },
-                  { type: "image", source: { type: "base64", media_type: shot.mediaType, data: shot.base64 } },
-                ]
-              : m.content,
+            content:
+              shots && shots.length > 0
+                ? [
+                    { type: "text", text: m.content },
+                    ...shots.map((shot) => ({
+                      type: "image" as const,
+                      source: { type: "base64" as const, media_type: shot.mediaType, data: shot.base64 },
+                    })),
+                  ]
+                : m.content,
           },
         ],
       });
@@ -3209,7 +3220,7 @@ async function* streamAnthropic(
   maxTokens?: number,
   plan?: ReasoningPlan,
   imageData?: ResolvedImageData,
-  toolImages?: ResolvedImageData,
+  toolImages?: Map<string, ToolVisionImage[]>,
 ): AsyncGenerator<StreamChunk> {
   const normalizedBase = baseUrl.replace(/\/$/, "");
   const url = normalizedBase.endsWith("/v1")
@@ -4995,7 +5006,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       let cachedMaxOutput: number | undefined;
       const resolvedMaxTokensByModel = new Map<string, number | undefined>();
       const refreshedModelsForProvider = new Set<string>();
-      const screenshotImages: ResolvedImageData = new Map();
+      const screenshotImages: Map<string, ToolVisionImage[]> = new Map();
       let screenshotImagesDisabled = false;
       let cachedContextInfo: ResolvedModelContextInfo | undefined;
       const getRunModelContextInfo = async (): Promise<ResolvedModelContextInfo> => {
@@ -7463,33 +7474,24 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               resultContent = JSON.stringify(result.result);
             } else if (toolName === "get_subagent") {
               resultContent = JSON.stringify(result.result);
-            } else if (
-              toolName === "browser_screenshot" &&
-              typeof result.result === "object" &&
-              result.result !== null &&
-              typeof (result.result as { dataUrl?: unknown }).dataUrl === "string"
-            ) {
-              const dataUrl = (result.result as { dataUrl: string }).dataUrl;
-              const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
-              if (m) {
-                const mediaType = m[1];
-                const base64 = m[2];
-                const approxKb = Math.round((base64.length * 0.75) / 1024);
-                let attached = false;
-                if (base64.length * 0.75 <= 5 * 1024 * 1024) {
+            } else {
+              const visionExtracted = extractToolVisionAttachments(toolName, result.result);
+              if (visionExtracted) {
+                if (visionExtracted.images.length > 0) {
                   if (screenshotImages.size >= 2) {
                     const oldestKey = screenshotImages.keys().next().value;
                     if (oldestKey) screenshotImages.delete(oldestKey);
                   }
-                  screenshotImages.set(toolCallId, { mediaType, base64 });
-                  attached = true;
+                  screenshotImages.set(toolCallId, visionExtracted.images);
                 }
-                resultContent = `Captured browser screenshot (${mediaType}, ~${approxKb} KB).${isVisionModel && attached ? " Attached inline as image for visual inspection." : ""}`;
+                if (toolName === "browser_screenshot") {
+                  resultContent = `${visionExtracted.summaryNote}${isVisionModel && visionExtracted.images.length > 0 ? " Attached inline as image for visual inspection." : ""}`;
+                } else {
+                  resultContent = JSON.stringify(visionExtracted.sanitizedResult);
+                }
               } else {
                 resultContent = JSON.stringify(result.result);
               }
-            } else {
-              resultContent = JSON.stringify(result.result);
             }
             // Cap what the model sees (not what's stored/audited).
             // The SSE event already sent the full result to the frontend.

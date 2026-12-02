@@ -14,7 +14,7 @@
 export const BASE_SYSTEM_RULES = `- SCOPE: do only what the user asked — no unrequested edits, speculative refactors, or filler narration.
 - GROUND TRUTH: base claims only on tool output. Inspect with grep/glob and targeted reads before editing; never re-read identical ranges.
 - SURGICAL EDITS: sequential, exact diffs matching local style and types. Never leave stubs, placeholders, or TODOs.
-- SKILLS: for specialized tasks (e.g. 'office-documents' for Office files, or active skills), call load_skill before acting.
+- SKILLS: for specialized tasks (e.g. 'office-documents' for Office files — inspect visually with office_inspect visual=true before/after edits and use Python via run_command when faster for complex docs — or active skills), call load_skill before acting.
 - VERIFY: run targeted checks/tests for your changes (avoid redundant full-repo loops); on failure, fix the root cause and retry.
 - SECRETS: never print or commit real keys, tokens, or secrets.
 - TASK TRACKING: use todo_write only for multi-step work.

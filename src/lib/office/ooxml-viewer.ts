@@ -10,6 +10,7 @@ import {
   MAX_XML_ENTRY_BYTES,
   MediaLoaderState,
   MtimeLruCache,
+  ParsedTheme,
   RelEntry,
   XmlElementSpan,
   XmlNode,
@@ -406,30 +407,52 @@ interface DocxStyleDef {
   id: string;
   name?: string;
   basedOn?: string;
+  isDefaultPara?: boolean;
   pPr?: XmlNode;
   rPr?: XmlNode;
 }
 
-function parseDocxStyles(zip: AdmZip): Map<string, DocxStyleDef> {
+interface ParsedDocxStyles {
+  styles: Map<string, DocxStyleDef>;
+  defaultParaStyleId?: string;
+  docDefaultPPr?: XmlNode;
+  docDefaultRPr?: XmlNode;
+}
+
+function parseDocxStyles(zip: AdmZip): ParsedDocxStyles {
   const styles = new Map<string, DocxStyleDef>();
+  const empty: ParsedDocxStyles = { styles };
   const xml = readZipEntryText(zip, "word/styles.xml");
-  if (!xml) return styles;
+  if (!xml) return empty;
   const doc = parseXml(xml);
-  if (!doc) return styles;
+  if (!doc) return empty;
+
+  const docDefaults = firstChild(doc, "docDefaults");
+  const docDefaultPPr = firstChild(firstChild(docDefaults, "pPrDefault"), "pPr");
+  const docDefaultRPr = firstChild(firstChild(docDefaults, "rPrDefault"), "rPr");
+  let defaultParaStyleId: string | undefined;
+
   for (const sNode of childElements(doc, "style")) {
     const id = attrVal(sNode, "styleId");
     if (!id) continue;
+    const type = attrVal(sNode, "type");
+    const isDef = attrVal(sNode, "default") === "1" || attrVal(sNode, "default") === "true";
+    const isDefaultPara = type === "paragraph" && isDef;
+    if (isDefaultPara && !defaultParaStyleId) {
+      defaultParaStyleId = id;
+    }
     const name = attrVal(firstChild(sNode, "name"), "val");
     const basedOn = attrVal(firstChild(sNode, "basedOn"), "val");
     styles.set(id, {
       id,
       name,
       basedOn,
+      isDefaultPara,
       pPr: firstChild(sNode, "pPr"),
       rPr: firstChild(sNode, "rPr"),
     });
   }
-  return styles;
+  return { styles, defaultParaStyleId, docDefaultPPr, docDefaultRPr };
 }
 
 function resolveDocxStyleChain(
@@ -458,13 +481,15 @@ interface NumberingLevel {
 function parseDocxNumbering(zip: AdmZip): {
   numToAbstract: Map<string, string>;
   abstractLevels: Map<string, Map<number, NumberingLevel>>;
+  startOverrides: Map<string, Map<number, number>>;
 } {
   const numToAbstract = new Map<string, string>();
   const abstractLevels = new Map<string, Map<number, NumberingLevel>>();
+  const startOverrides = new Map<string, Map<number, number>>();
   const xml = readZipEntryText(zip, "word/numbering.xml");
-  if (!xml) return { numToAbstract, abstractLevels };
+  if (!xml) return { numToAbstract, abstractLevels, startOverrides };
   const doc = parseXml(xml);
-  if (!doc) return { numToAbstract, abstractLevels };
+  if (!doc) return { numToAbstract, abstractLevels, startOverrides };
 
   for (const abs of childElements(doc, "abstractNum")) {
     const absId = attrVal(abs, "abstractNumId");
@@ -485,10 +510,22 @@ function parseDocxNumbering(zip: AdmZip): {
     const absId = attrVal(firstChild(numNode, "abstractNumId"), "val");
     if (numId && absId) {
       numToAbstract.set(numId, absId);
+      for (const ov of childElements(numNode, "lvlOverride")) {
+        const ilvl = numAttr(ov, "ilvl") ?? 0;
+        const startOv = numAttr(firstChild(ov, "startOverride"), "val");
+        if (startOv !== undefined) {
+          let ovMap = startOverrides.get(numId);
+          if (!ovMap) {
+            ovMap = new Map();
+            startOverrides.set(numId, ovMap);
+          }
+          ovMap.set(ilvl, startOv);
+        }
+      }
     }
   }
 
-  return { numToAbstract, abstractLevels };
+  return { numToAbstract, abstractLevels, startOverrides };
 }
 
 function formatNumberingValue(num: number, fmt: string): string {
@@ -673,11 +710,20 @@ function parseDocxRunNode(
   mediaState: MediaLoaderState,
   href?: string,
   extractedTextboxNodes?: XmlNode[],
+  stylesMap?: Map<string, DocxStyleDef>,
 ): RealInlineSegment[] {
   const segments: RealInlineSegment[] = [];
   const rPr = firstChild(rNode, "rPr");
+  const rStyleId = attrVal(firstChild(rPr, "rStyle"), "val");
+  const rStyleProps: Partial<RealRunStyle> = {};
+  if (rStyleId && stylesMap) {
+    for (const st of resolveDocxStyleChain(rStyleId, stylesMap)) {
+      Object.assign(rStyleProps, extractDocxRunProps(st.rPr));
+    }
+  }
   const mergedStyle = cleanStyle({
     ...inheritedRunStyle,
+    ...rStyleProps,
     ...extractDocxRunProps(rPr),
     ...(href ? { href } : {}),
   });
@@ -703,9 +749,12 @@ function parseDocxRunNode(
       }
 
       const blip = collectDescendants(child, "blip")[0];
+      const imagedata = !blip ? collectDescendants(child, "imagedata")[0] : undefined;
       const embedId = blip
         ? blip.attrs["r:embed"] || blip.attrs.embed || blip.attrs["r:link"]
-        : undefined;
+        : imagedata
+          ? imagedata.attrs["r:id"] || imagedata.attrs["o:relid"] || imagedata.attrs.id
+          : undefined;
       if (!embedId) continue;
 
       const rel = rels.get(embedId);
@@ -748,25 +797,33 @@ function paragraphHasPageBreak(pNode: XmlNode): boolean {
 function parseDocxParagraph(
   zip: AdmZip,
   pNode: XmlNode,
-  styles: Map<string, DocxStyleDef>,
+  parsedStyles: ParsedDocxStyles,
   numbering: ReturnType<typeof parseDocxNumbering>,
   numCounters: Map<string, number>,
   rels: Map<string, RelEntry>,
   mediaState: MediaLoaderState,
   extractedTextboxNodes?: XmlNode[],
 ): DocxParagraphBlock {
+  const { styles, defaultParaStyleId, docDefaultPPr, docDefaultRPr } = parsedStyles;
   const pPr = firstChild(pNode, "pPr");
-  const pStyleId = attrVal(firstChild(pPr, "pStyle"), "val");
+  const pStyleId = attrVal(firstChild(pPr, "pStyle"), "val") ?? defaultParaStyleId;
   const chain = resolveDocxStyleChain(pStyleId, styles);
 
   const mergedP: DocxParagraphBlock = { kind: "paragraph", runs: [] };
   const inheritedR: Partial<RealRunStyle> = {};
 
+  if (docDefaultPPr) Object.assign(mergedP, extractDocxParagraphProps(docDefaultPPr));
+  if (docDefaultRPr) Object.assign(inheritedR, extractDocxRunProps(docDefaultRPr));
+
+  let styleNumPr: XmlNode | undefined;
   for (const st of chain) {
     Object.assign(mergedP, extractDocxParagraphProps(st.pPr));
     Object.assign(inheritedR, extractDocxRunProps(st.rPr));
+    const sNumPr = firstChild(st.pPr, "numPr");
+    if (sNumPr) styleNumPr = sNumPr;
   }
   Object.assign(mergedP, extractDocxParagraphProps(pPr));
+  Object.assign(inheritedR, extractDocxRunProps(firstChild(pPr, "rPr")));
 
   const styleHints = [pStyleId, ...chain.map((c) => c.name)].filter(Boolean).join(" ").toLowerCase();
   const hMatch = /heading\s*([1-6])/.exec(styleHints);
@@ -778,67 +835,79 @@ function parseDocxParagraph(
     mergedP.isTitle = true;
   }
 
-  const numPr = firstChild(pPr, "numPr");
+  const numPr = firstChild(pPr, "numPr") ?? styleNumPr;
   if (numPr) {
     const numId = attrVal(firstChild(numPr, "numId"), "val");
-    const ilvl = numAttr(firstChild(numPr, "ilvl"), "val") ?? 0;
-    mergedP.listLevel = Math.max(0, Math.min(6, ilvl));
-    const absId = numId ? numbering.numToAbstract.get(numId) : undefined;
-    const lvlDef = absId ? numbering.abstractLevels.get(absId)?.get(ilvl) : undefined;
+    if (numId && numId !== "0") {
+      const ilvl = numAttr(firstChild(numPr, "ilvl"), "val") ?? 0;
+      mergedP.listLevel = Math.max(0, Math.min(6, ilvl));
+      const absId = numbering.numToAbstract.get(numId);
+      const lvlDef = absId ? numbering.abstractLevels.get(absId)?.get(ilvl) : undefined;
 
-    if (lvlDef) {
-      if (lvlDef.numFmt === "bullet") {
-        const fallbackBullets = ["•", "◦", "▪"];
-        mergedP.listMarker =
-          lvlDef.lvlText && lvlDef.lvlText.length <= 2
-            ? lvlDef.lvlText
-            : fallbackBullets[ilvl % fallbackBullets.length];
-        mergedP.isOrdered = false;
-      } else {
-        const key = `${numId}:${ilvl}`;
-        const nextVal = (numCounters.get(key) ?? lvlDef.start - 1) + 1;
-        numCounters.set(key, nextVal);
-        for (const k of Array.from(numCounters.keys())) {
-          if (k.startsWith(`${numId}:`)) {
-            const kLvl = Number(k.split(":")[1]);
-            if (kLvl > ilvl) numCounters.delete(k);
+      if (lvlDef) {
+        if (lvlDef.numFmt === "bullet") {
+          const fallbackBullets = ["•", "◦", "▪"];
+          mergedP.listMarker =
+            lvlDef.lvlText && lvlDef.lvlText.length <= 2
+              ? lvlDef.lvlText
+              : fallbackBullets[ilvl % fallbackBullets.length];
+          mergedP.isOrdered = false;
+        } else {
+          const startVal = numbering.startOverrides.get(numId)?.get(ilvl) ?? lvlDef.start;
+          const key = `${numId}:${ilvl}`;
+          const nextVal = (numCounters.get(key) ?? startVal - 1) + 1;
+          numCounters.set(key, nextVal);
+          for (const k of Array.from(numCounters.keys())) {
+            if (k.startsWith(`${numId}:`)) {
+              const kLvl = Number(k.split(":")[1]);
+              if (kLvl > ilvl) numCounters.delete(k);
+            }
           }
+          let marker = lvlDef.lvlText || `%${ilvl + 1}.`;
+          for (let l = 0; l <= ilvl; l++) {
+            const ph = `%${l + 1}`;
+            if (!marker.includes(ph)) continue;
+            const lDef = absId ? numbering.abstractLevels.get(absId)?.get(l) : undefined;
+            const lVal = numCounters.get(`${numId}:${l}`) ?? (lDef?.start ?? 1);
+            marker = marker.split(ph).join(formatNumberingValue(lVal, lDef?.numFmt ?? lvlDef.numFmt));
+          }
+          mergedP.listMarker = marker;
+          mergedP.isOrdered = true;
         }
-        const formatted = formatNumberingValue(nextVal, lvlDef.numFmt);
-        mergedP.listMarker = lvlDef.lvlText.includes(`%${ilvl + 1}`)
-          ? lvlDef.lvlText.replace(`%${ilvl + 1}`, formatted)
-          : `${formatted}.`;
-        mergedP.isOrdered = true;
+      } else {
+        mergedP.listMarker = ilvl > 0 ? "◦" : "•";
+        mergedP.isOrdered = false;
       }
-    } else {
-      mergedP.listMarker = ilvl > 0 ? "◦" : "•";
-      mergedP.isOrdered = false;
     }
   }
 
-  for (const child of expandAlternateContent(pNode.children)) {
-    if (child.local === "r") {
-      mergedP.runs.push(
-        ...parseDocxRunNode(zip, child, inheritedR, rels, mediaState, undefined, extractedTextboxNodes),
-      );
-    } else if (child.local === "hyperlink") {
-      const rId = child.attrs["r:id"] || child.attrs.id;
-      const rel = rId ? rels.get(rId) : undefined;
-      const href = rel?.external ? sanitizeExternalHref(rel.target) : undefined;
-      for (const hr of childElements(child, "r")) {
+  const collectParaInline = (nodes: XmlNode[], href?: string) => {
+    for (const child of expandAlternateContent(nodes)) {
+      if (child.local === "r") {
         mergedP.runs.push(
-          ...parseDocxRunNode(zip, hr, inheritedR, rels, mediaState, href, extractedTextboxNodes),
+          ...parseDocxRunNode(zip, child, inheritedR, rels, mediaState, href, extractedTextboxNodes, styles),
         );
-      }
-    } else if (child.local === "sdt") {
-      const sdtContent = firstChild(child, "sdtContent");
-      for (const r of collectDescendants(sdtContent, "r")) {
-        mergedP.runs.push(
-          ...parseDocxRunNode(zip, r, inheritedR, rels, mediaState, undefined, extractedTextboxNodes),
-        );
+      } else if (child.local === "hyperlink") {
+        const rId = child.attrs["r:id"] || child.attrs.id;
+        const rel = rId ? rels.get(rId) : undefined;
+        const linkHref = rel?.external ? sanitizeExternalHref(rel.target) : undefined;
+        collectParaInline(child.children, linkHref ?? href);
+      } else if (child.local === "sdt") {
+        const sdtContent = firstChild(child, "sdtContent");
+        if (sdtContent) collectParaInline(sdtContent.children, href);
+      } else if (
+        child.local === "ins" ||
+        child.local === "moveTo" ||
+        child.local === "smartTag" ||
+        child.local === "fldSimple" ||
+        child.local === "customXml"
+      ) {
+        collectParaInline(child.children, href);
       }
     }
-  }
+  };
+
+  collectParaInline(pNode.children);
 
   return mergedP;
 }
@@ -872,7 +941,7 @@ function parseCellMarginsPt(
 function parseDocxTable(
   zip: AdmZip,
   tblNode: XmlNode,
-  styles: Map<string, DocxStyleDef>,
+  parsedStyles: ParsedDocxStyles,
   numbering: ReturnType<typeof parseDocxNumbering>,
   numCounters: Map<string, number>,
   rels: Map<string, RelEntry>,
@@ -890,21 +959,50 @@ function parseDocxTable(
   const gridCols = childElements(firstChild(tblNode, "tblGrid"), "gridCol")
     .map((col) => numAttr(col, "w") ?? 0)
     .filter((w) => w > 0);
-  const totalGridW = gridCols.reduce((a, b) => a + b, 0);
+  const trNodes = childElements(tblNode, "tr");
+  const inferredWidths =
+    gridCols.length > 0
+      ? gridCols
+      : trNodes[0]
+        ? childElements(trNodes[0], "tc")
+            .map((tc) => {
+              const tcW = firstChild(firstChild(tc, "tcPr"), "tcW");
+              const t = attrVal(tcW, "type");
+              return !t || t === "dxa" ? (numAttr(tcW, "w") ?? 0) : 0;
+            })
+            .filter((w) => w > 0)
+        : [];
+  const totalGridW = inferredWidths.reduce((a, b) => a + b, 0);
   const colWidthsPct =
     totalGridW > 0
-      ? gridCols.map((w) => Math.round((w / totalGridW) * 1000) / 10)
+      ? inferredWidths.map((w) => Math.round((w / totalGridW) * 1000) / 10)
       : undefined;
 
   const rows: DocxTableRow[] = [];
   const activeVerticalMerges = new Map<number, DocxTableCell>();
 
-  for (const trNode of childElements(tblNode, "tr")) {
+  const collectCellParagraphs = (container: XmlNode, out: DocxParagraphBlock[]) => {
+    for (const c of expandAlternateContent(container.children)) {
+      if (c.local === "p") {
+        out.push(parseDocxParagraph(zip, c, parsedStyles, numbering, numCounters, rels, mediaState));
+      } else if (c.local === "tbl") {
+        for (const nestedP of collectDescendants(c, "p")) {
+          out.push(parseDocxParagraph(zip, nestedP, parsedStyles, numbering, numCounters, rels, mediaState));
+        }
+      } else if (c.local === "sdt") {
+        const sdtContent = firstChild(c, "sdtContent");
+        if (sdtContent) collectCellParagraphs(sdtContent, out);
+      }
+    }
+  };
+
+  for (const trNode of trNodes) {
     const trPr = firstChild(trNode, "trPr");
     const isHeader = Boolean(firstChild(trPr, "tblHeader"));
+    const gridBefore = Math.max(0, numAttr(firstChild(trPr, "gridBefore"), "val") ?? 0);
     const cells: DocxTableCell[] = [];
     const rawCellGrid: DocxTableRawCellInfo[] = [];
-    let colCursor = 0;
+    let colCursor = gridBefore;
     let rawCellIndex = 0;
 
     for (const tcNode of childElements(trNode, "tc")) {
@@ -917,9 +1015,8 @@ function parseDocxTable(
           : ("continue" as const)
         : undefined;
 
-      const blocks = childElements(tcNode, "p").map((p) =>
-        parseDocxParagraph(zip, p, styles, numbering, numCounters, rels, mediaState),
-      );
+      const blocks: DocxParagraphBlock[] = [];
+      collectCellParagraphs(tcNode, blocks);
       const plainCellText = blocks
         .map((b) =>
           b.runs
@@ -1096,6 +1193,13 @@ export function parseDocxBuffer(buf: Buffer): RealDocxView {
       } else if (child.local === "sdt") {
         const sdtContent = firstChild(child, "sdtContent");
         if (sdtContent) processBodyContainer(sdtContent);
+      } else if (
+        child.local === "ins" ||
+        child.local === "moveTo" ||
+        child.local === "smartTag" ||
+        child.local === "customXml"
+      ) {
+        processBodyContainer(child);
       }
     }
   };
@@ -1133,6 +1237,8 @@ interface TextStyleLevelDefault {
   fontSizePt?: number;
   color?: string;
   fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
   align?: "left" | "center" | "right" | "justify";
 }
 
@@ -1143,11 +1249,23 @@ interface MasterTextStyles {
 }
 
 interface PlaceholderDefaults {
+  phType?: string;
   xfrm?: RawXfrm;
   defaultFontSizePt?: number;
   defaultAlign?: "left" | "center" | "right" | "justify";
   defaultColor?: string;
   defaultFontFamily?: string;
+  levels?: Map<number, TextStyleLevelDefault>;
+}
+
+function resolvePptxThemeFont(
+  typeface: string | undefined,
+  theme?: ParsedTheme,
+): string | undefined {
+  if (!typeface) return undefined;
+  if (typeface.startsWith("+mj-")) return theme?.majorFont ?? undefined;
+  if (typeface.startsWith("+mn-")) return theme?.minorFont ?? undefined;
+  return typeface;
 }
 
 function readXfrm(xfrmNode: XmlNode | undefined): RawXfrm | undefined {
@@ -1221,6 +1339,7 @@ function parsePptxFill(
 function parseListStyleLevels(
   listStyleNode: XmlNode | undefined,
   themeColors: Record<string, string>,
+  theme?: ParsedTheme,
 ): Map<number, TextStyleLevelDefault> {
   const map = new Map<number, TextStyleLevelDefault>();
   if (!listStyleNode) return map;
@@ -1230,7 +1349,11 @@ function parseListStyleLevels(
     const defRPr = firstChild(lvlPr, "defRPr");
     const sz = numAttr(defRPr, "sz");
     const color = resolveDrawingColor(firstChild(defRPr, "solidFill"), themeColors);
-    const fontFamily = attrVal(firstChild(defRPr, "latin"), "typeface");
+    const fontFamily = resolvePptxThemeFont(attrVal(firstChild(defRPr, "latin"), "typeface"), theme);
+    const bRaw = attrVal(defRPr, "b");
+    const iRaw = attrVal(defRPr, "i");
+    const bold = bRaw === "1" || bRaw === "true" ? true : bRaw === "0" || bRaw === "false" ? false : undefined;
+    const italic = iRaw === "1" || iRaw === "true" ? true : iRaw === "0" || iRaw === "false" ? false : undefined;
     const algnRaw = attrVal(lvlPr, "algn");
     const align =
       algnRaw === "l"
@@ -1246,6 +1369,8 @@ function parseListStyleLevels(
       ...(sz ? { fontSizePt: sz / 100 } : {}),
       ...(color ? { color } : {}),
       ...(fontFamily ? { fontFamily } : {}),
+      ...(bold !== undefined ? { bold } : {}),
+      ...(italic !== undefined ? { italic } : {}),
       ...(align ? { align } : {}),
     });
   }
@@ -1256,6 +1381,7 @@ function parseMasterTextStyles(
   zip: AdmZip,
   masterPath: string,
   themeColors: Record<string, string>,
+  theme?: ParsedTheme,
 ): MasterTextStyles {
   const empty: MasterTextStyles = {
     titleStyle: new Map(),
@@ -1268,9 +1394,9 @@ function parseMasterTextStyles(
   const txStyles = doc ? firstChild(doc, "txStyles") : undefined;
   if (!txStyles) return empty;
   return {
-    titleStyle: parseListStyleLevels(firstChild(txStyles, "titleStyle"), themeColors),
-    bodyStyle: parseListStyleLevels(firstChild(txStyles, "bodyStyle"), themeColors),
-    otherStyle: parseListStyleLevels(firstChild(txStyles, "otherStyle"), themeColors),
+    titleStyle: parseListStyleLevels(firstChild(txStyles, "titleStyle"), themeColors, theme),
+    bodyStyle: parseListStyleLevels(firstChild(txStyles, "bodyStyle"), themeColors, theme),
+    otherStyle: parseListStyleLevels(firstChild(txStyles, "otherStyle"), themeColors, theme),
   };
 }
 
@@ -1283,6 +1409,8 @@ function parsePptxTextBody(
   defaultColor?: string,
   defaultFontFamily?: string,
   masterLevels?: Map<number, TextStyleLevelDefault>,
+  theme?: ParsedTheme,
+  placeholderLevels?: Map<number, TextStyleLevelDefault>,
 ): {
   paragraphs: PptxParagraph[];
   verticalAlign?: "top" | "middle" | "bottom";
@@ -1305,7 +1433,7 @@ function parsePptxTextBody(
       }
     : undefined;
 
-  const lstStyleLevels = parseListStyleLevels(firstChild(txBody, "lstStyle"), themeColors);
+  const lstStyleLevels = parseListStyleLevels(firstChild(txBody, "lstStyle"), themeColors, theme);
   const autoNumCounters = new Map<number, number>();
   const paragraphs: PptxParagraph[] = [];
 
@@ -1313,11 +1441,12 @@ function parsePptxTextBody(
     const pPr = firstChild(pNode, "pPr");
     const lvl = numAttr(pPr, "lvl") ?? 0;
     const lstDef = lstStyleLevels.get(lvl);
+    const phDef = placeholderLevels?.get(lvl);
     const masterDef = masterLevels?.get(lvl);
 
     const algnRaw = attrVal(pPr, "algn");
     let align: PptxParagraph["align"] =
-      lstDef?.align ?? defaultAlign ?? masterDef?.align;
+      lstDef?.align ?? phDef?.align ?? defaultAlign ?? masterDef?.align;
     if (algnRaw === "l") align = "left";
     else if (algnRaw === "ctr") align = "center";
     else if (algnRaw === "r") align = "right";
@@ -1341,18 +1470,31 @@ function parsePptxTextBody(
     const paraDefaultSz =
       (numAttr(defRPr, "sz") ? numAttr(defRPr, "sz")! / 100 : undefined) ??
       lstDef?.fontSizePt ??
+      phDef?.fontSizePt ??
       defaultFontSizePt ??
       masterDef?.fontSizePt;
     const paraDefaultColor =
       resolveDrawingColor(firstChild(defRPr, "solidFill"), themeColors) ??
       lstDef?.color ??
+      phDef?.color ??
       defaultColor ??
       masterDef?.color;
     const paraDefaultFont =
-      attrVal(firstChild(defRPr, "latin"), "typeface") ??
+      resolvePptxThemeFont(attrVal(firstChild(defRPr, "latin"), "typeface"), theme) ??
       lstDef?.fontFamily ??
+      phDef?.fontFamily ??
       defaultFontFamily ??
       masterDef?.fontFamily;
+    const defBoldRaw = attrVal(defRPr, "b");
+    const paraDefaultBold =
+      defBoldRaw !== undefined
+        ? defBoldRaw === "1" || defBoldRaw === "true"
+        : lstDef?.bold ?? phDef?.bold ?? masterDef?.bold;
+    const defItalicRaw = attrVal(defRPr, "i");
+    const paraDefaultItalic =
+      defItalicRaw !== undefined
+        ? defItalicRaw === "1" || defItalicRaw === "true"
+        : lstDef?.italic ?? phDef?.italic ?? masterDef?.italic;
 
     const endParaRPr = firstChild(pNode, "endParaRPr");
     const endSz = numAttr(endParaRPr, "sz");
@@ -1375,15 +1517,21 @@ function parsePptxTextBody(
         const href = rel?.external ? sanitizeExternalHref(rel.target) : undefined;
         const uAttr = attrVal(rPr, "u");
         const strikeAttr = attrVal(rPr, "strike");
+        const bAttr = attrVal(rPr, "b");
+        const iAttr = attrVal(rPr, "i");
+        const runBold =
+          bAttr !== undefined ? bAttr === "1" || bAttr === "true" : paraDefaultBold;
+        const runItalic =
+          iAttr !== undefined ? iAttr === "1" || iAttr === "true" : paraDefaultItalic;
 
         const runStyle = cleanStyle({
-          bold: attrVal(rPr, "b") === "1",
-          italic: attrVal(rPr, "i") === "1",
+          bold: runBold,
+          italic: runItalic,
           underline: Boolean(uAttr && uAttr !== "none"),
           strike: Boolean(strikeAttr && strikeAttr !== "noStrike"),
           color: col,
           fontSizePt,
-          fontFamily: attrVal(latin, "typeface") ?? paraDefaultFont,
+          fontFamily: resolvePptxThemeFont(attrVal(latin, "typeface"), theme) ?? paraDefaultFont,
           href,
         });
 
@@ -1393,6 +1541,8 @@ function parsePptxTextBody(
         }
       } else if (child.local === "br") {
         runs.push({ kind: "break" });
+      } else if (child.local === "tab") {
+        runs.push({ kind: "tab" });
       }
     }
 
@@ -1415,6 +1565,7 @@ function parsePlaceholderMapInto(
   themeColors: Record<string, string>,
   map: Map<string, PlaceholderDefaults>,
   overrideExisting: boolean,
+  theme?: ParsedTheme,
 ): void {
   const xml = readZipEntryText(zip, partPath);
   if (!xml) return;
@@ -1430,33 +1581,37 @@ function parsePlaceholderMapInto(
     const xfrm = readXfrm(firstChild(firstChild(sp, "spPr"), "xfrm"));
 
     const lstStyle = firstChild(firstChild(sp, "txBody"), "lstStyle");
-    const lvl1 = firstChild(lstStyle, "lvl1pPr");
-    const defRPr = firstChild(lvl1, "defRPr");
-    const sz = numAttr(defRPr, "sz");
-    const defaultColor = resolveDrawingColor(firstChild(defRPr, "solidFill"), themeColors);
-    const defaultFontFamily = attrVal(firstChild(defRPr, "latin"), "typeface");
-    const algnRaw = attrVal(lvl1, "algn");
-    const defaultAlign =
-      algnRaw === "ctr" ? "center" : algnRaw === "r" ? "right" : algnRaw === "l" ? "left" : undefined;
+    const levels = parseListStyleLevels(lstStyle, themeColors, theme);
+    const lvl1 = levels.get(0);
 
     const entry: PlaceholderDefaults = {
+      phType,
       xfrm,
-      defaultFontSizePt: sz ? sz / 100 : undefined,
-      defaultAlign,
-      defaultColor,
-      defaultFontFamily,
+      defaultFontSizePt: lvl1?.fontSizePt,
+      defaultAlign: lvl1?.align,
+      defaultColor: lvl1?.color,
+      defaultFontFamily: lvl1?.fontFamily,
+      ...(levels.size > 0 ? { levels } : {}),
     };
     const mergeInto = (key: string) => {
       const prev = map.get(key);
       if (!prev) {
         map.set(key, entry);
       } else if (overrideExisting) {
+        const mergedLevels = new Map<number, TextStyleLevelDefault>(prev.levels ?? []);
+        if (entry.levels) {
+          for (const [lvl, val] of entry.levels) {
+            mergedLevels.set(lvl, { ...(mergedLevels.get(lvl) ?? {}), ...val });
+          }
+        }
         map.set(key, {
+          phType: entry.phType ?? prev.phType,
           xfrm: entry.xfrm ?? prev.xfrm,
           defaultFontSizePt: entry.defaultFontSizePt ?? prev.defaultFontSizePt,
           defaultAlign: entry.defaultAlign ?? prev.defaultAlign,
           defaultColor: entry.defaultColor ?? prev.defaultColor,
           defaultFontFamily: entry.defaultFontFamily ?? prev.defaultFontFamily,
+          ...(mergedLevels.size > 0 ? { levels: mergedLevels } : {}),
         });
       }
     };
@@ -1592,6 +1747,7 @@ function parsePptxTreeNodes(
   slideCx: number,
   slideCy: number,
   groupAncestors: XmlNode[] = [],
+  theme?: ParsedTheme,
 ): PptxElement[] {
   const elements: PptxElement[] = [];
 
@@ -1618,6 +1774,7 @@ function parsePptxTreeNodes(
           slideCx,
           slideCy,
           [...groupAncestors, node],
+          theme,
         ),
       );
       continue;
@@ -1696,7 +1853,7 @@ function parsePptxTreeNodes(
       const headEnd = attrVal(firstChild(ln, "headEnd"), "type");
       const tailEnd = attrVal(firstChild(ln, "tailEnd"), "type");
 
-      const blipFill = firstChild(spPr, "blipFill");
+      const blipFill = firstChild(spPr, "blipFill") ?? firstChild(node, "blipFill");
       if (blipFill) {
         const blip = firstChild(blipFill, "blip");
         const embedId = blip?.attrs["r:embed"] || blip?.attrs.embed;
@@ -1712,7 +1869,7 @@ function parsePptxTreeNodes(
         }
       }
 
-      const phType = attrVal(ph, "type");
+      const phType = attrVal(ph, "type") ?? phDefaults?.phType;
       const masterLevels =
         phType === "title" || phType === "ctrTitle"
           ? masterTxStyles.titleStyle
@@ -1743,6 +1900,8 @@ function parsePptxTreeNodes(
         phDefaults?.defaultColor ?? masterLevels.get(0)?.color,
         phDefaults?.defaultFontFamily ?? masterLevels.get(0)?.fontFamily,
         masterLevels,
+        theme,
+        phDefaults?.levels,
       );
 
       const hasVisibleText = parsedBody.paragraphs.some((p) =>
@@ -1859,15 +2018,21 @@ function parsePptxTreeNodes(
           const anchor = attrVal(tcPr, "anchor");
           const verticalAlign: PptxTableCell["verticalAlign"] =
             anchor === "ctr" ? "middle" : anchor === "b" ? "bottom" : "top";
-          const borderColor = resolveDrawingColor(
-            firstChild(firstChild(tcPr, "lnB"), "solidFill"),
-            themeColors,
-          );
+          const borderColor =
+            resolveDrawingColor(firstChild(firstChild(tcPr, "lnB"), "solidFill"), themeColors) ??
+            resolveDrawingColor(firstChild(firstChild(tcPr, "lnT"), "solidFill"), themeColors) ??
+            resolveDrawingColor(firstChild(firstChild(tcPr, "lnL"), "solidFill"), themeColors) ??
+            resolveDrawingColor(firstChild(firstChild(tcPr, "lnR"), "solidFill"), themeColors);
           const parsedBody = parsePptxTextBody(
             firstChild(tc, "txBody"),
             themeColors,
             rels,
             12,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            theme,
           );
           rowCells.push({
             colSpan,
@@ -1926,7 +2091,8 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
       }
     }
   }
-  const { colors: themeColors } = parseThemeColors(zip, themePath);
+  const parsedTheme = parseThemeColors(zip, themePath);
+  const themeColors = parsedTheme.colors;
 
   const orderedSlidePaths: string[] = [];
   const sldIdLst = firstChild(presDoc, "sldIdLst");
@@ -1968,11 +2134,11 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
     }
     return hit;
   };
-  const themeCache = new Map<string, Record<string, string>>();
-  const getCachedTheme = (tPath: string): Record<string, string> => {
+  const themeCache = new Map<string, ParsedTheme>();
+  const getCachedTheme = (tPath: string): ParsedTheme => {
     let hit = themeCache.get(tPath);
     if (!hit) {
-      hit = parseThemeColors(zip, tPath).colors;
+      hit = parseThemeColors(zip, tPath);
       themeCache.set(tPath, hit);
     }
     return hit;
@@ -2023,7 +2189,8 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
       bodyStyle: new Map(),
       otherStyle: new Map(),
     };
-    let slideThemeColors = themeColors;
+    let slideTheme = parsedTheme;
+    let resolvedThemePath = themePath;
 
     if (masterPath) {
       const masterRels = getCachedRels(getPartRelsPath(masterPath));
@@ -2031,34 +2198,35 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
         if (!rel.external && rel.type.endsWith("/theme")) {
           const mTheme = resolveZipTarget(masterPath, rel.target);
           if (mTheme) {
-            slideThemeColors = getCachedTheme(mTheme);
+            resolvedThemePath = mTheme;
+            slideTheme = getCachedTheme(mTheme);
           }
           break;
         }
       }
-      const mStyleKey = `${masterPath}:${themePath}`;
+      const mStyleKey = `${masterPath}:${resolvedThemePath}`;
       let cachedTx = masterTxStylesCache.get(mStyleKey);
       if (!cachedTx) {
-        cachedTx = parseMasterTextStyles(zip, masterPath, slideThemeColors);
+        cachedTx = parseMasterTextStyles(zip, masterPath, slideTheme.colors, slideTheme);
         masterTxStylesCache.set(mStyleKey, cachedTx);
       }
       masterTxStyles = cachedTx;
 
-      const mPhKey = `master:${masterPath}`;
+      const mPhKey = `master:${masterPath}:${resolvedThemePath}`;
       let masterPh = placeholdersCache.get(mPhKey);
       if (!masterPh) {
         masterPh = new Map<string, PlaceholderDefaults>();
-        parsePlaceholderMapInto(zip, masterPath, slideThemeColors, masterPh, false);
+        parsePlaceholderMapInto(zip, masterPath, slideTheme.colors, masterPh, false, slideTheme);
         placeholdersCache.set(mPhKey, masterPh);
       }
       for (const [k, v] of masterPh) placeholders.set(k, v);
     }
     if (layoutPath) {
-      const lPhKey = `layout:${layoutPath}`;
+      const lPhKey = `layout:${layoutPath}:${resolvedThemePath}`;
       let layoutPh = placeholdersCache.get(lPhKey);
       if (!layoutPh) {
         layoutPh = new Map<string, PlaceholderDefaults>();
-        parsePlaceholderMapInto(zip, layoutPath, slideThemeColors, layoutPh, true);
+        parsePlaceholderMapInto(zip, layoutPath, slideTheme.colors, layoutPh, true, slideTheme);
         placeholdersCache.set(lPhKey, layoutPh);
       }
       for (const [k, v] of layoutPh) {
@@ -2066,6 +2234,8 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
         placeholders.set(k, existing ? { ...existing, ...v } : v);
       }
     }
+
+    const slideThemeColors = slideTheme.colors;
 
     // Background cascade: slide -> slideLayout -> slideMaster
     let bgInfo = parseSlideBackground(
@@ -2113,6 +2283,8 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
       mediaState,
       slideCx,
       slideCy,
+      [],
+      slideTheme,
     );
 
     let notes: string | undefined;
@@ -2156,13 +2328,23 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
 function extractPdfInfoString(headerSample: string, key: string): string | undefined {
   const re = new RegExp(`/${key}\\s*\\(([^()]{1,200})\\)`);
   const match = re.exec(headerSample);
-  if (!match) return undefined;
-  return (
-    match[1]
-      .replace(/\\([()\\])/g, "$1")
-      .replace(/[\x00-\x1f]/g, " ")
-      .trim() || undefined
-  );
+  if (match) {
+    return (
+      decodePdfStringLiteral(match[1])
+        .replace(/[\x00-\x1f]/g, " ")
+        .trim() || undefined
+    );
+  }
+  const hexRe = new RegExp(`/${key}\\s*<([0-9A-Fa-f\\s]{2,400})>`);
+  const hexMatch = hexRe.exec(headerSample);
+  if (hexMatch) {
+    return (
+      decodePdfHexString(hexMatch[1])
+        .replace(/[\x00-\x1f]/g, " ")
+        .trim() || undefined
+    );
+  }
+  return undefined;
 }
 
 function capExtractedText(s: string, max = 50_000): string {
@@ -2230,22 +2412,45 @@ function extractTextFromContentStream(
   const btChunks = content.split(/\bET\b/);
   for (const chunk of btChunks) {
     const parts: string[] = [];
-    const parenRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
-    let pm: RegExpExecArray | null;
-    while ((pm = parenRe.exec(chunk)) !== null) {
-      const t = decodePdfStringLiteral(pm[1]);
-      if (t && /[^\s]/.test(t)) parts.push(t);
+    // Parse TJ arrays (strings + kerning numbers), Tj/single strings, hex strings, and line-break operators
+    const tokenRe = /\[([^\]]*)\]\s*TJ|\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>|\b(?:T\*|TD|Td)\b/g;
+    let tm: RegExpExecArray | null;
+    while ((tm = tokenRe.exec(chunk)) !== null) {
+      if (tm[1] !== undefined) {
+        // TJ array: [(hel) -200 (lo)] TJ
+        const innerRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g;
+        let im: RegExpExecArray | null;
+        while ((im = innerRe.exec(tm[1])) !== null) {
+          if (im[1] !== undefined) {
+            const t = decodePdfStringLiteral(im[1]);
+            if (t) parts.push(t);
+          } else if (im[2] !== undefined) {
+            const t = decodePdfHexString(im[2]);
+            if (t) parts.push(t);
+          } else if (im[3] !== undefined) {
+            const kern = Number(im[3]);
+            if (Number.isFinite(kern) && kern < -180 && parts.length > 0 && !parts[parts.length - 1].endsWith(" ")) {
+              parts.push(" ");
+            }
+          }
+        }
+      } else if (tm[2] !== undefined) {
+        const t = decodePdfStringLiteral(tm[2]);
+        if (t && /[^\s]/.test(t)) parts.push(t);
+      } else if (tm[3] !== undefined) {
+        const t = decodePdfHexString(tm[3]);
+        if (t && /[^\s]/.test(t)) parts.push(t);
+      } else {
+        // T* / Td / TD newline hint
+        if (parts.length > 0 && !/\s$/.test(parts[parts.length - 1])) {
+          parts.push(" ");
+        }
+      }
     }
 
-    const hexRe = /<([0-9A-Fa-f\s]+)>/g;
-    let hm: RegExpExecArray | null;
-    while ((hm = hexRe.exec(chunk)) !== null) {
-      const t = decodePdfHexString(hm[1]);
-      if (t && /[^\s]/.test(t)) parts.push(t);
-    }
-
-    if (parts.length > 0) {
-      blocks.push(parts.join(""));
+    const joined = parts.join("").trim();
+    if (joined) {
+      blocks.push(joined);
     }
   }
 
@@ -2254,6 +2459,60 @@ function extractTextFromContentStream(
 
 const MAX_PDF_SCAN_BYTES = 16 * 1024 * 1024;
 const MAX_PDF_TEXT_ACCUM_CHARS = 100_000;
+
+function collectPdfPageIdsInOrder(objBodies: Map<number, string>): number[] {
+  const ordered: number[] = [];
+  const visited = new Set<number>();
+
+  // Find root /Pages object via /Catalog -> /Pages N 0 R, or direct /Type /Pages without /Parent
+  let rootPagesId: number | undefined;
+  for (const [id, body] of objBodies.entries()) {
+    if (/\/Type\s*\/Catalog\b/.test(body)) {
+      const m = /\/Pages\s+(\d+)\s+\d+\s+R/.exec(body);
+      if (m) {
+        rootPagesId = Number(m[1]);
+        break;
+      }
+    }
+  }
+  if (rootPagesId === undefined) {
+    for (const [id, body] of objBodies.entries()) {
+      if (/\/Type\s*\/Pages\b/.test(body) && !/\/Parent\s+\d+\s+\d+\s+R/.test(body)) {
+        rootPagesId = id;
+        break;
+      }
+    }
+  }
+
+  const walk = (objId: number) => {
+    if (visited.has(objId) || ordered.length >= 2000) return;
+    visited.add(objId);
+    const body = objBodies.get(objId);
+    if (!body) return;
+    if (/\/Type\s*\/Page\b(?!s)/.test(body)) {
+      ordered.push(objId);
+      return;
+    }
+    const kidsMatch = /\/Kids\s*\[([^\]]*)\]/.exec(body);
+    if (kidsMatch) {
+      for (const m of kidsMatch[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
+        walk(Number(m[1]));
+      }
+    }
+  };
+
+  if (rootPagesId !== undefined) {
+    walk(rootPagesId);
+  }
+  if (ordered.length === 0) {
+    for (const [id, body] of objBodies.entries()) {
+      if (/\/Type\s*\/Page\b(?!s)/.test(body)) {
+        ordered.push(id);
+      }
+    }
+  }
+  return ordered;
+}
 
 async function extractPdfPagesFromBuffer(
   buf: Buffer,
@@ -2274,14 +2533,17 @@ async function extractPdfPagesFromBuffer(
     objBodies.set(Number(om[1]), om[2]);
   }
 
+  const orderedPageIds = collectPdfPageIdsInOrder(objBodies);
   const pages: Array<{ pageNumber: number; text: string }> = [];
   let pageCounter = 0;
   let totalChars = 0;
 
-  for (const body of objBodies.values()) {
-    if (!/\/Type\s*\/Page\b(?!s)/.test(body)) continue;
+  for (const pageId of orderedPageIds) {
+    const body = objBodies.get(pageId);
+    if (!body) continue;
     pageCounter++;
     if (totalChars >= MAX_PDF_TEXT_ACCUM_CHARS) {
+      pages.push({ pageNumber: pageCounter, text: "" });
       continue;
     }
     const contentRefs: number[] = [];
@@ -2740,10 +3002,41 @@ function parsePageRangeFilter(raw?: string): { start: number; end: number } | nu
   return { start, end };
 }
 
-function computePptxSlideDiagnostics(elements: Array<PptxShapeElement & { elementIndex: number }>) {
+function parseHexRgb(color?: string): [number, number, number] | null {
+  if (!color) return null;
+  const m = /^#([0-9a-fA-F]{6})$/.exec(color.trim());
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function relativeLuminance(rgb: [number, number, number]): number {
+  const linear = rgb.map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function contrastRatio(hexA: string, hexB: string): number | null {
+  const a = parseHexRgb(hexA);
+  const b = parseHexRgb(hexB);
+  if (!a || !b) return null;
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function computePptxSlideDiagnostics(
+  elements: Array<PptxShapeElement & { elementIndex: number }>,
+  slideWidthPx = 960,
+  slideHeightPx = 540,
+) {
   const outOfBounds: Array<{ elementIndex: number; reason: string }> = [];
   const smallText: Array<{ elementIndex: number; fontSizePt: number }> = [];
   const overlaps: Array<{ a: number; b: number }> = [];
+  const textOverflow: Array<{ elementIndex: number; estimatedLines: number; capacityLines: number }> = [];
+  const lowContrast: Array<{ elementIndex: number; fill: string; textColor: string; ratio: number }> = [];
 
   for (const el of elements) {
     const { leftPct, topPct, widthPct, heightPct } = el.frame;
@@ -2753,12 +3046,47 @@ function computePptxSlideDiagnostics(elements: Array<PptxShapeElement & { elemen
         reason: `frame (${leftPct.toFixed(1)}%,${topPct.toFixed(1)}% +${widthPct.toFixed(1)}%x${heightPct.toFixed(1)}%) exceeds slide bounds`,
       });
     }
+    let maxFontPt = 14;
+    let totalChars = 0;
+    let firstTextColor: string | undefined;
     for (const p of el.paragraphs) {
       for (const r of p.runs) {
-        if (r.kind === "text" && r.style?.fontSizePt !== undefined && r.style.fontSizePt < 10 && r.text.trim()) {
-          smallText.push({ elementIndex: el.elementIndex, fontSizePt: r.style.fontSizePt });
-          break;
+        if (r.kind === "text" && r.text.trim()) {
+          totalChars += r.text.length;
+          if (r.style?.fontSizePt !== undefined) {
+            if (r.style.fontSizePt < 10) {
+              smallText.push({ elementIndex: el.elementIndex, fontSizePt: r.style.fontSizePt });
+            }
+            maxFontPt = Math.max(maxFontPt, r.style.fontSizePt);
+          }
+          firstTextColor ??= r.style?.color;
         }
+      }
+    }
+    if (totalChars > 0 && widthPct > 2 && heightPct > 2) {
+      const boxW = (widthPct / 100) * slideWidthPx;
+      const boxH = (heightPct / 100) * slideHeightPx;
+      const charW = Math.max(4, maxFontPt * 0.55);
+      const lineH = Math.max(10, maxFontPt * 1.35);
+      const charsPerLine = Math.max(1, Math.floor(boxW / charW));
+      const estimatedLines = el.paragraphs.reduce((acc, p) => {
+        const pLen = runsToPlainText(p.runs).length;
+        return acc + Math.max(1, Math.ceil(pLen / charsPerLine));
+      }, 0);
+      const capacityLines = Math.max(1, Math.floor(boxH / lineH));
+      if (estimatedLines > capacityLines + 1) {
+        textOverflow.push({ elementIndex: el.elementIndex, estimatedLines, capacityLines });
+      }
+    }
+    if (el.fillColor && firstTextColor) {
+      const ratio = contrastRatio(el.fillColor, firstTextColor);
+      if (ratio !== null && ratio < 2.2) {
+        lowContrast.push({
+          elementIndex: el.elementIndex,
+          fill: el.fillColor,
+          textColor: firstTextColor,
+          ratio: Number(ratio.toFixed(2)),
+        });
       }
     }
   }
@@ -2779,8 +3107,16 @@ function computePptxSlideDiagnostics(elements: Array<PptxShapeElement & { elemen
     }
   }
 
-  if (outOfBounds.length === 0 && smallText.length === 0 && overlaps.length === 0) return undefined;
-  return { outOfBounds, overlaps, smallText };
+  if (
+    outOfBounds.length === 0 &&
+    smallText.length === 0 &&
+    overlaps.length === 0 &&
+    textOverflow.length === 0 &&
+    lowContrast.length === 0
+  ) {
+    return undefined;
+  }
+  return { outOfBounds, overlaps, smallText, textOverflow, lowContrast };
 }
 
 /**
@@ -2902,6 +3238,18 @@ export function summarizeOfficeRealView(
       }
       return { type: "pageBreak" as const, bodyIndex };
     });
+    const pageBreaks = blocks.filter((b) => b.type === "pageBreak").length;
+    const totalWordEstimate = blocks.reduce((acc, b) => {
+      if (b.type === "paragraph") return acc + b.text.split(/\s+/).filter(Boolean).length;
+      if (b.type === "table") {
+        return acc + b.rows.flat().join(" ").split(/\s+/).filter(Boolean).length;
+      }
+      return acc;
+    }, 0);
+    const estimatedPages = Math.max(1, pageBreaks + 1, Math.ceil(totalWordEstimate / 420));
+    const wideTables = blocks
+      .filter((b): b is Extract<typeof blocks[number], { type: "table" }> => b.type === "table" && b.colCount >= 8)
+      .map((b) => ({ tableIndex: b.tableIndex, colCount: b.colCount }));
     return {
       kind: "docx" as const,
       path: relPath,
@@ -2914,6 +3262,11 @@ export function summarizeOfficeRealView(
       tableCount: tableIndex,
       mediaCount: view.mediaCount,
       truncated: view.truncated,
+      diagnostics: {
+        estimatedPages,
+        ...(wideTables.length > 0 ? { wideTables } : {}),
+        ...(paragraphIndex === 0 && tableIndex === 0 ? { emptyDocument: true } : {}),
+      },
       blocks,
     };
   }
@@ -2985,7 +3338,11 @@ export function summarizeOfficeRealView(
           series: el.series,
         };
       });
-      const diagnostics = computePptxSlideDiagnostics(shapeRefs);
+      const diagnostics = computePptxSlideDiagnostics(
+        shapeRefs,
+        view.slideWidthPx,
+        view.slideHeightPx,
+      );
       return {
         slideIndex: slide.index,
         backgroundColor: slide.backgroundColor,
@@ -5088,7 +5445,7 @@ function findTopLevelSlideElementSpans(slideXml: string): Array<XmlElementSpan &
       const hasFillOrLine =
         /<a:(?:solidFill|gradFill|ln)\b/.test(slice) ||
         /<p:blipFill\b/.test(slice) ||
-        /<p:fillRef\b[^>]*\bidx="[1-9]/.test(slice);
+        /<(?:a|p):fillRef\b[^>]*\bidx="[1-9]/.test(slice);
       return hasText || hasFillOrLine;
     }
     return true;
@@ -5497,7 +5854,10 @@ export async function editPptxDeck(
         op.widthPct !== undefined ||
         op.heightPct !== undefined
       ) {
-        const xfrmSpans = findBalancedElementSpans(elXml, "a:xfrm");
+        const xfrmSpans =
+          findBalancedElementSpans(elXml, "a:xfrm").length > 0
+            ? findBalancedElementSpans(elXml, "a:xfrm")
+            : findBalancedElementSpans(elXml, "p:xfrm");
         if (xfrmSpans.length > 0) {
           let xfrmXml = elXml.slice(xfrmSpans[0].start, xfrmSpans[0].end);
           if (op.leftPct !== undefined) {

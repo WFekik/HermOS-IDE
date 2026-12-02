@@ -542,5 +542,18 @@ describe("Live Office tools (office_inspect, office_edit_docx, office_edit_pptx,
     const skillRes = await runTool("load_skill", { name: "office-documents" }, ctx);
     expect(skillRes.ok).toBe(true);
     expect((skillRes.result as { name: string }).name).toBe("office-documents");
+    expect((skillRes.result as { instructions: string }).instructions).toContain("visual: true");
+
+    // 4. office_inspect with visual=true returns visualRender + toolchain + renderedPages without breaking default inspect
+    const visualInspect = await runTool("office_inspect", { path: "out/kpi-q1.xlsx", visual: true, maxPages: 2 }, ctx);
+    expect(visualInspect.ok).toBe(true);
+    const visObj = visualInspect.result as {
+      renderedPages: Array<{ pageNumber: number; dataUrl: string }>;
+      visualRender: { ok: boolean; method: string };
+      toolchain: { libreOfficeAvailable: boolean; pythonAvailable: boolean; pythonPackages: Record<string, boolean> };
+    };
+    expect(Array.isArray(visObj.renderedPages)).toBe(true);
+    expect(visObj.visualRender).toHaveProperty("method");
+    expect(visObj.toolchain).toHaveProperty("pythonPackages");
   });
 });
