@@ -47,8 +47,14 @@ import {
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 import { apiGet, apiPost, ApiRequestError } from "@/lib/api-client";
+import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import type { PluginDTO } from "@/lib/types";
+
+const MODAL_CONTENT_CLASS = "max-h-[85vh] flex flex-col gap-0 p-0 overflow-hidden";
+const MODAL_HEADER_CLASS = "shrink-0 border-b px-6 pt-5 pb-3 pe-10";
+const MODAL_BODY_CLASS = "min-h-0 flex-1 overflow-y-auto px-6 py-4";
+const MODAL_FOOTER_CLASS = "shrink-0 border-t px-6 py-4";
 
 interface PluginConfigField {
   key: string;
@@ -655,14 +661,14 @@ function StoreInstallDialog({
 
   return (
     <Dialog open={entry !== null} onOpenChange={(o) => !submitting && !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
+      <DialogContent className={cn("sm:max-w-md", MODAL_CONTENT_CLASS)}>
+        <DialogHeader className={MODAL_HEADER_CLASS}>
           <DialogTitle className="text-sm">{entry.title}</DialogTitle>
           <DialogDescription className="text-xs">
             {entry.manifest.description}
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        <div className={cn(MODAL_BODY_CLASS, "space-y-3")}>
           {(entry.manifest.configSchema ?? []).map((f) => (
             <div key={f.key} className="grid gap-1">
               <Label htmlFor={`cfg-${f.key}`} className="text-xs font-mono">
@@ -673,6 +679,9 @@ function StoreInstallDialog({
                 id={`cfg-${f.key}`}
                 type={f.secret ? "password" : "text"}
                 dir="ltr"
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
                 value={values[f.key] ?? ""}
                 onChange={(e) =>
                   setValues((prev) => ({ ...prev, [f.key]: e.target.value }))
@@ -688,7 +697,7 @@ function StoreInstallDialog({
             </p>
           )}
         </div>
-        <DialogFooter>
+        <DialogFooter className={MODAL_FOOTER_CLASS}>
           <Button variant="outline" onClick={onClose} disabled={submitting}>
             Cancel
           </Button>
@@ -771,20 +780,23 @@ function PluginConfigDialog({
 
   return (
     <Dialog open={plugin !== null} onOpenChange={(o) => !saving && !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
+      <DialogContent className={cn("sm:max-w-md", MODAL_CONTENT_CLASS)}>
+        <DialogHeader className={MODAL_HEADER_CLASS}>
           <DialogTitle className="text-sm">Configure {plugin.name}</DialogTitle>
           <DialogDescription className="text-xs">
             Secrets are AES-256-GCM encrypted at rest. Masked values (••••) remain unchanged unless replaced.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        <div className={cn(MODAL_BODY_CLASS, "space-y-3")}>
           {entries.map((entry, idx) => (
             <div key={entry.key} className="grid gap-1">
               <Label className="text-xs font-mono">{entry.key}</Label>
               <Input
                 type={entry.secret && !entry.value.startsWith("••••") ? "password" : "text"}
                 dir="ltr"
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
                 value={entry.value}
                 onChange={(e) => {
                   const val = e.target.value;
@@ -800,6 +812,9 @@ function PluginConfigDialog({
             <Input
               placeholder="NEW_KEY"
               dir="ltr"
+              spellCheck={false}
+              autoCorrect="off"
+              autoCapitalize="off"
               value={newKey}
               onChange={(e) => setNewKey(e.target.value)}
               className="font-mono text-xs"
@@ -808,13 +823,16 @@ function PluginConfigDialog({
               placeholder="Value"
               type="password"
               dir="ltr"
+              spellCheck={false}
+              autoCorrect="off"
+              autoCapitalize="off"
               value={newVal}
               onChange={(e) => setNewVal(e.target.value)}
               className="font-mono text-xs"
             />
           </div>
         </div>
-        <DialogFooter>
+        <DialogFooter className={MODAL_FOOTER_CLASS}>
           <Button variant="outline" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
@@ -881,14 +899,14 @@ function PluginTestDialog({
 
   return (
     <Dialog open={plugin !== null} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
+      <DialogContent className={cn("sm:max-w-md", MODAL_CONTENT_CLASS)}>
+        <DialogHeader className={MODAL_HEADER_CLASS}>
           <DialogTitle className="text-sm">Test Plugin: {plugin.name}</DialogTitle>
           <DialogDescription className="text-xs">
             Invoke a tool exposed by this plugin using its active encrypted config.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-3">
+        <div className={cn(MODAL_BODY_CLASS, "space-y-3")}>
           {tools.length > 1 && (
             <div className="flex flex-wrap gap-1">
               {tools.map((tool) => (
@@ -919,9 +937,14 @@ function PluginTestDialog({
           <div className="grid gap-1">
             <Label className="text-xs">Arguments (JSON)</Label>
             <Textarea
+              dir="ltr"
+              spellCheck={false}
+              autoCorrect="off"
+              autoCapitalize="off"
+              autoComplete="off"
               value={argsJson}
               onChange={(e) => setArgsJson(e.target.value)}
-              className="min-h-[80px] text-xs font-mono"
+              className="field-sizing-fixed min-h-[96px] max-h-48 resize-y overflow-y-auto text-xs font-mono"
             />
           </div>
           {output && (
@@ -930,7 +953,7 @@ function PluginTestDialog({
             </pre>
           )}
         </div>
-        <DialogFooter>
+        <DialogFooter className={MODAL_FOOTER_CLASS}>
           <Button variant="outline" size="sm" onClick={onClose}>
             Close
           </Button>
@@ -949,6 +972,27 @@ function PluginTestDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+function parseManifestObject(raw: string): {
+  parsed: Record<string, unknown> | null;
+  error: string | null;
+} {
+  if (!raw.trim()) {
+    return { parsed: null, error: "Manifest JSON cannot be empty." };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { parsed: null, error: "Manifest must be a JSON object." };
+    }
+    return { parsed: parsed as Record<string, unknown>, error: null };
+  } catch (err) {
+    return {
+      parsed: null,
+      error: err instanceof Error ? err.message : "Invalid JSON syntax",
+    };
+  }
 }
 
 function InstallPluginDialog({
@@ -975,6 +1019,20 @@ function InstallPluginDialog({
     }
   }, [open]);
 
+  const manifestValidation = React.useMemo(
+    () => (mode === "manifest" ? parseManifestObject(manifestJson) : { parsed: null, error: null }),
+    [mode, manifestJson],
+  );
+
+  const formatManifestJson = () => {
+    const { parsed, error } = parseManifestObject(manifestJson);
+    if (error || !parsed) {
+      toast.error(error ?? "Invalid JSON syntax");
+      return;
+    }
+    setManifestJson(JSON.stringify(parsed, null, 2));
+  };
+
   const submit = async () => {
     setSubmitting(true);
     try {
@@ -989,10 +1047,13 @@ function InstallPluginDialog({
           expectedSha256: sha256.trim() || undefined,
         });
       } else if (mode === "manifest") {
-        const parsed = JSON.parse(manifestJson);
+        if (manifestValidation.error || !manifestValidation.parsed) {
+          toast.error(manifestValidation.error ?? "Invalid JSON syntax");
+          return;
+        }
         await apiPost("/api/plugins/install", {
           mode: "manifest",
-          manifest: parsed,
+          manifest: manifestValidation.parsed,
           source: "custom-json",
         });
       }
@@ -1029,8 +1090,8 @@ function InstallPluginDialog({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !submitting && onOpenChange(o)}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
+      <DialogContent className={cn("sm:max-w-xl", MODAL_CONTENT_CLASS)}>
+        <DialogHeader className={MODAL_HEADER_CLASS}>
           <DialogTitle className="text-sm">Install HermOS Plugin</DialogTitle>
           <DialogDescription className="text-xs">
             Install a plugin bundle from GitHub, npm, a ZIP/JSON upload, or a hermos-plugin.json manifest.
@@ -1040,20 +1101,23 @@ function InstallPluginDialog({
         <Tabs
           value={mode}
           onValueChange={(v) => setMode(v as "url" | "upload" | "manifest")}
+          className="flex min-h-0 flex-1 flex-col gap-0"
         >
-          <TabsList className="w-full h-8">
-            <TabsTrigger value="url" className="flex-1 text-xs gap-1">
-              <Link2 className="size-3" /> GitHub / npm / URL
-            </TabsTrigger>
-            <TabsTrigger value="upload" className="flex-1 text-xs gap-1">
-              <Upload className="size-3" /> ZIP / JSON File
-            </TabsTrigger>
-            <TabsTrigger value="manifest" className="flex-1 text-xs gap-1">
-              <FileCode2 className="size-3" /> Manifest JSON
-            </TabsTrigger>
-          </TabsList>
+          <div className="shrink-0 border-b bg-muted/20 px-6 py-3">
+            <TabsList className="w-full h-8">
+              <TabsTrigger value="url" className="flex-1 text-xs gap-1">
+                <Link2 className="size-3" /> GitHub / npm / URL
+              </TabsTrigger>
+              <TabsTrigger value="upload" className="flex-1 text-xs gap-1">
+                <Upload className="size-3" /> ZIP / JSON File
+              </TabsTrigger>
+              <TabsTrigger value="manifest" className="flex-1 text-xs gap-1">
+                <FileCode2 className="size-3" /> Manifest JSON
+              </TabsTrigger>
+            </TabsList>
+          </div>
 
-          <div className="pt-3 space-y-3">
+          <div className={cn(MODAL_BODY_CLASS, "space-y-3")}>
             <TabsContent value="url" className="mt-0 space-y-2.5">
               <div className="grid gap-1">
                 <Label htmlFor="plug-url" className="text-xs">
@@ -1062,6 +1126,9 @@ function InstallPluginDialog({
                 <Input
                   id="plug-url"
                   dir="ltr"
+                  spellCheck={false}
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
                   placeholder="https://github.com/owner/repo or npm:@scope/hermos-plugin"
@@ -1075,6 +1142,9 @@ function InstallPluginDialog({
                 <Input
                   id="plug-sha"
                   dir="ltr"
+                  spellCheck={false}
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   value={sha256}
                   onChange={(e) => setSha256(e.target.value)}
                   placeholder="64-char hex checksum"
@@ -1099,22 +1169,45 @@ function InstallPluginDialog({
               </label>
             </TabsContent>
 
-            <TabsContent value="manifest" className="mt-0 space-y-1.5">
-              <Label htmlFor="plug-manifest-json" className="text-xs">
-                hermos-plugin.json
-              </Label>
+            <TabsContent value="manifest" className="mt-0 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="plug-manifest-json" className="text-xs">
+                  hermos-plugin.json
+                </Label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={formatManifestJson}
+                  disabled={submitting || Boolean(manifestValidation.error)}
+                >
+                  Format JSON
+                </Button>
+              </div>
               <Textarea
                 id="plug-manifest-json"
                 dir="ltr"
+                spellCheck={false}
+                autoCorrect="off"
+                autoCapitalize="off"
+                autoComplete="off"
+                wrap="off"
+                aria-invalid={Boolean(manifestValidation.error)}
                 value={manifestJson}
                 onChange={(e) => setManifestJson(e.target.value)}
-                className="min-h-[200px] text-xs font-mono"
+                className="field-sizing-fixed h-64 min-h-[160px] max-h-[42vh] w-full resize-y overflow-auto whitespace-pre text-xs font-mono leading-relaxed"
               />
+              {manifestValidation.error && (
+                <p role="alert" className="text-[11px] text-destructive">
+                  {manifestValidation.error}
+                </p>
+              )}
             </TabsContent>
           </div>
         </Tabs>
 
-        <DialogFooter>
+        <DialogFooter className={MODAL_FOOTER_CLASS}>
           <Button
             variant="outline"
             onClick={() => onOpenChange(false)}
@@ -1123,7 +1216,10 @@ function InstallPluginDialog({
             Cancel
           </Button>
           {mode !== "upload" && (
-            <Button onClick={submit} disabled={submitting}>
+            <Button
+              onClick={submit}
+              disabled={submitting || (mode === "manifest" && Boolean(manifestValidation.error))}
+            >
               {submitting ? (
                 <>
                   <Loader2 className="size-4 animate-spin" /> Installing...
