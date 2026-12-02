@@ -352,11 +352,20 @@ function SegmentedMessageRenderer({
         if (seg.kind === "text") {
           const isLiveText = streaming && seg === last;
           const rawContent = message.role === "user" ? formatUserMessageForDisplay(seg.content ?? "") : (seg.content ?? "");
-          const sanitized = cachedSanitize(rawContent, !isLiveText);
+          // For large live-streaming segments, skip whole-string sanitization per token;
+          // StreamingMarkdown sanitizes settled blocks once (cached) and only the active tail live.
+          const deferSanitizeToBlocks = isLiveText && rawContent.length > 1000;
+          const renderedContent = deferSanitizeToBlocks
+            ? rawContent
+            : cachedSanitize(rawContent, !isLiveText);
           return (
             <div key={seg.id} className="overflow-hidden">
-              <MarkdownContent content={sanitized} streaming={isLiveText} />
-              {isLiveText && sanitized.trim() !== "" && <StreamingCursor />}
+              <MarkdownContent
+                content={renderedContent}
+                streaming={isLiveText}
+                sanitizeBlocks={deferSanitizeToBlocks}
+              />
+              {isLiveText && renderedContent.trim() !== "" && <StreamingCursor />}
             </div>
           );
         }
@@ -437,7 +446,9 @@ function FlatMessageRenderer({ message }: { message: UIMessage }) {
     [message.id, message.content, message.role],
   );
   const extracted = extractThinkingAndContent(rawContent, message.thinking);
-  let thinking = extracted.thinking ? cachedSanitizeThinking(extracted.thinking) : undefined;
+  let thinking = extracted.thinking
+    ? cachedSanitizeThinking(extracted.thinking, !message.streaming)
+    : undefined;
   if (thinking && (thinking.length <= 3 || !/[a-zA-Z0-9]/.test(thinking))) {
     thinking = undefined;
   }
@@ -447,7 +458,7 @@ function FlatMessageRenderer({ message }: { message: UIMessage }) {
     message.role === "tool" ||
     /^\s*<tool_result/.test(extracted.content);
 
-  const sanitized = isToolLeak ? "" : cachedSanitize(extracted.content);
+  const sanitized = isToolLeak ? "" : cachedSanitize(extracted.content, !message.streaming);
   const isThinking =
     message.streaming && sanitized === "" && !hasToolCalls && !isToolLeak;
 
@@ -1862,65 +1873,148 @@ const ThinkingMarkdown = React.memo(
   function ThinkingMarkdown({ content, streaming }: { content: string; streaming?: boolean }) {
     const isStreaming = !!streaming;
     const trimmed = content?.trim();
-    const components = useMarkdownComponents(isStreaming);
+    const liveComponents = useMarkdownComponents(isStreaming);
+    const settledComponents = useMarkdownComponents(false);
     if (!trimmed) return null;
     return (
       <div className="text-[13px] text-muted-foreground/80 [&_p]:text-[13px] [&_ul]:text-[13px] [&_ol]:text-[13px]">
-        {isStreaming ? (
-          <StreamingThinkingMarkdown trimmed={trimmed} components={components} />
-        ) : (
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-            {preprocessContent(trimmed)}
-          </ReactMarkdown>
-        )}
+        <StreamingThinkingMarkdown
+          trimmed={trimmed}
+          liveComponents={liveComponents}
+          settledComponents={settledComponents}
+        />
       </div>
     );
   },
   (a, b) => a.content === b.content && !!a.streaming === !!b.streaming,
 );
 
-function splitMarkdownAtSafeBoundary(text: string): [string, string] {
-  if (text.length < 400) return ["", text];
-  const lines = text.split("\n");
+const BLOCK_CONTINUATION_RE = /^\s*(?:[-*+]|\d+[.)]|>|\|| {4}|\t)/;
+const SOFT_SPLIT_BLOCK_THRESHOLD = 2400;
+const BLOCK_SPLIT_MIN_LEN = 240;
+
+/**
+ * Split markdown into immutable settled blocks and a small active tail without
+ * allocating a full line array. Each settled block keeps an unchanged string
+ * identity across streaming tokens so React.memo skips re-parsing prior blocks.
+ */
+export function splitMarkdownIntoBlocks(text: string): { settled: string[]; tail: string } {
+  if (!text || text.length < BLOCK_SPLIT_MIN_LEN) {
+    return { settled: [], tail: text };
+  }
+
+  const len = text.length;
+  const settled: string[] = [];
+  let blockStart = 0;
+  let lineStart = 0;
+  let prevLine = "";
   let inFence = false;
-  let lastSafeLine = -1;
-  for (let i = 0; i < lines.length - 1; i++) {
-    const trimmed = lines[i].trimStart();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inFence = !inFence;
-    }
-    if (!inFence && lines[i] === "" && i > 0 && i + 1 < lines.length) {
-      const prev = lines[i - 1];
-      const next = lines[i + 1];
-      const listOrBlock = /^\s*(?:[-*+]|\d+\.|>|\||```|~~~)/;
-      if (!listOrBlock.test(prev) && !listOrBlock.test(next)) {
-        lastSafeLine = i;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let unclosedTagDepth = 0;
+
+  while (lineStart < len) {
+    const nlIdx = text.indexOf("\n", lineStart);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const line = text.slice(lineStart, lineEnd);
+    const trimmed = line.trimStart();
+
+    // Track fenced code blocks (``` or ~~~)
+    const fenceMatch = /^(```+|~~~+)/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed.slice(marker.length).trim() === "") {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+    } else if (!inFence) {
+      // Track leaked tool/think blocks that may span blank lines so we never split mid-tag
+      if (/^<(?:think|thinking|thought|reasoning|cot|details|tool_call|tool_code)(?:[\s>]|$)/i.test(trimmed)) {
+        if (!/<\/(?:think|thinking|thought|reasoning|cot|details|tool_call|tool_code)>/i.test(trimmed)) {
+          unclosedTagDepth++;
+        }
+      } else if (unclosedTagDepth > 0 && /<\/(?:think|thinking|thought|reasoning|cot|details|tool_call|tool_code)>/i.test(trimmed)) {
+        unclosedTagDepth = Math.max(0, unclosedTagDepth - 1);
       }
     }
+
+    if (
+      !inFence &&
+      unclosedTagDepth === 0 &&
+      trimmed === "" &&
+      lineStart > blockStart &&
+      lineEnd + 1 < len
+    ) {
+      const nextLineStart = lineEnd + 1;
+      const nextNl = text.indexOf("\n", nextLineStart);
+      const nextLine = text.slice(nextLineStart, nextNl === -1 ? len : nextNl);
+      const blockSize = lineStart - blockStart;
+      const prevContinues = BLOCK_CONTINUATION_RE.test(prevLine);
+      const nextContinues = BLOCK_CONTINUATION_RE.test(nextLine);
+      const isHeadingOrFenceNext = /^(?:#{1,6}\s|```|~~~)/.test(nextLine.trimStart());
+      const safeBoundary =
+        (!prevContinues && !nextContinues) ||
+        isHeadingOrFenceNext ||
+        blockSize >= SOFT_SPLIT_BLOCK_THRESHOLD;
+
+      if (safeBoundary) {
+        const block = text.slice(blockStart, lineStart).trimEnd();
+        if (block) settled.push(block);
+        blockStart = nextLineStart;
+      }
+    }
+
+    prevLine = line;
+    lineStart = nlIdx === -1 ? len : nlIdx + 1;
   }
-  if (lastSafeLine <= 0) return ["", text];
-  const prefix = lines.slice(0, lastSafeLine).join("\n");
-  const tail = lines.slice(lastSafeLine + 1).join("\n");
-  return [prefix, tail];
+
+  return {
+    settled,
+    tail: text.slice(blockStart),
+  };
 }
 
 const MemoSettledMarkdown = React.memo(
-  function MemoSettledMarkdown({ content, components }: { content: string; components: Components }) {
-    const preprocessed = React.useMemo(() => preprocessContent(content), [content]);
+  function MemoSettledMarkdown({
+    content,
+    components,
+    sanitize,
+  }: {
+    content: string;
+    components: Components;
+    sanitize?: boolean;
+  }) {
+    const preprocessed = React.useMemo(() => {
+      const clean = sanitize ? cachedSanitize(content, true) : content;
+      return clean ? preprocessContent(clean) : "";
+    }, [content, sanitize]);
+    if (!preprocessed) return null;
     return (
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {preprocessed}
       </ReactMarkdown>
     );
   },
-  (a, b) => a.content === b.content && a.components === b.components,
+  (a, b) => a.content === b.content && a.components === b.components && !!a.sanitize === !!b.sanitize,
 );
 
-function StreamingThinkingMarkdown({ trimmed, components }: { trimmed: string; components: Components }) {
-  const deferred = React.useDeferredValue(trimmed);
-  const [prefix, tail] = React.useMemo(
-    () => (deferred ? splitMarkdownAtSafeBoundary(deferred) : ["", ""]),
-    [deferred],
+function StreamingThinkingMarkdown({
+  trimmed,
+  liveComponents,
+  settledComponents,
+}: {
+  trimmed: string;
+  liveComponents: Components;
+  settledComponents: Components;
+}) {
+  const { settled, tail } = React.useMemo(
+    () => (trimmed ? splitMarkdownIntoBlocks(trimmed) : { settled: [], tail: "" }),
+    [trimmed],
   );
   const preprocessedTail = React.useMemo(
     () => (tail ? preprocessContent(tail) : ""),
@@ -1928,9 +2022,11 @@ function StreamingThinkingMarkdown({ trimmed, components }: { trimmed: string; c
   );
   return (
     <>
-      {prefix ? <MemoSettledMarkdown content={prefix} components={components} /> : null}
+      {settled.map((block, idx) => (
+        <MemoSettledMarkdown key={idx} content={block} components={settledComponents} />
+      ))}
       {preprocessedTail ? (
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={liveComponents}>
           {preprocessedTail}
         </ReactMarkdown>
       ) : null}
@@ -1990,6 +2086,14 @@ function ThinkingBlock({
   // scrolled up → hands off, no yank.
   const rafRef = React.useRef<number | null>(null);
   React.useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
+  React.useEffect(() => {
     if (!isLive) return;
     if (rafRef.current !== null) return;
     rafRef.current = requestAnimationFrame(() => {
@@ -2002,12 +2106,6 @@ function ThinkingBlock({
       if (!stickRef.current) return;
       el.scrollTop = el.scrollHeight;
     });
-    return () => {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-    };
   }, [content, isLive]);
 
   // Collapsed preview — first meaningful line so "Reasoning" isn't a dead label.
@@ -2051,50 +2149,77 @@ function ThinkingBlock({
 }
 
 const MarkdownContent = React.memo(
-  function MarkdownContent({ content, streaming }: { content: string; streaming?: boolean }) {
+  function MarkdownContent({
+    content,
+    streaming,
+    sanitizeBlocks,
+  }: {
+    content: string;
+    streaming?: boolean;
+    sanitizeBlocks?: boolean;
+  }) {
     const isStreaming = !!streaming;
     const trimmed = content?.trim();
-    const components = useMarkdownComponents(isStreaming);
+    const liveComponents = useMarkdownComponents(isStreaming);
+    const settledComponents = useMarkdownComponents(false);
     if (!trimmed) return null;
     return (
       <div className="prose-sm max-w-none text-sm text-foreground/90">
-        <StreamingMarkdown trimmed={trimmed} components={components} live={isStreaming} />
+        <StreamingMarkdown
+          trimmed={trimmed}
+          liveComponents={liveComponents}
+          settledComponents={settledComponents}
+          live={isStreaming}
+          sanitizeBlocks={sanitizeBlocks}
+        />
       </div>
     );
   },
-  (a, b) => a.content === b.content && !!a.streaming === !!b.streaming,
+  (a, b) =>
+    a.content === b.content &&
+    !!a.streaming === !!b.streaming &&
+    !!a.sanitizeBlocks === !!b.sanitizeBlocks,
 );
 
 /**
- * While SSE tokens keep arriving, defer the markdown source and split off
- * already-settled paragraph blocks so each token only re-parses the active tail.
- * Using the same component structure across `live` -> settled preserves DOM nodes
- * with zero unmount flicker on turn completion.
+ * Split off already-settled paragraph/code blocks so each streaming frame only
+ * re-parses the active tail. Keeping the same component slot structure across
+ * `live` -> settled preserves DOM nodes with zero unmount flicker on completion.
  */
 function StreamingMarkdown({
   trimmed,
-  components,
+  liveComponents,
+  settledComponents,
   live = true,
+  sanitizeBlocks = false,
 }: {
   trimmed: string;
-  components: Components;
+  liveComponents: Components;
+  settledComponents: Components;
   live?: boolean;
+  sanitizeBlocks?: boolean;
 }) {
-  const deferred = React.useDeferredValue(trimmed);
-  const activeSource = live ? deferred : trimmed;
-  const [prefix, tail] = React.useMemo(
-    () => (activeSource ? splitMarkdownAtSafeBoundary(activeSource) : ["", ""]),
-    [activeSource],
+  const { settled, tail } = React.useMemo(
+    () => (trimmed ? splitMarkdownIntoBlocks(trimmed) : { settled: [], tail: "" }),
+    [trimmed],
   );
-  const preprocessedTail = React.useMemo(
-    () => (tail ? preprocessContent(tail) : ""),
-    [tail],
-  );
+  const preprocessedTail = React.useMemo(() => {
+    if (!tail) return "";
+    const clean = sanitizeBlocks ? cachedSanitize(tail, !live) : tail;
+    return clean ? preprocessContent(clean) : "";
+  }, [tail, sanitizeBlocks, live]);
   return (
     <>
-      {prefix ? <MemoSettledMarkdown content={prefix} components={components} /> : null}
+      {settled.map((block, idx) => (
+        <MemoSettledMarkdown
+          key={idx}
+          content={block}
+          components={settledComponents}
+          sanitize={sanitizeBlocks}
+        />
+      ))}
       {preprocessedTail ? (
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={liveComponents}>
           {preprocessedTail}
         </ReactMarkdown>
       ) : null}

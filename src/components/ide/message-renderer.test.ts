@@ -997,3 +997,54 @@ describe("isSafeMarkdownImageHref", () => {
   });
 });
 
+describe("splitMarkdownIntoBlocks — O(1) streaming block memoization", () => {
+  it("keeps short strings in tail without allocating settled blocks", async () => {
+    const { splitMarkdownIntoBlocks } = await import("@/components/ide/message-renderer");
+    const res = splitMarkdownIntoBlocks("Short paragraph\n\nSecond short line");
+    expect(res.settled).toEqual([]);
+    expect(res.tail).toBe("Short paragraph\n\nSecond short line");
+  });
+
+  it("splits completed paragraphs and fences into stable settled blocks while preserving prefix identity", async () => {
+    const { splitMarkdownIntoBlocks } = await import("@/components/ide/message-renderer");
+    const p1 = "First paragraph ".repeat(15).trim();
+    const fence = "```ts\nconst alpha = 1;\nconst beta = 2;\n```";
+    const p2 = "Streaming tail sentence";
+    const step1 = `${p1}\n\n${fence}\n\n${p2}`;
+    const step2 = `${step1} with more tokens`;
+
+    const r1 = splitMarkdownIntoBlocks(step1);
+    const r2 = splitMarkdownIntoBlocks(step2);
+
+    expect(r1.settled).toEqual([p1, fence]);
+    expect(r1.tail).toBe(p2);
+    expect(r2.settled).toEqual(r1.settled);
+    expect(r2.tail).toBe(`${p2} with more tokens`);
+  });
+
+  it("never splits inside an open code fence or unclosed tool/think tag", async () => {
+    const { splitMarkdownIntoBlocks } = await import("@/components/ide/message-renderer");
+    const openFence = "Intro ".repeat(50) + "\n\n```python\ndef foo():\n\n    return 1\n";
+    const rFence = splitMarkdownIntoBlocks(openFence);
+    expect(rFence.settled).toHaveLength(1);
+    expect(rFence.tail).toContain("```python");
+    expect(rFence.tail).toContain("return 1");
+
+    const openThink = "Lead ".repeat(50) + "\n\n<think>\nstep 1\n\nstep 2";
+    const rThink = splitMarkdownIntoBlocks(openThink);
+    expect(rThink.settled).toHaveLength(1);
+    expect(rThink.tail).toContain("<think>");
+    expect(rThink.tail).toContain("step 2");
+  });
+
+  it("bounds tail size on very long bullet lists at blank-line boundaries", async () => {
+    const { splitMarkdownIntoBlocks } = await import("@/components/ide/message-renderer");
+    const items = Array.from({ length: 40 }, (_, i) => `- Bullet item ${i}: ${"detail ".repeat(14).trim()}`);
+    const listDoc = items.join("\n\n") + "\n\nFinal streaming item";
+    const res = splitMarkdownIntoBlocks(listDoc);
+    expect(res.settled.length).toBeGreaterThanOrEqual(1);
+    expect(res.tail.length).toBeLessThan(3500);
+    expect(res.tail).toContain("Final streaming item");
+  });
+});
+

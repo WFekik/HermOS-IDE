@@ -2330,5 +2330,30 @@ describe("useAppStore Unit Test Suite", () => {
       expect(st.subagentPartialsById).toEqual({});
       expect(st.browserActivity.active).toBe(false);
     });
+
+    it("batches streaming deltas atomically while preserving non-streaming message identities", () => {
+      const olderUser = { id: "u-1", role: "user" as const, content: "hi", createdAt: "2026-01-01T00:00:00Z" };
+      const olderAsst = { id: "a-1", role: "assistant" as const, content: "hello", createdAt: "2026-01-01T00:00:01Z" };
+      const liveAsst = { id: "a-2", role: "assistant" as const, content: "", createdAt: "2026-01-01T00:00:02Z", streaming: true, segments: [] };
+
+      useAppStore.setState({
+        activeConversationId: "conv-batch",
+        messages: [olderUser, olderAsst, liveAsst],
+        messagesByConversation: { "conv-batch": [olderUser, olderAsst, liveAsst] },
+      });
+
+      useAppStore.getState().flushStreamingBatch({
+        thinking: [{ id: "a-2", thinking: "pondering ", convId: "conv-batch" }],
+        text: [{ id: "a-2", text: "answer ", convId: "conv-batch" }],
+        compaction: [{ convId: "conv-batch", compactionId: "cmp-b1", delta: "summary", phase: "summarizing" }],
+      });
+
+      const st = useAppStore.getState();
+      expect(st.messages[0]).toBe(olderUser);
+      expect(st.messages[1]).toBe(olderAsst);
+      expect(st.messages[2].thinking).toBe("pondering ");
+      expect(st.messages[2].content).toBe("answer ");
+      expect(st.compactionByConversation["conv-batch"]?.summaryText).toBe("summary");
+    });
   });
 });

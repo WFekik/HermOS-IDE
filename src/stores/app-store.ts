@@ -453,6 +453,29 @@ export interface LiveToolCall {
   liveOutput?: string;
 }
 
+export interface CompactionProgressState {
+  compactionId: string;
+  active: boolean;
+  via: "command" | "auto" | "overflow";
+  phase: "pruning" | "summarizing";
+  droppedCount?: number;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summaryText: string;
+  startedAt: number;
+  error?: string;
+}
+
+export interface RuntimeContextWindowEntry {
+  contextWindow: number;
+  maxInputTokens?: number;
+}
+
+export interface ActiveRuntimeContextEntry extends RuntimeContextWindowEntry {
+  provider: string;
+  model: string;
+}
+
 /** Sequential segment of an assistant message (thinking, text, or tool_call). */
 export type MessageSegment =
   | { kind: "thinking"; id: string; content: string }
@@ -1094,6 +1117,12 @@ interface AppState {
   /** Trim details when middle messages were dropped to fit the context window. */
   contextTrimmed: { dropped: number; keptTokens: number; activePromptTokens?: number } | null;
   setContextTrimmed: (info: { dropped: number; keptTokens: number; activePromptTokens?: number } | null) => void;
+  /** Per-conversation live compaction streaming progress. */
+  compactionByConversation: Record<string, CompactionProgressState | null>;
+  /** Runtime-detected context windows keyed by `${provider}:${model}`. */
+  runtimeContextWindows: Record<string, RuntimeContextWindowEntry>;
+  /** Most recent runtime-detected model context window per conversation (supports "auto" selection). */
+  activeRuntimeContextByConversation: Record<string, ActiveRuntimeContextEntry>;
   /** The checkpoint created before the latest agent run (so Undo can revert to it). */
   preTurnCheckpointId: string | null;
   setPreTurnCheckpoint: (id: string | null) => void;
@@ -1308,6 +1337,48 @@ interface AppState {
   appendSegmentText: (messageId: string, delta: string, conversationId?: string) => void;
   appendSegmentThinking: (messageId: string, delta: string, conversationId?: string) => void;
   pushSegmentToolCall: (messageId: string, toolCallId: string, conversationId?: string) => void;
+  /** Flush buffered text, thinking, and compaction deltas in a single Zustand store update per frame. */
+  flushStreamingBatch: (batch: {
+    text?: Array<{ id: string; text: string; convId: string }>;
+    thinking?: Array<{ id: string; thinking: string; convId: string }>;
+    compaction?: Array<{
+      convId: string;
+      compactionId: string;
+      delta: string;
+      phase?: "pruning" | "summarizing";
+    }>;
+  }) => void;
+  startCompaction: (
+    conversationId: string,
+    info: {
+      compactionId: string;
+      via: "command" | "auto" | "overflow";
+      phase?: "pruning" | "summarizing";
+      droppedCount?: number;
+      tokensBefore?: number;
+    },
+  ) => void;
+  appendCompactionDelta: (
+    conversationId: string,
+    compactionId: string,
+    delta: string,
+    phase?: "pruning" | "summarizing",
+  ) => void;
+  finishCompaction: (
+    conversationId: string,
+    compactionId: string,
+    result?: {
+      via?: "command" | "auto" | "overflow";
+      dropped?: number;
+      keptTokens?: number;
+      activePromptTokens?: number;
+      tokensBefore?: number;
+      tokensAfter?: number;
+      summaryMessage?: MessageDTO;
+      error?: string;
+    },
+  ) => void;
+  clearCompaction: (conversationId: string) => void;
 
   applyUsage: (
     messageId: string,
@@ -1323,6 +1394,8 @@ interface AppState {
     estimated?: boolean,
     /** Server-resolved model context window limit. */
     contextWindow?: number,
+    /** Server-resolved max input tokens limit (when distinct from contextWindow). */
+    maxInputTokens?: number,
   ) => void;
   clearMessageUsage: (messageId: string, conversationId?: string) => void;
   setStreaming: (v: boolean, conversationId?: string) => void;
@@ -1456,6 +1529,96 @@ function resolveToolCallTarget(
 /** Cap streamed thinking/text segments to prevent unbounded buffering. */
 const MAX_SEGMENT_CHARS = 500_000;
 const TRUNC_PREFIX = "...[truncated]\n";
+
+/**
+ * Update a single message by ID without iterating or rebuilding unchanged elements.
+ * Checks the tail first (O(1) for active streaming messages), then scans backwards.
+ */
+function updateMessageById(
+  msgs: UIMessage[],
+  messageId: string,
+  updater: (msg: UIMessage) => UIMessage,
+): UIMessage[] {
+  const len = msgs.length;
+  if (len === 0) return msgs;
+  let idx = -1;
+  if (msgs[len - 1].id === messageId) {
+    idx = len - 1;
+  } else {
+    for (let i = len - 2; i >= 0; i--) {
+      if (msgs[i].id === messageId) {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx === -1) return msgs;
+  const prev = msgs[idx];
+  const next = updater(prev);
+  if (next === prev) return msgs;
+  const updated = msgs.slice();
+  updated[idx] = next;
+  return updated;
+}
+
+function applySegmentTextToMsg(msg: UIMessage, delta: string): UIMessage {
+  const segments = (msg.segments ?? []).slice();
+  const tail = segments[segments.length - 1];
+  if (tail && tail.kind === "text") {
+    let next = tail.content + delta;
+    if (next.length > MAX_SEGMENT_CHARS) next = TRUNC_PREFIX + next.slice(-MAX_SEGMENT_CHARS);
+    segments[segments.length - 1] = { kind: "text", id: tail.id, content: next };
+  } else {
+    let content = delta;
+    if (content.length > MAX_SEGMENT_CHARS) content = content.slice(-MAX_SEGMENT_CHARS);
+    segments.push({ kind: "text", id: nextSegId(), content });
+  }
+  let nextContent = (msg.content ?? "") + delta;
+  if (nextContent.length > MAX_SEGMENT_CHARS) {
+    nextContent = TRUNC_PREFIX + nextContent.slice(-MAX_SEGMENT_CHARS);
+  }
+  return { ...msg, segments, content: nextContent, streaming: true };
+}
+
+function applySegmentThinkingToMsg(msg: UIMessage, delta: string): UIMessage {
+  const segments = (msg.segments ?? []).slice();
+  const tail = segments[segments.length - 1];
+  if (tail && tail.kind === "thinking") {
+    let next = tail.content + delta;
+    if (next.length > MAX_SEGMENT_CHARS) next = TRUNC_PREFIX + next.slice(-MAX_SEGMENT_CHARS);
+    segments[segments.length - 1] = { kind: "thinking", id: tail.id, content: next };
+  } else {
+    let content = delta;
+    if (content.length > MAX_SEGMENT_CHARS) content = content.slice(-MAX_SEGMENT_CHARS);
+    segments.push({ kind: "thinking", id: nextSegId(), content });
+  }
+  let nextThinking = (msg.thinking ?? "") + delta;
+  if (nextThinking.length > MAX_SEGMENT_CHARS) {
+    nextThinking = TRUNC_PREFIX + nextThinking.slice(-MAX_SEGMENT_CHARS);
+  }
+  return { ...msg, segments, thinking: nextThinking };
+}
+
+function mergeCompactionSummaryMessage(
+  msgs: UIMessage[],
+  streamingMessageId: string | null,
+  msg: MessageDTO,
+): UIMessage[] {
+  if (msgs.some((m) => m.id === msg.id)) return msgs;
+  const summaryDate = new Date(msg.createdAt).getTime();
+  const adjusted = msgs.map((m) => {
+    if (m.streaming || m.id === streamingMessageId) {
+      const mDate = new Date(m.createdAt).getTime();
+      if (mDate <= summaryDate) {
+        return { ...m, createdAt: new Date(summaryDate + 10).toISOString() };
+      }
+    }
+    return m;
+  });
+  const updated = [...adjusted, { ...msg, streaming: false }];
+  updated.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  return updated;
+}
 
 let segIdCounter = 0;
 function nextSegId(): string {
@@ -2020,6 +2183,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   /* Context-trimmed indicator — null until the backend emits a
      `context_trimmed` SSE event for the active conversation. */
   contextTrimmed: null,
+  compactionByConversation: {},
+  runtimeContextWindows: {},
+  activeRuntimeContextByConversation: {},
   preTurnCheckpointId: null,
 
   /* Recent commands (command palette) — empty until hydrateAppearance()
@@ -2306,6 +2472,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       dockActiveConvTabByConversation: {},
       activeTodosByConversation: {},
       queuedAnsweredByConversation: {},
+      compactionByConversation: {},
+      activeRuntimeContextByConversation: {},
       // Drop lazy conversations and unsent drafts from the previous session.
       pendingConversations: [],
       composerDrafts: {},
@@ -3349,6 +3517,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         const { [id]: _rpt, ...restRightPanelTabs } = s.rightPanelTabByConversation;
         const { [id]: _dc, ...restDockConv } = s.dockConvTabsByConversation;
         const { [id]: _dca, ...restDockConvActive } = s.dockActiveConvTabByConversation;
+        const { [id]: _cmp, ...restCompaction } = s.compactionByConversation;
+        const { [id]: _arc, ...restActiveRuntime } = s.activeRuntimeContextByConversation;
         const isActive = s.activeConversationId === id;
         const clearBrowser = isActive || s.browserActivity.conversationId === id;
         return {
@@ -3392,6 +3562,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           thinkingExpanded: restThinking,
           scrollPositions: restScroll,
           composerDrafts: restDrafts,
+          compactionByConversation: restCompaction,
+          activeRuntimeContextByConversation: restActiveRuntime,
         };
       });
       broadcastTabSync("refresh_conversations");
@@ -3453,25 +3625,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      if (msgs.some((m) => m.id === msg.id)) return s;
-
-      const summaryDate = new Date(msg.createdAt).getTime();
-
-      const adjusted = msgs.map((m) => {
-        if (m.streaming || m.id === s.streamingMessageId) {
-          const mDate = new Date(m.createdAt).getTime();
-          if (mDate <= summaryDate) {
-            return {
-              ...m,
-              createdAt: new Date(summaryDate + 10).toISOString(),
-            };
-          }
-        }
-        return m;
-      });
-
-      const updated = [...adjusted, { ...msg, streaming: false }];
-      updated.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      const updated = mergeCompactionSummaryMessage(msgs, s.streamingMessageId, msg);
+      if (updated === msgs) return s;
 
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
@@ -3485,14 +3640,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const idx = msgs.findIndex((m) => m.id === messageId);
-      if (idx === -1) return s;
-      let nextContent = (msgs[idx].content ?? "") + delta;
-      if (nextContent.length > MAX_SEGMENT_CHARS)
-        nextContent = TRUNC_PREFIX + nextContent.slice(-MAX_SEGMENT_CHARS);
-      const updatedMsg = { ...msgs[idx], content: nextContent };
-      const updated = msgs.slice();
-      updated[idx] = updatedMsg;
+      const updated = updateMessageById(msgs, messageId, (m) => {
+        let nextContent = (m.content ?? "") + delta;
+        if (nextContent.length > MAX_SEGMENT_CHARS) {
+          nextContent = TRUNC_PREFIX + nextContent.slice(-MAX_SEGMENT_CHARS);
+        }
+        return { ...m, content: nextContent };
+      });
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3505,11 +3660,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = msgs.map((m) =>
-        m.id === messageId
-          ? { ...m, thinking: (m.thinking ?? "") + content }
-          : m,
-      );
+      const updated = updateMessageById(msgs, messageId, (m) => ({
+        ...m,
+        thinking: (m.thinking ?? "") + content,
+      }));
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3522,14 +3677,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const msg = msgs.find((m) => m.id === messageId);
-      if (!msg) return s;
-      const segments = (msg.segments ?? []).slice();
-      const tail = segments[segments.length - 1];
-      if (tail && tail.kind === "thinking") segments.pop();
-      const updated = msgs.map((m) =>
-        m.id === messageId ? { ...m, thinking: "", segments } : m,
-      );
+      const updated = updateMessageById(msgs, messageId, (msg) => {
+        const segments = (msg.segments ?? []).slice();
+        const tail = segments[segments.length - 1];
+        if (tail && tail.kind === "thinking") segments.pop();
+        return { ...msg, thinking: "", segments };
+      });
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3545,8 +3699,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const streamingId = s.streamingStateByConversation[convId]?.streamingMessageId ?? s.streamingMessageId;
       const targetId = resolveToolCallTarget(msgs, streamingId, toolCallId);
       if (!targetId) return s;
-      const updated = msgs.map((m) => {
-        if (m.id !== targetId) return m;
+      const updated = updateMessageById(msgs, targetId, (m) => {
         const existing = m.liveToolCalls ?? [];
         if (existing.some((t) => t.id === toolCallId)) return m;
         const live: LiveToolCall = {
@@ -3557,6 +3710,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
         return { ...m, liveToolCalls: [...existing, live] };
       });
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3572,8 +3726,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const streamingId = s.streamingStateByConversation[convId]?.streamingMessageId ?? s.streamingMessageId;
       const targetId = resolveToolCallTarget(msgs, streamingId, toolCallId);
       if (!targetId) return s;
-      const updated = msgs.map((m) => {
-        if (m.id !== targetId) return m;
+      const updated = updateMessageById(msgs, targetId, (m) => {
         const calls = (m.liveToolCalls ?? []).map((t) => {
           if (t.id === toolCallId) {
             const nextArgs = t.args + delta;
@@ -3587,6 +3740,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         return { ...m, liveToolCalls: calls };
       });
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3607,8 +3761,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       let detectedTodos: TodoItemDTO[] | null = null;
       let detectedTodosCompleted = false;
       let detectedTodoClear = false;
-      const updated = msgs.map((m) => {
-        if (m.id !== targetId) return m;
+      const updated = updateMessageById(msgs, targetId, (m) => {
         const calls = (m.liveToolCalls ?? []).map((t) => {
           if (t.id !== toolCallId) return t;
           const parsed = safeParseArgs(t.args);
@@ -3693,8 +3846,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const streamingId = s.streamingStateByConversation[convId]?.streamingMessageId ?? s.streamingMessageId;
       const targetId = resolveToolCallTarget(msgs, streamingId, toolCallId);
       if (!targetId) return s;
-      const updated = msgs.map((m) => {
-        if (m.id !== targetId) return m;
+      const updated = updateMessageById(msgs, targetId, (m) => {
         const calls = (m.liveToolCalls ?? []).map((t) =>
           t.id === toolCallId
             ? {
@@ -3706,6 +3858,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         );
         return { ...m, liveToolCalls: calls };
       });
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3721,8 +3874,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const streamingId = s.streamingStateByConversation[convId]?.streamingMessageId ?? s.streamingMessageId;
       const targetId = resolveToolCallTarget(msgs, streamingId, toolCallId);
       if (!targetId) return s;
-      const updated = msgs.map((m) => {
-        if (m.id !== targetId) return m;
+      const updated = updateMessageById(msgs, targetId, (m) => {
         const calls = (m.liveToolCalls ?? []).map((t) => {
           if (t.id !== toolCallId) return t;
           const next = (t.liveOutput ?? "") + text;
@@ -3741,6 +3893,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           : calls;
         return { ...m, liveToolCalls: finalCalls };
       });
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3755,25 +3908,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const msg = msgs.find((m) => m.id === messageId);
-      if (!msg) return s;
-      const segments = (msg.segments ?? []).slice();
-      const tail = segments[segments.length - 1];
-      if (tail && tail.kind === "text") {
-        let next = tail.content + delta;
-        if (next.length > MAX_SEGMENT_CHARS) next = TRUNC_PREFIX + next.slice(-MAX_SEGMENT_CHARS);
-        segments[segments.length - 1] = { kind: "text", id: tail.id, content: next };
-      } else {
-        let content = delta;
-        if (content.length > MAX_SEGMENT_CHARS) content = content.slice(-MAX_SEGMENT_CHARS);
-        segments.push({ kind: "text", id: nextSegId(), content });
-      }
-      let nextContent = (msg.content ?? "") + delta;
-      if (nextContent.length > MAX_SEGMENT_CHARS)
-        nextContent = TRUNC_PREFIX + nextContent.slice(-MAX_SEGMENT_CHARS);
-      const updated = msgs.map((m) =>
-        m.id === messageId ? { ...m, segments, content: nextContent, streaming: true } : m,
-      );
+      const updated = updateMessageById(msgs, messageId, (msg) => applySegmentTextToMsg(msg, delta));
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3786,23 +3922,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const msg = msgs.find((m) => m.id === messageId);
-      if (!msg) return s;
-      const segments = (msg.segments ?? []).slice();
-      const tail = segments[segments.length - 1];
-      if (tail && tail.kind === "thinking") {
-        let next = tail.content + delta;
-        if (next.length > MAX_SEGMENT_CHARS) next = TRUNC_PREFIX + next.slice(-MAX_SEGMENT_CHARS);
-        segments[segments.length - 1] = { kind: "thinking", id: tail.id, content: next };
-      } else {
-        let content = delta;
-        if (content.length > MAX_SEGMENT_CHARS) content = content.slice(-MAX_SEGMENT_CHARS);
-        segments.push({ kind: "thinking", id: nextSegId(), content });
-      }
-      let nextThinking = (msg.thinking ?? "") + delta;
-      if (nextThinking.length > MAX_SEGMENT_CHARS)
-        nextThinking = TRUNC_PREFIX + nextThinking.slice(-MAX_SEGMENT_CHARS);
-      const updated = msgs.map((m) => (m.id === messageId ? { ...m, segments, thinking: nextThinking } : m));
+      const updated = updateMessageById(msgs, messageId, (msg) => applySegmentThinkingToMsg(msg, delta));
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3815,24 +3936,203 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const msg = msgs.find((m) => m.id === messageId);
-      if (!msg) return s;
-      const segments = (msg.segments ?? []).slice();
-      // Don't double-push the same tool call.
-      if (segments.some((seg) => seg.kind === "tool_call" && seg.toolCallId === toolCallId)) {
-        return s;
-      }
-      segments.push({
-        kind: "tool_call",
-        id: nextSegId(),
-        toolCallId,
+      const updated = updateMessageById(msgs, messageId, (msg) => {
+        const segments = (msg.segments ?? []).slice();
+        if (segments.some((seg) => seg.kind === "tool_call" && seg.toolCallId === toolCallId)) {
+          return msg;
+        }
+        segments.push({
+          kind: "tool_call",
+          id: nextSegId(),
+          toolCallId,
+        });
+        return { ...msg, segments };
       });
-      const updated = msgs.map((m) => (m.id === messageId ? { ...m, segments } : m));
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
       if (convId === s.activeConversationId) patch.messages = updated;
       return patch;
+    });
+  },
+
+  flushStreamingBatch: ({ text, thinking, compaction }) => {
+    if (
+      (!text || text.length === 0) &&
+      (!thinking || thinking.length === 0) &&
+      (!compaction || compaction.length === 0)
+    ) {
+      return;
+    }
+    set((s) => {
+      let nextByConv = s.messagesByConversation;
+      let nextActiveMsgs = s.messages;
+      let nextCompaction = s.compactionByConversation;
+      let changed = false;
+
+      const applyForConv = (
+        convId: string,
+        messageId: string,
+        updater: (msg: UIMessage) => UIMessage,
+      ) => {
+        const current =
+          nextByConv[convId] ?? (convId === s.activeConversationId ? nextActiveMsgs : []);
+        const updated = updateMessageById(current, messageId, updater);
+        if (updated === current) return;
+        changed = true;
+        if (nextByConv === s.messagesByConversation) {
+          nextByConv = { ...s.messagesByConversation };
+        }
+        nextByConv[convId] = updated;
+        if (convId === s.activeConversationId) {
+          nextActiveMsgs = updated;
+        }
+      };
+
+      if (thinking) {
+        for (const item of thinking) {
+          if (item.thinking) {
+            applyForConv(item.convId, item.id, (m) => applySegmentThinkingToMsg(m, item.thinking));
+          }
+        }
+      }
+      if (text) {
+        for (const item of text) {
+          if (item.text) {
+            applyForConv(item.convId, item.id, (m) => applySegmentTextToMsg(m, item.text));
+          }
+        }
+      }
+      if (compaction) {
+        for (const item of compaction) {
+          if (!item.delta && !item.phase) continue;
+          const cur = nextCompaction[item.convId];
+          let nextSummary = ((cur && cur.compactionId === item.compactionId ? cur.summaryText : "") || "") + item.delta;
+          if (nextSummary.length > MAX_SEGMENT_CHARS) {
+            nextSummary = TRUNC_PREFIX + nextSummary.slice(-MAX_SEGMENT_CHARS);
+          }
+          changed = true;
+          if (nextCompaction === s.compactionByConversation) {
+            nextCompaction = { ...s.compactionByConversation };
+          }
+          nextCompaction[item.convId] = {
+            compactionId: item.compactionId || cur?.compactionId || `compact-${Date.now()}`,
+            active: true,
+            via: cur?.via ?? "auto",
+            phase: item.phase ?? cur?.phase ?? "summarizing",
+            droppedCount: cur?.droppedCount,
+            tokensBefore: cur?.tokensBefore,
+            summaryText: nextSummary,
+            startedAt: cur?.startedAt ?? Date.now(),
+          };
+        }
+      }
+
+      if (!changed) return s;
+      const patch: Partial<AppState> = {};
+      if (nextByConv !== s.messagesByConversation) patch.messagesByConversation = nextByConv;
+      if (nextActiveMsgs !== s.messages) patch.messages = nextActiveMsgs;
+      if (nextCompaction !== s.compactionByConversation) patch.compactionByConversation = nextCompaction;
+      return patch;
+    });
+  },
+
+  startCompaction: (conversationId, info) => {
+    set((s) => ({
+      compactionByConversation: {
+        ...s.compactionByConversation,
+        [conversationId]: {
+          compactionId: info.compactionId,
+          active: true,
+          via: info.via,
+          phase: info.phase ?? "summarizing",
+          droppedCount: info.droppedCount,
+          tokensBefore: info.tokensBefore,
+          summaryText: "",
+          startedAt: Date.now(),
+        },
+      },
+    }));
+  },
+
+  appendCompactionDelta: (conversationId, compactionId, delta, phase) => {
+    if (!delta && !phase) return;
+    set((s) => {
+      const cur = s.compactionByConversation[conversationId];
+      if (!cur || (compactionId && cur.compactionId !== compactionId)) {
+        return {
+          compactionByConversation: {
+            ...s.compactionByConversation,
+            [conversationId]: {
+              compactionId: compactionId || `compact-${Date.now()}`,
+              active: true,
+              via: cur?.via ?? "auto",
+              phase: phase ?? cur?.phase ?? "summarizing",
+              summaryText: delta,
+              startedAt: cur?.startedAt ?? Date.now(),
+            },
+          },
+        };
+      }
+      let nextSummary = cur.summaryText + delta;
+      if (nextSummary.length > MAX_SEGMENT_CHARS) {
+        nextSummary = TRUNC_PREFIX + nextSummary.slice(-MAX_SEGMENT_CHARS);
+      }
+      return {
+        compactionByConversation: {
+          ...s.compactionByConversation,
+          [conversationId]: {
+            ...cur,
+            active: true,
+            phase: phase ?? cur.phase,
+            summaryText: nextSummary,
+          },
+        },
+      };
+    });
+  },
+
+  finishCompaction: (conversationId, compactionId, result) => {
+    set((s) => {
+      const cur = s.compactionByConversation[conversationId];
+      if (cur && compactionId && cur.compactionId !== compactionId) {
+        return s;
+      }
+      const patch: Partial<AppState> = {
+        compactionByConversation: {
+          ...s.compactionByConversation,
+          [conversationId]: null,
+        },
+      };
+      if (conversationId === s.activeConversationId && result && (result.dropped !== undefined || result.keptTokens !== undefined)) {
+        patch.contextTrimmed = {
+          dropped: result.dropped ?? 0,
+          keptTokens: result.keptTokens ?? 0,
+          activePromptTokens: result.activePromptTokens,
+        };
+      }
+      if (result?.summaryMessage) {
+        const msgs = s.messagesByConversation[conversationId] ?? (conversationId === s.activeConversationId ? s.messages : []);
+        const updated = mergeCompactionSummaryMessage(msgs, s.streamingMessageId, result.summaryMessage);
+        if (updated !== msgs) {
+          patch.messagesByConversation = { ...s.messagesByConversation, [conversationId]: updated };
+          if (conversationId === s.activeConversationId) patch.messages = updated;
+        }
+      }
+      return patch;
+    });
+  },
+
+  clearCompaction: (conversationId) => {
+    set((s) => {
+      if (!s.compactionByConversation[conversationId]) return s;
+      return {
+        compactionByConversation: {
+          ...s.compactionByConversation,
+          [conversationId]: null,
+        },
+      };
     });
   },
 
@@ -3848,20 +4148,66 @@ export const useAppStore = create<AppState>((set, get) => ({
       cacheReads?,
       estimated?,
       contextWindow?,
+      maxInputTokens?,
     ) => {
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = msgs.map((m) =>
-        m.id === messageId
-          ? { ...m, tokensIn, tokensOut, promptTokens, cacheWrites, cacheReads, model, provider, promptTokensEstimated: estimated ?? false }
-          : m,
-      );
-      const patch: Partial<AppState> = {
-        messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
-      };
-      if (convId === s.activeConversationId) patch.messages = updated;
+      const updated = updateMessageById(msgs, messageId, (m) => ({
+        ...m,
+        tokensIn,
+        tokensOut,
+        promptTokens,
+        cacheWrites,
+        cacheReads,
+        model,
+        provider,
+        promptTokensEstimated: estimated ?? false,
+      }));
+      const patch: Partial<AppState> = {};
+      if (updated !== msgs) {
+        patch.messagesByConversation = { ...s.messagesByConversation, [convId]: updated };
+        if (convId === s.activeConversationId) patch.messages = updated;
+      }
       if (typeof contextWindow === "number" && contextWindow > 0) {
+        const runtimeKey = `${provider}:${model}`;
+        const prevRuntime = s.runtimeContextWindows[runtimeKey];
+        if (
+          !prevRuntime ||
+          prevRuntime.contextWindow !== contextWindow ||
+          prevRuntime.maxInputTokens !== maxInputTokens
+        ) {
+          patch.runtimeContextWindows = {
+            ...s.runtimeContextWindows,
+            [runtimeKey]: {
+              contextWindow,
+              ...(typeof maxInputTokens === "number" && maxInputTokens > 0
+                ? { maxInputTokens }
+                : {}),
+            },
+          };
+        }
+        const prevConvRuntime = s.activeRuntimeContextByConversation[convId];
+        if (
+          convId &&
+          (!prevConvRuntime ||
+            prevConvRuntime.provider !== provider ||
+            prevConvRuntime.model !== model ||
+            prevConvRuntime.contextWindow !== contextWindow ||
+            prevConvRuntime.maxInputTokens !== maxInputTokens)
+        ) {
+          patch.activeRuntimeContextByConversation = {
+            ...s.activeRuntimeContextByConversation,
+            [convId]: {
+              provider,
+              model,
+              contextWindow,
+              ...(typeof maxInputTokens === "number" && maxInputTokens > 0
+                ? { maxInputTokens }
+                : {}),
+            },
+          };
+        }
         const provIdx = s.providers.findIndex((p) => p.id === provider);
         if (provIdx >= 0) {
           const prov = s.providers[provIdx];
@@ -3878,6 +4224,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }
       }
+      if (Object.keys(patch).length === 0) return s;
       return patch;
     });
   },
@@ -3886,20 +4233,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = msgs.map((m) =>
-        m.id === messageId
-          ? {
-              ...m,
-              tokensIn: undefined,
-              tokensOut: undefined,
-              promptTokens: undefined,
-              cacheWrites: undefined,
-              cacheReads: undefined,
-              latencyMs: undefined,
-              provider: undefined,
-            }
-          : m,
-      );
+      const updated = updateMessageById(msgs, messageId, (m) => ({
+        ...m,
+        tokensIn: undefined,
+        tokensOut: undefined,
+        promptTokens: undefined,
+        cacheWrites: undefined,
+        cacheReads: undefined,
+        latencyMs: undefined,
+        provider: undefined,
+      }));
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3913,26 +4257,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
       const now = Date.now();
-      const updated = msgs.map((m) =>
-        m.id === messageId
-          ? {
-              ...m,
-              streaming: false,
-              // Client-measured run time so the turn header can show
-              // "Worked for Xs" immediately. Only fills when absent — the
-              // server-measured value arriving via refresh wins later.
-              latencyMs:
-                (m.latencyMs ?? 0) > 0
-                  ? m.latencyMs
-                  : Math.max(0, now - (Date.parse(m.createdAt) || now)),
-              toolCalls: (m.liveToolCalls ?? []).map((t) => ({
-                id: t.id,
-                name: t.name,
-                args: t.parsedArgs ?? safeParseArgs(t.args) ?? {},
-              })) as ToolCall[],
-            }
-          : m,
-      );
+      const updated = updateMessageById(msgs, messageId, (m) => ({
+        ...m,
+        streaming: false,
+        // Client-measured run time so the turn header can show
+        // "Worked for Xs" immediately. Only fills when absent — the
+        // server-measured value arriving via refresh wins later.
+        latencyMs:
+          (m.latencyMs ?? 0) > 0
+            ? m.latencyMs
+            : Math.max(0, now - (Date.parse(m.createdAt) || now)),
+        toolCalls: (m.liveToolCalls ?? []).map((t) => ({
+          id: t.id,
+          name: t.name,
+          args: t.parsedArgs ?? safeParseArgs(t.args) ?? {},
+        })) as ToolCall[],
+      }));
+      if (updated === msgs) return s;
       const patch: Partial<AppState> = {
         messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
       };
@@ -3945,16 +4286,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const convId = conversationId ?? s.activeConversationId ?? "";
       const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      if (msgs.some((m) => m.id === messageId)) {
-        const updated = msgs.map((m) =>
-          m.id === messageId
-            ? { ...m, error: message, streaming: false }
-            : m,
-        );
+      const existingUpdated = updateMessageById(msgs, messageId, (m) => ({
+        ...m,
+        error: message,
+        streaming: false,
+      }));
+      if (existingUpdated !== msgs) {
         const patch: Partial<AppState> = {
-          messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
+          messagesByConversation: { ...s.messagesByConversation, [convId]: existingUpdated },
         };
-        if (convId === s.activeConversationId) patch.messages = updated;
+        if (convId === s.activeConversationId) patch.messages = existingUpdated;
         return patch;
       }
       const err: UIMessage = {
@@ -5939,6 +6280,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           activeTodosByConversation: cleanMap(s.activeTodosByConversation),
           thinkingExpanded: cleanMap(s.thinkingExpanded),
           scrollPositions: cleanMap(s.scrollPositions),
+          compactionByConversation: cleanMap(s.compactionByConversation),
+          activeRuntimeContextByConversation: cleanMap(s.activeRuntimeContextByConversation),
           permissionPromptsByConversation: cleanMap(s.permissionPromptsByConversation),
           permissionPromptQueue: cleanMap(s.permissionPromptQueue),
           questionPromptsByConversation: cleanMap(s.questionPromptsByConversation),

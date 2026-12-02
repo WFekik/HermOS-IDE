@@ -58,46 +58,92 @@ function isValidOfficePath(value: unknown): value is string {
  */
 export const activeStreamControllers: Map<string, AbortController> = new Map();
 
-// High-performance streaming batch buffers (frame-throttled to prevent UI
-// freezes on high-rate streams). Module-level for the same reason: entries
-// are keyed by conversation/message ids and drained into the store, so any
-// instance can flush them safely.
-const STREAM_FLUSH_INTERVAL_MS = 32;
+// High-performance streaming batch buffers (single-rAF throttled to 60fps
+// when visible, low-rate fallback when tab is hidden). Module-level so every
+// useChatStream instance shares and drains entries safely.
+const HIDDEN_FLUSH_INTERVAL_MS = 250;
 const pendingText = new Map<string, { id: string; text: string; convId: string }>();
 const pendingThinking = new Map<string, { id: string; thinking: string; convId: string }>();
+const pendingCompaction = new Map<
+  string,
+  { convId: string; compactionId: string; delta: string; phase?: "pruning" | "summarizing" }
+>();
 const pendingArgs = new Map<string, { toolCallId: string; argsDelta: string; convId: string }>();
 const pendingCmd = new Map<string, { toolCallId: string; text: string; running?: boolean; convId: string }>();
 const lastOfficeUiActionPathByConv = new Map<string, string>();
+const handledCompactionByConv = new Map<string, { compactionId: string; summaryId?: string }>();
 let flushTimer: { type: "raf" | "timeout"; id: number } | null = null;
-let lastFlushTime = 0;
-let hiddenListenerPending = false;
+let visibilityCleanup: (() => void) | null = null;
+
+type CompactionStreamEvent =
+  | {
+      type: "compaction_start";
+      compactionId: string;
+      via: "command" | "auto" | "overflow";
+      droppedCount?: number;
+      tokensBefore?: number;
+      phase?: "pruning" | "summarizing";
+    }
+  | {
+      type: "compaction_delta";
+      compactionId: string;
+      content: string;
+      phase?: "pruning" | "summarizing";
+    }
+  | {
+      type: "compaction_done";
+      compactionId: string;
+      via: "command" | "auto" | "overflow";
+      dropped?: number;
+      keptTokens?: number;
+      activePromptTokens?: number;
+      tokensBefore?: number;
+      tokensAfter?: number;
+      summaryMessage?: {
+        id: string;
+        role?: "user";
+        content: string;
+        createdAt: string;
+      };
+      error?: string;
+    };
+
+function clearVisibilityListener(): void {
+  if (visibilityCleanup) {
+    visibilityCleanup();
+    visibilityCleanup = null;
+  }
+}
 
 function cancelFlushTimer(): void {
   if (flushTimer !== null) {
-    if (flushTimer.type === "raf") {
+    if (flushTimer.type === "raf" && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(flushTimer.id);
     } else {
       clearTimeout(flushTimer.id);
     }
     flushTimer = null;
   }
+  clearVisibilityListener();
 }
 
 function flushPending(): void {
   cancelFlushTimer();
-  lastFlushTime = typeof performance !== "undefined" ? performance.now() : Date.now();
   const store = useAppStore.getState();
-  if (pendingThinking.size > 0) {
-    for (const item of pendingThinking.values()) {
-      if (item.thinking) store.appendSegmentThinking(item.id, item.thinking, item.convId);
-    }
-    pendingThinking.clear();
-  }
-  if (pendingText.size > 0) {
-    for (const item of pendingText.values()) {
-      if (item.text) store.appendSegmentText(item.id, item.text, item.convId);
-    }
-    pendingText.clear();
+  const textBatch = pendingText.size > 0 ? Array.from(pendingText.values()) : undefined;
+  const thinkingBatch = pendingThinking.size > 0 ? Array.from(pendingThinking.values()) : undefined;
+  const compactionBatch =
+    pendingCompaction.size > 0 ? Array.from(pendingCompaction.values()) : undefined;
+  if (textBatch) pendingText.clear();
+  if (thinkingBatch) pendingThinking.clear();
+  if (compactionBatch) pendingCompaction.clear();
+
+  if (textBatch || thinkingBatch || compactionBatch) {
+    store.flushStreamingBatch({
+      text: textBatch,
+      thinking: thinkingBatch,
+      compaction: compactionBatch,
+    });
   }
   if (pendingArgs.size > 0) {
     for (const item of pendingArgs.values()) {
@@ -116,34 +162,41 @@ function flushPending(): void {
 function scheduleFlush(): void {
   if (flushTimer !== null) return;
   if (typeof document !== "undefined" && document.hidden) {
-    if (hiddenListenerPending) return;
-    hiddenListenerPending = true;
-    const onVisible = () => {
-      document.removeEventListener("visibilitychange", onVisible);
-      hiddenListenerPending = false;
-      // Immediately drain events that accumulated while the tab was hidden,
-      // rather than waiting for the next incoming SSE event to trigger a flush.
+    if (!visibilityCleanup) {
+      const onVisible = () => {
+        clearVisibilityListener();
+        flushPending();
+        if (
+          pendingText.size > 0 ||
+          pendingThinking.size > 0 ||
+          pendingCompaction.size > 0 ||
+          pendingArgs.size > 0 ||
+          pendingCmd.size > 0
+        ) {
+          scheduleFlush();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      visibilityCleanup = () => document.removeEventListener("visibilitychange", onVisible);
+    }
+    // Drain at a low-rate fallback interval even while hidden so unfocused
+    // desktop/split panes stay live without causing a huge catchup burst on focus.
+    const timeoutId = setTimeout(() => {
+      flushTimer = null;
       flushPending();
-      scheduleFlush();
-    };
-    document.addEventListener("visibilitychange", onVisible);
+    }, HIDDEN_FLUSH_INTERVAL_MS);
+    flushTimer = { type: "timeout", id: timeoutId as unknown as number };
     return;
   }
-  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-  const elapsed = now - lastFlushTime;
-  if (elapsed < STREAM_FLUSH_INTERVAL_MS) {
-    const waitMs = STREAM_FLUSH_INTERVAL_MS - elapsed;
-    const timeoutId = window.setTimeout(() => {
-      flushTimer = {
-        type: "raf",
-        id: requestAnimationFrame(() => flushPending()),
-      };
-    }, waitMs);
-    flushTimer = { type: "timeout", id: timeoutId };
-  } else {
+  if (typeof requestAnimationFrame === "function") {
     flushTimer = {
       type: "raf",
       id: requestAnimationFrame(() => flushPending()),
+    };
+  } else {
+    flushTimer = {
+      type: "timeout",
+      id: setTimeout(() => flushPending(), 16) as unknown as number,
     };
   }
 }
@@ -210,6 +263,7 @@ function stopChatStream(conversationId?: string): void {
     if (state?.streamingMessageId) {
       store.finalizeStreamingMessage(state.streamingMessageId, conversationId);
     }
+    store.clearCompaction(conversationId);
     store.setStreaming(false, conversationId);
     store.setStreamingMessageId(null, conversationId);
     if (!conversationId || conversationId === store.activeConversationId) {
@@ -254,6 +308,7 @@ function stopChatStream(conversationId?: string): void {
     if (st?.streamingMessageId) {
       store.finalizeStreamingMessage(st.streamingMessageId, cid);
     }
+    store.clearCompaction(cid);
     store.setStreaming(false, cid);
     store.setStreamingMessageId(null, cid);
 
@@ -292,13 +347,26 @@ function useChatStreamActionsInternal(
   const stop = useCallback((conversationId?: string) => {
     stopChatStream(conversationId);
   }, []);
-  const parseFrame = (raw: string): ChatStreamEvent | null => {
+  const parseFrame = (raw: string): ChatStreamEvent | CompactionStreamEvent | null => {
     const trimmed = raw.trim();
-    if (!trimmed.startsWith("data:")) return null;
-    const payload = trimmed.slice(5).trim();
+    if (!trimmed) return null;
+    let payload: string;
+    if (!trimmed.includes("\n")) {
+      if (!trimmed.startsWith("data:")) return null;
+      payload = trimmed.slice(5).trim();
+    } else {
+      const dataLines: string[] = [];
+      for (const line of trimmed.split(/\r?\n/)) {
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return null;
+      payload = dataLines.join("\n").trim();
+    }
     if (!payload || payload === "[DONE]") return null;
     try {
-      return JSON.parse(payload) as ChatStreamEvent;
+      return JSON.parse(payload) as ChatStreamEvent | CompactionStreamEvent;
     } catch {
       return null;
     }
@@ -317,13 +385,27 @@ function useChatStreamActionsInternal(
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      let idx = buffer.indexOf("\n\n");
-      while (idx !== -1) {
-        const frame = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
+      let pos = 0;
+      while (true) {
+        const lfIdx = buffer.indexOf("\n\n", pos);
+        const crlfIdx = buffer.indexOf("\r\n\r\n", pos);
+        let sepIdx = -1;
+        let sepLen = 0;
+        if (lfIdx !== -1 && (crlfIdx === -1 || lfIdx < crlfIdx)) {
+          sepIdx = lfIdx;
+          sepLen = 2;
+        } else if (crlfIdx !== -1) {
+          sepIdx = crlfIdx;
+          sepLen = 4;
+        }
+        if (sepIdx === -1) break;
+        const frame = buffer.slice(pos, sepIdx);
+        pos = sepIdx + sepLen;
         const evt = parseFrame(frame);
         if (evt) dispatchEvent(evt, convId, messageIdFallback);
-        idx = buffer.indexOf("\n\n");
+      }
+      if (pos > 0) {
+        buffer = buffer.slice(pos);
       }
     }
     const tail = buffer.trim();
@@ -335,7 +417,7 @@ function useChatStreamActionsInternal(
   };
 
   const dispatchEvent = (
-    evt: ChatStreamEvent,
+    evt: ChatStreamEvent | CompactionStreamEvent,
     convId: string,
     messageIdFallback: { id: string },
   ) => {
@@ -350,6 +432,7 @@ function useChatStreamActionsInternal(
       case "start": {
         flushPending();
         lastOfficeUiActionPathByConv.delete(convId);
+        handledCompactionByConv.delete(convId);
         store.setRateLimitRetry(null);
         store.setStreamingMessageId(evt.messageId, convId);
         store.appendAssistantPlaceholder(evt.messageId, convId);
@@ -579,7 +662,84 @@ function useChatStreamActionsInternal(
         flushPending();
         const id = messageIdFallback.id;
         if (id) {
-          store.applyUsage(id, evt.tokensIn, evt.tokensOut, evt.model, evt.provider, convId, evt.promptTokens, evt.cacheWrites, evt.cacheReads, evt.estimated, evt.contextWindow);
+          store.applyUsage(
+            id,
+            evt.tokensIn,
+            evt.tokensOut,
+            evt.model,
+            evt.provider,
+            convId,
+            evt.promptTokens,
+            evt.cacheWrites,
+            evt.cacheReads,
+            evt.estimated,
+            evt.contextWindow,
+            (evt as { maxInputTokens?: number }).maxInputTokens,
+          );
+        }
+        break;
+      }
+      case "compaction_start": {
+        flushPending();
+        handledCompactionByConv.delete(convId);
+        store.startCompaction(convId, {
+          compactionId: evt.compactionId,
+          via: evt.via,
+          phase: evt.phase,
+          droppedCount: evt.droppedCount,
+          tokensBefore: evt.tokensBefore,
+        });
+        break;
+      }
+      case "compaction_delta": {
+        const key = `${convId}:${evt.compactionId}`;
+        const existing = pendingCompaction.get(key);
+        if (existing) {
+          existing.delta += evt.content;
+          if (evt.phase) existing.phase = evt.phase;
+        } else {
+          pendingCompaction.set(key, {
+            convId,
+            compactionId: evt.compactionId,
+            delta: evt.content,
+            phase: evt.phase,
+          });
+        }
+        scheduleFlush();
+        break;
+      }
+      case "compaction_done": {
+        flushPending();
+        const summaryMsg = evt.summaryMessage
+          ? {
+              id: evt.summaryMessage.id,
+              role: evt.summaryMessage.role ?? ("user" as const),
+              content: evt.summaryMessage.content,
+              createdAt: evt.summaryMessage.createdAt,
+            }
+          : undefined;
+        store.finishCompaction(convId, evt.compactionId, {
+          via: evt.via,
+          dropped: evt.dropped,
+          keptTokens: evt.keptTokens,
+          activePromptTokens: evt.activePromptTokens,
+          tokensBefore: evt.tokensBefore,
+          tokensAfter: evt.tokensAfter,
+          summaryMessage: summaryMsg,
+          error: evt.error,
+        });
+        handledCompactionByConv.set(convId, {
+          compactionId: evt.compactionId,
+          summaryId: evt.summaryMessage?.id,
+        });
+        if (convId === store.activeConversationId && evt.via !== "command" && !evt.error) {
+          const dropped = evt.dropped ?? 0;
+          toast.info(
+            dropped > 0
+              ? `Context compacted — ${dropped} older message${dropped === 1 ? "" : "s"} trimmed to fit the model window.`
+              : "Context compacted to fit the model window.",
+            { duration: 5000 },
+          );
         }
         break;
       }
@@ -601,6 +761,15 @@ function useChatStreamActionsInternal(
             },
             convId,
           );
+        }
+        // Avoid double-toasting if `compaction_done` already notified for this cycle.
+        const handled = handledCompactionByConv.get(convId);
+        const alreadyToasted =
+          handled !== undefined &&
+          (!evt.summaryMessage?.id || !handled.summaryId || handled.summaryId === evt.summaryMessage.id);
+        if (alreadyToasted) {
+          handledCompactionByConv.delete(convId);
+          break;
         }
         // The user-initiated /compact command already renders an inline
         // confirmation message — only toast on the automatic compaction paths.
@@ -819,6 +988,7 @@ function useChatStreamActionsInternal(
       }
       case "error": {
         flushPending();
+        store.clearCompaction(convId);
         store.setRateLimitRetry(null);
         clearBrowserActivityForConversation(convId);
         // Fatal error paths cancel pending questions server-side — drop the card.
@@ -961,6 +1131,7 @@ function useChatStreamActionsInternal(
       activeStreamControllers.delete(convId);
       clearBrowserActivityForConversation(convId);
       const st = useAppStore.getState();
+      st.clearCompaction(convId);
       if (!streamCompleted) {
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, convId);
@@ -1082,6 +1253,7 @@ function useChatStreamActionsInternal(
       const hasRemainingData =
         pendingText.size > 0 ||
         pendingThinking.size > 0 ||
+        pendingCompaction.size > 0 ||
         pendingArgs.size > 0 ||
         pendingCmd.size > 0;
       if (!hasRemainingData) {

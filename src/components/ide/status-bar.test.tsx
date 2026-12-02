@@ -44,6 +44,10 @@ describe("StatusBar", () => {
       activeFileTab: "src/index.ts",
       editorCursor: { line: 42, col: 7 },
       contextTrimmed: null,
+      runtimeContextWindows: {},
+      activeRuntimeContextByConversation: {},
+      compactionByConversation: {},
+      providerKeys: [],
       backgroundCommands: {
         running: [],
         recentCompleted: [],
@@ -84,6 +88,10 @@ describe("StatusBar", () => {
       stopAllBackgroundCommands: stopAllSpy,
       clearRecentBackgroundCommands: clearSpy,
       fetchBackgroundCommands: vi.fn(async () => {}),
+      runtimeContextWindows: {},
+      activeRuntimeContextByConversation: {},
+      compactionByConversation: {},
+      providerKeys: [],
       backgroundCommands: {
         running: [
           {
@@ -184,5 +192,83 @@ describe("StatusBar", () => {
     });
 
     expect(renderCount).toBe(afterMountRenders);
+  });
+
+  it("does not fall back to hardcoded 4096 for local providers when context window is unknown", () => {
+    useAppStore.setState({
+      selectedProvider: "ollama",
+      selectedModel: "custom-local-model",
+      providers: [
+        {
+          id: "ollama",
+          name: "Ollama",
+          description: "Local",
+          requiresKey: false,
+          models: [{ id: "custom-local-model", name: "custom-local-model" }],
+        },
+      ],
+    });
+    renderStatusBar();
+    const trigger = screen.getByTestId("context-window-trigger");
+    expect(trigger.getAttribute("aria-label")).not.toContain("4k");
+    expect(trigger.textContent).not.toContain("4k");
+    expect(trigger.textContent).not.toContain("3.7k");
+  });
+
+  it("displays auto-detected runtime context window and live usage in StatusBar", () => {
+    useAppStore.setState({
+      selectedProvider: "lmstudio",
+      selectedModel: "auto",
+      providers: [
+        {
+          id: "lmstudio",
+          name: "LM Studio",
+          description: "Local",
+          requiresKey: false,
+          models: [{ id: "qwen2.5-coder-32b", name: "Qwen 2.5 Coder 32B", contextWindow: 32768 }],
+        },
+      ],
+      activeRuntimeContextByConversation: {
+        "conv-1": {
+          provider: "lmstudio",
+          model: "qwen2.5-coder-32b",
+          contextWindow: 65536,
+          maxInputTokens: 58982,
+        },
+      },
+      messages: [
+        {
+          id: "m-local-1",
+          role: "assistant",
+          content: "Done",
+          createdAt: "2026-01-01T00:00:00Z",
+          tokensIn: 12000,
+          tokensOut: 200,
+          promptTokens: 12000,
+          model: "qwen2.5-coder-32b",
+          provider: "lmstudio",
+        },
+      ],
+    });
+    renderStatusBar();
+    const trigger = screen.getByTestId("context-window-trigger");
+    expect(trigger.textContent).toContain("12k/59.0k");
+  });
+
+  it("shows live compacting status when compaction is active", () => {
+    useAppStore.setState({
+      compactionByConversation: {
+        "conv-1": {
+          compactionId: "cmp-sb-1",
+          active: true,
+          via: "auto",
+          phase: "summarizing",
+          summaryText: "",
+          startedAt: Date.now(),
+        },
+      },
+    });
+    renderStatusBar();
+    expect(screen.getByText("Compacting context…")).toBeTruthy();
   });
 });

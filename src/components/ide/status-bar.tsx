@@ -32,14 +32,15 @@ import { cn } from "@/lib/utils";
 import { AGENT_MODES } from "@/lib/agent-modes";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { resolveEffectiveMaxInputBudget } from "@/lib/ai/context";
-import { aggregateMessageStats } from "@/lib/message-stats";
+import { aggregateMessageStats, type MessageStats } from "@/lib/message-stats";
 import type { ProviderId } from "@/lib/types";
 import { formatModelDisplayName } from "@/components/ide/model-selector";
 import { ProviderLogo } from "@/components/brand/provider-logo";
 import { useTranslation } from "@/hooks/use-translation";
+import { tOr } from "@/lib/i18n";
 
 export function StatusBar() {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
   const isStreaming = useAppStore((s) => s.isStreaming);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const composerMode = useAppStore((s) => s.composerMode);
@@ -47,6 +48,16 @@ export function StatusBar() {
   const selectedProvider = useAppStore((s) => s.selectedProvider);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const providers = useAppStore((s) => s.providers);
+  const providerKeys = useAppStore((s) => s.providerKeys);
+  const runtimeContextWindows = useAppStore((s) => s.runtimeContextWindows);
+  const activeRuntimeContext = useAppStore((s) =>
+    s.activeConversationId
+      ? (s.activeRuntimeContextByConversation[s.activeConversationId] ?? null)
+      : null,
+  );
+  const isCompacting = useAppStore((s) =>
+    Boolean(s.activeConversationId && s.compactionByConversation[s.activeConversationId]?.active),
+  );
   const editorCursor = useAppStore((s) => s.editorCursor);
   const setRightPanelTab = useAppStore((s) => s.setRightPanelTab);
   const setSettingsTab = useAppStore((s) => s.setSettingsTab);
@@ -77,6 +88,18 @@ export function StatusBar() {
   // don't report usage; the selector returns only primitives so `useShallow`
   // keeps this stable across streaming flushes that replace `messages`
   // without changing totals.
+  const statsCacheRef = React.useRef<{
+    messagesRef: unknown;
+    convId: string | null;
+    len: number;
+    streamingId: string | null;
+    lastUsageKey: string;
+    selectedProvider: string;
+    selectedModel: string;
+    providers: unknown;
+    stats: MessageStats;
+  } | null>(null);
+
   const {
     tokensIn,
     tokensOut,
@@ -88,13 +111,56 @@ export function StatusBar() {
     costValue,
     costUnknown,
   } = useAppStore(
-    useShallow((s) =>
-      aggregateMessageStats(
-        s.messages,
-        s.selectedProvider,
-        s.selectedModel,
-        s.providers,
-      ),
+    useShallow(
+      React.useCallback((s) => {
+        const cache = statsCacheRef.current;
+        if (
+          cache &&
+          cache.messagesRef === s.messages &&
+          cache.selectedProvider === s.selectedProvider &&
+          cache.selectedModel === s.selectedModel &&
+          cache.providers === s.providers
+        ) {
+          return cache.stats;
+        }
+        const lastMsg = s.messages[s.messages.length - 1];
+        const lastUsageKey = lastMsg
+          ? `${lastMsg.id}:${lastMsg.tokensIn ?? ""}:${lastMsg.tokensOut ?? ""}:${lastMsg.promptTokens ?? ""}:${lastMsg.promptTokensEstimated ? 1 : 0}:${lastMsg.cacheReads ?? ""}:${lastMsg.cacheWrites ?? ""}:${lastMsg.provider ?? ""}:${lastMsg.model ?? ""}`
+          : "";
+        if (
+          cache &&
+          s.isStreaming &&
+          s.streamingMessageId &&
+          cache.convId === s.activeConversationId &&
+          cache.len === s.messages.length &&
+          cache.streamingId === s.streamingMessageId &&
+          lastMsg?.id === s.streamingMessageId &&
+          cache.lastUsageKey === lastUsageKey &&
+          cache.selectedProvider === s.selectedProvider &&
+          cache.selectedModel === s.selectedModel &&
+          cache.providers === s.providers
+        ) {
+          return cache.stats;
+        }
+        const stats = aggregateMessageStats(
+          s.messages,
+          s.selectedProvider,
+          s.selectedModel,
+          s.providers,
+        );
+        statsCacheRef.current = {
+          messagesRef: s.messages,
+          convId: s.activeConversationId,
+          len: s.messages.length,
+          streamingId: s.streamingMessageId,
+          lastUsageKey,
+          selectedProvider: s.selectedProvider,
+          selectedModel: s.selectedModel,
+          providers: s.providers,
+          stats,
+        };
+        return stats;
+      }, []),
     ),
   );
   const cost = { value: costValue, unknown: costUnknown };
@@ -105,31 +171,75 @@ export function StatusBar() {
     if (next) setComposerMode(next.value);
   }, [composerMode, setComposerMode]);
 
-  // Context window: look up the current model's max context window from the
-  // provider catalog. Resolves dynamically (selected model, else first
-  // configured non-"auto" model). With nothing configured the lookup is
-  // skipped and the circle renders its unknown-state fallback — never a
-  // guessed model ID.
-  const { contextWindow } = React.useMemo(() => {
+  // Context window: resolve from live runtime usage telemetry first, then
+  // server-reconciled provider catalog / key config, then model ID suffix.
+  // Never fall back to a hardcoded 4096 limit when unknown.
+  const { contextWindow, maxInputTokens } = React.useMemo(() => {
+    if (
+      activeRuntimeContext &&
+      activeRuntimeContext.provider === selectedProvider &&
+      (selectedModel === "auto" || activeRuntimeContext.model === selectedModel)
+    ) {
+      return {
+        contextWindow: activeRuntimeContext.contextWindow,
+        maxInputTokens: activeRuntimeContext.maxInputTokens,
+      };
+    }
+
     const provider = providers.find((p) => p.id === selectedProvider);
     const concreteModel =
       selectedModel && selectedModel !== "auto"
         ? selectedModel
-        : provider?.models.find((m) => m.id !== "auto")?.id;
+        : (provider?.models.find((m) => m.id !== "auto" && m.enabled !== false)?.id ??
+          provider?.models.find((m) => m.id !== "auto")?.id);
 
     if (!concreteModel) {
-      return { contextWindow: undefined as number | undefined };
+      return {
+        contextWindow: undefined as number | undefined,
+        maxInputTokens: undefined as number | undefined,
+      };
     }
+
+    const runtimeEntry = runtimeContextWindows[`${selectedProvider}:${concreteModel}`];
+    if (runtimeEntry && runtimeEntry.contextWindow > 0) {
+      return {
+        contextWindow: runtimeEntry.contextWindow,
+        maxInputTokens: runtimeEntry.maxInputTokens,
+      };
+    }
+
     const modelInfo = provider?.models.find((m) => m.id === concreteModel);
-    let cw = modelInfo?.contextWindow ?? lookupContextWindow(concreteModel);
-    if (!cw && (selectedProvider === "ollama" || selectedProvider === "lmstudio")) {
-      cw = 4096;
+    const keyCfg = providerKeys
+      .find((k) => k.provider === selectedProvider)
+      ?.modelsConfig?.find((m) => m.id === concreteModel);
+
+    const serverCap = modelInfo?.serverContextWindow;
+    let cw: number | undefined;
+    if (typeof serverCap === "number" && serverCap > 0) {
+      cw =
+        keyCfg?.contextWindowSource === "user" && typeof keyCfg.contextWindow === "number"
+          ? Math.min(keyCfg.contextWindow, serverCap)
+          : (modelInfo?.contextWindow ?? serverCap);
+      cw = Math.min(cw, serverCap);
+    } else {
+      cw =
+        modelInfo?.contextWindow ??
+        keyCfg?.contextWindow ??
+        lookupContextWindow(concreteModel);
     }
 
     return {
       contextWindow: cw,
+      maxInputTokens: undefined as number | undefined,
     };
-  }, [providers, selectedProvider, selectedModel]);
+  }, [
+    activeRuntimeContext,
+    providers,
+    providerKeys,
+    runtimeContextWindows,
+    selectedProvider,
+    selectedModel,
+  ]);
 
   const currentProvider = providers.find((p) => p.id === selectedProvider);
   const providerLabel = currentProvider?.name ?? selectedProvider;
@@ -250,7 +360,12 @@ export function StatusBar() {
 
       {/* Center group */}
       <div className="flex-1 flex items-center justify-center min-w-0">
-        {isStreaming ? (
+        {isCompacting ? (
+          <div className="flex items-center gap-1.5 text-brand">
+            <StreamingDots />
+            <span>{tOr("compacting_context", "Compacting context…", language)}</span>
+          </div>
+        ) : isStreaming ? (
           <div className="flex items-center gap-1.5 text-brand">
             <StreamingDots />
             <span>{t("status_agent_working")}</span>
@@ -298,7 +413,12 @@ export function StatusBar() {
             <Separator orientation="vertical" className="h-3 hidden lg:block" />
             <ContextCircle
               used={ringUsed}
-              max={contextWindow ? resolveEffectiveMaxInputBudget({ contextWindow }) : undefined}
+              max={
+                contextWindow || maxInputTokens
+                  ? resolveEffectiveMaxInputBudget({ contextWindow, maxInputTokens })
+                  : undefined
+              }
+              rawContextWindow={contextWindow}
               promptTokens={ringUsed ?? 0}
               completionTokens={tokensOut}
               cacheReads={cacheReadsTotal}
@@ -768,6 +888,8 @@ interface ContextCircleProps {
   used: number | null;
   /** Effective input budget (resolveEffectiveMaxInputBudget). */
   max?: number;
+  /** Raw model context window limit before input reserve margin. */
+  rawContextWindow?: number;
   promptTokens: number;
   completionTokens: number;
   cacheReads: number;
@@ -787,7 +909,16 @@ interface ContextCircleProps {
  * remainder band plus the "~" markers in the tooltip/popover, so an
  * estimate is never mistaken for an unlabeled measured value.
  */
-function ContextCircle({ used, max, promptTokens, completionTokens, cacheReads, cacheWrites, estimated }: ContextCircleProps) {
+function ContextCircle({
+  used,
+  max,
+  rawContextWindow,
+  promptTokens,
+  completionTokens,
+  cacheReads,
+  cacheWrites,
+  estimated,
+}: ContextCircleProps) {
   const { t } = useTranslation();
   const remaining = max && used != null ? Math.max(0, max - used) : undefined;
   const measured = used != null && used > 0;
@@ -796,6 +927,7 @@ function ContextCircle({ used, max, promptTokens, completionTokens, cacheReads, 
   const circumference = 2 * Math.PI * radius;
   const offset = circumference * (1 - pct);
   const fillColor = getContextCircleColor(pct);
+  const displayLimit = max ?? rawContextWindow;
 
   const title = measured && max
     ? t("usage_reported_budget", {
@@ -805,16 +937,29 @@ function ContextCircle({ used, max, promptTokens, completionTokens, cacheReads, 
         pct: (pct * 100).toFixed(0),
         estSuffix: estimated ? t("usage_estimated_suffix") : "",
       })
-    : t("usage_not_reported_provider");
+    : displayLimit
+      ? `${t("context_window")}: ${fmtTokensFn(displayLimit)}`
+      : t("usage_not_reported_provider");
 
   const detail = (
     <div className="w-64 space-y-1.5 text-xs font-mono">
       <div className="flex items-center justify-between text-foreground">
         <span className="text-muted-foreground">{t("context_window")}</span>
         <span>
-          {measured && used != null ? `${estimated ? "~" : ""}${fmtTokensFn(used)} / ${max ? fmtTokensFn(max) : "?"}` : "—"} {remaining !== undefined ? t("context_left", { remaining: fmtTokensFn(remaining) }) : ""}
+          {measured && used != null
+            ? `${estimated ? "~" : ""}${fmtTokensFn(used)} / ${displayLimit ? fmtTokensFn(displayLimit) : "?"}`
+            : displayLimit
+              ? `0 / ${fmtTokensFn(displayLimit)}`
+              : "—"}{" "}
+          {remaining !== undefined ? t("context_left", { remaining: fmtTokensFn(remaining) }) : ""}
         </span>
       </div>
+      {rawContextWindow && max && rawContextWindow !== max && (
+        <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+          <span>Model context limit</span>
+          <span>{fmtTokensFn(rawContextWindow)}</span>
+        </div>
+      )}
       <Separator className="bg-border/60" />
       <div className="flex items-center justify-between">
         <span className="flex items-center gap-1 text-muted-foreground">
@@ -914,10 +1059,21 @@ function ContextCircle({ used, max, promptTokens, completionTokens, cacheReads, 
           <PopoverTrigger asChild>
             <button
               type="button"
-              className="flex items-center px-1 py-0.5 rounded transition-colors hover:bg-accent/70"
+              data-testid="context-window-trigger"
+              className="flex items-center gap-1.5 px-1 py-0.5 rounded transition-colors hover:bg-accent/70"
               aria-label={title}
             >
               {trigger}
+              {measured && displayLimit ? (
+                <span className="hidden md:inline tabular-nums text-[10px] text-foreground/80">
+                  {estimated ? "~" : ""}
+                  {fmtTokensFn(used!)}/{fmtTokensFn(displayLimit)}
+                </span>
+              ) : displayLimit ? (
+                <span className="hidden md:inline tabular-nums text-[10px] text-muted-foreground">
+                  {fmtTokensFn(displayLimit)}
+                </span>
+              ) : null}
             </button>
           </PopoverTrigger>
         </TooltipTrigger>

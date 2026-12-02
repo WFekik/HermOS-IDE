@@ -67,6 +67,13 @@ export function ModelSelector(_props: ModelSelectorProps) {
   const providerKeys = useAppStore((s) => s.providerKeys);
   const selectedProvider = useAppStore((s) => s.selectedProvider);
   const selectedModel = useAppStore((s) => s.selectedModel);
+  const runtimeContextWindows = useAppStore((s) => s.runtimeContextWindows);
+  const activeRuntimeContext = useAppStore((s) =>
+    s.activeConversationId
+      ? (s.activeRuntimeContextByConversation[s.activeConversationId] ?? null)
+      : null,
+  );
+  const refreshProviders = useAppStore((s) => s.refreshProviders);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const setSettingsTab = useAppStore((s) => s.setSettingsTab);
 
@@ -76,17 +83,31 @@ export function ModelSelector(_props: ModelSelectorProps) {
   const [open, setOpen] = React.useState(false);
   const [search, setSearch] = React.useState("");
   const searchRef = React.useRef<HTMLInputElement>(null);
+  const lastLocalRefreshRef = React.useRef(0);
 
   // Auto-focus the search box when the popover opens; clear on close.
+  // Also refresh local/custom provider catalogs (throttled) so newly loaded
+  // models and live runtime context windows appear immediately.
   React.useEffect(() => {
     if (open) {
-      // Small delay to let the popover animate in before focusing.
       const t = window.setTimeout(() => searchRef.current?.focus(), 50);
+      const hasLocalProvider = providers.some(
+        (p) => p.id === "ollama" || p.id === "lmstudio" || p.id === "custom" || p.id.startsWith("custom:"),
+      );
+      const now = Date.now();
+      if (
+        hasLocalProvider &&
+        typeof refreshProviders === "function" &&
+        now - lastLocalRefreshRef.current > 10_000
+      ) {
+        lastLocalRefreshRef.current = now;
+        void refreshProviders();
+      }
       return () => window.clearTimeout(t);
     } else {
       setSearch("");
     }
-  }, [open]);
+  }, [open, providers, refreshProviders]);
 
   const grouped = React.useMemo(() => {
     const free: ProviderInfo[] = [];
@@ -114,9 +135,23 @@ export function ModelSelector(_props: ModelSelectorProps) {
         if (id === "auto") {
           return { id, name: formatModelDisplayName(id, t) };
         }
-        const cfgCw = config?.find((m) => m.id === id)?.contextWindow;
-        const catCw = p.models?.find((m) => m.id === id)?.contextWindow;
-        const contextWindow = cfgCw ?? catCw ?? lookupContextWindow(id);
+        const rtCw = runtimeContextWindows?.[`${p.id}:${id}`]?.contextWindow;
+        const cfgEntry = config?.find((m) => m.id === id);
+        const catEntry = p.models?.find((m) => m.id === id);
+        const serverCw = catEntry?.serverContextWindow;
+        let contextWindow: number | undefined;
+        if (typeof rtCw === "number" && rtCw > 0) {
+          contextWindow = rtCw;
+        } else if (typeof serverCw === "number" && serverCw > 0) {
+          contextWindow =
+            cfgEntry?.contextWindowSource === "user" && typeof cfgEntry.contextWindow === "number"
+              ? Math.min(cfgEntry.contextWindow, serverCw)
+              : (catEntry?.contextWindow ?? serverCw);
+          contextWindow = Math.min(contextWindow, serverCw);
+        } else {
+          contextWindow =
+            catEntry?.contextWindow ?? cfgEntry?.contextWindow ?? lookupContextWindow(id);
+        }
         return {
           id,
           name: formatModelDisplayName(id, t),
@@ -133,7 +168,7 @@ export function ModelSelector(_props: ModelSelectorProps) {
       }
     }
     return { free, tokenRequired, byokConfigured };
-  }, [providers, providerKeys, selectedProvider, t]);
+  }, [providers, providerKeys, selectedProvider, runtimeContextWindows, t]);
 
   // Apply search filter
   const filtered = React.useMemo(() => {
@@ -152,6 +187,35 @@ export function ModelSelector(_props: ModelSelectorProps) {
   const noResults = search.length > 0 && filtered.free.length === 0 && filtered.tokenRequired.length === 0 && filtered.byokConfigured.length === 0;
   const activeKeyMissing = Boolean(currentProvider?.requiresKey && !keyFor(selectedProvider)?.hasKey);
 
+  const selectedContextWindow = React.useMemo(() => {
+    if (
+      activeRuntimeContext &&
+      activeRuntimeContext.provider === selectedProvider &&
+      (selectedModel === "auto" || activeRuntimeContext.model === selectedModel)
+    ) {
+      return activeRuntimeContext.contextWindow;
+    }
+    const allGrouped = [...grouped.tokenRequired, ...grouped.free, ...grouped.byokConfigured];
+    const gp = allGrouped.find((p) => p.id === selectedProvider) ?? currentProvider;
+    const targetId =
+      selectedModel && selectedModel !== "auto"
+        ? selectedModel
+        : gp?.models.find((m) => m.id !== "auto")?.id;
+    if (!targetId) return undefined;
+    return (
+      runtimeContextWindows?.[`${selectedProvider}:${targetId}`]?.contextWindow ??
+      gp?.models.find((m) => m.id === targetId)?.contextWindow ??
+      lookupContextWindow(targetId)
+    );
+  }, [
+    activeRuntimeContext,
+    grouped,
+    currentProvider,
+    selectedProvider,
+    selectedModel,
+    runtimeContextWindows,
+  ]);
+
   const pick = async (p: ProviderInfo, modelId: string) => {
     await useAppStore.getState().applyChatModelSelection(p.id, modelId);
     setOpen(false);
@@ -166,10 +230,10 @@ export function ModelSelector(_props: ModelSelectorProps) {
           className={cn(
             "h-6.5 px-1.5 gap-1 font-sans text-[11px] min-w-0 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors shrink-0 border-0 font-medium",
             activeKeyMissing && "text-amber-600 dark:text-amber-400",
-            _props.compact ? "max-w-[140px] sm:max-w-[190px]" : "max-w-[180px] sm:max-w-[240px]"
+            _props.compact ? "max-w-[170px] sm:max-w-[230px]" : "max-w-[200px] sm:max-w-[280px]"
           )}
           aria-label={t("select_provider_and_model")}
-          title={`${currentProvider?.name ?? "Provider"} / ${formatModelDisplayName(selectedModel, t)}${activeKeyMissing ? ` · ${t("no_key_badge")}` : ""}`}
+          title={`${currentProvider?.name ?? "Provider"} / ${formatModelDisplayName(selectedModel, t)}${selectedContextWindow ? ` · ${formatContext(selectedContextWindow)} ctx` : ""}${activeKeyMissing ? ` · ${t("no_key_badge")}` : ""}`}
         >
           <ProviderLogo providerId={selectedProvider} modelId={selectedModel} size={14} />
           <span className="hidden xl:inline max-w-[70px] truncate min-w-0 font-medium text-muted-foreground">
@@ -179,6 +243,14 @@ export function ModelSelector(_props: ModelSelectorProps) {
           <span className="max-w-[100px] sm:max-w-[130px] truncate text-foreground font-mono text-[11px] min-w-0">
             {formatModelDisplayName(selectedModel, t)}
           </span>
+          {selectedContextWindow && (
+            <span
+              data-testid="selected-model-context"
+              className="hidden sm:inline shrink-0 font-mono text-[10px] text-muted-foreground/80"
+            >
+              {formatContext(selectedContextWindow)} ctx
+            </span>
+          )}
           {activeKeyMissing && (
             <AlertTriangle className="size-3 text-amber-500 shrink-0" aria-label={t("no_key_badge")} />
           )}

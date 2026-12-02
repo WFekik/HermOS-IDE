@@ -155,4 +155,56 @@ describe("ChatView", () => {
     expect(screen.queryByText(/Server listening/)).toBeNull();
     expect(container.querySelectorAll("[data-message-id]").length).toBe(2);
   });
+
+  it("renders non-blocking LiveCompactionBanner while compacting and clears it on finishCompaction", () => {
+    useAppStore.setState({
+      activeConversationId: "conv-cmp",
+      messages: [
+        {
+          id: "msg-1",
+          role: "user",
+          content: "Keep going",
+          createdAt: new Date(1000).toISOString(),
+        },
+      ],
+      compactionByConversation: {
+        "conv-cmp": {
+          compactionId: "cmp-live-1",
+          active: true,
+          via: "auto",
+          phase: "summarizing",
+          droppedCount: 8,
+          tokensBefore: 28000,
+          summaryText: "## Goal\nRefactor streaming pipeline",
+          startedAt: Date.now(),
+        },
+      },
+    });
+
+    render(<ChatView />);
+    const banner = screen.getByTestId("live-compaction-banner");
+    expect(banner).toBeTruthy();
+    expect(banner.textContent).toContain("Compacting context");
+    expect(banner.textContent).toContain("8 msgs");
+    expect(banner.textContent).toContain("~28K tok");
+    expect(banner.textContent).toContain("Refactor streaming pipeline");
+    expect(screen.getByTestId("composer")).toBeTruthy();
+
+    act(() => {
+      useAppStore.getState().finishCompaction("conv-cmp", "cmp-live-1", {
+        via: "auto",
+        dropped: 8,
+        keptTokens: 5000,
+        summaryMessage: {
+          id: "sum-final-1",
+          role: "user",
+          content: '<context_summary compacted="true">\n## Goal\nRefactor streaming pipeline\n</context_summary>',
+          createdAt: new Date(2000).toISOString(),
+        },
+      });
+    });
+
+    expect(screen.queryByTestId("live-compaction-banner")).toBeNull();
+    expect(screen.getByText("Context Compacted")).toBeTruthy();
+  });
 });

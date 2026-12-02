@@ -16,6 +16,7 @@ import { ConfirmUndoDialog, type UndoConfirmState } from "@/components/ide/confi
 import type { UndoPreview } from "@/lib/undo-plan";
 import { toast } from "sonner";
 import { useTranslation } from "@/hooks/use-translation";
+import { tOr } from "@/lib/i18n";
 import type { AttachmentDTO, AgentMode, ProviderId } from "@/lib/types";
 import type { UIMessage } from "@/stores/app-store";
 import { cn } from "@/lib/utils";
@@ -26,6 +27,30 @@ const INTERNAL_BG_CMD_PREFIX_RE =
 
 export function isInternalBackgroundCommandMessage(content: string): boolean {
   return INTERNAL_BG_CMD_PREFIX_RE.test((content ?? "").trimStart());
+}
+
+const userDotCache = new WeakMap<UIMessage, { isDot: boolean; preview: string }>();
+
+function resolveUserDot(m: UIMessage): { isDot: boolean; preview: string } {
+  const cached = userDotCache.get(m);
+  if (cached) return cached;
+  const raw = (m.content ?? "").trim();
+  if (
+    SUBAGENT_REPORT_RE.test(raw) ||
+    raw.startsWith("[Subagent results]") ||
+    raw.startsWith("[Subagent failed]")
+  ) {
+    const entry = { isDot: false, preview: "" };
+    userDotCache.set(m, entry);
+    return entry;
+  }
+  const oneLine = cleanUserMessageContent(m.content).trim().replace(/\s+/g, " ");
+  const entry = {
+    isDot: true,
+    preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
+  };
+  userDotCache.set(m, entry);
+  return entry;
 }
 
 export const ChatView = React.memo(function ChatView() {
@@ -53,6 +78,7 @@ export const ChatView = React.memo(function ChatView() {
   const { stream, stop } = useChatStreamActions();
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const listRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
 
   const virtualizer = useVirtualizer({
@@ -70,31 +96,41 @@ export const ChatView = React.memo(function ChatView() {
   // Message navigator rail (ChatGPT-style): one dot per user message on the
   // chat's edge; hover previews the message, click jumps to it. Display-only
   // sampling past MAX_DOTS — no data is dropped, the list itself is intact.
+  // Per-message previews are WeakMap-cached and the array identity is kept
+  // stable across assistant streaming frames so the rail never re-renders per token.
   const MAX_NAV_DOTS = 40;
+  const prevUserDotsRef = React.useRef<Array<{ id: string; index: number; preview: string }>>([]);
   const userDots = React.useMemo(() => {
     const dots: Array<{ id: string; index: number; preview: string }> = [];
-    visibleMessages.forEach((m, index) => {
-      if (m.role !== "user") return;
-      const raw = (m.content ?? "").trim();
-      if (
-        SUBAGENT_REPORT_RE.test(raw) ||
-        raw.startsWith("[Subagent results]") ||
-        raw.startsWith("[Subagent failed]")
-      ) {
-        return;
-      }
-      const oneLine = cleanUserMessageContent(m.content).trim().replace(/\s+/g, " ");
-      dots.push({
-        id: m.id,
-        index,
-        preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
-      });
-    });
-    if (dots.length <= MAX_NAV_DOTS) return dots;
-    const sampled: typeof dots = [];
-    const step = dots.length / MAX_NAV_DOTS;
-    for (let i = 0; i < MAX_NAV_DOTS; i++) sampled.push(dots[Math.floor(i * step)]);
-    return sampled;
+    for (let index = 0; index < visibleMessages.length; index++) {
+      const m = visibleMessages[index];
+      if (m.role !== "user") continue;
+      const entry = resolveUserDot(m);
+      if (!entry.isDot) continue;
+      dots.push({ id: m.id, index, preview: entry.preview });
+    }
+    let next: Array<{ id: string; index: number; preview: string }>;
+    if (dots.length <= MAX_NAV_DOTS) {
+      next = dots;
+    } else {
+      next = [];
+      const step = dots.length / MAX_NAV_DOTS;
+      for (let i = 0; i < MAX_NAV_DOTS; i++) next.push(dots[Math.floor(i * step)]);
+    }
+    const prev = prevUserDotsRef.current;
+    if (
+      prev.length === next.length &&
+      prev.every(
+        (p, i) =>
+          p.id === next[i].id &&
+          p.index === next[i].index &&
+          p.preview === next[i].preview,
+      )
+    ) {
+      return prev;
+    }
+    prevUserDotsRef.current = next;
+    return next;
   }, [visibleMessages]);
 
   const [railScrollable, setRailScrollable] = React.useState(false);
@@ -109,31 +145,67 @@ export const ChatView = React.memo(function ChatView() {
       return prev === next ? prev : next;
     });
   }, []);
+
+  const visibleCountRef = React.useRef(visibleMessages.length);
+  visibleCountRef.current = visibleMessages.length;
+  const scrollRafId = React.useRef<number | null>(null);
+  const lastScrollSave = React.useRef(0);
+
+  const scheduleScrollToBottom = React.useCallback(() => {
+    if (!stickRef.current) return;
+    if (scrollRafId.current !== null) return;
+    scrollRafId.current = requestAnimationFrame(() => {
+      scrollRafId.current = null;
+      measureRailScrollable();
+      const count = visibleCountRef.current;
+      if (stickRef.current && count > 0) {
+        virtualizer.scrollToIndex(count - 1, { align: "end" });
+      }
+    });
+  }, [virtualizer, measureRailScrollable]);
+
   React.useEffect(() => {
-    measureRailScrollable();
+    return () => {
+      if (scrollRafId.current !== null) {
+        cancelAnimationFrame(scrollRafId.current);
+        scrollRafId.current = null;
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
+    const rafId = requestAnimationFrame(() => measureRailScrollable());
+    return () => cancelAnimationFrame(rafId);
   }, [visibleMessages.length, activeConversationId, measureRailScrollable]);
-  // Content streams without changing message count — observe size changes so
-  // the rail appears as soon as the chat actually overflows.
+
+  // Content streams without changing message count — observe both viewport
+  // and inner list container so rail overflow and stick-to-bottom stay synced
+  // inside rAF without forcing synchronous layout on every token.
   React.useEffect(() => {
     const el = scrollRef.current;
+    const listEl = listRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
       if (typeof document !== "undefined" && document.body.hasAttribute("data-resizing")) {
         return;
       }
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
         measureRailScrollable();
+        if (stickRef.current && visibleCountRef.current > 0) {
+          virtualizer.scrollToIndex(visibleCountRef.current - 1, { align: "end" });
+        }
       });
     });
     ro.observe(el);
+    if (listEl) ro.observe(listEl);
     return () => {
       ro.disconnect();
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [measureRailScrollable]);
+  }, [measureRailScrollable, virtualizer, visibleMessages.length]);
 
   React.useEffect(() => {
     const handlePointerUp = () => {
@@ -153,32 +225,11 @@ export const ChatView = React.memo(function ChatView() {
   );
   const showRail = userDots.length >= 2 && railScrollable;
 
-  const scrollRafId = React.useRef<number | null>(null);
-  const lastScrollSave = React.useRef(0);
-
-  // Auto-scroll when messages change (if user is at bottom), throttled via
-  // requestAnimationFrame to avoid layout thrashing during high-frequency
-  // SSE streaming updates. Also re-measures rail overflow here (identity
-  // changes every flush, unlike messages.length which is stable mid-answer).
+  // Auto-scroll when messages change (if user is at bottom), coalesced into
+  // a single requestAnimationFrame without cancelling in-flight scroll rAFs.
   React.useEffect(() => {
-    measureRailScrollable();
-    if (!stickRef.current) return;
-    if (scrollRafId.current !== null) return;
-
-    scrollRafId.current = requestAnimationFrame(() => {
-      scrollRafId.current = null;
-      if (stickRef.current && visibleMessages.length > 0) {
-        virtualizer.scrollToIndex(visibleMessages.length - 1, { align: "end" });
-      }
-    });
-
-    return () => {
-      if (scrollRafId.current !== null) {
-        cancelAnimationFrame(scrollRafId.current);
-        scrollRafId.current = null;
-      }
-    };
-  }, [visibleMessages, virtualizer, measureRailScrollable]);
+    scheduleScrollToBottom();
+  }, [visibleMessages, scheduleScrollToBottom]);
 
   // Restore the saved scroll offset once per conversation switch, waiting
   // until uncached messages actually hydrate (`visibleMessages.length > 0`).
@@ -677,6 +728,7 @@ export const ChatView = React.memo(function ChatView() {
             <EmptyState onPick={(p) => setComposerDraft(p)} />
           ) : (
             <div
+              ref={listRef}
               className="relative w-full"
               style={{ height: virtualizer.getTotalSize() }}
             >
@@ -724,6 +776,7 @@ export const ChatView = React.memo(function ChatView() {
           </div>
         )}
       </div>
+      <LiveCompactionBanner />
       <RateLimitRetryBanner onStop={stopConversation} />
       <MemoComposer onSend={handleSend} onQueue={handleQueue} onStop={handleStop} />
     </div>
@@ -1183,6 +1236,120 @@ export const MemoizedMessageRow = React.memo(MessageRow, (prev, next) => {
     prev.message.error === next.message.error
   );
 });
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}K`;
+  return String(n);
+}
+
+function LiveCompactionBanner() {
+  const { language } = useTranslation();
+  const activeConversationId = useAppStore((s) => s.activeConversationId);
+  const conversationWidth = useAppStore((s) => s.conversationWidth);
+  const compaction = useAppStore((s) =>
+    activeConversationId ? (s.compactionByConversation[activeConversationId] ?? null) : null,
+  );
+  const [expanded, setExpanded] = React.useState(true);
+  const scrollBoxRef = React.useRef<HTMLDivElement | null>(null);
+  const stickRef = React.useRef(true);
+  const rafRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    if (compaction?.active) {
+      setExpanded(true);
+      stickRef.current = true;
+    }
+  }, [compaction?.compactionId, compaction?.active]);
+
+  React.useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!compaction?.active || !expanded || !compaction.summaryText) return;
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const el = scrollBoxRef.current;
+      if (!el || !stickRef.current) return;
+      if (el.scrollHeight > el.clientHeight) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, [compaction?.summaryText, compaction?.active, expanded]);
+
+  if (!compaction || !compaction.active) return null;
+
+  const phaseLabel =
+    compaction.phase === "pruning"
+      ? tOr("compacting_pruning", "Pruning old tool outputs…", language)
+      : tOr("compacting_context", "Compacting context…", language);
+
+  const viaLabel =
+    compaction.via === "command"
+      ? tOr("manual", "Manual", language)
+      : compaction.via === "overflow"
+        ? tOr("overflow", "Overflow", language)
+        : tOr("auto", "Auto", language);
+
+  return (
+    <div
+      data-testid="live-compaction-banner"
+      role="status"
+      aria-live="polite"
+      className={cn("mx-auto w-full px-4 pt-2", conversationWidthClass(conversationWidth))}
+    >
+      <div className="rounded-xl border border-brand/30 bg-card/85 shadow-xs overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 bg-muted/30 hover:bg-muted/50 transition-colors text-start"
+          aria-expanded={expanded}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Loader2 className="size-3.5 text-brand animate-spin motion-reduce:animate-none shrink-0" />
+            <Layers className="size-3.5 text-brand/80 shrink-0" />
+            <span className="font-medium text-xs text-foreground truncate">{phaseLabel}</span>
+            <span className="text-[10px] font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded shrink-0">
+              {viaLabel}
+            </span>
+            {typeof compaction.droppedCount === "number" && compaction.droppedCount > 0 && (
+              <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+                {compaction.droppedCount} {compaction.droppedCount === 1 ? "msg" : "msgs"}
+              </span>
+            )}
+            {typeof compaction.tokensBefore === "number" && compaction.tokensBefore > 0 && (
+              <span className="text-[10px] font-mono text-muted-foreground/80 shrink-0">
+                ~{formatCompactTokens(compaction.tokensBefore)} tok
+              </span>
+            )}
+          </div>
+          {compaction.summaryText && (
+            <div className="text-muted-foreground/70 p-0.5 shrink-0">
+              {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            </div>
+          )}
+        </button>
+        {expanded && compaction.summaryText && (
+          <div
+            ref={scrollBoxRef}
+            onScroll={() => {
+              const el = scrollBoxRef.current;
+              if (!el) return;
+              stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 16;
+            }}
+            className="max-h-40 overflow-y-auto overscroll-contain border-t border-border/40 px-3 py-2 text-xs text-foreground/80"
+          >
+            <MarkdownContent content={compaction.summaryText} streaming />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function RateLimitRetryBanner({ onStop }: { onStop: (conversationId: string) => void }) {
   const { t } = useTranslation();

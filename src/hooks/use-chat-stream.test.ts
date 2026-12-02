@@ -582,5 +582,139 @@ describe("useChatStream — M3 Adversarial Tests", () => {
       expect(bg.recentCompleted[0]?.execId).toBe("cmd_clean_99");
     });
   });
+
+  describe("SSE CRLF framing, live compaction streaming & runtime context detection", () => {
+    it("parses SSE frames separated by CRLF (\\r\\n\\r\\n) and multiline data fields", async () => {
+      const hook = getHookInstance();
+      const chunks = [
+        'data: {"type":"start","messageId":"msg-crlf"}\r\n\r\n',
+        'event: delta\r\ndata: {"type":"delta","content":"Hello "}\r\n\r\n',
+        'data: {"type":"delta","content":"CRLF"}\r\n\r\n',
+        'data: {"type":"done","messageId":"msg-crlf","final":true}\r\n\r\n',
+      ];
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(createMockStreamResponse(chunks));
+      await hook.stream({ conversationId: convId } as any, "crlf test");
+
+      const messages = useAppStore.getState().messagesByConversation[convId] || [];
+      expect(messages.find((m) => m.id === "msg-crlf")?.content).toBe("Hello CRLF");
+    });
+
+    it("streams compaction_start -> compaction_delta -> compaction_done cleanly and dedupes context_trimmed toast", async () => {
+      const hook = getHookInstance();
+      let streamController: ReadableStreamDefaultController | null = null;
+      const stream = new ReadableStream({
+        start(ctrl) {
+          streamController = ctrl;
+        },
+      });
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(new Response(stream, { status: 200 }));
+
+      const enc = new TextEncoder();
+      const streamPromise = hook.stream({ conversationId: convId } as any, "compact test");
+      await new Promise((r) => setTimeout(r, 10));
+
+      streamController!.enqueue(
+        enc.encode(
+          'data: {"type":"compaction_start","compactionId":"cmp-1","via":"auto","phase":"pruning","droppedCount":6,"tokensBefore":31000}\n\n',
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      let cmpState = useAppStore.getState().compactionByConversation[convId];
+      expect(cmpState?.active).toBe(true);
+      expect(cmpState?.phase).toBe("pruning");
+      expect(cmpState?.droppedCount).toBe(6);
+
+      streamController!.enqueue(
+        enc.encode(
+          'data: {"type":"compaction_delta","compactionId":"cmp-1","phase":"summarizing","content":"## Summary\\n"}\n\n',
+        ),
+      );
+      streamController!.enqueue(
+        enc.encode(
+          'data: {"type":"compaction_delta","compactionId":"cmp-1","phase":"summarizing","content":"Kept key decisions."}\n\n',
+        ),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      cmpState = useAppStore.getState().compactionByConversation[convId];
+      expect(cmpState?.active).toBe(true);
+      expect(cmpState?.phase).toBe("summarizing");
+      expect(cmpState?.summaryText).toBe("## Summary\nKept key decisions.");
+
+      const summaryMsg = {
+        id: "sum-msg-1",
+        role: "user",
+        content: '<context_summary compacted="true">\n## Summary\nKept key decisions.\n</context_summary>',
+        createdAt: new Date().toISOString(),
+      };
+      streamController!.enqueue(
+        enc.encode(
+          `data: ${JSON.stringify({
+            type: "compaction_done",
+            compactionId: "cmp-1",
+            via: "auto",
+            dropped: 6,
+            keptTokens: 4200,
+            activePromptTokens: 4500,
+            summaryMessage: summaryMsg,
+          })}\n\n`,
+        ),
+      );
+      // Backwards-compatible follow-up context_trimmed should not double-toast
+      streamController!.enqueue(
+        enc.encode(
+          `data: ${JSON.stringify({
+            type: "context_trimmed",
+            dropped: 6,
+            keptTokens: 4200,
+            activePromptTokens: 4500,
+            via: "auto",
+            summaryMessage: summaryMsg,
+          })}\n\n`,
+        ),
+      );
+      streamController!.enqueue(enc.encode('data: {"type":"start","messageId":"msg-after-cmp"}\n\n'));
+      streamController!.enqueue(enc.encode('data: {"type":"delta","content":"Resumed!"}\n\n'));
+      streamController!.enqueue(enc.encode('data: {"type":"done","messageId":"msg-after-cmp","final":true}\n\n'));
+      streamController!.close();
+
+      await streamPromise;
+
+      const st = useAppStore.getState();
+      expect(st.compactionByConversation[convId]).toBeNull();
+      expect(st.contextTrimmed).toEqual({
+        dropped: 6,
+        keptTokens: 4200,
+        activePromptTokens: 4500,
+      });
+      const msgs = st.messagesByConversation[convId] || [];
+      expect(msgs.filter((m) => m.id === "sum-msg-1")).toHaveLength(1);
+      expect(toast.info).toHaveBeenCalledTimes(1);
+    });
+
+    it("stores runtime contextWindow & maxInputTokens from usage events for dynamic local models", async () => {
+      const hook = getHookInstance();
+      const chunks = [
+        'data: {"type":"start","messageId":"msg-rt-cw"}\n\n',
+        'data: {"type":"delta","content":"ok"}\n\n',
+        'data: {"type":"usage","tokensIn":1200,"tokensOut":40,"promptTokens":1200,"model":"qwen3:32b","provider":"ollama","contextWindow":32768,"maxInputTokens":28672}\n\n',
+        'data: {"type":"done","messageId":"msg-rt-cw","final":true}\n\n',
+      ];
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(createMockStreamResponse(chunks));
+      await hook.stream({ conversationId: convId } as any, "check local context");
+
+      const st = useAppStore.getState();
+      expect(st.runtimeContextWindows["ollama:qwen3:32b"]).toEqual({
+        contextWindow: 32768,
+        maxInputTokens: 28672,
+      });
+      expect(st.activeRuntimeContextByConversation[convId]).toEqual({
+        provider: "ollama",
+        model: "qwen3:32b",
+        contextWindow: 32768,
+        maxInputTokens: 28672,
+      });
+    });
+  });
 });
 
