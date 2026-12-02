@@ -11,6 +11,7 @@ import { registerAgentAbort, unregisterAgentAbort } from "@/lib/agent-abort";
 import type { ChatRequest, ChatStreamEvent } from "@/lib/types";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { consumeWakeGrant } from "@/lib/ai/subagent-delivery";
+import { isLocalProvider } from "@/lib/ai/providers";
 import { withErrorHandler, parseJson, apiError } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
@@ -111,7 +112,10 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   const abortController = new AbortController();
 
   // Rolling inactivity timeout: aborts ONLY if the provider goes completely silent for
-  // 5 consecutive minutes (no tokens or tool activity emitted). Resets on every activity event.
+  // the inactivity window (5 minutes for remote providers; 10 minutes for local offline
+  // servers that may spend minutes on large-context prompt prefill before the first token).
+  const isLocal = isLocalProvider(chatReq.provider);
+  const inactivityTimeoutMs = isLocal ? 600_000 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;
   const resetInactivityTimer = () => {
@@ -119,7 +123,7 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
     inactivityTimer = setTimeout(() => {
       inactivityAborted = true;
       abortController.abort();
-    }, 300_000);
+    }, inactivityTimeoutMs);
   };
 
   resetInactivityTimer();
@@ -166,7 +170,8 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
         });
       } catch (e) {
         if (abortController.signal.aborted && inactivityAborted) {
-          emit({ type: "error", message: "Provider went silent for 5 minutes. Try again or use a different model.", code: "PROVIDER_TIMEOUT" });
+          const timeoutMinutes = Math.round(inactivityTimeoutMs / 60_000);
+          emit({ type: "error", message: `Provider went silent for ${timeoutMinutes} minutes. Try again or use a different model.`, code: "PROVIDER_TIMEOUT" });
         } else if (abortController.signal.aborted) {
           emit({ type: "error", message: "Agent stopped.", code: "ABORTED" });
         } else {

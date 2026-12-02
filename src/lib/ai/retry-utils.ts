@@ -81,6 +81,17 @@ export function isNonRetryableError(status: number | null, msg?: string): boolea
 }
 
 /**
+ * Checks whether an error represents an explicit TCP connection refusal (e.g. local server stopped).
+ */
+export function isConnectionRefusedError(err: unknown): boolean {
+  if (!err) return false;
+  const code = String((err as any)?.code || (err as any)?.cause?.code || "");
+  if (/ECONNREFUSED/i.test(code)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /ECONNREFUSED/i.test(msg);
+}
+
+/**
  * Checks whether an error represents a transient network or DNS failure.
  */
 export function isNetworkError(err: unknown): boolean {
@@ -163,8 +174,10 @@ export function retryAttemptLimit(
   is429: boolean,
   isNetwork = false,
   isPermanentDns = false,
+  isLocalConnectionRefused = false,
 ): number {
   if (is429) return 15;
+  if (isLocalConnectionRefused) return 1;
   if (isPermanentDns) return 2;
   if (isNetwork) return 10;
   return 3;

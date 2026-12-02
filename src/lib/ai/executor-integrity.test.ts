@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
-import { buildCompletionIntegrityNudge, streamOpenAICompatible, applyCompactionWindow } from "@/lib/ai/executor";
+import {
+  buildCompletionIntegrityNudge,
+  BufferedToolCallStream,
+  streamOpenAICompatible,
+  streamOllamaNative,
+  applyCompactionWindow,
+} from "@/lib/ai/executor";
 import type { ToolCall } from "@/lib/types";
 
 vi.mock("@/lib/ssrf", async (importOriginal) => {
@@ -888,6 +894,204 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     } finally {
       fetchSpy.mockRestore();
       vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("BufferedToolCallStream real-time delta isolation", () => {
+  it("streams HTML, JSX, and TypeScript generic angle-brackets immediately without buffering", () => {
+    const buf = new BufferedToolCallStream(true);
+    expect(buf.push("<div>Hello ")).toBe("<div>Hello ");
+    expect(buf.push("Array<string> and <details>open</details></div>")).toBe(
+      "Array<string> and <details>open</details></div>",
+    );
+    expect(buf.flush()).toBe("");
+  });
+
+  it("holds genuine tool_call fences and known XML tool tags until closed while preserving surrounding prose", () => {
+    const buf = new BufferedToolCallStream(true);
+    const out1 = buf.push("Checking file now. ```tool");
+    const out2 = buf.push('_call\n{"tool":"read_file","args":{"path":"a.ts"}}\n``` Done!');
+    const out3 = buf.push(" <read_file><path>b.ts</path></read_file> All good.");
+    const tail = buf.flush();
+
+    expect(out1 + out2 + out3 + tail).toBe("Checking file now.  Done!  All good.");
+    expect(buf.getFullText()).toContain('{"tool":"read_file"');
+    expect(buf.getFullText()).toContain("<read_file>");
+  });
+
+  it("flushes unclosed tool-like starter tails cleanly on EOF", () => {
+    const buf = new BufferedToolCallStream(true);
+    const out = buf.push("Answer prefix ```tool");
+    expect(out).toBe("Answer prefix ");
+    expect(buf.flush()).toBe("```tool");
+  });
+});
+
+describe("streamOpenAICompatible local streaming, split think tags, and EOF flush", () => {
+  it("splits <think> blocks across arbitrary token boundaries, flushes EOF data without trailing newline, and sends stream_options locally", async () => {
+    let seenBody: Record<string, unknown> | undefined;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      seenBody = JSON.parse(String(init?.body ?? "{}"));
+      const chunks = [
+        'data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"nk>plan "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"step</th"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"ink>Hello world"}}]}\n\n',
+        // Intentional EOF frame without trailing \n\n
+        'data: {"choices":[{"delta":{"content":"!"}}],"usage":{"prompt_tokens":42,"completion_tokens":7}}',
+      ];
+      const sse = new ReadableStream({
+        start(controller) {
+          for (const c of chunks) {
+            controller.enqueue(new TextEncoder().encode(c));
+          }
+          controller.close();
+        },
+      });
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+
+    try {
+      const yielded = [];
+      for await (const chunk of streamOpenAICompatible(
+        "http://127.0.0.1:1234/v1",
+        "lm-studio",
+        "qwen2.5-coder:14b",
+        [{ role: "user", content: "hi" }],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "lmstudio",
+      )) {
+        yielded.push(chunk);
+      }
+
+      expect(seenBody?.stream_options).toEqual({ include_usage: true });
+      const thinking = yielded.filter((c) => c.type === "thinking").map((c) => c.text).join("");
+      const content = yielded.filter((c) => c.type === "content").map((c) => c.text).join("");
+      const usage = yielded.find((c) => c.type === "usage");
+      expect(thinking).toBe("plan step");
+      expect(content).toBe("Hello world!");
+      expect(usage).toEqual({
+        type: "usage",
+        usage: { promptTokens: 42, completionTokens: 7 },
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe("streamOllamaNative /api/chat NDJSON & num_ctx & 404 fallback", () => {
+  it("sends options.num_ctx to /api/chat, streams NDJSON thinking/content/tool_calls/usage, and falls back on 404", async () => {
+    const seenUrls: string[] = [];
+    let seenNativeBody: Record<string, unknown> | undefined;
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+
+      if (url === "http://127.0.0.1:11434/api/chat") {
+        seenNativeBody = JSON.parse(String(init?.body ?? "{}"));
+        const lines = [
+          JSON.stringify({ message: { role: "assistant", thinking: "Check context" }, done: false }) + "\n",
+          JSON.stringify({ message: { role: "assistant", content: "Hi " }, done: false }) + "\n",
+          JSON.stringify({ message: { role: "assistant", content: "there!" }, done: false }) + "\n",
+          JSON.stringify({
+            message: {
+              role: "assistant",
+              tool_calls: [{ function: { name: "read_file", arguments: { path: "README.md" } } }],
+            },
+            done: true,
+            done_reason: "tool_calls",
+            prompt_eval_count: 512,
+            eval_count: 19,
+          }),
+        ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const line of lines) controller.enqueue(new TextEncoder().encode(line));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+
+      if (url === "http://127.0.0.1:11499/api/chat") {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (url === "http://127.0.0.1:11499/v1/chat/completions") {
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Fallback OK"}}]}\n\n'));
+            controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    try {
+      const nativeChunks = [];
+      for await (const chunk of streamOllamaNative(
+        "http://127.0.0.1:11434/v1",
+        "ollama",
+        "qwen3:8b",
+        [{ role: "user", content: "read readme" }],
+        0.1,
+        undefined,
+        undefined,
+        undefined,
+        1024,
+        "ollama",
+        undefined,
+        { numCtx: 32768 },
+      )) {
+        nativeChunks.push(chunk);
+      }
+
+      expect(seenUrls).toContain("http://127.0.0.1:11434/api/chat");
+      expect((seenNativeBody?.options as Record<string, unknown>)?.num_ctx).toBe(32768);
+      expect(nativeChunks.filter((c) => c.type === "thinking").map((c) => c.text).join("")).toBe("Check context");
+      expect(nativeChunks.filter((c) => c.type === "content").map((c) => c.text).join("")).toBe("Hi there!");
+      expect(nativeChunks.find((c) => c.type === "tool_calls")?.calls).toEqual([
+        {
+          id: expect.stringMatching(/^call_/),
+          name: "read_file",
+          arguments: '{"path":"README.md"}',
+        },
+      ]);
+      expect(nativeChunks.find((c) => c.type === "usage")?.usage).toEqual({
+        promptTokens: 512,
+        completionTokens: 19,
+      });
+
+      // Fallback on 404 to OpenAI-compatible /v1/chat/completions
+      const fallbackChunks = [];
+      for await (const chunk of streamOllamaNative(
+        "http://127.0.0.1:11499/v1",
+        "ollama",
+        "qwen3:8b",
+        [{ role: "user", content: "hi" }],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "ollama",
+      )) {
+        fallbackChunks.push(chunk);
+      }
+      expect(seenUrls).toContain("http://127.0.0.1:11499/api/chat");
+      expect(seenUrls).toContain("http://127.0.0.1:11499/v1/chat/completions");
+      expect(fallbackChunks.filter((c) => c.type === "content").map((c) => c.text).join("")).toBe("Fallback OK");
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

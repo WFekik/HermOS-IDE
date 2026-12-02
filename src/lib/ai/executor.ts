@@ -1,7 +1,26 @@
 import { db } from "@/lib/db";
 import { readFileSync, existsSync, promises as fsPromises } from "fs";
 import * as path from "path";
-import { pruneOldToolOutputs, isContextOverflow, truncateHistory, pruneForOverflow, estimateTokens, estimateMessageTokens, resolveEffectiveMaxInputBudget, selectCompactionTail, COMPACTION_TRIGGER_RATIO, resolvePreserveRecentBudget, buildCompactionPrompt, DEFAULT_CONTEXT_CONFIG, isCompactionMarker, type ContextConfig } from "./context";
+import {
+  pruneOldToolOutputs,
+  isContextOverflow,
+  truncateHistory,
+  pruneForOverflow,
+  estimateTokens,
+  estimateMessageTokens,
+  resolveEffectiveMaxInputBudget,
+  selectCompactionTail,
+  COMPACTION_TRIGGER_RATIO,
+  resolvePreserveRecentBudget,
+  buildCompactionPrompt,
+  DEFAULT_CONTEXT_CONFIG,
+  isCompactionMarker,
+  computeContextBudget,
+  shouldTriggerCompaction,
+  runStreamingCompaction,
+  type ContextConfig,
+  type CompactionVia,
+} from "./context";
 import { fitPayloadToBudget, recoverGroqTpmRateLimit } from "./token-budget";
 import { buildDiscoveryBlock } from "./discovery";
 import { ConvergenceDetector } from "./convergence";
@@ -17,10 +36,14 @@ import { getBrowserSession, resolveScopedBrowserKey } from "@/lib/browser";
 import { loadSkillInstructions } from "@/lib/skills/loader";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
-import { PROVIDERS, resolveModel, getProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
+import { PROVIDERS, resolveModel, getProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired, isLocalProvider } from "@/lib/ai/providers";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { peekModelInRegistry } from "@/lib/models-dev";
-import { refreshProviderModels, resolveOllamaContextWindows } from "@/lib/provider-fetch";
+import {
+  refreshProviderModels,
+  resolveOllamaContextWindows,
+  probeLocalModelContextWindow,
+} from "@/lib/provider-fetch";
 import {
   runTool,
   resolveWs,
@@ -102,8 +125,6 @@ import { truncateToolOutput } from "@/lib/truncate";
 import {
   extractUpstreamError,
   parseNonStreamingResponse,
-  STREAM_TOOL_START_RE,
-  STREAM_TOOL_COMPLETE_RE,
 } from "@/lib/ai/tool-call-parser";
 import {
   configureRequestBody,
@@ -115,6 +136,10 @@ import {
   createResponsesTextDedup,
   isStreamOptionsRejected,
   markStreamOptionsRejected,
+  shouldIncludeStreamUsage,
+  resolveOllamaChatUrl,
+  buildOllamaChatRequestBody,
+  safeRandomUUID,
   buildProviderHeaders,
   refreshRequestId,
   getBodyMaxTokens,
@@ -139,6 +164,7 @@ import {
   parseRetryHeader,
   getErrorStatusCode,
   isNetworkError,
+  isConnectionRefusedError,
   isPermanentDnsError,
   isTransientStreamError,
   retryAttemptLimit,
@@ -258,6 +284,14 @@ export async function resolveAttachments(
   }));
 }
 
+async function getAttachmentBufferAsync(a: ResolvedAttachment): Promise<Buffer | null> {
+  try {
+    return await fsPromises.readFile(a.path);
+  } catch {
+    return null;
+  }
+}
+
 function getAttachmentBuffer(a: ResolvedAttachment): Buffer | null {
   try {
     if (existsSync(a.path)) {
@@ -335,9 +369,7 @@ async function resolveHistoryImages(
   return imageMap;
 }
 
-/** Extract text preview from attachment for non-multimodal model representations. */
-export function extractAttachmentPreview(a: ResolvedAttachment): string {
-  const buf = getAttachmentBuffer(a);
+function formatAttachmentPreview(a: ResolvedAttachment, buf: Buffer | null): string {
   if (!buf) return `[Attachment "${a.name}" — ${formatBytes(a.size)} — could not be read]`;
   const type = a.type.toLowerCase();
   if (type.startsWith("image/")) {
@@ -348,6 +380,15 @@ export function extractAttachmentPreview(a: ResolvedAttachment): string {
     return `[File: "${a.name}" (${formatBytes(a.size)})\n\`\`\`\n${text}\n\`\`\`${buf.length > MAX_ATTACHMENT_PREVIEW_CHARS ? "\n...[truncated]" : ""}]`;
   }
   return `[Attachment: "${a.name}" (${a.type}, ${formatBytes(a.size)})]`;
+}
+
+/** Extract text preview from attachment for non-multimodal model representations. */
+export function extractAttachmentPreview(a: ResolvedAttachment): string {
+  return formatAttachmentPreview(a, getAttachmentBuffer(a));
+}
+
+async function extractAttachmentPreviewAsync(a: ResolvedAttachment): Promise<string> {
+  return formatAttachmentPreview(a, await getAttachmentBufferAsync(a));
 }
 
 function formatBytes(bytes: number): string {
@@ -477,6 +518,7 @@ interface CachedRow {
   segments?: string | null;
   attachments: string | null;
   createdAt: Date;
+  _mapped?: LoadedMessage;
 }
 
 /** Extract the inline text of a `<context_summary>` marker, or null. */
@@ -550,8 +592,10 @@ function mapHistory(rows: Array<{
   attachments?: string | null;
   id?: string;
   createdAt?: Date;
+  _mapped?: LoadedMessage;
 }>): LoadedMessage[] {
   return rows.map((r) => {
+    if (r._mapped) return r._mapped;
     const m: LoadedMessage = {
       role: (r.role as LoadedMessage["role"]) || "user",
       content: r.content,
@@ -601,6 +645,7 @@ function mapHistory(rows: Array<{
         /* ignore */
       }
     }
+    r._mapped = m;
     return m;
   });
 }
@@ -1456,59 +1501,249 @@ const STREAM_BUFFER_HOLD_LIMIT: number = (() => {
   return Number.isFinite(n) && n > 0 ? n : 100_000;
 })();
 
+const STREAM_HOLD_PREFIXES = [
+  "```tool_call",
+  "<tool_call>",
+  "<tool_code>",
+  '{"tool":',
+  "<dsml",
+];
+
+function trailingPartialStarterLen(tail: string): number {
+  const maxCheck = Math.min(tail.length, 32);
+  const slice = tail.slice(tail.length - maxCheck);
+  for (let i = slice.length - 1; i >= 0; i--) {
+    const ch = slice[i];
+    if (ch !== "<" && ch !== "`" && ch !== "{") continue;
+    const candidate = slice.slice(i);
+    const lower = candidate.toLowerCase();
+    if (STREAM_HOLD_PREFIXES.some((p) => p.startsWith(lower))) {
+      return candidate.length;
+    }
+    if (ch === "<") {
+      const m = /^<([a-zA-Z_][a-zA-Z0-9_]*)$/.exec(candidate);
+      if (m) {
+        const tagLower = m[1].toLowerCase();
+        for (const name of KNOWN_TOOL_NAMES) {
+          if (name.toLowerCase().startsWith(tagLower)) {
+            return candidate.length;
+          }
+        }
+      }
+      if (/^<\s*[｜|]?\s*(?:dsml(?:\s*[｜|]\s*(?:tool_calls|invoke)?)?)?$/i.test(candidate)) {
+        return candidate.length;
+      }
+    }
+    if (ch === "{" && /^\{\s*"(?:t(?:o(?:o(?:l(?:"(?:\s*(?::(?:\s*")?)?)?)?)?)?)?)?$/i.test(candidate)) {
+      return candidate.length;
+    }
+  }
+  return 0;
+}
+
+type ActiveToolHold =
+  | { kind: "fence"; openerLen: number; scanPos: number }
+  | { kind: "xml_tool"; closeTag: string; openerLen: number; scanPos: number }
+  | { kind: "json"; scanPos: number; depth: number; inStr: boolean; esc: boolean }
+  | { kind: "dsml"; closeRe: RegExp; scanPos: number }
+  | { kind: "known_tag"; tagName: string; openerEnd: number; scanPos: number; inTagHeader: boolean };
+
 /** Buffers partial streaming output to hide incomplete tool-call syntax before emitting to the client. */
-class BufferedToolCallStream {
+export class BufferedToolCallStream {
   private fullText = "";
   private emittedUpTo = 0;
-  /** Match a tool-call start in the unemitted tail. */
-  private static readonly START_RE = STREAM_TOOL_START_RE;
-  /** Match a complete tool-call block (used to find the close). */
-  private static readonly COMPLETE_RE = STREAM_TOOL_COMPLETE_RE;
+  private activeHold: ActiveToolHold | null = null;
+  private readonly enabled: boolean;
+
+  constructor(enabled = true) {
+    this.enabled = enabled;
+  }
 
   /** Push a delta. Returns the portion that is safe to emit to the frontend now. */
   push(delta: string): string {
+    if (!delta) return "";
     this.fullText += delta;
+    if (!this.enabled) {
+      this.emittedUpTo = this.fullText.length;
+      return delta;
+    }
     return this.drainTail();
+  }
+
+  private findEarliestStarter(tail: string): { idx: number; hold: ActiveToolHold } | null {
+    const starterRe =
+      /```tool_call|<tool_call>|<tool_code>|\{"tool"\s*:\s*"|<\s*[｜|]?\s*DSML\s*[｜|]\s*(?:tool_calls|invoke)|<([a-zA-Z_][a-zA-Z0-9_]*)(?=[\s>/])/gi;
+    let m: RegExpExecArray | null;
+    while ((m = starterRe.exec(tail)) !== null) {
+      const match = m[0];
+      const idx = m.index;
+      if (m[1]) {
+        const tag = m[1];
+        if (!KNOWN_TOOL_NAMES.has(tag)) {
+          continue; // Never buffer ordinary HTML/JSX/XML/TS generic tags like <div> or <T>
+        }
+        return {
+          idx,
+          hold: {
+            kind: "known_tag",
+            tagName: tag,
+            openerEnd: this.emittedUpTo + idx + match.length,
+            scanPos: this.emittedUpTo + idx + match.length,
+            inTagHeader: true,
+          },
+        };
+      }
+      const lower = match.toLowerCase();
+      if (lower.startsWith("```tool_call")) {
+        return {
+          idx,
+          hold: { kind: "fence", openerLen: match.length, scanPos: this.emittedUpTo + idx + match.length },
+        };
+      }
+      if (lower === "<tool_call>" || lower === "<tool_code>") {
+        return {
+          idx,
+          hold: {
+            kind: "xml_tool",
+            closeTag: lower === "<tool_call>" ? "</tool_call>" : "</tool_code>",
+            openerLen: match.length,
+            scanPos: this.emittedUpTo + idx + match.length,
+          },
+        };
+      }
+      if (lower.startsWith("{")) {
+        return {
+          idx,
+          hold: {
+            kind: "json",
+            scanPos: this.emittedUpTo + idx + 1,
+            depth: 1,
+            inStr: false,
+            esc: false,
+          },
+        };
+      }
+      const closeRe = /<\/\s*[｜|]?\s*DSML\s*[｜|]\s*(?:tool_calls|invoke)\s*>/i;
+      return {
+        idx,
+        hold: { kind: "dsml", closeRe, scanPos: this.emittedUpTo + idx + match.length },
+      };
+    }
+    return null;
+  }
+
+  private tryCompleteHold(): number | null {
+    const hold = this.activeHold;
+    if (!hold) return null;
+    const text = this.fullText;
+    switch (hold.kind) {
+      case "fence": {
+        const closeIdx = text.indexOf("```", Math.max(hold.scanPos, this.emittedUpTo + hold.openerLen));
+        if (closeIdx !== -1) return closeIdx + 3;
+        hold.scanPos = Math.max(hold.scanPos, text.length - 2);
+        return null;
+      }
+      case "xml_tool": {
+        const searchFrom = Math.max(hold.scanPos, this.emittedUpTo + hold.openerLen);
+        const closeIdx = text.slice(searchFrom).toLowerCase().indexOf(hold.closeTag);
+        if (closeIdx !== -1) return searchFrom + closeIdx + hold.closeTag.length;
+        hold.scanPos = Math.max(searchFrom, text.length - hold.closeTag.length);
+        return null;
+      }
+      case "json": {
+        for (let i = hold.scanPos; i < text.length; i++) {
+          const ch = text[i];
+          if (hold.inStr) {
+            if (hold.esc) { hold.esc = false; continue; }
+            if (ch === "\\") { hold.esc = true; continue; }
+            if (ch === '"') hold.inStr = false;
+            continue;
+          }
+          if (ch === '"') { hold.inStr = true; continue; }
+          if (ch === "{") hold.depth++;
+          else if (ch === "}") {
+            hold.depth--;
+            if (hold.depth === 0) {
+              hold.scanPos = i + 1;
+              return i + 1;
+            }
+          }
+        }
+        hold.scanPos = text.length;
+        return null;
+      }
+      case "dsml": {
+        const slice = text.slice(hold.scanPos);
+        const m = hold.closeRe.exec(slice);
+        if (m) return hold.scanPos + m.index + m[0].length;
+        hold.scanPos = Math.max(hold.scanPos, text.length - 32);
+        return null;
+      }
+      case "known_tag": {
+        if (hold.inTagHeader) {
+          for (let i = hold.scanPos; i < text.length; i++) {
+            const ch = text[i];
+            if (ch === "/" && text[i + 1] === ">") {
+              return i + 2;
+            }
+            if (ch === ">") {
+              hold.inTagHeader = false;
+              hold.scanPos = i + 1;
+              break;
+            }
+          }
+          if (hold.inTagHeader) {
+            hold.scanPos = text.length;
+            return null;
+          }
+        }
+        const closeTag = `</${hold.tagName}>`.toLowerCase();
+        const closeIdx = text.slice(hold.scanPos).toLowerCase().indexOf(closeTag);
+        if (closeIdx !== -1) return hold.scanPos + closeIdx + closeTag.length;
+        hold.scanPos = Math.max(hold.scanPos, text.length - closeTag.length);
+        return null;
+      }
+    }
   }
 
   /** Walk the unemitted tail and emit completed prose outside tool-call blocks. */
   private drainTail(): string {
     let out = "";
-    // Loop until the tail has no start pattern, or the start pattern is
-    // followed by a complete block, or we hit the 500-char hold limit.
     while (true) {
+      if (this.activeHold) {
+        const endPos = this.tryCompleteHold();
+        if (endPos !== null) {
+          this.emittedUpTo = endPos;
+          this.activeHold = null;
+          continue;
+        }
+        if (this.fullText.length - this.emittedUpTo > STREAM_BUFFER_HOLD_LIMIT) {
+          out += this.fullText.slice(this.emittedUpTo);
+          this.emittedUpTo = this.fullText.length;
+          this.activeHold = null;
+        }
+        return out;
+      }
+
       const tail = this.fullText.slice(this.emittedUpTo);
-      const startIdx = tail.search(BufferedToolCallStream.START_RE);
-      if (startIdx === -1) {
-        // No tool-call start in the tail — emit everything.
-        out += tail;
-        this.emittedUpTo = this.fullText.length;
+      if (!tail) return out;
+
+      const starter = this.findEarliestStarter(tail);
+      if (!starter) {
+        const holdBack = trailingPartialStarterLen(tail);
+        const safeLen = tail.length - holdBack;
+        if (safeLen > 0) {
+          out += tail.slice(0, safeLen);
+          this.emittedUpTo += safeLen;
+        }
         return out;
       }
-      // Emit text before the start.
-      out += tail.slice(0, startIdx);
-      this.emittedUpTo += startIdx;
-      const fromStart = this.fullText.slice(this.emittedUpTo);
-      // Look for a complete tool-call block starting at the start position.
-      BufferedToolCallStream.COMPLETE_RE.lastIndex = 0;
-      const m = BufferedToolCallStream.COMPLETE_RE.exec(fromStart);
-      if (m && m.index === 0) {
-        // The block is complete. Skip it (it stays in fullText but is not
-        // emitted as a content delta — parseToolCalls will find it later).
-        this.emittedUpTo += m[0].length;
-        // Loop: drainTail again to handle text after the block.
-        continue;
+
+      if (starter.idx > 0) {
+        out += tail.slice(0, starter.idx);
+        this.emittedUpTo += starter.idx;
       }
-      // Incomplete block — hold back while the model generates the tool call payload.
-      // Use a generous 500,000 char threshold so long file operations (like 200/1000-line write_file)
-      // are not prematurely flushed into content prose mid-stream.
-      if (fromStart.length > STREAM_BUFFER_HOLD_LIMIT) {
-        out += fromStart;
-        this.emittedUpTo = this.fullText.length;
-        return out;
-      }
-      // Hold back — wait for more deltas.
-      return out;
+      this.activeHold = starter.hold;
     }
   }
 
@@ -1518,6 +1753,7 @@ class BufferedToolCallStream {
    * actually produced rather than a silent drop).
    */
   flush(): string {
+    this.activeHold = null;
     const remaining = this.fullText.slice(this.emittedUpTo);
     this.emittedUpTo = this.fullText.length;
     return remaining;
@@ -1526,6 +1762,297 @@ class BufferedToolCallStream {
   /** The full accumulated text (including tool-call blocks). */
   getFullText(): string {
     return this.fullText;
+  }
+}
+
+const THINK_OPEN_NAMES = ["think", "thinking", "thought", "reasoning", "cot", "details"] as const;
+
+/**
+ * Incremental O(delta.length) streaming splitter for inline `<think>...</think>` blocks.
+ * Handles tags split across arbitrary token boundaries without holding back normal prose.
+ */
+class ThinkTagStreamSplitter {
+  private pending = "";
+  private inThink = false;
+
+  private matchTagAt(str: string, idx: number, closing: boolean): { len: number } | null {
+    if (str[idx] !== "<") return null;
+    let pos = idx + 1;
+    if (closing) {
+      if (str[pos] !== "/") return null;
+      pos++;
+    }
+    const lower = str.slice(pos, pos + 12).toLowerCase();
+    for (const name of THINK_OPEN_NAMES) {
+      if (lower.startsWith(name + ">")) {
+        return { len: (closing ? 2 : 1) + name.length + 1 };
+      }
+    }
+    return null;
+  }
+
+  private trailingPartialThinkTagLen(str: string, closing: boolean): number {
+    const start = Math.max(0, str.length - 14);
+    const lt = str.lastIndexOf("<");
+    if (lt < start) return 0;
+    const tail = str.slice(lt).toLowerCase();
+    const prefix = closing ? "</" : "<";
+    if (!tail.startsWith(prefix)) {
+      if (closing && tail === "<") return 1;
+      return 0;
+    }
+    const afterPrefix = tail.slice(prefix.length);
+    for (const name of THINK_OPEN_NAMES) {
+      if ((name + ">").startsWith(afterPrefix)) {
+        return tail.length;
+      }
+    }
+    return 0;
+  }
+
+  push(chunk: string): Array<{ kind: "thinking" | "content"; text: string }> {
+    if (!chunk) return [];
+    this.pending += chunk;
+    const out: Array<{ kind: "thinking" | "content"; text: string }> = [];
+
+    while (this.pending.length > 0) {
+      const lt = this.pending.indexOf("<");
+      if (lt === -1) {
+        out.push({ kind: this.inThink ? "thinking" : "content", text: this.pending });
+        this.pending = "";
+        break;
+      }
+      if (lt > 0) {
+        out.push({ kind: this.inThink ? "thinking" : "content", text: this.pending.slice(0, lt) });
+        this.pending = this.pending.slice(lt);
+      }
+      // Now pending starts with "<". Check if it's the target tag (</...> when inThink, <...> when !inThink)
+      const tagMatch = this.matchTagAt(this.pending, 0, this.inThink);
+      if (tagMatch) {
+        this.pending = this.pending.slice(tagMatch.len);
+        this.inThink = !this.inThink;
+        continue;
+      }
+      // Also handle standalone </think> when not inThink
+      if (!this.inThink) {
+        const closeMatch = this.matchTagAt(this.pending, 0, true);
+        if (closeMatch) {
+          this.pending = this.pending.slice(closeMatch.len);
+          continue;
+        }
+      }
+      const partialLen = Math.max(
+        this.trailingPartialThinkTagLen(this.pending, this.inThink),
+        !this.inThink ? this.trailingPartialThinkTagLen(this.pending, true) : 0,
+      );
+      if (partialLen === this.pending.length) {
+        break; // wait for next chunk to complete the tag
+      }
+      // Not a think tag — emit "<" and continue scanning
+      const nextLt = this.pending.indexOf("<", 1);
+      const emitEnd = nextLt === -1 ? this.pending.length : nextLt;
+      out.push({ kind: this.inThink ? "thinking" : "content", text: this.pending.slice(0, emitEnd) });
+      this.pending = this.pending.slice(emitEnd);
+    }
+    return out;
+  }
+
+  flush(): Array<{ kind: "thinking" | "content"; text: string }> {
+    if (!this.pending) return [];
+    const text = this.pending;
+    this.pending = "";
+    return [{ kind: this.inThink ? "thinking" : "content", text }];
+  }
+}
+
+/**
+ * Incremental O(delta.length) streaming prose sanitizer.
+ * Strips think-tag remnants, model self-instructions, and echoed tool results
+ * without re-scanning the entire accumulated response on every token.
+ */
+class StreamingDeltaSanitizer {
+  private pending = "";
+  private activeBlock: "think" | "tool_result_xml" | "tool_result_fence" | "eol_echo" | null = null;
+  private lineBuf = "";
+  private prevTrimmedLine: string | null = null;
+
+  private emitCleanedSegment(segment: string): string {
+    if (!segment) return "";
+    let out = "";
+    for (let i = 0; i < segment.length; i++) {
+      const ch = segment[i];
+      this.lineBuf += ch;
+      if (ch === "\n") {
+        const lineContent = this.lineBuf.slice(0, -1);
+        const trimmed = lineContent.trim();
+        if (!(trimmed && trimmed === this.prevTrimmedLine)) {
+          out += this.lineBuf;
+        }
+        this.prevTrimmedLine = trimmed || null;
+        this.lineBuf = "";
+      }
+    }
+    // Emit partial non-newline text immediately unless it might match a duplicate line?
+    // Actually emit partial line right away so streaming is strictly real-time!
+    if (this.lineBuf) {
+      out += this.lineBuf;
+      // Keep prevTrimmedLine updated only on completed lines; don't re-emit lineBuf
+      this.lineBuf = "";
+    }
+    return out;
+  }
+
+  push(delta: string): string {
+    if (!delta) return "";
+    this.pending += delta;
+    let out = "";
+
+    while (this.pending.length > 0) {
+      if (this.activeBlock === "think") {
+        const closeMatch = /<\/(?:think|thinking|thought|reasoning|cot|details)>/i.exec(this.pending);
+        if (!closeMatch) {
+          this.pending = this.pending.length > 20 ? this.pending.slice(-20) : this.pending;
+          break;
+        }
+        this.pending = this.pending.slice(closeMatch.index + closeMatch[0].length);
+        this.activeBlock = null;
+        continue;
+      }
+      if (this.activeBlock === "tool_result_xml") {
+        const closeMatch = /<\/tool_result>/i.exec(this.pending);
+        if (!closeMatch) {
+          this.pending = this.pending.length > 20 ? this.pending.slice(-20) : this.pending;
+          break;
+        }
+        this.pending = this.pending.slice(closeMatch.index + closeMatch[0].length);
+        this.activeBlock = null;
+        continue;
+      }
+      if (this.activeBlock === "tool_result_fence") {
+        const closeIdx = this.pending.indexOf("```");
+        if (closeIdx === -1) {
+          this.pending = this.pending.length > 4 ? this.pending.slice(-4) : this.pending;
+          break;
+        }
+        this.pending = this.pending.slice(closeIdx + 3);
+        this.activeBlock = null;
+        continue;
+      }
+      if (this.activeBlock === "eol_echo") {
+        const nl = this.pending.indexOf("\n");
+        if (nl === -1) {
+          this.pending = "";
+          break;
+        }
+        this.pending = this.pending.slice(nl); // keep "\n" for line tracking
+        this.activeBlock = null;
+        continue;
+      }
+
+      // Scan for any potential suppressible starter
+      const triggerRe = /<|```tool_result|\[(?:Response interrupted|Only one tool)|(?:^|\n)(?:Tool\s+"|tool_result\s*:)/i;
+      const m = triggerRe.exec(this.pending);
+      if (!m) {
+        // Hold back a tiny trailing prefix if it could start one of our patterns
+        const tailMatch = /(?:<[^>]{0,24}|`{1,3}[a-z_]{0,12}|\[[a-z ]{0,24}|(?:^|\n)\s*(?:Tool(?:\s+"[^"]*"?)?|tool_result\s*:?))$/i.exec(this.pending);
+        if (tailMatch && tailMatch[0].length < 40) {
+          const safeLen = this.pending.length - tailMatch[0].length;
+          if (safeLen > 0) {
+            out += this.emitCleanedSegment(this.pending.slice(0, safeLen));
+            this.pending = this.pending.slice(safeLen);
+          }
+          break;
+        }
+        out += this.emitCleanedSegment(this.pending);
+        this.pending = "";
+        break;
+      }
+
+      const idx = m.index + (m[0].startsWith("\n") ? 1 : 0);
+      if (idx > 0) {
+        out += this.emitCleanedSegment(this.pending.slice(0, idx));
+        this.pending = this.pending.slice(idx);
+      }
+
+      const head = this.pending;
+      if (head.startsWith("<")) {
+        const thinkOpen = /^<(?:think|thinking|thought|reasoning|cot|details)>/i.exec(head);
+        if (thinkOpen) {
+          this.pending = head.slice(thinkOpen[0].length);
+          this.activeBlock = "think";
+          continue;
+        }
+        const thinkClose = /^<\/(?:think|thinking|thought|reasoning|cot|details)>/i.exec(head);
+        if (thinkClose) {
+          this.pending = head.slice(thinkClose[0].length);
+          continue;
+        }
+        const trOpen = /^<tool_result[^>]*>/i.exec(head);
+        if (trOpen) {
+          this.pending = head.slice(trOpen[0].length);
+          this.activeBlock = "tool_result_xml";
+          continue;
+        }
+        // Incomplete tag prefix at EOF? Wait for ">" up to 32 chars
+        if (head.length < 32 && !head.includes(">") && /^<\/?(?:think|thinking|thought|reasoning|cot|details|tool_result)/i.test(head)) {
+          break;
+        }
+        // Normal HTML/JSX/code "<" — emit "<" and continue
+        out += this.emitCleanedSegment("<");
+        this.pending = head.slice(1);
+        continue;
+      }
+
+      if (head.toLowerCase().startsWith("```tool_result")) {
+        this.pending = head.slice("```tool_result".length);
+        this.activeBlock = "tool_result_fence";
+        continue;
+      }
+
+      if (head.startsWith("[")) {
+        const selfInstr = /^\[(?:Response interrupted[^\]]*\]|Only one tool[^\]]*\])/i.exec(head);
+        if (selfInstr) {
+          this.pending = head.slice(selfInstr[0].length);
+          continue;
+        }
+        if (head.length < 80 && !head.includes("]") && /^\[(?:Response interrupted|Only one tool)/i.test(head)) {
+          break;
+        }
+        out += this.emitCleanedSegment("[");
+        this.pending = head.slice(1);
+        continue;
+      }
+
+      // Line-anchored Tool "..." or tool_result:
+      const echoLine = /^(?:Tool\s+"[^"]+"\s+(?:result(?:\s*\(ok=[^)]*\))?\s*:|succeeded\s*:|failed\s*:)|tool_result\s*:)/i.exec(head);
+      if (echoLine) {
+        this.pending = head.slice(echoLine[0].length);
+        this.activeBlock = "eol_echo";
+        continue;
+      }
+      if (head.length < 64 && !head.includes("\n") && /^(?:Tool\s+"[^"]*"?|tool_result\s*)/i.test(head)) {
+        break;
+      }
+      out += this.emitCleanedSegment(head[0]);
+      this.pending = head.slice(1);
+    }
+
+    return out;
+  }
+
+  flush(): string {
+    if (this.activeBlock) {
+      this.pending = "";
+      this.activeBlock = null;
+      return "";
+    }
+    const rest = this.pending
+      .replace(THINK_TAGS_RE, "")
+      .replace(THINK_UNCLOSED_RE, "")
+      .replace(THINK_STANDALONE_CLOSE_RE, "")
+      .replace(MODEL_SELF_INSTRUCTIONS_RE, "");
+    this.pending = "";
+    return this.emitCleanedSegment(rest);
   }
 }
 
@@ -1589,7 +2116,7 @@ export async function* streamOpenAICompatible(
   maxTokens?: number,
   providerId?: string,
   sessionId?: string,
-  opts?: { initiator?: "user" | "agent"; hasVision?: boolean },
+  opts?: { initiator?: "user" | "agent"; hasVision?: boolean; numCtx?: number },
 ): AsyncGenerator<StreamChunk> {
   const useResponses = isResponsesRequired(providerId, baseUrl, model);
   const { completionsUrl, responsesUrl } = resolveProviderUrls(baseUrl);
@@ -1633,7 +2160,7 @@ export async function* streamOpenAICompatible(
       tools,
     });
 
-    if (!isStreamOptionsRejected(baseUrl) && (providerId === "openai" || providerId === "openrouter")) {
+    if (shouldIncludeStreamUsage(providerId, baseUrl)) {
       body.stream_options = { include_usage: true };
     }
   }
@@ -1955,6 +2482,9 @@ export async function* streamOpenAICompatible(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  const readTimeoutMs = isLocalProvider(providerId, baseUrl)
+    ? EXECUTOR_LOCAL_READ_TIMEOUT_MS
+    : EXECUTOR_READ_TIMEOUT_MS;
   // Native tool-call accumulator (same scheme as the free-tier path).
   const toolCallAccumulator = new Map<
     number,
@@ -1967,20 +2497,7 @@ export async function* streamOpenAICompatible(
     }
   >();
   let sawToolCalls = false;
-  // Buffer to detect and split <think>…</think> tags that some models
-  // (e.g. stepfun, deepseek, qwen) emit inside delta.content
-  // rather than the reasoning_content field.
-  // OpenCode's approach: handle think-tags universally for ALL models via a
-  // streaming state machine — no per-model name detection needed.
-  // The opening/closing tags may arrive across separate SSE chunks, so we
-  // buffer until we see the closing tag.
-  let thinkBuf = "";
-  let inThink = false;
-  // Track whether the PREVIOUS delta had reasoning_content. When true,
-  // the next content delta may still be thinking (not the actual response).
-  let prevHadReasoning = false;
-  // Content held back for one delta to determine if it's thinking or response.
-  let pendingContent = "";
+  const thinkSplitter = new ThinkTagStreamSplitter();
   // Upstream finish_reason from the final SSE frame — surfaced so the caller
   // can distinguish budget exhaustion (`length`) from a normal stop.
   let finishReason: string | undefined;
@@ -1997,353 +2514,8 @@ export async function* streamOpenAICompatible(
     if (dropped > 0) console.warn(`[executor] Dropped ${dropped} diverged Responses bytes to avoid duplicate prose`);
   };
 
-  while (true) {
-    const res = await readChunkWithIdleTimeout(reader, EXECUTOR_READ_TIMEOUT_MS, signal);
-
-    const { value, done } = res;
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.startsWith("data:")) continue;
-      const payload = trimmed.slice(5).trim();
-      if (payload === "[DONE]") {
-        // Yield the upstream finish_reason so callers can detect budget
-        // exhaustion (`length`) vs. a normal stop.
-        if (finishReason) yield { type: "finish", reason: finishReason };
-        // Yield measured usage exactly once, at stream end.
-        if (openaiUsage) yield { type: "usage", usage: openaiUsage };
-        reportResponsesDedupDrops();
-        // Yield accumulated tool calls before returning.
-        if (sawToolCalls && toolCallAccumulator.size > 0) {
-          const calls = Array.from(toolCallAccumulator.entries())
-            .sort(([a], [b]) => a - b)
-            .map(([, v]) => ({
-              id: v.id,
-              name: v.name,
-              arguments: v.args,
-              thought_signature: v.thought_signature,
-              thoughtSignature: v.thoughtSignature,
-            }))
-            .filter((c) => c.name.trim().length > 0); // some providers (e.g. puter) send empty tool_calls in every SSE response — skip those
-          if (calls.length === 0) {
-            sawToolCalls = false;
-          } else {
-            yield { type: "tool_calls", calls };
-          }
-        }
-        return;
-      }
-      let json: any;
-      try {
-        json = JSON.parse(payload);
-      } catch {
-        continue; // malformed line — skip
-      }
-      // Some gateways return HTTP 200 with an SSE error
-      // frame (`data: {"error": ...}`) instead of a 4xx/5xx status. Surface
-      // the real reason instead of silently producing an "empty response".
-      if (json?.error) {
-        const err = new Error(`Provider error: ${extractUpstreamError(json.error)}`) as Error & {
-          status?: number;
-          statuslessUpstream?: boolean;
-        };
-        if (typeof json.error?.status === "number") err.status = json.error.status;
-        // Some gateways reject request-shape problems — `reasoning_effort`
-        // outside the model's official vocabulary, `max_tokens` above the
-        // documented cap, missing mandatory `reasoning_content` echo — with
-        // this statusless frame ("Internal server error"). Flag it so the
-        // retry ladder can probe a stripped request; the bare message alone
-        // cannot distinguish a parameter rejection from a genuine outage.
-        if (err.status === undefined) err.statuslessUpstream = true;
-        throw err;
-      }
-      // Responses API event handling (e.g. OpenCode Zen Muse Spark /responses)
-      if (typeof json.type === "string" && json.type.startsWith("response.")) {
-        if (json.type === "response.failed") {
-          throw new Error(`Provider error: ${extractUpstreamError(json.error ?? json.response?.error)}`);
-        }
-        if (json.type === "response.completed" || json.type === "response.done") {
-          finishReason = json.response?.status === "completed" ? "stop" : (json.response?.status ?? "stop");
-          if (json.response?.usage) {
-            const usage = extractOpenAIUsage(json.response.usage);
-            if (usage) openaiUsage = usage;
-          }
-          if (sawToolCalls) {
-            const calls = Array.from(toolCallAccumulator.entries())
-              .sort(([a], [b]) => a - b)
-              .map(([, v]) => ({
-                id: v.id,
-                name: v.name,
-                arguments: v.args,
-                thought_signature: v.thought_signature,
-                thoughtSignature: v.thoughtSignature,
-              }))
-              .filter((c) => c.name.trim().length > 0);
-            if (calls.length > 0) {
-              yield { type: "tool_calls", calls };
-            }
-          }
-          if (openaiUsage) {
-            yield { type: "usage", usage: openaiUsage };
-          }
-          yield { type: "finish", reason: finishReason ?? "stop" };
-          return;
-        }
-        if (json.type === "response.output_item.added" && json.item?.type === "function_call") {
-          sawToolCalls = true;
-          const key = typeof json.output_index === "number" ? json.output_index : toolCallAccumulator.size;
-          toolCallAccumulator.set(key, {
-            id: json.item.call_id ?? json.item.id ?? "",
-            name: json.item.name ?? "",
-            args: json.item.arguments ?? "",
-          });
-          continue;
-        }
-        if (json.type === "response.function_call_arguments.delta") {
-          sawToolCalls = true;
-          let target: { id: string; name: string; args: string; thought_signature?: string; thoughtSignature?: string } | undefined;
-          if (typeof json.output_index === "number") target = toolCallAccumulator.get(json.output_index);
-          if (!target && json.item_id) {
-            for (const item of toolCallAccumulator.values()) {
-              if (item.id === json.item_id) { target = item; break; }
-            }
-          }
-          if (!target) {
-            const key = typeof json.output_index === "number" ? json.output_index : toolCallAccumulator.size;
-            target = { id: json.item_id ?? "", name: "", args: "" };
-            toolCallAccumulator.set(key, target);
-          }
-          if (json.delta) target.args += json.delta;
-          continue;
-        }
-        if (json.type === "response.function_call_arguments.done") {
-          sawToolCalls = true;
-          let target: { id: string; name: string; args: string; thought_signature?: string; thoughtSignature?: string } | undefined;
-          if (typeof json.output_index === "number") target = toolCallAccumulator.get(json.output_index);
-          if (!target && json.item_id) {
-            for (const item of toolCallAccumulator.values()) {
-              if (item.id === json.item_id) { target = item; break; }
-            }
-          }
-          if (target) {
-            if (json.arguments) target.args = json.arguments;
-            if (json.name) target.name = json.name;
-          }
-          continue;
-        }
-        if (json.type === "response.reasoning_text.delta" && typeof json.delta === "string") {
-          const key = `${json.output_index ?? ""}:${json.item_id ?? ""}`;
-          responsesReasoningDedup.onDelta(key, json.delta);
-          yield { type: "thinking", text: json.delta };
-          continue;
-        }
-        if (json.type === "response.output_text.delta" && typeof json.delta === "string") {
-          const key = `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`;
-          responsesOutputDedup.onDelta(key, json.delta);
-          yield { type: "content", text: json.delta };
-          continue;
-        }
-        // Collapsed-stream gateways may emit only `*.done` frames with the full
-        // text (no preceding `.delta`). If deltas were already streamed, only
-        // yield any unstreamed trailing remainder to prevent duplicate text before tool calls.
-        if (json.type === "response.output_text.done") {
-          const text =
-            (typeof json.text === "string" && json.text) ||
-            (typeof json.delta === "string" && json.delta) ||
-            (typeof json.output_text === "string" && json.output_text) ||
-            "";
-          const key = `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`;
-          const remainder = responsesOutputDedup.onDone(key, text);
-          if (remainder) yield { type: "content", text: remainder };
-          continue;
-        }
-        if (json.type === "response.reasoning_text.done") {
-          const text =
-            (typeof json.text === "string" && json.text) ||
-            (typeof json.delta === "string" && json.delta) ||
-            "";
-          const key = `${json.output_index ?? ""}:${json.item_id ?? ""}`;
-          const remainder = responsesReasoningDedup.onDone(key, text);
-          if (remainder) yield { type: "thinking", text: remainder };
-          continue;
-        }
-        if (json.type === "response.output_item.done" && json.item?.type === "function_call" && json.item?.name) {
-          sawToolCalls = true;
-          const key = typeof json.output_index === "number" ? json.output_index : toolCallAccumulator.size;
-          const existing = toolCallAccumulator.get(key);
-          const args =
-            typeof json.item.arguments === "string"
-              ? json.item.arguments
-              : typeof json.arguments === "string"
-                ? json.arguments
-                : JSON.stringify(json.item.arguments ?? json.arguments ?? {});
-          if (!existing) {
-            toolCallAccumulator.set(key, {
-              id: json.item.call_id ?? json.item.id ?? json.item_id ?? "",
-              name: json.item.name ?? json.name ?? "",
-              args,
-            });
-          } else {
-            if (!existing.name && json.item.name) existing.name = json.item.name;
-            if ((!existing.args || existing.args.length === 0) && args) existing.args = args;
-            if (!existing.id && (json.item.call_id ?? json.item.id)) existing.id = json.item.call_id ?? json.item.id ?? existing.id;
-          }
-          continue;
-        }
-        continue;
-      }
-      const finishReasonFrame = json?.choices?.[0]?.finish_reason;
-      if (typeof finishReasonFrame === "string") finishReason = finishReasonFrame;
-      if (json?.usage) {
-        const usage = extractOpenAIUsage(json.usage);
-        if (usage) openaiUsage = usage;
-      }
-      const delta = json?.choices?.[0]?.delta;
-      if (!delta) {
-        // A usage-only frame (choices: []) may arrive once streaming is done.
-        // Capture it now; the chunk is yielded exactly once at stream end.
-        continue;
-      }
-      try {
-        // Native tool-call deltas — accumulate.
-        if (delta.tool_calls && delta.tool_calls.length > 0) {
-          sawToolCalls = true;
-          for (let tcIdx = 0; tcIdx < delta.tool_calls.length; tcIdx++) {
-            const tc = delta.tool_calls[tcIdx];
-            let key = typeof tc.index === "number" ? tc.index : tcIdx;
-            let existing = toolCallAccumulator.get(key);
-
-            // If existing tool call has a distinct name or different ID, treat as new tool call
-            if (existing && existing.name && tc.function?.name && existing.name !== tc.function.name && !tc.function.name.startsWith(existing.name) && !existing.name.startsWith(tc.function.name)) {
-              key = toolCallAccumulator.size;
-              existing = undefined;
-            }
-
-            if (!existing) {
-              existing = { id: "", name: "", args: "" };
-            }
-
-            if (tc.id) existing.id = tc.id;
-            if (tc.function?.name) {
-              if (!existing.name) {
-                existing.name = tc.function.name;
-              } else if (tc.function.name !== existing.name && tc.function.name.startsWith(existing.name)) {
-                existing.name = tc.function.name;
-              } else if (tc.function.name !== existing.name && !existing.name.startsWith(tc.function.name)) {
-                existing.name = tc.function.name; // replace, never concatenate different tool names
-              }
-            }
-            if (tc.function?.arguments) existing.args += tc.function.arguments;
-            if (tc.thought_signature) existing.thought_signature = tc.thought_signature;
-            if (tc.thoughtSignature) existing.thoughtSignature = tc.thoughtSignature;
-            if (tc.function?.thought_signature) existing.thought_signature = tc.function.thought_signature;
-            if (tc.function?.thoughtSignature) existing.thoughtSignature = tc.function.thoughtSignature;
-            if (tc.extra_content?.google?.thought_signature) {
-              existing.thought_signature = tc.extra_content.google.thought_signature;
-            }
-            if (tc.extra_content?.google?.thoughtSignature) {
-              existing.thoughtSignature = tc.extra_content.google.thoughtSignature;
-            }
-            toolCallAccumulator.set(key, existing);
-          }
-          continue;
-        }
-
-        // Check for reasoning content from ANY provider property variant
-        // (delta.reasoning_content, delta.reasoning, delta.thinking, delta.reasoning_text).
-        const { reasoningDelta, contentDelta } = parseSseReasoningChunk(delta);
-
-        if (reasoningDelta) {
-          if (pendingContent) {
-            yield { type: "thinking", text: pendingContent };
-            pendingContent = "";
-          }
-          prevHadReasoning = true;
-          yield { type: "thinking", text: reasoningDelta };
-        }
-
-        const reasoningThisChunk = !!reasoningDelta;
-
-        if (contentDelta) {
-          const text = contentDelta;
-
-          const openMatch = text.match(/<(?:think|thinking|thought|reasoning|cot|details)>/i);
-          const closeMatch = text.match(/<\/(?:think|thinking|thought|reasoning|cot|details)>/i);
-
-          if (inThink) {
-            if (closeMatch && closeMatch.index !== undefined) {
-              const closeTagLen = closeMatch[0].length;
-              const thinkPart = text.slice(0, closeMatch.index);
-              if (thinkPart) yield { type: "thinking", text: thinkPart };
-              thinkBuf = "";
-              inThink = false;
-              prevHadReasoning = false;
-              pendingContent = "";
-              const rest = text.slice(closeMatch.index + closeTagLen);
-              if (rest) yield { type: "content", text: rest };
-            } else {
-              thinkBuf += text;
-              yield { type: "thinking", text };
-            }
-          } else {
-            if (openMatch && openMatch.index !== undefined) {
-              const openTagLen = openMatch[0].length;
-              const before = text.slice(0, openMatch.index);
-              if (before && !prevHadReasoning) yield { type: "content", text: before };
-              prevHadReasoning = false;
-              const afterOpen = text.slice(openMatch.index + openTagLen);
-              const closeInAfter = afterOpen.match(/<\/(?:think|thinking|thought|reasoning|cot|details)>/i);
-              if (closeInAfter && closeInAfter.index !== undefined) {
-                const thinkText = afterOpen.slice(0, closeInAfter.index);
-                if (thinkText) yield { type: "thinking", text: thinkText };
-                const rest = afterOpen.slice(closeInAfter.index + closeInAfter[0].length);
-                if (rest) yield { type: "content", text: rest };
-              } else {
-                inThink = true;
-                thinkBuf = afterOpen;
-                if (afterOpen) yield { type: "thinking", text: afterOpen };
-              }
-            } else if (closeMatch && closeMatch.index !== undefined) {
-              const thinkText = text.slice(0, closeMatch.index).replace(/<(?:think|thinking|thought|reasoning|cot|details)>|<\/(?:think|thinking|thought|reasoning|cot|details)>/gi, "");
-              if (thinkText) yield { type: "thinking", text: thinkText };
-              thinkBuf = "";
-              pendingContent = "";
-              inThink = false;
-              prevHadReasoning = false;
-              const rest = text.slice(closeMatch.index + closeMatch[0].length);
-              if (rest) yield { type: "content", text: rest };
-            } else if (prevHadReasoning && !reasoningThisChunk) {
-              if (pendingContent) {
-                yield { type: "thinking", text: pendingContent };
-                pendingContent = "";
-              }
-              prevHadReasoning = false;
-              yield { type: "content", text };
-            } else if (prevHadReasoning) {
-              prevHadReasoning = false;
-              yield { type: "content", text };
-            } else if (pendingContent) {
-              pendingContent += text;
-            } else {
-              yield { type: "content", text };
-            }
-          }
-        }
-      } catch {
-        /* ignore malformed line */
-      }
-    }
-  }
-  // Flush un-yielded pending content at end-of-stream.
-  if (pendingContent) {
-    yield { type: "content", text: pendingContent };
-  }
-  reportResponsesDedupDrops();
-  // Yield any accumulated tool calls at end-of-stream.
-  if (sawToolCalls && toolCallAccumulator.size > 0) {
+  const emitAccumulatedToolCalls = () => {
+    if (!sawToolCalls || toolCallAccumulator.size === 0) return null;
     const calls = Array.from(toolCallAccumulator.entries())
       .sort(([a], [b]) => a - b)
       .map(([, v]) => ({
@@ -2352,14 +2524,463 @@ export async function* streamOpenAICompatible(
         arguments: v.args,
         thought_signature: v.thought_signature,
         thoughtSignature: v.thoughtSignature,
-      }));
+      }))
+      .filter((c) => c.name.trim().length > 0); // some providers (e.g. puter) send empty tool_calls in every SSE response — skip those
+    if (calls.length === 0) {
+      sawToolCalls = false;
+      return null;
+    }
+    return calls;
+  };
+
+  const processLine = function* (line: string): Generator<StreamChunk, boolean> {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith("data:")) return false;
+    const payload = trimmed.slice(5).trim();
+    if (payload === "[DONE]") {
+      for (const part of thinkSplitter.flush()) {
+        yield { type: part.kind, text: part.text };
+      }
+      if (finishReason) yield { type: "finish", reason: finishReason };
+      if (openaiUsage) yield { type: "usage", usage: openaiUsage };
+      reportResponsesDedupDrops();
+      const calls = emitAccumulatedToolCalls();
+      if (calls) yield { type: "tool_calls", calls };
+      return true;
+    }
+    let json: any;
+    try {
+      json = JSON.parse(payload);
+    } catch {
+      return false; // malformed line — skip
+    }
+    // Some gateways return HTTP 200 with an SSE error
+    // frame (`data: {"error": ...}`) instead of a 4xx/5xx status. Surface
+    // the real reason instead of silently producing an "empty response".
+    if (json?.error) {
+      const err = new Error(`Provider error: ${extractUpstreamError(json.error)}`) as Error & {
+        status?: number;
+        statuslessUpstream?: boolean;
+      };
+      if (typeof json.error?.status === "number") err.status = json.error.status;
+      if (err.status === undefined) err.statuslessUpstream = true;
+      throw err;
+    }
+    // Responses API event handling (e.g. OpenCode Zen Muse Spark /responses)
+    if (typeof json.type === "string" && json.type.startsWith("response.")) {
+      if (json.type === "response.failed") {
+        throw new Error(`Provider error: ${extractUpstreamError(json.error ?? json.response?.error)}`);
+      }
+      if (json.type === "response.completed" || json.type === "response.done") {
+        finishReason = json.response?.status === "completed" ? "stop" : (json.response?.status ?? "stop");
+        if (json.response?.usage) {
+          const usage = extractOpenAIUsage(json.response.usage);
+          if (usage) openaiUsage = usage;
+        }
+        for (const part of thinkSplitter.flush()) {
+          yield { type: part.kind, text: part.text };
+        }
+        const calls = emitAccumulatedToolCalls();
+        if (calls) yield { type: "tool_calls", calls };
+        if (openaiUsage) yield { type: "usage", usage: openaiUsage };
+        yield { type: "finish", reason: finishReason ?? "stop" };
+        return true;
+      }
+      if (json.type === "response.output_item.added" && json.item?.type === "function_call") {
+        sawToolCalls = true;
+        const key = typeof json.output_index === "number" ? json.output_index : toolCallAccumulator.size;
+        toolCallAccumulator.set(key, {
+          id: json.item.call_id ?? json.item.id ?? "",
+          name: json.item.name ?? "",
+          args: json.item.arguments ?? "",
+        });
+        return false;
+      }
+      if (json.type === "response.function_call_arguments.delta") {
+        sawToolCalls = true;
+        let target: { id: string; name: string; args: string; thought_signature?: string; thoughtSignature?: string } | undefined;
+        if (typeof json.output_index === "number") target = toolCallAccumulator.get(json.output_index);
+        if (!target && json.item_id) {
+          for (const item of toolCallAccumulator.values()) {
+            if (item.id === json.item_id) { target = item; break; }
+          }
+        }
+        if (!target) {
+          const key = typeof json.output_index === "number" ? json.output_index : toolCallAccumulator.size;
+          target = { id: json.item_id ?? "", name: "", args: "" };
+          toolCallAccumulator.set(key, target);
+        }
+        if (json.delta) target.args += json.delta;
+        return false;
+      }
+      if (json.type === "response.function_call_arguments.done") {
+        sawToolCalls = true;
+        let target: { id: string; name: string; args: string; thought_signature?: string; thoughtSignature?: string } | undefined;
+        if (typeof json.output_index === "number") target = toolCallAccumulator.get(json.output_index);
+        if (!target && json.item_id) {
+          for (const item of toolCallAccumulator.values()) {
+            if (item.id === json.item_id) { target = item; break; }
+          }
+        }
+        if (target) {
+          if (json.arguments) target.args = json.arguments;
+          if (json.name) target.name = json.name;
+        }
+        return false;
+      }
+      if (json.type === "response.reasoning_text.delta" && typeof json.delta === "string") {
+        const key = `${json.output_index ?? ""}:${json.item_id ?? ""}`;
+        responsesReasoningDedup.onDelta(key, json.delta);
+        yield { type: "thinking", text: json.delta };
+        return false;
+      }
+      if (json.type === "response.output_text.delta" && typeof json.delta === "string") {
+        const key = `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`;
+        responsesOutputDedup.onDelta(key, json.delta);
+        yield { type: "content", text: json.delta };
+        return false;
+      }
+      if (json.type === "response.output_text.done") {
+        const text =
+          (typeof json.text === "string" && json.text) ||
+          (typeof json.delta === "string" && json.delta) ||
+          (typeof json.output_text === "string" && json.output_text) ||
+          "";
+        const key = `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`;
+        const remainder = responsesOutputDedup.onDone(key, text);
+        if (remainder) yield { type: "content", text: remainder };
+        return false;
+      }
+      if (json.type === "response.reasoning_text.done") {
+        const text =
+          (typeof json.text === "string" && json.text) ||
+          (typeof json.delta === "string" && json.delta) ||
+          "";
+        const key = `${json.output_index ?? ""}:${json.item_id ?? ""}`;
+        const remainder = responsesReasoningDedup.onDone(key, text);
+        if (remainder) yield { type: "thinking", text: remainder };
+        return false;
+      }
+      if (json.type === "response.output_item.done" && json.item?.type === "function_call" && json.item?.name) {
+        sawToolCalls = true;
+        const key = typeof json.output_index === "number" ? json.output_index : toolCallAccumulator.size;
+        const existing = toolCallAccumulator.get(key);
+        const args =
+          typeof json.item.arguments === "string"
+            ? json.item.arguments
+            : typeof json.arguments === "string"
+              ? json.arguments
+              : JSON.stringify(json.item.arguments ?? json.arguments ?? {});
+        if (!existing) {
+          toolCallAccumulator.set(key, {
+            id: json.item.call_id ?? json.item.id ?? json.item_id ?? "",
+            name: json.item.name ?? json.name ?? "",
+            args,
+          });
+        } else {
+          if (!existing.name && json.item.name) existing.name = json.item.name;
+          if ((!existing.args || existing.args.length === 0) && args) existing.args = args;
+          if (!existing.id && (json.item.call_id ?? json.item.id)) existing.id = json.item.call_id ?? json.item.id ?? existing.id;
+        }
+        return false;
+      }
+      return false;
+    }
+
+    const finishReasonFrame = json?.choices?.[0]?.finish_reason;
+    if (typeof finishReasonFrame === "string") finishReason = finishReasonFrame;
+    if (json?.usage) {
+      const usage = extractOpenAIUsage(json.usage);
+      if (usage) openaiUsage = usage;
+    }
+    const delta = json?.choices?.[0]?.delta;
+    if (!delta) {
+      return false;
+    }
+    try {
+      if (delta.tool_calls && delta.tool_calls.length > 0) {
+        sawToolCalls = true;
+        for (let tcIdx = 0; tcIdx < delta.tool_calls.length; tcIdx++) {
+          const tc = delta.tool_calls[tcIdx];
+          let key = typeof tc.index === "number" ? tc.index : tcIdx;
+          let existing = toolCallAccumulator.get(key);
+
+          if (existing && existing.name && tc.function?.name && existing.name !== tc.function.name && !tc.function.name.startsWith(existing.name) && !existing.name.startsWith(tc.function.name)) {
+            key = toolCallAccumulator.size;
+            existing = undefined;
+          }
+
+          if (!existing) {
+            existing = { id: "", name: "", args: "" };
+          }
+
+          if (tc.id) existing.id = tc.id;
+          if (tc.function?.name) {
+            if (!existing.name) {
+              existing.name = tc.function.name;
+            } else if (tc.function.name !== existing.name && tc.function.name.startsWith(existing.name)) {
+              existing.name = tc.function.name;
+            } else if (tc.function.name !== existing.name && !existing.name.startsWith(tc.function.name)) {
+              existing.name = tc.function.name;
+            }
+          }
+          if (tc.function?.arguments) existing.args += tc.function.arguments;
+          if (tc.thought_signature) existing.thought_signature = tc.thought_signature;
+          if (tc.thoughtSignature) existing.thoughtSignature = tc.thoughtSignature;
+          if (tc.function?.thought_signature) existing.thought_signature = tc.function.thought_signature;
+          if (tc.function?.thoughtSignature) existing.thoughtSignature = tc.function.thoughtSignature;
+          if (tc.extra_content?.google?.thought_signature) {
+            existing.thought_signature = tc.extra_content.google.thought_signature;
+          }
+          if (tc.extra_content?.google?.thoughtSignature) {
+            existing.thoughtSignature = tc.extra_content.google.thoughtSignature;
+          }
+          toolCallAccumulator.set(key, existing);
+        }
+        return false;
+      }
+
+      const { reasoningDelta, contentDelta } = parseSseReasoningChunk(delta);
+      if (reasoningDelta) {
+        yield { type: "thinking", text: reasoningDelta };
+      }
+      if (contentDelta) {
+        for (const part of thinkSplitter.push(contentDelta)) {
+          yield { type: part.kind, text: part.text };
+        }
+      }
+    } catch {
+      /* ignore malformed delta */
+    }
+    return false;
+  };
+
+  while (true) {
+    const res = await readChunkWithIdleTimeout(reader, readTimeoutMs, signal);
+    const { value, done } = res;
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let start = 0;
+    let nl = buffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = buffer.slice(start, nl);
+      start = nl + 1;
+      const gen = processLine(line);
+      while (true) {
+        const step = gen.next();
+        if (step.done) {
+          if (step.value) return;
+          break;
+        }
+        yield step.value;
+      }
+      nl = buffer.indexOf("\n", start);
+    }
+    if (start > 0) buffer = buffer.slice(start);
+  }
+  // Process any trailing line delivered without a terminating newline before EOF.
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    const gen = processLine(buffer);
+    while (true) {
+      const step = gen.next();
+      if (step.done) {
+        if (step.value) return;
+        break;
+      }
+      yield step.value;
+    }
+  }
+  for (const part of thinkSplitter.flush()) {
+    yield { type: part.kind, text: part.text };
+  }
+  reportResponsesDedupDrops();
+  const calls = emitAccumulatedToolCalls();
+  if (calls) {
     yield { type: "tool_calls", calls };
   }
   if (finishReason) yield { type: "finish", reason: finishReason };
   if (openaiUsage) yield { type: "usage", usage: openaiUsage };
 }
 
+const ollamaNativeRejectedHosts = new Set<string>();
+
+/**
+ * Streams Ollama's native `/api/chat` NDJSON endpoint so `options.num_ctx` is honored
+ * instead of being silently clamped to 4096 by `/v1/chat/completions`.
+ * Automatically falls back to `streamOpenAICompatible` if `/api/chat` returns 404/405.
+ */
+export async function* streamOllamaNative(
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+  messages: OpenAIMessage[],
+  temperature?: number,
+  signal?: AbortSignal,
+  plan?: ReasoningPlan,
+  tools?: Array<{ type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }>,
+  maxTokens?: number,
+  providerId?: string,
+  sessionId?: string,
+  opts?: { initiator?: "user" | "agent"; hasVision?: boolean; numCtx?: number },
+): AsyncGenerator<StreamChunk> {
+  const normalizedBase = baseUrl.replace(/\/$/, "");
+  if (ollamaNativeRejectedHosts.has(normalizedBase) || isResponsesRequired(providerId, baseUrl, model)) {
+    yield* streamOpenAICompatible(baseUrl, apiKey, model, messages, temperature, signal, plan, tools, maxTokens, providerId, sessionId, opts);
+    return;
+  }
+
+  const chatUrl = resolveOllamaChatUrl(baseUrl);
+  const extraBody = plan?.kind === "params" ? plan.extraBody : undefined;
+  const body = buildOllamaChatRequestBody({
+    model,
+    messages: messages as Array<Record<string, any>>,
+    tools,
+    temperature,
+    maxTokens,
+    numCtx: opts?.numCtx,
+    stream: true,
+    extraBody,
+  });
+
+  const headers = buildProviderHeaders({
+    providerId,
+    baseUrl,
+    apiKey,
+    sessionId,
+    acceptStream: true,
+    initiator: opts?.initiator,
+    hasVision: opts?.hasVision,
+  });
+
+  let resp = await safeProviderFetch(chatUrl, {
+    method: "POST",
+    headers,
+    cache: "no-store",
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (resp.status === 404 || resp.status === 405) {
+    ollamaNativeRejectedHosts.add(normalizedBase);
+    yield* streamOpenAICompatible(baseUrl, apiKey, model, messages, temperature, signal, plan, tools, maxTokens, providerId, sessionId, opts);
+    return;
+  }
+
+  if (!resp.ok && (resp.status === 400 || resp.status === 422) && body.tools) {
+    delete body.tools;
+    resp = await safeProviderFetch(chatUrl, {
+      method: "POST",
+      headers,
+      cache: "no-store",
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (resp.ok && resp.body) {
+      yield { type: "tools_rejected" };
+    }
+  }
+
+  if (!resp.ok || !resp.body) {
+    const text = await resp.text().catch(() => "");
+    throwProviderError(resp, text, providerId);
+  }
+
+  const reader = resp.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const thinkSplitter = new ThinkTagStreamSplitter();
+  const collectedTools: NativeToolCall[] = [];
+  let finishReason: string | undefined;
+  let usage: MeasuredUsage | undefined;
+
+  const processNdjsonLine = function* (line: string): Generator<StreamChunk> {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let json: any;
+    try {
+      json = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (json?.error) {
+      throw new Error(`Provider error: ${extractUpstreamError(json.error)}`);
+    }
+    const msg = json?.message;
+    if (msg && typeof msg === "object") {
+      if (typeof msg.thinking === "string" && msg.thinking) {
+        yield { type: "thinking", text: msg.thinking };
+      }
+      if (typeof msg.content === "string" && msg.content) {
+        for (const part of thinkSplitter.push(msg.content)) {
+          yield { type: part.kind, text: part.text };
+        }
+      }
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+        for (const tc of msg.tool_calls) {
+          const fnName = tc?.function?.name ?? "";
+          if (!fnName) continue;
+          const rawArgs = tc?.function?.arguments;
+          const argsStr =
+            typeof rawArgs === "string"
+              ? rawArgs
+              : JSON.stringify(rawArgs && typeof rawArgs === "object" ? rawArgs : {});
+          collectedTools.push({
+            id: typeof tc.id === "string" && tc.id ? tc.id : `call_${safeRandomUUID()}`,
+            name: fnName,
+            arguments: argsStr,
+          });
+        }
+      }
+    }
+    if (json?.done === true) {
+      if (typeof json.done_reason === "string" && json.done_reason) {
+        finishReason = json.done_reason;
+      } else {
+        finishReason = "stop";
+      }
+      const promptTokens = typeof json.prompt_eval_count === "number" ? json.prompt_eval_count : undefined;
+      const completionTokens = typeof json.eval_count === "number" ? json.eval_count : undefined;
+      if (promptTokens !== undefined || completionTokens !== undefined) {
+        usage = { promptTokens, completionTokens };
+      }
+    }
+  };
+
+  while (true) {
+    const { value, done } = await readChunkWithIdleTimeout(reader, EXECUTOR_LOCAL_READ_TIMEOUT_MS, signal);
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let start = 0;
+    let nl = buffer.indexOf("\n");
+    while (nl !== -1) {
+      const line = buffer.slice(start, nl);
+      start = nl + 1;
+      for (const chunk of processNdjsonLine(line)) {
+        yield chunk;
+      }
+      nl = buffer.indexOf("\n", start);
+    }
+    if (start > 0) buffer = buffer.slice(start);
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const chunk of processNdjsonLine(buffer)) {
+      yield chunk;
+    }
+  }
+  for (const part of thinkSplitter.flush()) {
+    yield { type: part.kind, text: part.text };
+  }
+  if (collectedTools.length > 0) {
+    yield { type: "tool_calls", calls: collectedTools };
+  }
+  if (finishReason) yield { type: "finish", reason: finishReason };
+  if (usage) yield { type: "usage", usage };
+}
+
 const EXECUTOR_READ_TIMEOUT_MS = 300_000;
+const EXECUTOR_LOCAL_READ_TIMEOUT_MS = 600_000;
 
 async function readChunkWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -2815,11 +3436,17 @@ async function getModelReasoningState(
   }
 }
 
-export async function getModelContextWindow(
+interface ResolvedModelContextInfo {
+  contextWindow?: number;
+  /** True when explicitly configured by the user or confirmed live-loaded by the local runtime. */
+  isRuntimeOrUserPinned?: boolean;
+}
+
+async function resolveModelContextInfo(
   userId: string,
   provider: ProviderId,
   model: string,
-): Promise<number | undefined> {
+): Promise<ResolvedModelContextInfo> {
   let storedEntry: {
     contextWindow?: number;
     serverContextWindow?: number;
@@ -2856,33 +3483,44 @@ export async function getModelContextWindow(
     typeof storedEntry?.serverContextWindow === "number" && storedEntry.serverContextWindow > 0
       ? storedEntry.serverContextWindow
       : undefined;
+  let isLiveLoaded = false;
 
-  // Dynamic probe for Ollama when server context length is not stored yet.
-  // The probe result is persisted best-effort with a compare-and-swap on the
-  // models column: a concurrent settings save must never be overwritten by
-  // this hot-path write (and the probe simply re-runs next turn if it loses).
-  if (provider === "ollama" && (!serverCap || serverCap <= 0)) {
+  const isLocal = isLocalProvider(provider, row?.baseUrl);
+  // Probe local runtimes (Ollama /api/ps + /api/show, LM Studio /api/v0/models,
+  // llama.cpp /props, vLLM /v1/models) when server context is missing or when a
+  // local server may have reloaded the model with a different runtime window.
+  if (isLocal && (!serverCap || serverCap <= 0 || provider === "ollama" || provider === "lmstudio")) {
     try {
-      const baseUrl = resolveProviderBaseUrl("ollama", row?.baseUrl);
-      const probed = await resolveOllamaContextWindows(baseUrl, [model]);
-      const win = probed.get(model);
-      if (win && win > 0) {
-        serverCap = win;
+      const baseUrl = resolveProviderBaseUrl(provider, row?.baseUrl);
+      let probedWin: number | undefined;
+      if (baseUrl) {
+        const probed = await probeLocalModelContextWindow({ provider, baseUrl, modelId: model });
+        if (probed?.contextWindow && probed.contextWindow > 0) {
+          probedWin = probed.contextWindow;
+          isLiveLoaded = Boolean(probed.isLoaded || probed.source === "ollama_ps" || probed.source === "lmstudio_v0" || probed.source === "llamacpp_props");
+        } else if (provider === "ollama" && (!serverCap || serverCap <= 0)) {
+          const ollamaMap = await resolveOllamaContextWindows(baseUrl, [model]);
+          const fallbackWin = ollamaMap.get(model);
+          if (fallbackWin && fallbackWin > 0) probedWin = fallbackWin;
+        }
+      }
+      if (probedWin && probedWin > 0 && probedWin !== serverCap) {
+        serverCap = probedWin;
         if (row) {
           const existingIdx = modelsList.findIndex((m) => m && typeof m === "object" && m.id === model);
           const next = modelsList.map((m) => ({ ...m }));
           if (existingIdx >= 0) {
             const entry = next[existingIdx];
-            entry.serverContextWindow = win;
+            entry.serverContextWindow = probedWin;
             entry.contextWindow =
-              typeof entry.contextWindow === "number" ? Math.min(entry.contextWindow, win) : win;
+              typeof entry.contextWindow === "number" ? Math.min(entry.contextWindow, probedWin) : probedWin;
           } else {
             next.push({
               id: model,
               enabled: true,
               thinkingLevel: "default",
-              contextWindow: win,
-              serverContextWindow: win,
+              contextWindow: probedWin,
+              serverContextWindow: probedWin,
             });
           }
           try {
@@ -2902,31 +3540,43 @@ export async function getModelContextWindow(
   // and acts as the strict maximum cap for any user UI configuration.
   if (typeof serverCap === "number" && serverCap > 0) {
     if (storedEntry?.contextWindowSource === "user" && typeof storedEntry.contextWindow === "number" && storedEntry.contextWindow > 0) {
-      return Math.min(storedEntry.contextWindow, serverCap);
+      return {
+        contextWindow: Math.min(storedEntry.contextWindow, serverCap),
+        isRuntimeOrUserPinned: true,
+      };
     }
-    return serverCap;
+    return { contextWindow: serverCap, isRuntimeOrUserPinned: isLiveLoaded };
   }
 
   if (typeof storedEntry?.contextWindow === "number" && storedEntry.contextWindow > 0) {
-    return storedEntry.contextWindow;
+    return {
+      contextWindow: storedEntry.contextWindow,
+      isRuntimeOrUserPinned: storedEntry.contextWindowSource === "user",
+    };
   }
 
   // Static catalog context window (for models that haven't been customized)
   const staticWindow = (getProvider(provider) ?? PROVIDERS[provider])?.models.find((m) => m.id === model)?.contextWindow;
-  if (typeof staticWindow === "number" && staticWindow > 0) return staticWindow;
+  if (typeof staticWindow === "number" && staticWindow > 0) return { contextWindow: staticWindow };
 
   // Registry consult
   const reg = await peekModelInRegistry(model, provider, { core: true });
-  if (typeof reg?.contextWindow === "number" && reg.contextWindow > 0) return reg.contextWindow;
+  if (typeof reg?.contextWindow === "number" && reg.contextWindow > 0) return { contextWindow: reg.contextWindow };
 
   // Embedded suffix heuristic (e.g. "llama-3-70b-8k" -> 8000)
   const suffix = lookupContextWindow(model);
-  if (typeof suffix === "number" && suffix > 0) return suffix;
+  if (typeof suffix === "number" && suffix > 0) return { contextWindow: suffix };
 
-  // Safe fallbacks for local providers when completely unconfigured
-  if (provider === "ollama" || provider === "lmstudio") return 4096;
+  return {};
+}
 
-  return undefined;
+export async function getModelContextWindow(
+  userId: string,
+  provider: ProviderId,
+  model: string,
+): Promise<number | undefined> {
+  const info = await resolveModelContextInfo(userId, provider, model);
+  return info.contextWindow;
 }
 
 // Sequential tool execution per iteration with per-resource locks across concurrent loops.
@@ -3077,8 +3727,9 @@ async function handleCommand(opts: {
   emit: (event: ChatStreamEvent) => void;
   startedAt: number;
   contextConfig: Partial<ContextConfig>;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { user, conversationId, command, req, emit, startedAt, contextConfig } = opts;
+  const { user, conversationId, command, req, emit, startedAt, contextConfig, signal } = opts;
 
   // Create an assistant message bubble for the confirmation.
   const cmdMsg = await db.message.create({
@@ -3163,17 +3814,6 @@ async function handleCommand(opts: {
         break;
       }
 
-      // Summarize via the conversation's provider/model (the helper falls
-      // back to the local heuristic extractor when the model call is
-      // unavailable or fails).
-      const summaryText = await summarizeTranscript({
-        userId: user.id,
-        provider: summaryProvider,
-        model: summaryModel,
-        messages: summarizeTarget,
-        buildPrompt: (transcript) => buildCompactionPrompt({ transcript, previousSummary }),
-      });
-
       const originalTokenEst = summarizeTarget.reduce(
         (s, m) =>
           s +
@@ -3185,6 +3825,24 @@ async function handleCommand(opts: {
           }),
         0,
       );
+
+      const compactionId = safeRandomUUID();
+      const summaryResult = await summarizeTranscript({
+        userId: user.id,
+        provider: summaryProvider,
+        model: summaryModel,
+        messages: summarizeTarget,
+        previousSummary,
+        maxPromptTokens: resolveEffectiveMaxInputBudget({ contextWindow: convWindow }) ?? convWindow,
+        via: "command",
+        compactionId,
+        tokensBefore: originalTokenEst,
+        signal,
+        emit,
+        numCtx: summaryProvider === "ollama" ? convWindow : undefined,
+        buildPrompt: (transcript) => buildCompactionPrompt({ transcript, previousSummary }),
+      });
+      const summaryText = summaryResult.summaryText;
       const summaryTokenEst = estimateMessageTokens({ content: summaryText });
 
       // Insert the summary as a user message (NOT delete old messages — they remain for history/undo).
@@ -3219,20 +3877,32 @@ async function handleCommand(opts: {
         tailStart !== null
           ? `🗜️ Conversation compacted — ${summarizeTarget.length} older messages summarized into 1; ${tailMsgs.length} recent messages kept verbatim (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${(summaryTokenEst + tailTokens).toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`
           : `🗜️ Conversation compacted — ${summarizeTarget.length} messages summarized into 1 (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${summaryTokenEst.toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`;
-      // Emit context_trimmed so the status-bar indicator updates immediately.
+      // Emit compaction_done + context_trimmed so both streaming compaction UI and status bar update.
       const postCompactTokens = summaryTokenEst + tailTokens;
+      const summaryMsgPayload = {
+        id: created.id,
+        role: "user" as const,
+        content: created.content,
+        createdAt: created.createdAt.toISOString(),
+      };
+      emit({
+        type: "compaction_done",
+        compactionId,
+        via: "command",
+        dropped: summarizeTarget.length - 1,
+        keptTokens: postCompactTokens,
+        activePromptTokens: postCompactTokens,
+        tokensBefore: originalTokenEst,
+        tokensAfter: postCompactTokens,
+        summaryMessage: summaryMsgPayload,
+      });
       emit({
         type: "context_trimmed",
         dropped: summarizeTarget.length - 1,
         keptTokens: postCompactTokens,
         activePromptTokens: postCompactTokens,
         via: "command",
-        summaryMessage: {
-          id: created.id,
-          role: "user",
-          content: created.content,
-          createdAt: created.createdAt.toISOString(),
-        },
+        summaryMessage: summaryMsgPayload,
       });
       break;
     }
@@ -3333,172 +4003,193 @@ async function handleCommand(opts: {
   emit({ type: "done", messageId: cmdMsg.id });
 }
 
-/** Summarizes conversation transcript via provider model with heuristic fallback on failure. */
+/**
+ * Streams conversation summarization via `@context-eng`'s `runStreamingCompaction`
+ * (emitting live `compaction_start` and `compaction_delta` SSE events), with
+ * heuristic fallback if the model stream fails.
+ */
 async function summarizeTranscript(opts: {
   userId: string;
   provider: string;
   model: string;
   messages: Array<{ role: string; content?: string | null; createdAt?: Date }>;
-  /** Builds the final prompt from the pre-flight-pruned transcript. */
-  buildPrompt: (transcript: string) => string;
-  /** Cap on compaction prompt tokens; skips model call if prompt exceeds context. */
+  previousSummary?: string;
+  buildPrompt?: (transcript: string) => string;
   maxPromptTokens?: number;
-}): Promise<string> {
-  const { userId, provider, model, messages, buildPrompt, maxPromptTokens } = opts;
+  via?: CompactionVia;
+  compactionId?: string;
+  tokensBefore?: number;
+  signal?: AbortSignal;
+  emit?: (event: ChatStreamEvent) => void;
+  numCtx?: number;
+}): Promise<{ compactionId: string; summaryText: string; tokensBefore: number; tokensAfter: number; usedFallback: boolean }> {
+  const {
+    userId,
+    provider,
+    model,
+    messages,
+    previousSummary,
+    buildPrompt,
+    maxPromptTokens,
+    via = "auto",
+    compactionId = safeRandomUUID(),
+    tokensBefore,
+    signal,
+    emit,
+    numCtx,
+  } = opts;
 
-  // Pre-flight prune to prevent compaction API overflow (OpenCode #20718)
-  const pruned = pruneForOverflow(
-    messages.map((m) => ({ role: m.role, content: m.content ?? "", createdAt: m.createdAt })),
-  );
-  const transcript = pruned
-    .map((m) => `[${m.role.toUpperCase()}]: ${(m.content ?? "").slice(0, 3000)}`)
-    .join("\n\n---\n\n")
-    .slice(0, 80000);
-  const prompt = scrubPromptString(
-    buildPrompt(transcript),
-    await getSecuritySettings(userId),
-  ) ?? "";
-  const promptOverBudget =
-    typeof maxPromptTokens === "number" &&
-    maxPromptTokens > 0 &&
-    estimateTokens(prompt) > maxPromptTokens;
+  const securitySettings = await getSecuritySettings(userId);
+  const scrubPrompt = (raw: string): string => scrubPromptString(raw, securitySettings) ?? "";
 
-  let summaryText = "";
-  if (!promptOverBudget) {
-    try {
-    let auth = await resolveProviderAuth(userId, provider as ProviderId).catch(() => null);
-    if (provider === "anthropic") {
-      if (auth?.apiKey) {
-        const base = auth.baseUrl.replace(/\/$/, "");
-        const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
-        const reg = await peekModelInRegistry(model, provider, { core: true });
-        const maxTokens = reg?.maxOutput ?? ANTHROPIC_SDK_DEFAULT_MAX_TOKENS;
-        const resp = await safeProviderFetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-api-key": auth.apiKey, "anthropic-version": "2023-06-01" },
-          body: JSON.stringify({ model, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] }),
-          signal: AbortSignal.timeout(120000),
-        });
-        if (resp.ok) {
-          const j = await resp.json() as any;
-          summaryText = j?.content?.[0]?.text ?? "";
-        } else {
-          console.warn(`[summarize] request failed: ${resp.status} ${resp.statusText} — ${(await resp.text()).slice(0, 300)}`);
+  const streamSummary = async (prompt: string, onDelta: (chunk: string) => void): Promise<string> => {
+    const auth = await resolveProviderAuth(userId, provider as ProviderId).catch(() => null);
+    if (!auth) return "";
+
+    const timeoutMs = isLocalProvider(provider, auth.baseUrl) ? 240_000 : 120_000;
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    const reg = await peekModelInRegistry(model, provider, { core: true }).catch(() => undefined);
+    const maxTokens = reg?.maxOutput ?? (provider === "anthropic" ? ANTHROPIC_SDK_DEFAULT_MAX_TOKENS : undefined);
+
+    const runStreamOnce = async (curAuth: ResolvedProviderAuth): Promise<string> => {
+      let acc = "";
+      if (provider === "anthropic") {
+        for await (const chunk of streamAnthropic(
+          curAuth.baseUrl,
+          curAuth.apiKey,
+          model,
+          "You are a context-compression assistant. Produce structured summaries.",
+          [{ role: "user", content: prompt }],
+          undefined,
+          reqSignal,
+          undefined,
+          maxTokens,
+        )) {
+          if (chunk.type === "content" && chunk.text) {
+            acc += chunk.text;
+            onDelta(chunk.text);
+          }
+        }
+        return acc;
+      }
+
+      const streamMessages: OpenAIMessage[] = [
+        { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
+        { role: "user", content: prompt },
+      ];
+      const gen =
+        provider === "ollama"
+          ? streamOllamaNative(
+              curAuth.baseUrl,
+              curAuth.apiKey,
+              model,
+              streamMessages,
+              undefined,
+              reqSignal,
+              undefined,
+              undefined,
+              maxTokens,
+              provider,
+              `summarize-${userId}`,
+              { initiator: "agent", numCtx },
+            )
+          : streamOpenAICompatible(
+              curAuth.baseUrl,
+              curAuth.apiKey,
+              model,
+              streamMessages,
+              undefined,
+              reqSignal,
+              undefined,
+              undefined,
+              maxTokens,
+              provider,
+              `summarize-${userId}`,
+              { initiator: "agent" },
+            );
+
+      for await (const chunk of gen) {
+        if (chunk.type === "content" && chunk.text) {
+          acc += chunk.text;
+          onDelta(chunk.text);
         }
       }
-    } else if (auth?.baseUrl) {
-      const reg = await peekModelInRegistry(model, provider, { core: true });
-      const buildSummaryHeaders = (curAuth: ResolvedProviderAuth) =>
-        refreshRequestId({
-          ...buildProviderHeaders({
-            providerId: provider,
-            baseUrl: curAuth.baseUrl,
-            apiKey: curAuth.apiKey || undefined,
-            sessionId: `summarize-${userId}`,
-            acceptStream: false,
-            initiator: "agent",
-          }),
-        });
-      let activeBaseUrl = auth.baseUrl;
-      const useResponses = isResponsesRequired(provider, activeBaseUrl, model);
-      const { completionsUrl, responsesUrl } = resolveProviderUrls(activeBaseUrl);
-      const url = useResponses ? responsesUrl : completionsUrl;
-      const body: Record<string, unknown> = useResponses
-        ? buildResponsesRequestBody({
-            model,
-            stream: false,
-            messages: [
-              { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
-              { role: "user", content: prompt },
-            ],
-            maxTokens: reg?.maxOutput,
-            providerId: provider,
-          })
-        : {
-            model,
-            stream: false,
-            messages: [
-              { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
-              { role: "user", content: prompt },
-            ],
-            ...(reg?.maxOutput ? { max_tokens: reg.maxOutput } : {}),
-          };
-      const summarizeHeaders = () => buildSummaryHeaders(auth!);
-      let resp = await safeProviderFetch(url, {
-        method: "POST",
-        headers: summarizeHeaders(),
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(120000),
-      });
-      if (resp.status === 401 && auth.refreshAuth) {
+      return acc;
+    };
+
+    try {
+      return await runStreamOnce(auth);
+    } catch (err) {
+      if (getErrorStatusCode(err) === 401 && auth.refreshAuth && !signal?.aborted) {
         const refreshed = await auth.refreshAuth().catch(() => null);
         if (refreshed) {
-          auth = refreshed;
-          activeBaseUrl = refreshed.baseUrl;
-          const refreshedUrls = resolveProviderUrls(activeBaseUrl);
-          resp = await safeProviderFetch(useResponses ? refreshedUrls.responsesUrl : refreshedUrls.completionsUrl, {
-            method: "POST",
-            headers: summarizeHeaders(),
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(120000),
-          });
+          return await runStreamOnce(refreshed);
         }
       }
-      if (await probeShouldFailoverProtocol(resp, provider, activeBaseUrl)) {
-        const currentUrls = resolveProviderUrls(activeBaseUrl);
-        if (!useResponses) {
-          markResponsesRequired(activeBaseUrl, model);
-          resp = await safeProviderFetch(currentUrls.responsesUrl, {
-            method: "POST",
-            headers: summarizeHeaders(),
-            body: JSON.stringify(buildResponsesRequestBody({
-              model,
-              stream: false,
-              messages: [
-                { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
-                { role: "user", content: prompt },
-              ],
-              maxTokens: reg?.maxOutput,
-              providerId: provider,
-            })),
-            signal: AbortSignal.timeout(120000),
-          });
-        } else {
-          clearResponsesRequired(activeBaseUrl, model);
-          resp = await safeProviderFetch(currentUrls.completionsUrl, {
-            method: "POST",
-            headers: summarizeHeaders(),
-            body: JSON.stringify({
-              model,
-              stream: false,
-              messages: [
-                { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
-                { role: "user", content: prompt },
-              ],
-              ...(reg?.maxOutput ? { max_tokens: reg.maxOutput } : {}),
-            }),
-            signal: AbortSignal.timeout(120000),
-          });
-        }
-      }
-      if (resp.ok) {
-        const fullBody = await resp.text();
-        const parsed = parseNonStreamingResponse(fullBody);
-        summaryText = parsed?.content ?? "";
-      } else {
-        console.warn(`[summarize] request failed: ${resp.status} ${resp.statusText} — ${(await resp.text()).slice(0, 300)}`);
-      }
+      throw err;
     }
-  } catch { /* silent — heuristic fallback below */ }
-  }
+  };
 
-  if (!summaryText) {
-    const { compactConversation } = await import("@/lib/ai/context");
-    summaryText = compactConversation(
-      messages.map((m) => ({ role: m.role, content: m.content ?? "", createdAt: m.createdAt })),
-    );
-  }
-  return summaryText;
+  return runStreamingCompaction({
+    compactionId,
+    via,
+    messages: messages.map((m) => ({
+      role: m.role,
+      content: m.content ?? "",
+      createdAt: m.createdAt,
+    })),
+    previousSummary,
+    maxPromptTokens,
+    model,
+    tokensBefore,
+    buildPrompt,
+    scrubPrompt,
+    signal,
+    callbacks: {
+      onStart: (info) => {
+        try {
+          emit?.({
+            type: "compaction_start",
+            compactionId: info.compactionId,
+            via: info.via,
+            droppedCount: info.droppedCount,
+            tokensBefore: info.tokensBefore,
+            phase: info.phase,
+          });
+        } catch {
+          /* emit may be closed */
+        }
+      },
+      onPhase: (info) => {
+        try {
+          emit?.({
+            type: "compaction_delta",
+            compactionId: info.compactionId,
+            content: "",
+            phase: info.phase,
+          });
+        } catch {
+          /* emit may be closed */
+        }
+      },
+      onDelta: (info) => {
+        try {
+          if (info.content) {
+            emit?.({
+              type: "compaction_delta",
+              compactionId: info.compactionId,
+              content: info.content,
+              phase: info.phase,
+            });
+          }
+        } catch {
+          /* emit may be closed */
+        }
+      },
+    },
+    streamSummary,
+  });
 }
 
 // safeProviderFetch is provided by the shared SSRF utility (see src/lib/ai/ssrf-fetch.ts).
@@ -3739,23 +4430,23 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
   let cachedContextWindow: number | undefined;
 
   try {
-    // 1. Load conversation (verify ownership). Only the fields consumed in
-    // this scope are fetched — message BODIES (segments/attachments JSON) are
-    // heavy and are re-loaded by loadHistoryOnce below; here we need just the
-    // message ids for the edit-truncation path.
-    const conversation = await db.conversation.findUnique({
-      where: { id: req.conversationId },
-      select: {
-        id: true,
-        userId: true,
-        systemPrompt: true,
-        mode: true,
-        messages: {
-          orderBy: { createdAt: "asc" },
-          select: { id: true },
+    // 1. Load conversation (verify ownership) and server security settings
+    // concurrently. Only fetch fields consumed in this scope — message bodies are
+    // loaded incrementally by loadHistoryOnce below, and stale IDs are queried
+    // only on the edit-truncation branch.
+    const [conversation, securitySettings] = await Promise.all([
+      db.conversation.findUnique({
+        where: { id: req.conversationId },
+        select: {
+          id: true,
+          userId: true,
+          systemPrompt: true,
+          mode: true,
+          workspaceId: true,
         },
-      },
-    });
+      }),
+      getSecuritySettings(user.id),
+    ]);
     if (!conversation || conversation.userId !== user.id) {
       emit({
         type: "error",
@@ -3764,11 +4455,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       });
       return;
     }
-
-    // Server-authoritative security settings (reserved `__security__` row).
-    // Read once per request and reused across iterations — the server DB is
-    // the source of truth, so a browser client cannot disable enforcement.
-    const securitySettings = await getSecuritySettings(user.id);
 
     // 1a. Parse /commands from the leading slash-prefixed token. If this is
     // a known command, handle it (clear / compact / agent / model / help)
@@ -3783,6 +4469,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         emit,
         startedAt,
         contextConfig: ctxConfig,
+        signal,
       });
       return;
     }
@@ -3805,12 +4492,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     }
     const effectiveTemperature = req.temperature ?? mentionTemperature;
 
-    // Resolve and inline attachments
+    // Resolve and inline attachments asynchronously so large payloads don't block the event loop.
     let resolvedAtts: ResolvedAttachment[] = [];
     if (req.attachmentIds && req.attachmentIds.length > 0) {
       resolvedAtts = await resolveAttachments(req.attachmentIds, user.id, conversation.id);
       if (resolvedAtts.length > 0) {
-        const previews = resolvedAtts.map((a) => extractAttachmentPreview(a));
+        const previews = await Promise.all(resolvedAtts.map((a) => extractAttachmentPreviewAsync(a)));
         augmentedMessage += "\n\n## Attached files\n" + previews.join("\n\n");
       }
     }
@@ -3882,7 +4569,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       }
       // Delete stale assistant responses after the edited message so the
       // model doesn't see its old replies when the agent loop reloads history.
-      const allMsgIds = conversation.messages.map((m) => m.id);
+      const existingMsgIds = await db.message.findMany({
+        where: { conversationId: conversation.id },
+        orderBy: { createdAt: "asc" },
+        select: { id: true },
+      });
+      const allMsgIds = existingMsgIds.map((m) => m.id);
       const editIdx = allMsgIds.indexOf(req.editMessageId);
       if (editIdx !== -1) {
         const staleIds = allMsgIds.slice(editIdx + 1);
@@ -3964,14 +4656,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         : "";
     let activeWs: Awaited<ReturnType<typeof getActiveWorkspace>> = null;
     try {
-      if (req.conversationId) {
-        const conv = await db.conversation.findUnique({
-          where: { id: req.conversationId },
-          select: { workspaceId: true },
-        });
-        if (conv?.workspaceId) {
-          activeWs = await db.workspace.findFirst({ where: { id: conv.workspaceId, userId: user.id } });
-        }
+      if (conversation.workspaceId) {
+        activeWs = await db.workspace.findFirst({ where: { id: conversation.workspaceId, userId: user.id } });
       }
       if (!activeWs) {
         activeWs = (await getActiveWorkspace(user.id)) || (await ensureDefaultWorkspace(user.id));
@@ -3982,10 +4668,26 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
     const runtimeAllowedMcpIds = Array.isArray(req.mcpServerIds) ? [...req.mcpServerIds] : undefined;
     let loadedIntegrationsVersion = getIntegrationsVersion(user.id);
-    let discoveryBlock = await buildDiscoveryBlock(user.id, {
-      allowedMcpServerIds: runtimeAllowedMcpIds,
-      workspaceDir: activeWs?.rootDir,
-    });
+
+    // Run independent pre-stream I/O (discovery block, workspace rules, mission query,
+    // and best-effort pre-turn checkpoint) concurrently so local/cloud first-token
+    // latency does not pay sequential DB + filesystem round-trips.
+    const [discoveryBlockInit, workspaceRulesBlockInit, firstUserMsg, preTurnCheckpointId] = await Promise.all([
+      buildDiscoveryBlock(user.id, {
+        allowedMcpServerIds: runtimeAllowedMcpIds,
+        workspaceDir: activeWs?.rootDir,
+      }),
+      loadWorkspaceRules(activeWs?.rootDir).catch(() => ""),
+      db.message.findFirst({
+        where: { conversationId: conversation.id, role: "user" },
+        orderBy: { createdAt: "asc" },
+      }),
+      createCheckpoint(conversation.userId, conversation.id, "Before agent run")
+        .then((cp) => cp.id)
+        .catch(() => undefined),
+    ]);
+    let discoveryBlock = discoveryBlockInit;
+    const workspaceRulesBlock = workspaceRulesBlockInit;
 
     // Build environment block so the agent knows its working directory,
     // platform, and shell (like OpenCode's "Build Environment" section).
@@ -4006,34 +4708,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       envBlock = "";
     }
 
-    // Load workspace-level rules (AGENTS.md / GEMINI.md / .agents/rules) auto-driven like Antigravity
-    let workspaceRulesBlock = "";
-    try {
-      let wsForRules = null;
-      if (req.conversationId) {
-        const conv = await db.conversation.findUnique({
-          where: { id: req.conversationId },
-          select: { workspaceId: true },
-        });
-        if (conv?.workspaceId) {
-          wsForRules = await db.workspace.findFirst({ where: { id: conv.workspaceId, userId: user.id } });
-        }
-      }
-      if (!wsForRules) {
-        wsForRules = await getActiveWorkspace(user.id);
-      }
-      workspaceRulesBlock = await loadWorkspaceRules(wsForRules?.rootDir);
-    } catch {
-      workspaceRulesBlock = "";
-    }
-
-    // We load it once before the loop so it can be injected into each
-    // iteration's model context as a "stay focused on the original task"
-    // signal, preventing long-running conversations from drifting.
-    const firstUserMsg = await db.message.findFirst({
-      where: { conversationId: conversation.id, role: "user" },
-      orderBy: { createdAt: "asc" },
-    });
     const originalRequest = firstUserMsg?.content ?? "";
 
     // Inject the original user request only on multi-turn runs so turn 1 doesn't duplicate req.message.
@@ -4187,18 +4861,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       }
     }, 5_000);
 
-    // Create a pre-agent checkpoint so the user can undo the first
-    // interaction's changes (no prior checkpoint exists yet). Best-effort
-    // — if the workspace isn't ready or checkpoints aren't supported, the
-    // agent loop still proceeds.
-    let preTurnCheckpointId: string | undefined;
-    try {
-      const cp = await createCheckpoint(conversation.userId, conversation.id, "Before agent run");
-      preTurnCheckpointId = cp.id;
-    } catch {
-      /* non-critical — undo just won't be available on first interaction */
-    }
-
     // Reports drained at the break path / finally arrived after the model's
     // final answer; when any exist and nothing else is pending, the finally
     // fires a wake so the client's sentinel synthesizes them.
@@ -4217,9 +4879,31 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     try {
       // In-memory conversation mirror with cursor-based deltas and memoized token estimates.
       const cachedRows: CachedRow[] = [];
-      const tokenMemo = new Map<string, { content: string; tokens: number }>();
+      const tokenMemo = new Map<string, { content: string; sig: string; tokens: number }>();
       const pendingRowUpdates = new Map<string, Partial<CachedRow>>();
       let cacheCursor: { createdAt: Date; id: string } | null = null;
+
+      const msgTokenSig = (m: {
+        content: string;
+        toolCalls?: unknown;
+        thinking?: string | null;
+        attachments?: unknown;
+      }): string => {
+        const tcLen = Array.isArray(m.toolCalls)
+          ? m.toolCalls.length
+          : typeof m.toolCalls === "string"
+            ? m.toolCalls.length
+            : m.toolCalls
+              ? 1
+              : 0;
+        const attLen = Array.isArray(m.attachments)
+          ? m.attachments.length
+          : typeof m.attachments === "string"
+            ? m.attachments.length
+            : 0;
+        const thinkLen = m.thinking ? m.thinking.length : 0;
+        return `${m.content.length}:${tcLen}:${thinkLen}:${attLen}`;
+      };
 
       const toCachedRow = (r: {
         id: string;
@@ -4243,7 +4927,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         createdAt: r.createdAt,
       });
 
-      /** Memoized token estimate keyed by message id + full message payload. */
+      /** Memoized token estimate keyed by message id + content + metadata signature. */
       const tokenOf = (m: {
         id?: string | null;
         content: string;
@@ -4252,10 +4936,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         attachments?: any;
       }): number => {
         if (!m.id) return estimateMessageTokens(m);
+        const sig = msgTokenSig(m);
         const hit = tokenMemo.get(m.id);
-        if (hit && hit.content === m.content) return hit.tokens;
+        if (hit && hit.content === m.content && hit.sig === sig) return hit.tokens;
         const tokens = estimateMessageTokens(m);
-        tokenMemo.set(m.id, { content: m.content, tokens });
+        tokenMemo.set(m.id, { content: m.content, sig, tokens });
         return tokens;
       };
 
@@ -4275,7 +4960,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           for (const [id, patch] of pendingRowUpdates) {
             const idx = cachedRows.findIndex((r) => r.id === id);
             if (idx >= 0) {
-              cachedRows[idx] = { ...cachedRows[idx], ...patch };
+              cachedRows[idx] = { ...cachedRows[idx], ...patch, _mapped: undefined };
               tokenMemo.delete(id);
             }
           }
@@ -4313,11 +4998,17 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       const refreshedModelsForProvider = new Set<string>();
       const screenshotImages: ResolvedImageData = new Map();
       let screenshotImagesDisabled = false;
-      const getRunModelContextWindow = async (): Promise<number | undefined> => {
-        if (cachedContextWindow === undefined) {
-          cachedContextWindow = (await getModelContextWindow(user.id, req.provider, req.model)) ?? 0;
+      let cachedContextInfo: ResolvedModelContextInfo | undefined;
+      const getRunModelContextInfo = async (): Promise<ResolvedModelContextInfo> => {
+        if (cachedContextInfo === undefined) {
+          cachedContextInfo = await resolveModelContextInfo(user.id, req.provider, req.model);
+          cachedContextWindow = cachedContextInfo.contextWindow ?? 0;
         }
-        return cachedContextWindow || undefined;
+        return cachedContextInfo;
+      };
+      const getRunModelContextWindow = async (): Promise<number | undefined> => {
+        const info = await getRunModelContextInfo();
+        return info.contextWindow || undefined;
       };
       const getRunModelMaxOutput = async (): Promise<number | undefined> => {
         if (cachedMaxOutput === undefined) {
@@ -4326,8 +5017,13 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         return cachedMaxOutput || undefined;
       };
 
-      /** Synchronously compacts context by summarizing the middle turn history when budget triggers. */
-      const compactContextNow = async (effectiveInputBudget: number, systemTokens: number): Promise<boolean> => {
+      /** Streams real-time context compaction when history approaches the budget trigger. */
+      const compactContextNow = async (
+        effectiveInputBudget: number,
+        systemTokens: number,
+        via: CompactionVia = "auto",
+      ): Promise<boolean> => {
+        let activeCompactionId: string | undefined;
         try {
           const window = applyCompactionWindow(cachedRows);
           if (window.length < 4) return false;
@@ -4367,15 +5063,29 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             return undefined;
           })();
 
-          const summaryText = await summarizeTranscript({
+          const tokensBefore =
+            droppedMsgs.reduce((s, m) => s + tokenOf(m), 0) +
+            window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
+          activeCompactionId = safeRandomUUID();
+          const modelWin = await getRunModelContextWindow();
+
+          const summaryResult = await summarizeTranscript({
             userId: user.id,
             provider: req.provider,
             model: req.model,
             messages: droppedMsgs,
+            previousSummary,
             maxPromptTokens: effectiveInputBudget,
+            via,
+            compactionId: activeCompactionId,
+            tokensBefore,
+            signal,
+            emit,
+            numCtx: req.provider === "ollama" ? modelWin : undefined,
             buildPrompt: (transcript) =>
               buildCompactionPrompt({ transcript, previousSummary }),
           });
+          const summaryText = summaryResult.summaryText;
 
           if (summaryText) {
             // Insert summary message at its real place when compaction ends (not before the message).
@@ -4441,7 +5151,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             // Mirror summary and updated assistant row into in-memory cache to ensure cursor-based visibility.
             const asstIdx = cachedRows.findIndex((c) => c.id === assistantMsg.id);
             if (asstIdx >= 0) {
-              cachedRows[asstIdx].createdAt = assistantCreatedAt;
+              cachedRows[asstIdx] = {
+                ...cachedRows[asstIdx],
+                createdAt: assistantCreatedAt,
+                _mapped: undefined,
+              };
             } else {
               cachedRows.push(toCachedRow(assistantMsg));
             }
@@ -4459,28 +5173,58 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             tokenMemo.delete(assistantMsg.id);
 
             console.log(`[context] auto-compact complete: ${droppedMsgs.length} messages → 1 summary (history preserved)`);
-            // Emit context_trimmed event with accurate post-compact token counts and the summary message payload.
             const summaryEstTokens = estimateTokens(summaryText);
             const tailTokens = window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
             const anchorTokens = window[0] ? tokenOf(window[0]) : 0;
             const postCompactTokens = anchorTokens + summaryEstTokens + tailTokens;
+            const summaryMsgPayload = {
+              id: created.id,
+              role: "user" as const,
+              content: created.content,
+              createdAt: created.createdAt.toISOString(),
+            };
+            emit({
+              type: "compaction_done",
+              compactionId: activeCompactionId,
+              via,
+              dropped: droppedMsgs.length - 1,
+              keptTokens: postCompactTokens,
+              activePromptTokens: systemTokens + postCompactTokens,
+              tokensBefore,
+              tokensAfter: postCompactTokens,
+              summaryMessage: summaryMsgPayload,
+            });
             emit({
               type: "context_trimmed",
               dropped: droppedMsgs.length - 1,
               keptTokens: postCompactTokens,
               activePromptTokens: systemTokens + postCompactTokens,
-              via: "auto",
-              summaryMessage: {
-                id: created.id,
-                role: "user",
-                content: created.content,
-                createdAt: created.createdAt.toISOString(),
-              },
+              via,
+              summaryMessage: summaryMsgPayload,
             });
             return true;
           }
+          emit({
+            type: "compaction_done",
+            compactionId: activeCompactionId,
+            via,
+            dropped: 0,
+            tokensBefore,
+            tokensAfter: tokensBefore,
+            error: "Compaction produced an empty summary.",
+          });
         } catch (e) {
           console.warn("[context] auto-compact failed:", e);
+          if (activeCompactionId) {
+            try {
+              emit({
+                type: "compaction_done",
+                compactionId: activeCompactionId,
+                via,
+                error: e instanceof Error ? e.message : String(e),
+              });
+            } catch {}
+          }
         }
         return false;
       };
@@ -4769,7 +5513,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
         // Model capability lookups are constant within a run (provider/model
         // cannot change mid-run) — resolved once and reused across iterations.
-        const modelContextWindow = await getRunModelContextWindow();
+        const modelContextInfo = await getRunModelContextInfo();
+        const modelContextWindow = modelContextInfo.contextWindow || undefined;
         const modelMaxOutput = await getRunModelMaxOutput();
         const systemTokens = estimateTokens(iterSystemPrompt + toolSection);
         // Use PRE-truncation token count for overflow detection. After truncateHistory
@@ -4777,35 +5522,39 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         // say "no overflow" — and auto-compact would never trigger.
         let preTruncationTokens =
           prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
-        // Grounded Context: the auto-compact trigger uses the model's effective
-        // input budget (Cline-compatible resolution) instead of a fixed fraction
-        // of the total window. When the provider-declared input limit is known it
-        // wins; otherwise the budget defaults to CONTEXT_WINDOW_INPUT_RATIO of the
-        // context window so the indicator and the trigger always agree.
+        // Grounded Context: compute usable input budget from the resolved context window.
+        const contextBudget = computeContextBudget({
+          contextWindow: modelContextWindow,
+          maxOutputTokens: modelMaxOutput,
+          systemTokens,
+          contextConfig: ctxConfig,
+        });
         const effectiveInputBudget =
-          resolveEffectiveMaxInputBudget({ contextWindow: modelContextWindow }) ?? modelContextWindow ?? 0;
+          contextBudget?.usableInputBudget ??
+          resolveEffectiveMaxInputBudget({ contextWindow: modelContextWindow }) ??
+          modelContextWindow ??
+          0;
 
-        // Auto-compact: trigger model-based summarization when the context
-        // reaches COMPACTION_TRIGGER_RATIO (0.9) of the effective input budget.
-        // Runs SYNCHRONOUSLY (Cline-compatible): the summary replaces the
-        // dropped middle BEFORE the truncation below, so messages are never
-        // dropped without being summarized first — no fire-and-forget loss
-        // window. Triggering too early wastes tokens; too late risks dropping
-        // useful context.
+        // Auto-compact: trigger model-based streaming summarization when context
+        // approaches the effective input budget threshold or overflows.
         const hasOverflow = isContextOverflow(preTruncationTokens, modelContextWindow ?? 0, modelMaxOutput, ctxConfig);
-        // Ground the auto-compact trigger on the same value the status-bar
-        // indicator displays: provider-measured prompt tokens (lastPromptTokens)
-        // when present, else the BPE estimate. The estimate alone undercounts
-        // against real tokenizers, which is why compaction previously fired far
-        // later than the ring's 90% reading — or not at all before an overflow.
         const triggerContextTokens = Math.max(preTruncationTokens, lastPromptTokens);
+        const triggerCheck = shouldTriggerCompaction({
+          currentInputTokens: triggerContextTokens,
+          contextWindow: modelContextWindow,
+          maxOutputTokens: modelMaxOutput,
+          systemTokens,
+          contextConfig: ctxConfig,
+        });
         const capacityHit =
           effectiveInputBudget > 0 && triggerContextTokens >= COMPACTION_TRIGGER_RATIO * effectiveInputBudget;
-        if ((hasOverflow || capacityHit) && !autoCompactTriggered) {
+        if ((hasOverflow || capacityHit || triggerCheck.shouldCompact) && !autoCompactTriggered) {
           console.log(
-            `[context] auto-compact triggered: context=${triggerContextTokens} (${Math.round((triggerContextTokens / effectiveInputBudget) * 100)}% of effective budget=${Math.round(effectiveInputBudget)})`,
+            `[context] auto-compact triggered: context=${triggerContextTokens} (${Math.round((triggerContextTokens / Math.max(1, effectiveInputBudget)) * 100)}% of effective budget=${Math.round(effectiveInputBudget)})`,
           );
-          const compacted = await compactContextNow(effectiveInputBudget, systemTokens);
+          const compactionVia: CompactionVia =
+            hasOverflow || triggerCheck.reason === "overflow" ? "overflow" : "auto";
+          const compacted = await compactContextNow(effectiveInputBudget, systemTokens, compactionVia);
           if (compacted) {
             autoCompactTriggered = true;
             // Rebuild the working history from the compacted cache so THIS
@@ -4886,15 +5635,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             activeToolImages,
           );
         }
-        const tokensIn = estimateTokens(
-          (Array.isArray(messagesForModel) ? messagesForModel : [])
-            .map((m) => {
-              if (typeof m.content === "string") return m.content ?? "";
-              if (Array.isArray(m.content)) return m.content.map((b) => "text" in b ? b.text : "[image]").join("\n");
-              return "";
-            })
-            .join("\n"),
-        );
+        const tokensIn = systemTokens + keptTokens;
         totalTokensIn += tokensIn;
 
         // Live context estimate (pre-stream): emit current prompt tokens before streaming when no measured usage exists yet.
@@ -4904,6 +5645,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             ...windowTokens(),
             promptTokens: lastPromptTokens,
             contextWindow: modelContextWindow,
+            maxInputTokens: effectiveInputBudget > 0 ? Math.round(effectiveInputBudget) : undefined,
             cacheWrites: measuredCacheWrites,
             cacheReads: measuredCacheReads,
             model: req.model,
@@ -4913,12 +5655,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         }
 
         // Stream this iteration's response.
-        // Task 38-G: buffer partial tool-call fences so the user doesn't see
-        // raw `\`\`\`tool_call\n{"tool":...` text flash in the chat while
-        // the model is mid-stream.
         let iterContent = "";
         let iterThinking = "";
-        let prevCleanedLen = 0;
         let nativeToolCalls: NativeToolCall[] = [];
         let streamSucceeded = false;
         // Provider-measured usage for this iteration (undefined = not reported).
@@ -4994,10 +5732,90 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               : undefined;
           iterContent = "";
           iterThinking = "";
-          prevCleanedLen = 0;
           nativeToolCalls = [];
           iterMeasured = undefined;
-          const tcBuffer = new BufferedToolCallStream();
+          const expectToolBlocks =
+            openaiTools.length > 0 || anthropicTools.length > 0 || (mode !== "chat" && !toolsRejected);
+          const tcBuffer = new BufferedToolCallStream(expectToolBlocks);
+          const deltaSanitizer = new StreamingDeltaSanitizer();
+
+          const pushCleanDelta = (cleaned: string): void => {
+            if (!cleaned) return;
+            emit({ type: "delta", content: cleaned });
+            const lastSeg = segments[segments.length - 1];
+            if (lastSeg && lastSeg.kind === "text") {
+              lastSeg.content = (lastSeg.content ?? "") + cleaned;
+            } else {
+              segments.push({
+                kind: "text",
+                id: `seg-text-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                content: cleaned,
+              });
+            }
+          };
+
+          const consumeProviderStream = async (gen: AsyncGenerator<StreamChunk>): Promise<MeasuredUsage | undefined> => {
+            let measured: MeasuredUsage | undefined;
+            for await (const chunk of gen) {
+              if (chunk.type === "tools_rejected") {
+                toolsRejected = true;
+                setToolsRejected(conversation.id, req.provider, req.model);
+                continue;
+              }
+              if (chunk.type === "finish") {
+                lastFinishReason = chunk.reason;
+                continue;
+              }
+              if (chunk.type === "usage") {
+                measured = chunk.usage;
+                continue;
+              }
+              if (chunk.type === "thinking") {
+                iterThinking += chunk.text;
+                fullThinking += chunk.text;
+                emit({ type: "thinking", content: chunk.text });
+                const lastSeg = segments[segments.length - 1];
+                if (lastSeg && lastSeg.kind === "thinking") {
+                  lastSeg.content = (lastSeg.content ?? "") + chunk.text;
+                } else {
+                  segments.push({
+                    kind: "thinking",
+                    id: `seg-think-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                    content: chunk.text,
+                  });
+                }
+                continue;
+              }
+              if (chunk.type === "signature") {
+                const lastSeg = segments[segments.length - 1];
+                if (lastSeg && lastSeg.kind === "thinking") {
+                  const segRec = lastSeg as unknown as Record<string, unknown>;
+                  segRec.signature = String(segRec.signature ?? "") + chunk.signature;
+                  segRec.thoughtSignature =
+                    String(segRec.thoughtSignature ?? "") + chunk.signature;
+                }
+                continue;
+              }
+              if (chunk.type === "tool_calls") {
+                nativeToolCalls = chunk.calls;
+                continue;
+              }
+              iterContent += chunk.text;
+              const safe = tcBuffer.push(chunk.text);
+              if (safe) {
+                pushCleanDelta(deltaSanitizer.push(safe));
+              }
+            }
+            if (!signal?.aborted) {
+              const tailProse = tcBuffer.flush();
+              if (tailProse) {
+                pushCleanDelta(deltaSanitizer.push(tailProse));
+              }
+              pushCleanDelta(deltaSanitizer.flush());
+            }
+            return measured;
+          };
+
           try {
             emit({ type: "thinking_reset" });
             // `byok` was resolved once per iteration above (before the message
@@ -5012,7 +5830,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               streamSucceeded = true; // skip the error-emit path
               throw new Error("__NO_KEY__");
             }
-            let apiModel = resolveModel(req.provider, req.model);            usedApiModel = apiModel;
+            let apiModel = resolveModel(req.provider, req.model);
+            usedApiModel = apiModel;
             // If the model is still "auto" (no static catalog), try the first
             // stored model from the user's provider key.
             if (apiModel === "auto" && byok) {
@@ -5048,39 +5867,29 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 : await getModelMaxOutput(user.id, req.provider, apiModel);
               if (maxTokens === undefined && !refreshedModelsForProvider.has(req.provider)) {
                 refreshedModelsForProvider.add(req.provider);
-                await refreshProviderModels(user.id, req.provider as any).catch(() => {});
-                maxTokens = await getModelMaxOutput(user.id, req.provider, apiModel);
+                // Never block first-token streaming on a local model-catalog HTTP round-trip;
+                // only await catalog refresh when resolving "auto" on remote providers.
+                if (!isLocalProvider(req.provider, byok?.baseUrl)) {
+                  if (req.model === "auto") {
+                    await refreshProviderModels(user.id, req.provider as any).catch(() => {});
+                    maxTokens = await getModelMaxOutput(user.id, req.provider, apiModel);
+                  } else {
+                    void refreshProviderModels(user.id, req.provider as any).catch(() => {});
+                  }
+                }
               }
               resolvedMaxTokensByModel.set(apiModel, maxTokens);
             }
-            // No invented fallback for unknown models: OpenAI-compatible
-            // providers (openai, openrouter, groq, …) treat
-            // `max_tokens` as optional and apply their own documented
-            // server-side default when omitted — so the field is simply
-            // left out. Anthropic's Messages API requires `max_tokens`;
-            // streamAnthropic applies the official SDK default (4096)
-            // there. Budget-starvation retry override: raise to the
-            // model's documented registry max output (see the
-            // length-retry below).
             if (budgetMaxTokens !== undefined) maxTokens = budgetMaxTokens;
-            // Statusless-upstream probe cap (see the retry ladder): applied
-            // on every attempt so the stripped retry never re-sends a
-            // max_tokens above the model's documented registry maximum.
             if (statuslessMaxTokens !== undefined) maxTokens = statuslessMaxTokens;
+            const promptTokens = systemTokens + keptTokens;
             if (maxTokens !== undefined && modelContextWindow !== undefined && modelContextWindow > 0) {
-              const promptTokens = systemTokens + keptTokens;
               const remainingBudget = modelContextWindow - promptTokens;
               if (remainingBudget > 0) {
                 maxTokens = Math.min(maxTokens, remainingBudget);
               }
             }
             maxTokensUsed = maxTokens;
-            // Resolve the reasoning plan from the user's level + live model
-            // capabilities. The scheme maps the level onto the provider's
-            // official reasoning parameters; unsupported selections are
-            // clamped, never invented. Caps and the per-model thinking level
-            // live on the CONCRETE model entry, so re-resolve against
-            // `apiModel` when the request used "auto".
             const planReasoningState =
               apiModel !== req.model
                 ? await getModelReasoningState(user.id, req.provider, apiModel)
@@ -5101,188 +5910,73 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               turnKind,
             });
             if (req.provider === "anthropic") {
-              for await (const chunk of streamAnthropic(
-                byok.baseUrl,
-                byok.apiKey,
-                apiModel,
-                iterSystemPrompt,
-                truncatedHistory,
-                effectiveTemperature,
-                signal,
-                anthropicTools,
-                maxTokens,
-                reasoningPlan,
-                imageData,
-                iterToolImages,
-              )) {
-                if (chunk.type === "tools_rejected") {
-                  toolsRejected = true;
-                  setToolsRejected(conversation.id, req.provider, req.model);
-                  continue;
-                }
-                if (chunk.type === "finish") {
-                  lastFinishReason = chunk.reason;
-                  continue;
-                }
-                if (chunk.type === "usage") {
-                  iterMeasured = chunk.usage;
-                  continue;
-                }
-                if (chunk.type === "thinking") {
-                  iterThinking += chunk.text;
-                  fullThinking += chunk.text;
-                  emit({ type: "thinking", content: chunk.text });
-                  const lastSeg = segments[segments.length - 1];
-                  if (lastSeg && lastSeg.kind === "thinking") {
-                    lastSeg.content = (lastSeg.content ?? "") + chunk.text;
-                  } else {
-                    segments.push({
-                      kind: "thinking",
-                      id: `seg-think-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                      content: chunk.text,
-                    });
-                  }
-                  continue;
-                }
-                if (chunk.type === "signature") {
-                  const lastSeg = segments[segments.length - 1];
-                  if (lastSeg && lastSeg.kind === "thinking") {
-                    const segRec = lastSeg as unknown as Record<string, unknown>;
-                    segRec.signature = String(segRec.signature ?? "") + chunk.signature;
-                    segRec.thoughtSignature =
-                      String(segRec.thoughtSignature ?? "") + chunk.signature;
-                  }
-                  continue;
-                }
-                if (chunk.type === "tool_calls") {
-                  nativeToolCalls = chunk.calls;
-                  continue;
-                }
-                const safe = tcBuffer.push(chunk.text);
-                if (safe) {
-                  iterContent += safe;
-                  const fullCleaned = stripToolResultEchoesSafe(
-                      iterContent
-                        .replace(THINK_TAGS_RE, "")
-                        .replace(THINK_UNCLOSED_RE, "")
-                        .replace(THINK_MALFORMED_OPEN_RE, "")
-                        .replace(THINK_STANDALONE_CLOSE_RE, "")
-                        .replace(MODEL_SELF_INSTRUCTIONS_RE, ""),
-                  );
-                  const cleaned = collapseDuplicateLines(fullCleaned.slice(prevCleanedLen));
-                  prevCleanedLen = fullCleaned.length;
-                  if (cleaned) {
-                    emit({ type: "delta", content: cleaned });
-                    const lastSeg = segments[segments.length - 1];
-                    if (lastSeg && lastSeg.kind === "text") {
-                      lastSeg.content = (lastSeg.content ?? "") + cleaned;
-                    } else {
-                      segments.push({
-                        kind: "text",
-                        id: `seg-text-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                        content: cleaned,
-                      });
-                    }
-                  }
-                }
-              }
+              iterMeasured = await consumeProviderStream(
+                streamAnthropic(
+                  byok.baseUrl,
+                  byok.apiKey,
+                  apiModel,
+                  iterSystemPrompt,
+                  truncatedHistory,
+                  effectiveTemperature,
+                  signal,
+                  anthropicTools,
+                  maxTokens,
+                  reasoningPlan,
+                  imageData,
+                  iterToolImages,
+                ),
+              );
             } else {
               const hasVisionPayload = Boolean(
                 isVisionModel && ((imageData && imageData.size > 0) || (iterToolImages && iterToolImages.size > 0)),
               );
-              for await (const chunk of streamOpenAICompatible(
-                byok.baseUrl,
-                byok.apiKey,
-                apiModel,
-                messagesForModel as OpenAIMessage[],
-                effectiveTemperature,
-                signal,
-                reasoningPlan,
-                openaiTools,
-                maxTokens,
-                req.provider,
-                conversation.id,
-                {
-                  initiator: iter === 0 ? "user" : "agent",
-                  hasVision: hasVisionPayload,
-                },
-              )) {
-                if (chunk.type === "tools_rejected") {
-                  toolsRejected = true;
-                  setToolsRejected(conversation.id, req.provider, req.model);
-                  continue;
-                }
-                if (chunk.type === "finish") {
-                  lastFinishReason = chunk.reason;
-                  continue;
-                }
-                if (chunk.type === "usage") {
-                  iterMeasured = chunk.usage;
-                  continue;
-                }
-                if (chunk.type === "thinking") {
-                  iterThinking += chunk.text;
-                  fullThinking += chunk.text;
-                  emit({ type: "thinking", content: chunk.text });
-                  const lastSeg = segments[segments.length - 1];
-                  if (lastSeg && lastSeg.kind === "thinking") {
-                    lastSeg.content = (lastSeg.content ?? "") + chunk.text;
-                  } else {
-                    segments.push({
-                      kind: "thinking",
-                      id: `seg-think-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                      content: chunk.text,
-                    });
-                  }
-                  continue;
-                }
-                if (chunk.type === "signature") {
-                  const lastSeg = segments[segments.length - 1];
-                  if (lastSeg && lastSeg.kind === "thinking") {
-                    const segRec = lastSeg as unknown as Record<string, unknown>;
-                    segRec.signature = String(segRec.signature ?? "") + chunk.signature;
-                    segRec.thoughtSignature =
-                      String(segRec.thoughtSignature ?? "") + chunk.signature;
-                  }
-                  continue;
-                }
-                if (chunk.type === "tool_calls") {
-                  nativeToolCalls = chunk.calls;
-                  continue;
-                }
-                const safe = tcBuffer.push(chunk.text);
-                if (safe) {
-                  iterContent += safe;
-                  const fullCleaned = stripToolResultEchoesSafe(
-                    iterContent
-                      .replace(THINK_TAGS_RE, "")
-                      .replace(THINK_UNCLOSED_RE, "")
-                      .replace(THINK_MALFORMED_OPEN_RE, "")
-                      .replace(THINK_STANDALONE_CLOSE_RE, "")
-                      .replace(MODEL_SELF_INSTRUCTIONS_RE, ""),
-                  );
-                  const cleaned = collapseDuplicateLines(fullCleaned.slice(prevCleanedLen));
-                  prevCleanedLen = fullCleaned.length;
-                  if (cleaned) {
-                    emit({ type: "delta", content: cleaned });
-                    const lastSeg = segments[segments.length - 1];
-                    if (lastSeg && lastSeg.kind === "text") {
-                      lastSeg.content = (lastSeg.content ?? "") + cleaned;
-                    } else {
-                      segments.push({
-                        kind: "text",
-                        id: `seg-text-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                        content: cleaned,
-                      });
-                    }
-                  }
-                }
-              }
+              const ollamaNumCtx =
+                req.provider === "ollama"
+                  ? modelContextInfo.isRuntimeOrUserPinned && modelContextWindow
+                    ? modelContextWindow
+                    : promptTokens > 3500 && modelContextWindow && modelContextWindow > 4096
+                      ? Math.min(modelContextWindow, Math.max(8192, Math.pow(2, Math.ceil(Math.log2(promptTokens + 4096)))))
+                      : undefined
+                  : undefined;
+              const streamGen =
+                req.provider === "ollama"
+                  ? streamOllamaNative(
+                      byok.baseUrl,
+                      byok.apiKey,
+                      apiModel,
+                      messagesForModel as OpenAIMessage[],
+                      effectiveTemperature,
+                      signal,
+                      reasoningPlan,
+                      openaiTools,
+                      maxTokens,
+                      req.provider,
+                      conversation.id,
+                      {
+                        initiator: iter === 0 ? "user" : "agent",
+                        hasVision: hasVisionPayload,
+                        numCtx: ollamaNumCtx,
+                      },
+                    )
+                  : streamOpenAICompatible(
+                      byok.baseUrl,
+                      byok.apiKey,
+                      apiModel,
+                      messagesForModel as OpenAIMessage[],
+                      effectiveTemperature,
+                      signal,
+                      reasoningPlan,
+                      openaiTools,
+                      maxTokens,
+                      req.provider,
+                      conversation.id,
+                      {
+                        initiator: iter === 0 ? "user" : "agent",
+                        hasVision: hasVisionPayload,
+                      },
+                    );
+              iterMeasured = await consumeProviderStream(streamGen);
             }
-            // OVERWRITE iterContent with the full accumulated text. The
-            // intermediate `iterContent += safe` above only captured the
-            // safe-to-emit portion (which EXCLUDES tool-call blocks). The
-            // full text is needed so parseToolCalls can find tool calls.
             iterContent = tcBuffer.getFullText();
 
             // Commit this iteration's provider-measured usage (Grounded
@@ -5315,6 +6009,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 ...windowTokens(),
                 promptTokens: lastPromptTokens,
                 contextWindow: modelContextWindow,
+                maxInputTokens: effectiveInputBudget > 0 ? Math.round(effectiveInputBudget) : undefined,
                 cacheWrites: measuredCacheWrites,
                 cacheReads: measuredCacheReads,
                 model: req.model,
@@ -5595,7 +6290,14 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             const is429 = status === 429 || /429|rate limit|too many requests/i.test(msg);
             const isNet = isNetworkError(err);
             const isTransient = isTransientStreamError(err);
-            const maxAttempts = retryAttemptLimit(is429, isNet, isPermanentDnsError(err));
+            const isLocalConnRefused =
+              isLocalProvider(req.provider, byok?.baseUrl) && isConnectionRefusedError(err);
+            const maxAttempts = retryAttemptLimit(
+              is429,
+              isNet,
+              isPermanentDnsError(err),
+              isLocalConnRefused,
+            );
             if (!isTransient || streamAttempt >= maxAttempts - 1) {
               // Non-retryable, or retries exhausted — fall through to emit + break.
               streamSucceeded = false;

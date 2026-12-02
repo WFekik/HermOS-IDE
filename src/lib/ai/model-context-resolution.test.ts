@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
   updateMany: vi.fn(),
   resolveOllamaContextWindows: vi.fn(),
+  probeLocalModelContextWindow: vi.fn(),
   peekModelInRegistry: vi.fn(),
 }));
 
@@ -19,6 +20,7 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/provider-fetch", () => ({
   refreshProviderModels: vi.fn(),
   resolveOllamaContextWindows: (...args: unknown[]) => mocks.resolveOllamaContextWindows(...args),
+  probeLocalModelContextWindow: (...args: unknown[]) => mocks.probeLocalModelContextWindow(...args),
 }));
 
 vi.mock("@/lib/models-dev", () => ({
@@ -82,8 +84,26 @@ describe("getModelContextWindow", () => {
     expect(win).toBe(65536);
   });
 
-  it("probes Ollama /api/show when contextWindow is not stored in DB", async () => {
+  it("probes live local runtime via probeLocalModelContextWindow for Ollama and LM Studio", async () => {
     mocks.findUnique.mockResolvedValue(null);
+    mocks.probeLocalModelContextWindow.mockResolvedValue({
+      contextWindow: 65536,
+      source: "lmstudio_v0",
+      isLoaded: true,
+    });
+
+    const winLm = await getModelContextWindow("user-1", "lmstudio", "qwen2.5-coder-32b");
+    expect(winLm).toBe(65536);
+    expect(mocks.probeLocalModelContextWindow).toHaveBeenCalledWith({
+      provider: "lmstudio",
+      baseUrl: expect.stringContaining("1234"),
+      modelId: "qwen2.5-coder-32b",
+    });
+  });
+
+  it("falls back to resolveOllamaContextWindows when live local probe returns nothing", async () => {
+    mocks.findUnique.mockResolvedValue(null);
+    mocks.probeLocalModelContextWindow.mockResolvedValue(undefined);
     mocks.resolveOllamaContextWindows.mockResolvedValue(
       new Map([["deepseek-r1:8b", 32768]]),
     );
@@ -101,6 +121,7 @@ describe("getModelContextWindow", () => {
       { id: "deepseek-r1:8b", enabled: true, contextWindow: 131072, contextWindowSource: "user" },
     ]);
     mocks.findUnique.mockResolvedValue({ id: "pk-1", models: rowModels, baseUrl: null });
+    mocks.probeLocalModelContextWindow.mockResolvedValue(undefined);
     mocks.resolveOllamaContextWindows.mockResolvedValue(new Map([["deepseek-r1:8b", 32768]]));
     mocks.updateMany.mockResolvedValue({ count: 1 });
 
@@ -158,16 +179,17 @@ describe("getModelContextWindow", () => {
     expect(win).toBe(64000);
   });
 
-  it("provides safe fallback of 4096 for local providers when completely unconfigured", async () => {
+  it("returns undefined (no hardcoded 4096 fallback) for local providers when completely unconfigured", async () => {
     mocks.findUnique.mockResolvedValue(null);
+    mocks.probeLocalModelContextWindow.mockResolvedValue(undefined);
     mocks.resolveOllamaContextWindows.mockResolvedValue(new Map());
     mocks.peekModelInRegistry.mockResolvedValue({});
 
     const winOllama = await getModelContextWindow("user-1", "ollama", "unknown-local-model");
-    expect(winOllama).toBe(4096);
+    expect(winOllama).toBeUndefined();
 
     const winLmStudio = await getModelContextWindow("user-1", "lmstudio", "unknown-lmstudio-model");
-    expect(winLmStudio).toBe(4096);
+    expect(winLmStudio).toBeUndefined();
   });
 
   it("returns undefined for online providers when model context cannot be determined", async () => {

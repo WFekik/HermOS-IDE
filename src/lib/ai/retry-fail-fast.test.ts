@@ -2,6 +2,7 @@ import { describe, test, expect, vi } from "vitest";
 import {
   isTransientStreamError,
   isNetworkError,
+  isConnectionRefusedError,
   isPermanentDnsError,
   getErrorStatusCode,
   parseRetryHeader,
@@ -244,6 +245,27 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
     test("classifies HTTP 422 Unprocessable Entity as client rejection (non-transient)", () => {
       expect(isTransientStreamError({ status: 422 })).toBe(false);
       expect(isTransientStreamError(new Error("Provider returned 422: Unprocessable Entity"))).toBe(false);
+    });
+
+    test("classifies ECONNREFUSED and fails fast for local stopped servers without retrying", () => {
+      expect(
+        isConnectionRefusedError(Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:11434"), { code: "ECONNREFUSED" })),
+      ).toBe(true);
+      expect(
+        isConnectionRefusedError(Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } })),
+      ).toBe(true);
+      expect(
+        isConnectionRefusedError(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })),
+      ).toBe(false);
+      expect(
+        isConnectionRefusedError(Object.assign(new Error("nxdomain"), { code: "ENOTFOUND" })),
+      ).toBe(false);
+
+      // Dead local server fails immediately on attempt 1 rather than sleeping 150s+
+      expect(retryAttemptLimit(false, true, false, true)).toBe(1);
+      expect(retryAttemptLimit(false, false, false, true)).toBe(1);
+      // 429 rate-limit still retains rate-limit attempts
+      expect(retryAttemptLimit(true, true, false, true)).toBe(15);
     });
   });
 });

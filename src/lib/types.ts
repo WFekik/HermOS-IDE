@@ -242,6 +242,37 @@ export type ChatStreamEvent =
   | { type: "thinking"; content: string }
   /** Reset the thinking field on retry (clears partial content from a failed attempt). */
   | { type: "thinking_reset" }
+  | {
+      type: "compaction_start";
+      compactionId: string;
+      via: "command" | "auto" | "overflow";
+      droppedCount?: number;
+      tokensBefore?: number;
+      phase?: "pruning" | "summarizing";
+    }
+  | {
+      type: "compaction_delta";
+      compactionId: string;
+      content: string;
+      phase?: "pruning" | "summarizing";
+    }
+  | {
+      type: "compaction_done";
+      compactionId: string;
+      via: "command" | "auto" | "overflow";
+      dropped?: number;
+      keptTokens?: number;
+      activePromptTokens?: number;
+      tokensBefore?: number;
+      tokensAfter?: number;
+      summaryMessage?: {
+        id: string;
+        role?: "user";
+        content: string;
+        createdAt: string;
+      };
+      error?: string;
+    }
   /** Emitted before first delta when middle messages are trimmed to fit model context window. */
   | {
       type: "context_trimmed";
@@ -263,6 +294,8 @@ export type ChatStreamEvent =
       promptTokens: number;
       /** Model context window limit resolved by the server. */
       contextWindow?: number;
+      /** Effective input token budget when known. */
+      maxInputTokens?: number;
       cacheWrites?: number;
       cacheReads?: number;
       model: string;

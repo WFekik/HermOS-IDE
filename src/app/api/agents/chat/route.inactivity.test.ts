@@ -190,4 +190,49 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
 
     expect(events.some((e) => e.type === "error" && e.code === "PROVIDER_TIMEOUT")).toBe(true);
   });
+
+  it("extends inactivity timeout to 10 minutes for local providers like ollama", async () => {
+    vi.mocked(executeChat).mockImplementation(async ({ emit, signal }) => {
+      const hb = setInterval(() => {
+        emit({ type: "stream_heartbeat", ts: Date.now() });
+      }, 5_000);
+
+      // Slow cold-start local prompt prefill (360s) should complete without 5-min cloud timeout.
+      await new Promise<void>((resolve, reject) => {
+        const finishTimer = setTimeout(() => {
+          clearInterval(hb);
+          emit({ type: "delta", content: "local-ok" });
+          emit({ type: "done", final: true });
+          resolve();
+        }, 360_000);
+
+        signal?.addEventListener("abort", () => {
+          clearInterval(hb);
+          clearTimeout(finishTimer);
+          reject(new Error("aborted"));
+        });
+      });
+    });
+
+    const req = new NextRequest("http://127.0.0.1:3000/api/agents/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", host: "127.0.0.1:3000" },
+      body: JSON.stringify({
+        conversationId: "conv-local-1",
+        message: "analyze large context",
+        provider: "ollama",
+        model: "qwen2.5-coder:32b",
+      }),
+    });
+
+    const res = await chatPost(req);
+    const eventsPromise = drainSseEvents(res);
+
+    await vi.advanceTimersByTimeAsync(370_000);
+    const events = await eventsPromise;
+
+    expect(events.some((e) => e.type === "delta" && e.content === "local-ok")).toBe(true);
+    expect(events.some((e) => e.type === "done" && e.final === true)).toBe(true);
+    expect(events.some((e) => e.code === "PROVIDER_TIMEOUT")).toBe(false);
+  });
 });

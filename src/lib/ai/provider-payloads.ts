@@ -4,7 +4,7 @@
  * all models and providers without duplication or code drift.
  */
 
-import { getProvider, PROVIDERS } from "./providers";
+import { getProvider, isLocalProvider, PROVIDERS } from "./providers";
 import { getAppVersion } from "@/lib/version";
 import type { ProviderId } from "@/lib/types";
 
@@ -293,6 +293,156 @@ export function markStreamOptionsRejected(baseUrl: string): void {
 export function isStreamOptionsRejected(baseUrl: string): boolean {
   if (!baseUrl) return true;
   return streamOptionsRejectedHosts.has(baseUrl.replace(/\/$/, ""));
+}
+
+/**
+ * Whether `stream_options: { include_usage: true }` should be sent on OpenAI-compatible
+ * streaming requests. Covers OpenAI, OpenRouter, and local servers (vLLM, LM Studio,
+ * llama.cpp, Ollama /v1); unsupported servers are memoized on first 400/405/422.
+ */
+export function shouldIncludeStreamUsage(providerId?: string, baseUrl?: string): boolean {
+  if (!baseUrl || isStreamOptionsRejected(baseUrl)) return false;
+  return (
+    providerId === "openai" ||
+    providerId === "openrouter" ||
+    isLocalProvider(providerId, baseUrl)
+  );
+}
+
+/** Derive Ollama's native `/api/chat` URL from a configured base URL. */
+export function resolveOllamaChatUrl(baseUrl: string): string {
+  const trimmed = normalizeBaseUrl(baseUrl);
+  if (!trimmed) return "";
+  const root = trimmed.replace(/\/(?:v1(?:\/(?:chat\/completions|responses))?|chat\/completions|responses|api\/chat)$/i, "");
+  return `${root}/api/chat`;
+}
+
+export interface BuildOllamaChatRequestBodyOptions {
+  model: string;
+  messages: Array<Record<string, any>>;
+  tools?: Array<Record<string, any>>;
+  temperature?: number;
+  maxTokens?: number;
+  numCtx?: number;
+  stream?: boolean;
+  extraBody?: Record<string, unknown>;
+}
+
+/**
+ * Build a native Ollama `/api/chat` request body.
+ * Passing `options.num_ctx` here is respected directly by Ollama (unlike `/v1/chat/completions`,
+ * which silently clamps context to 4096 when not configured in the Modelfile or server env).
+ */
+export function buildOllamaChatRequestBody({
+  model,
+  messages,
+  tools,
+  temperature,
+  maxTokens,
+  numCtx,
+  stream = true,
+  extraBody,
+}: BuildOllamaChatRequestBodyOptions): Record<string, unknown> {
+  const mappedMessages = messages.map((m) => {
+    if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      return {
+        role: "assistant",
+        content: typeof m.content === "string" ? m.content : "",
+        tool_calls: m.tool_calls.map((tc: any) => {
+          let parsedArgs: Record<string, unknown> = {};
+          const rawArgs = tc?.function?.arguments ?? tc?.arguments;
+          if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+            parsedArgs = rawArgs;
+          } else if (typeof rawArgs === "string" && rawArgs.trim()) {
+            try {
+              const parsed = JSON.parse(rawArgs);
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                parsedArgs = parsed;
+              }
+            } catch {
+              /* keep empty object */
+            }
+          }
+          return {
+            function: {
+              name: tc?.function?.name ?? tc?.name ?? "",
+              arguments: parsedArgs,
+            },
+          };
+        }),
+      };
+    }
+
+    if (Array.isArray(m.content)) {
+      const texts: string[] = [];
+      const images: string[] = [];
+      for (const blk of m.content) {
+        if (!blk || typeof blk !== "object") continue;
+        if (blk.type === "text" && typeof blk.text === "string") {
+          texts.push(blk.text);
+        } else if (blk.type === "image_url") {
+          const url = typeof blk.image_url?.url === "string" ? blk.image_url.url : "";
+          const b64Match = /^data:image\/[^;]+;base64,(.+)$/i.exec(url);
+          if (b64Match?.[1]) {
+            images.push(b64Match[1]);
+          }
+        }
+      }
+      return {
+        role: m.role,
+        content: texts.join("\n"),
+        ...(images.length > 0 ? { images } : {}),
+      };
+    }
+
+    return {
+      role: m.role,
+      content: typeof m.content === "string" ? m.content : (m.content == null ? "" : JSON.stringify(m.content)),
+    };
+  });
+
+  const options: Record<string, unknown> = {};
+  if (typeof numCtx === "number" && Number.isFinite(numCtx) && numCtx > 0) {
+    options.num_ctx = Math.round(numCtx);
+  }
+  if (typeof temperature === "number" && Number.isFinite(temperature)) {
+    options.temperature = temperature;
+  }
+  if (typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0) {
+    options.num_predict = Math.round(maxTokens);
+  }
+
+  const body: Record<string, unknown> = {
+    model,
+    messages: mappedMessages,
+    stream,
+  };
+  if (tools && tools.length > 0) {
+    body.tools = tools;
+  }
+  if (Object.keys(options).length > 0) {
+    body.options = options;
+  }
+  if (extraBody && Object.keys(extraBody).length > 0) {
+    for (const [key, value] of Object.entries(extraBody)) {
+      if (
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        body[key] &&
+        typeof body[key] === "object" &&
+        !Array.isArray(body[key])
+      ) {
+        body[key] = {
+          ...(value as Record<string, unknown>),
+          ...(body[key] as Record<string, unknown>),
+        };
+      } else {
+        body[key] = value;
+      }
+    }
+  }
+  return body;
 }
 
 export interface BuildProviderHeadersOptions {

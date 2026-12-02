@@ -6,6 +6,8 @@ import {
   resolveModel,
   modelSupportsVision,
   isKeylessProvider,
+  isLocalEndpointUrl,
+  isLocalProvider,
   DEFAULT_PROVIDER,
   DEFAULT_MODEL,
 } from "./providers";
@@ -15,8 +17,10 @@ import { lookupModelInRegistry } from "@/lib/models-dev";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import {
   buildProviderHeaders,
+  buildOllamaChatRequestBody,
   isResponsesRequired,
   shouldFailoverProtocol,
+  shouldIncludeStreamUsage,
   probeShouldFailoverProtocol,
   markResponsesRequired,
   clearResponsesRequired,
@@ -25,6 +29,7 @@ import {
   extractUsageFromBody,
   getBodyMaxTokens,
   setBodyMaxTokens,
+  resolveOllamaChatUrl,
   resolveProviderModelsUrl,
   resolveProviderBaseUrl,
   describeProviderError,
@@ -841,6 +846,60 @@ describe("Provider Catalog", () => {
       ).toBe(false);
       // Must still allow downstream callers to read `res.text()`.
       expect(await res.text()).toBe(modelUnsupported);
+    });
+
+    it("detects local providers/endpoints and enables stream_options usage + Ollama native /api/chat payload", () => {
+      expect(isLocalEndpointUrl("http://127.0.0.1:11434/v1")).toBe(true);
+      expect(isLocalEndpointUrl("http://localhost:1234/v1")).toBe(true);
+      expect(isLocalEndpointUrl("https://api.openai.com/v1")).toBe(false);
+
+      expect(isLocalProvider("ollama")).toBe(true);
+      expect(isLocalProvider("lmstudio")).toBe(true);
+      expect(isLocalProvider("openai-compatible", "http://127.0.0.1:8080/v1")).toBe(true);
+      expect(isLocalProvider("openai", "https://api.openai.com/v1")).toBe(false);
+
+      expect(shouldIncludeStreamUsage("ollama", "http://localhost:11434/v1")).toBe(true);
+      expect(shouldIncludeStreamUsage("lmstudio", "http://127.0.0.1:1234/v1")).toBe(true);
+      expect(shouldIncludeStreamUsage("openai-compatible", "http://127.0.0.1:8080/v1")).toBe(true);
+      expect(shouldIncludeStreamUsage("openai", "https://api.openai.com/v1")).toBe(true);
+      expect(shouldIncludeStreamUsage("anthropic", "https://api.anthropic.com")).toBe(false);
+
+      expect(resolveOllamaChatUrl("http://localhost:11434/v1")).toBe("http://localhost:11434/api/chat");
+      expect(resolveOllamaChatUrl("http://localhost:11434")).toBe("http://localhost:11434/api/chat");
+      expect(resolveOllamaChatUrl("http://127.0.0.1:11434/api/chat")).toBe("http://127.0.0.1:11434/api/chat");
+
+      const body = buildOllamaChatRequestBody({
+        model: "qwen2.5-coder:14b",
+        messages: [
+          { role: "system", content: "You help." },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Hi" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } },
+            ],
+          },
+        ],
+        numCtx: 32768,
+        temperature: 0.2,
+        maxTokens: 1024,
+        extraBody: { think: true, keep_alive: "10m", options: { top_k: 40 } },
+      });
+
+      expect(body.stream).toBe(true);
+      expect(body.model).toBe("qwen2.5-coder:14b");
+      expect(body.think).toBe(true);
+      expect(body.keep_alive).toBe("10m");
+      expect(body.messages).toEqual([
+        { role: "system", content: "You help." },
+        { role: "user", content: "Hi", images: ["QUJD"] },
+      ]);
+      expect(body.options).toEqual({
+        top_k: 40,
+        num_ctx: 32768,
+        temperature: 0.2,
+        num_predict: 1024,
+      });
     });
   });
 });
