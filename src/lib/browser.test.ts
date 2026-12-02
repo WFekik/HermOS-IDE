@@ -1179,4 +1179,52 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
 
     await browserClose("user_press_fix");
   });
+
+  it("captures downloads via click + directory watch on Windows/Edge without calling agent-browser download, and suppresses msDownloadsHub", async () => {
+    const prevDlEnv = process.env.HERMOS_DOWNLOADS_DIR;
+    const isolatedDlDir = await mkdtemp(path.join(os.tmpdir(), "hermos-dl-click-"));
+    process.env.HERMOS_DOWNLOADS_DIR = isolatedDlDir;
+
+    try {
+      mockCliSuccess();
+      await browserOpen("https://example.com/dl", "user_dl_click");
+
+      // Verify --disable-features=msDownloadsHub is passed to prevent Edge downloads-hub tab hijack
+      const openEnv = (spawnMock.mock.calls[0]?.[2] as { env?: Record<string, string> })?.env;
+      expect(openEnv?.AGENT_BROWSER_ARGS).toContain("--disable-features=msDownloadsHub");
+
+      let clickCount = 0;
+      spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+        if ((args ?? []).includes("click")) {
+          clickCount++;
+          const outName = clickCount === 1 ? "e2e-report.txt" : "e2e-report (1).txt";
+          const child = makeMockChild(() => ({ code: 0, stdout: "Done" }));
+          void writeFile(path.join(isolatedDlDir, outName), `report-${clickCount}`);
+          return child;
+        }
+        return makeMockChild(() => ({ code: 0, stdout: "" }));
+      });
+
+      const r1 = await browserDownload("#dl-link", undefined, "user_dl_click");
+      expect(r1.ok).toBe(true);
+      if (!r1.ok) return;
+      expect(r1.fileName).toBe("e2e-report.txt");
+      expect(
+        spawnMock.mock.calls.some(
+          (c: unknown[]) =>
+            Array.isArray(c[1]) && c[1].includes("download") && !c[1].includes("attr"),
+        ),
+      ).toBe(false);
+
+      const r2 = await browserDownload("#dl-link", undefined, "user_dl_click");
+      expect(r2.ok).toBe(true);
+      if (!r2.ok) return;
+      expect(r2.fileName).toBe("e2e-report (1).txt");
+    } finally {
+      await browserClose("user_dl_click");
+      if (prevDlEnv === undefined) delete process.env.HERMOS_DOWNLOADS_DIR;
+      else process.env.HERMOS_DOWNLOADS_DIR = prevDlEnv;
+      await rm(isolatedDlDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 });

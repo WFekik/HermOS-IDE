@@ -1,6 +1,6 @@
 import { ChildProcess, execFile, spawn } from "child_process";
 import { accessSync, chmodSync, constants, existsSync, readdirSync, readFileSync, watch, type FSWatcher } from "fs";
-import { mkdir, readFile, writeFile, unlink, readdir, stat, lstat, realpath, copyFile } from "fs/promises";
+import { mkdir, readFile, writeFile, unlink, readdir, stat, lstat, realpath, copyFile, rename } from "fs/promises";
 import path from "path";
 import os from "os";
 import { randomUUID } from "crypto";
@@ -13,7 +13,8 @@ const browserGlobal = globalThis as typeof globalThis & {
   __hermosBrowserEvents?: EventEmitter;
   __hermosBrowserSessions?: Map<string, BrowserSession>;
   __hermosBrowserStateSeq?: number;
-  __hermosBrowserViewports?: Map<string, { width: number; height: number }>;
+  __hermosBrowserViewports?: Map<string, { width: number; height: number; deviceScaleFactor?: number }>;
+  __hermosBrowserViewportSeqs?: Map<string, number>;
   __hermosBrowserDprs?: Map<string, number>;
   __hermosBrowserLastCursor?: Map<string, { x: number; y: number }>;
   __hermosBrowserCursorIdleTimers?: Map<string, ReturnType<typeof setTimeout>>;
@@ -96,11 +97,19 @@ const DEFAULT_VIEWPORT_SIZE = { width: 1280, height: 800 };
 const CURSOR_IDLE_TIMEOUT_MS = 2600;
 const BOX_LOOKUP_TIMEOUT_MS = 450;
 
-const viewportBySession: Map<string, { width: number; height: number }> =
+const viewportBySession: Map<string, { width: number; height: number; deviceScaleFactor?: number }> =
   browserGlobal.__hermosBrowserViewports ??
   (() => {
-    const map = new Map<string, { width: number; height: number }>();
+    const map = new Map<string, { width: number; height: number; deviceScaleFactor?: number }>();
     browserGlobal.__hermosBrowserViewports = map;
+    return map;
+  })();
+
+const viewportSeqBySession: Map<string, number> =
+  browserGlobal.__hermosBrowserViewportSeqs ??
+  (() => {
+    const map = new Map<string, number>();
+    browserGlobal.__hermosBrowserViewportSeqs = map;
     return map;
   })();
 
@@ -114,6 +123,20 @@ const dprBySession: Map<string, number> =
 
 export function getSessionLaunchDpr(sessionKey = "default"): number {
   return dprBySession.get(getCleanSessionKey(sessionKey)) ?? 2;
+}
+
+export function getSessionViewport(sessionKey = "default"): {
+  width: number;
+  height: number;
+  deviceScaleFactor: number;
+} {
+  const key = getCleanSessionKey(sessionKey);
+  const vp = viewportBySession.get(key);
+  return {
+    width: vp?.width ?? DEFAULT_VIEWPORT_SIZE.width,
+    height: vp?.height ?? DEFAULT_VIEWPORT_SIZE.height,
+    deviceScaleFactor: vp?.deviceScaleFactor ?? getSessionLaunchDpr(key),
+  };
 }
 
 const lastCursorBySession: Map<string, { x: number; y: number }> =
@@ -495,6 +518,7 @@ function clearSessionCursorState(key: string): void {
   const coords = getFallbackCursorCoords(key);
   clearCursorIdleTimer(key);
   viewportBySession.delete(key);
+  viewportSeqBySession.delete(key);
   dprBySession.delete(key);
   lastCursorBySession.delete(key);
   if (hadCursor) {
@@ -966,6 +990,13 @@ function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.Proce
         : 2;
     rawLaunchArgs.push(`--force-device-scale-factor=${dpr}`);
   }
+  if (
+    sessionKey !== "runtime" &&
+    !rawLaunchArgs.some((a) => a.includes("msDownloadsHub"))
+  ) {
+    // Suppress Edge's automatic edge://downloads-hub/ tab hijack on download.
+    rawLaunchArgs.push("--disable-features=msDownloadsHub");
+  }
   return {
     ...process.env,
     NODE_ENV: process.env.NODE_ENV ?? "development",
@@ -1347,10 +1378,14 @@ async function enforceCurrentUrlSsrf(key: string): Promise<string | null> {
 export async function syncSessionState(
   key: string,
   forceSeqBump = false,
+  hint?: { url?: string; title?: string },
 ): Promise<{ blocked: string | null; url: string; title: string }> {
   const s = sessions.get(key);
   if (!s) return { blocked: null, url: "", title: "" };
-  const [url, title] = await Promise.all([getUrl(key), getTitle(key)]);
+  const [url, title] =
+    hint && typeof hint.url === "string"
+      ? [hint.url, typeof hint.title === "string" ? hint.title : await getTitle(key)]
+      : await Promise.all([getUrl(key), getTitle(key)]);
   if (url && url !== "about:blank") {
     const blocked = await checkUrlHost(url);
     if (blocked) {
@@ -1403,6 +1438,23 @@ function normalizeViewport(vp?: BrowserViewport): { width: number; height: numbe
   return { width, height, dpr };
 }
 
+function hasExistingDaemonSocket(key: string): boolean {
+  try {
+    const cliKey = toCliSessionName(key);
+    const socketDir =
+      process.env.AGENT_BROWSER_SOCKET_DIR?.trim() ||
+      (process.env.XDG_RUNTIME_DIR?.trim()
+        ? path.join(process.env.XDG_RUNTIME_DIR.trim(), "agent-browser")
+        : path.join(os.homedir(), ".agent-browser"));
+    return (
+      existsSync(/*turbopackIgnore: true*/ path.join(socketDir, `${cliKey}.port`)) ||
+      existsSync(/*turbopackIgnore: true*/ path.join(socketDir, `${cliKey}.sock`))
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Resize the live Chromium viewport dynamically to match the IDE panel size. */
 export async function browserSetViewport(
   viewport: BrowserViewport,
@@ -1413,13 +1465,19 @@ export async function browserSetViewport(
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
   const { width, height, dpr } = normalizeViewport(viewport);
-  const r = await runCli(["set", "viewport", String(width), String(height), String(dpr)], key);
-  if (!r.ok) return err(r.error || "Failed to update viewport size.");
-  viewportBySession.set(key, { width, height });
+  const seq = (viewportSeqBySession.get(key) ?? 0) + 1;
+  viewportSeqBySession.set(key, seq);
+  viewportBySession.set(key, { width, height, deviceScaleFactor: dpr });
+  dprBySession.set(key, dpr);
   browserEvents.emit("viewport", {
     sessionKey: key,
     viewport: { width, height, deviceScaleFactor: dpr },
   });
+  const r = await runCli(["set", "viewport", String(width), String(height), String(dpr)], key);
+  if (viewportSeqBySession.get(key) !== seq) {
+    return { ok: true };
+  }
+  if (!r.ok) return err(r.error || "Failed to update viewport size.");
   return { ok: true };
 }
 
@@ -1441,14 +1499,24 @@ export async function browserOpen(
   if (blocked) return err(blocked);
   const requestedTrust = classifyBrowserTrust(url).tier;
   const vp = normalizeViewport(opts?.viewport);
-  if (!dprBySession.has(key)) {
+  const hadSession = sessions.has(key);
+  if (!hadSession) {
+    dprBySession.set(key, vp.dpr);
+    // Close any orphaned daemon from a prior server lifecycle so --force-device-scale-factor matches.
+    if (hasExistingDaemonSocket(key)) {
+      await runCli(["close"], key).catch(() => {});
+    }
+  } else if (opts?.viewport?.deviceScaleFactor !== undefined) {
     dprBySession.set(key, vp.dpr);
   }
 
   const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : [])];
   const launchRes = await runCli(launchArgs, key);
   if (!launchRes.ok) {
-    dprBySession.delete(key);
+    if (!hadSession) {
+      dprBySession.delete(key);
+      viewportBySession.delete(key);
+    }
     const rt = getBrowserRuntimeStatus();
     if (!rt.ready) {
       return err(
@@ -1458,7 +1526,7 @@ export async function browserOpen(
     return err(launchRes.error || `Failed to launch browser for ${url}.`);
   }
   await installNetworkGuards(key, requestedTrust === "public");
-  viewportBySession.set(key, { width: vp.width, height: vp.height });
+  viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
   try {
     await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
   } catch {
@@ -2515,6 +2583,64 @@ export async function listBrowserDownloads(sessionKey = "default"): Promise<Brow
   return verified;
 }
 
+async function snapshotDownloadDirMtimes(downloadDir: string): Promise<Map<string, number>> {
+  const mtimes = new Map<string, number>();
+  const entries = await readdir(downloadDir).catch(() => [] as string[]);
+  for (const name of entries) {
+    if (!name || name.startsWith(".") || DOWNLOAD_TEMP_SUFFIX_RE.test(name)) continue;
+    try {
+      const st = await lstat(path.join(downloadDir, name));
+      if (!st.isSymbolicLink() && st.isFile()) {
+        mtimes.set(name, st.mtimeMs);
+      }
+    } catch {
+      /* ignore unreadable entries */
+    }
+  }
+  return mtimes;
+}
+
+async function waitForDownloadedFileInDir(
+  downloadDir: string,
+  beforeMtimes: Map<string, number>,
+): Promise<{ fileName: string; filePath: string; sizeBytes: number; modifiedAt: number } | null> {
+  const idleDeadline = Date.now() + (process.env.NODE_ENV === "test" ? 25 : 1500);
+  const activeDeadline = Date.now() + (process.env.NODE_ENV === "test" ? 150 : 12_000);
+
+  while (Date.now() < activeDeadline) {
+    const entries = await readdir(downloadDir).catch(() => [] as string[]);
+    const hasTemp = entries.some((n) => n && !n.startsWith(".") && DOWNLOAD_TEMP_SUFFIX_RE.test(n));
+    for (const name of entries) {
+      if (!name || name.startsWith(".") || DOWNLOAD_TEMP_SUFFIX_RE.test(name)) continue;
+      const full = path.join(downloadDir, name);
+      try {
+        const st = await lstat(full);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const prev = beforeMtimes.get(name);
+        if (prev === undefined || st.mtimeMs > prev + 1) {
+          if (!hasTemp) {
+            return { fileName: name, filePath: full, sizeBytes: st.size, modifiedAt: st.mtimeMs };
+          }
+        }
+      } catch {
+        /* ignore locked/in-progress file */
+      }
+    }
+    if (!hasTemp && Date.now() >= idleDeadline) break;
+    await new Promise((r) => setTimeout(r, process.env.NODE_ENV === "test" ? 5 : 50));
+  }
+  return null;
+}
+
+async function moveFileSafely(srcPath: string, destPath: string): Promise<void> {
+  try {
+    await rename(srcPath, destPath);
+  } catch {
+    await copyFile(srcPath, destPath);
+    await unlink(srcPath).catch(() => {});
+  }
+}
+
 /** Trigger a file download by clicking an element (`@eN` ref or CSS selector) into OS Downloads. */
 export async function browserDownload(
   refOrSelector: string,
@@ -2562,28 +2688,71 @@ export async function browserDownload(
     return err("Invalid download destination.");
   }
 
-  const r = await runCli(["download", target.selector, dest.filePath], key);
-  if (!r.ok) {
-    if (target.isRef && isUnknownRefError(r.error || "")) {
+  // Click first and watch AGENT_BROWSER_DOWNLOAD_PATH: `agent-browser download` cancels on
+  // Windows/Edge and leaves subsequent clicks broken; fall back to `download` only if needed.
+  const beforeMtimes = await snapshotDownloadDirMtimes(downloadDir);
+  let finalFileName = dest.fileName;
+  let finalFilePath = dest.filePath;
+  let sizeBytes = 0;
+  let modifiedAt = Date.now();
+  let capturedViaClick = false;
+
+  const clickRes = await runCli(["click", target.selector], key);
+  if (!clickRes.ok) {
+    if (target.isRef && isUnknownRefError(clickRes.error || "")) {
       const snapshot = await freshSnapshotAfterStaleRef(key);
       return { ok: false, error: unknownRefError(refOrSelector), ...(snapshot ? { snapshot } : {}) };
     }
-    return err(r.error || `Failed to download from ${refOrSelector}.`);
+  } else {
+    const observed = await waitForDownloadedFileInDir(downloadDir, beforeMtimes);
+    if (observed) {
+      capturedViaClick = true;
+      if (fileName && sanitizeDownloadFilename(fileName) !== observed.fileName) {
+        const renamedDest = await resolveUniqueDownloadDestination(downloadDir, fileName);
+        if (renamedDest) {
+          await moveFileSafely(observed.filePath, renamedDest.filePath);
+          finalFileName = renamedDest.fileName;
+          finalFilePath = renamedDest.filePath;
+        } else {
+          finalFileName = observed.fileName;
+          finalFilePath = observed.filePath;
+        }
+      } else {
+        finalFileName = observed.fileName;
+        finalFilePath = observed.filePath;
+      }
+      try {
+        const st = await stat(finalFilePath);
+        sizeBytes = st.size;
+        modifiedAt = st.mtimeMs;
+      } catch {
+        sizeBytes = observed.sizeBytes;
+        modifiedAt = observed.modifiedAt;
+      }
+    }
   }
 
-  let sizeBytes = 0;
-  let modifiedAt = Date.now();
-  try {
-    const st = await stat(dest.filePath);
-    sizeBytes = st.size;
-    modifiedAt = st.mtimeMs;
-  } catch {
-    return err("Download command finished, but the file was not written to disk.");
+  if (!capturedViaClick) {
+    const r = await runCli(["download", target.selector, dest.filePath], key);
+    if (!r.ok) {
+      if (target.isRef && isUnknownRefError(r.error || "")) {
+        const snapshot = await freshSnapshotAfterStaleRef(key);
+        return { ok: false, error: unknownRefError(refOrSelector), ...(snapshot ? { snapshot } : {}) };
+      }
+      return err(r.error || clickRes.error || `Failed to download from ${refOrSelector}.`);
+    }
+    try {
+      const st = await stat(dest.filePath);
+      sizeBytes = st.size;
+      modifiedAt = st.mtimeMs;
+    } catch {
+      return err("Download command finished, but the file was not written to disk.");
+    }
   }
 
   const item: BrowserDownloadItem = {
-    fileName: dest.fileName,
-    filePath: dest.filePath,
+    fileName: finalFileName,
+    filePath: finalFilePath,
     downloadsDir: downloadDir,
     sizeBytes,
     modifiedAt,
@@ -2594,9 +2763,9 @@ export async function browserDownload(
   emitBrowserDownload(key, item);
   return {
     ok: true,
-    fileName: dest.fileName,
-    path: dest.filePath,
-    filePath: dest.filePath,
+    fileName: finalFileName,
+    path: finalFilePath,
+    filePath: finalFilePath,
     downloadsDir: downloadDir,
     sizeBytes,
   };

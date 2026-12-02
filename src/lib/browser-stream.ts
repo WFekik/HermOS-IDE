@@ -9,6 +9,7 @@ import {
   emitBrowserConsole,
   getBrowserSession,
   getCleanSessionKey,
+  getSessionViewport,
   runBrowserCli,
   syncSessionState,
 } from "@/lib/browser";
@@ -35,6 +36,9 @@ export type BrowserStreamEvent =
   | { type: "status"; streaming: boolean; engine?: string; viewport?: { width: number; height: number } }
   | { type: "tabs"; tabs: unknown[] }
   | { type: "console"; entry: unknown }
+  | { type: "cursor_style"; cursor: string }
+  | { type: "clipboard_copy"; text: string }
+  | { type: "dialog"; dialogType: string; message: string; url?: string; handled: boolean }
   | { type: "error"; message: string };
 
 export type BrowserInputPayload =
@@ -96,9 +100,23 @@ interface StreamEntry {
   ws: WebSocket | null;
   cdpMode: boolean;
   cdpWs: WebSocket | null;
+  cdpBrowserWs: WebSocket | null;
+  cdpBrowserUrl: string | null;
   cdpTargetUrl: string | null;
+  cdpTargetId: string | null;
+  cdpMainFrameId: string | null;
   cdpNextId: number;
   cdpPending: Map<number, CdpPendingCall>;
+  viewport: { width: number; height: number; deviceScaleFactor: number } | null;
+  viewportUpdateInFlight: boolean;
+  pendingViewportUpdate: { width: number; height: number; deviceScaleFactor?: number } | null;
+  settledCaptureTimer: ReturnType<typeof setTimeout> | null;
+  settledCaptureInFlight: boolean;
+  popupSwitchTimer: ReturnType<typeof setTimeout> | null;
+  inputChain: Promise<void>;
+  lastCursorStyle: string;
+  lastCursorStyleAt: number;
+  cursorStyleInFlight: boolean;
   frameSeq: number;
   relayServer: http.Server | null;
   relayPort: number | null;
@@ -117,6 +135,10 @@ const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 8_000;
 const CDP_CALL_TIMEOUT_MS = 4_000;
 const RELAY_MAX_INBOUND_BYTES = 256 * 1024;
+const MAX_STREAM_WIDTH = 5760;
+const MAX_STREAM_HEIGHT = 4320;
+const SETTLED_CAPTURE_DELAY_MS = 95;
+const CURSOR_STYLE_THROTTLE_MS = 60;
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const g = globalThis as typeof globalThis & {
@@ -137,7 +159,7 @@ if (!g.__hermosBrowserStreamChangeHook) {
     }
     const key = getCleanSessionKey(payload.sessionKey);
     const entry = streams.get(key);
-    if (entry?.cdpMode && entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
+    if (entry?.cdpMode) {
       void refreshCdpTargetOrScreencast(entry);
     }
   });
@@ -149,6 +171,12 @@ if (!g.__hermosBrowserStreamChangeHook) {
       const entry = streams.get(key);
       if (!entry) return;
       if (payload.viewport) {
+        entry.viewport = {
+          width: payload.viewport.width,
+          height: payload.viewport.height,
+          deviceScaleFactor:
+            payload.viewport.deviceScaleFactor ?? entry.viewport?.deviceScaleFactor ?? 2,
+        };
         broadcast(entry, {
           type: "status",
           streaming: Boolean(
@@ -176,9 +204,23 @@ function getOrCreateEntry(key: string): StreamEntry {
       ws: null,
       cdpMode: false,
       cdpWs: null,
+      cdpBrowserWs: null,
+      cdpBrowserUrl: null,
       cdpTargetUrl: null,
+      cdpTargetId: null,
+      cdpMainFrameId: null,
       cdpNextId: 1,
       cdpPending: new Map(),
+      viewport: null,
+      viewportUpdateInFlight: false,
+      pendingViewportUpdate: null,
+      settledCaptureTimer: null,
+      settledCaptureInFlight: false,
+      popupSwitchTimer: null,
+      inputChain: Promise.resolve(),
+      lastCursorStyle: "default",
+      lastCursorStyleAt: 0,
+      cursorStyleInFlight: false,
       frameSeq: 0,
       relayServer: null,
       relayPort: null,
@@ -615,12 +657,22 @@ function processRelaySocketFrames(entry: StreamEntry, client: RelayWsClient): vo
       } else if (
         msg.type === "input_mouse" ||
         msg.type === "input_keyboard" ||
-        msg.type === "input_touch"
+        msg.type === "input_touch" ||
+        (msg.type === "insert_text" &&
+          typeof msg.text === "string" &&
+          msg.text.length > 0 &&
+          msg.text.length <= 2000)
       ) {
-        void dispatchRelayClientInput(entry, msg as BrowserInputPayload);
+        enqueueRelayClientInput(entry, msg as BrowserInputPayload);
       }
     }
   }
+}
+
+function enqueueRelayClientInput(entry: StreamEntry, payload: BrowserInputPayload): void {
+  entry.inputChain = entry.inputChain
+    .then(() => dispatchRelayClientInput(entry, payload))
+    .catch(() => {});
 }
 
 async function dispatchRelayClientInput(entry: StreamEntry, payload: BrowserInputPayload): Promise<void> {
@@ -631,6 +683,10 @@ async function dispatchRelayClientInput(entry: StreamEntry, payload: BrowserInpu
     } catch {
       /* fall through to legacy WS if CDP closed */
     }
+  }
+  if (payload.type === "insert_text") {
+    await runBrowserCli(["keyboard", "inserttext", payload.text], entry.key).catch(() => {});
+    return;
   }
   if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
     const out = payload.type === "input_keyboard" ? normalizeKeyboardInput(payload) : payload;
@@ -749,7 +805,46 @@ interface CdpTargetEntry {
   webSocketDebuggerUrl?: string;
 }
 
-async function resolveLoopbackCdpPageTarget(sessionKey: string): Promise<string | null> {
+function isIgnoredInternalTargetUrl(url?: string): boolean {
+  if (!url) return false;
+  return (
+    url.startsWith("edge://downloads-hub") ||
+    url.startsWith("chrome://downloads") ||
+    url.startsWith("devtools://") ||
+    url.startsWith("chrome-extension://")
+  );
+}
+
+function parsePngHeaderDimensions(b64: string): { width: number; height: number } | null {
+  if (!b64.startsWith("iVBOR")) return null;
+  try {
+    const buf = Buffer.from(b64.slice(0, 32), "base64");
+    if (buf.length < 24 || buf.toString("ascii", 1, 4) !== "PNG") return null;
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  } catch {
+    /* ignore malformed header */
+  }
+  return null;
+}
+
+function getEntryViewport(entry: StreamEntry): { width: number; height: number; deviceScaleFactor: number } {
+  if (entry.viewport) return entry.viewport;
+  if (typeof getSessionViewport === "function") {
+    return getSessionViewport(entry.key);
+  }
+  return { width: 1280, height: 800, deviceScaleFactor: 2 };
+}
+
+function extractTargetIdFromWsUrl(wsUrl: string): string | null {
+  const m = /\/devtools\/page\/([^/?#]+)/.exec(wsUrl);
+  return m?.[1] ?? null;
+}
+
+async function resolveLoopbackCdpTargets(
+  sessionKey: string,
+): Promise<{ browserWsUrl: string; pageWsUrl: string; targetId: string | null } | null> {
   let res: { ok: boolean; stdout: string };
   try {
     res = await runBrowserCli(["get", "cdp-url"], sessionKey);
@@ -783,7 +878,8 @@ async function resolveLoopbackCdpPageTarget(sessionKey: string): Promise<string 
       (item) =>
         item?.type === "page" &&
         typeof item.webSocketDebuggerUrl === "string" &&
-        item.webSocketDebuggerUrl.startsWith("ws"),
+        item.webSocketDebuggerUrl.startsWith("ws") &&
+        !isIgnoredInternalTargetUrl(item.url),
     );
     const preferred =
       pages.find((p) => p.url && p.url !== "about:blank") ?? pages[0];
@@ -791,10 +887,20 @@ async function resolveLoopbackCdpPageTarget(sessionKey: string): Promise<string 
 
     const targetUrl = new URL(preferred.webSocketDebuggerUrl);
     if (!isLoopbackHostString(targetUrl.hostname)) return null;
-    return targetUrl.toString();
+    const pageWsUrl = targetUrl.toString();
+    return {
+      browserWsUrl: browserUrl.toString(),
+      pageWsUrl,
+      targetId: preferred.id ?? extractTargetIdFromWsUrl(pageWsUrl),
+    };
   } catch {
     return null;
   }
+}
+
+async function resolveLoopbackCdpPageTarget(sessionKey: string): Promise<string | null> {
+  const resolved = await resolveLoopbackCdpTargets(sessionKey);
+  return resolved?.pageWsUrl ?? null;
 }
 
 function sendCdpFireAndForget(
@@ -841,14 +947,75 @@ function sendCdpCommand(
 
 async function startCdpScreencast(entry: StreamEntry): Promise<void> {
   const cfg = getDesiredStreamConfig();
+  const vp = getEntryViewport(entry);
+  const maxWidth = Math.max(
+    cfg.maxWidth,
+    Math.min(MAX_STREAM_WIDTH, Math.ceil(vp.width * vp.deviceScaleFactor)),
+  );
+  const maxHeight = Math.max(
+    cfg.maxHeight,
+    Math.min(MAX_STREAM_HEIGHT, Math.ceil(vp.height * vp.deviceScaleFactor)),
+  );
   await sendCdpCommand(entry, "Page.stopScreencast").catch(() => {});
   await sendCdpCommand(entry, "Page.startScreencast", {
     format: cfg.format,
-    maxWidth: cfg.maxWidth,
-    maxHeight: cfg.maxHeight,
+    maxWidth,
+    maxHeight,
     everyNthFrame: 1,
     ...(cfg.quality !== undefined ? { quality: cfg.quality } : {}),
   });
+}
+
+async function captureAndBroadcastSettledFrame(entry: StreamEntry): Promise<void> {
+  if (
+    entry.settledCaptureInFlight ||
+    !entry.cdpWs ||
+    entry.cdpWs.readyState !== WebSocket.OPEN ||
+    (entry.subscribers.size === 0 && entry.relayClients.size === 0)
+  ) {
+    return;
+  }
+  entry.settledCaptureInFlight = true;
+  try {
+    const res = (await sendCdpCommand(entry, "Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+    }).catch(() => null)) as { data?: unknown } | null;
+    const b64 = typeof res?.data === "string" ? res.data : null;
+    if (!b64 || entry.latestFrame?.data === b64) return;
+    const vp = getEntryViewport(entry);
+    const pngDims = parsePngHeaderDimensions(b64);
+    const dpr = pngDims
+      ? Number((pngDims.width / Math.max(1, vp.width)).toFixed(3))
+      : vp.deviceScaleFactor;
+    const frameEvt: Extract<BrowserStreamEvent, { type: "frame" }> = {
+      type: "frame",
+      seq: ++entry.frameSeq,
+      data: b64,
+      metadata: {
+        deviceWidth: vp.width,
+        deviceHeight: vp.height,
+        deviceScaleFactor: dpr,
+        pageScaleFactor: 1,
+        timestamp: Date.now() / 1000,
+      },
+    };
+    entry.latestFrame = frameEvt;
+    broadcast(entry, frameEvt);
+  } finally {
+    entry.settledCaptureInFlight = false;
+  }
+}
+
+function scheduleSettledScreenshot(entry: StreamEntry, delayMs = SETTLED_CAPTURE_DELAY_MS): void {
+  if (entry.settledCaptureTimer) clearTimeout(entry.settledCaptureTimer);
+  entry.settledCaptureTimer = setTimeout(() => {
+    entry.settledCaptureTimer = null;
+    void captureAndBroadcastSettledFrame(entry);
+  }, delayMs);
+  if (typeof entry.settledCaptureTimer.unref === "function") {
+    entry.settledCaptureTimer.unref();
+  }
 }
 
 async function applyCdpViewportAndRestartScreencast(
@@ -856,16 +1023,31 @@ async function applyCdpViewportAndRestartScreencast(
   vp?: { width: number; height: number; deviceScaleFactor?: number },
 ): Promise<void> {
   if (!entry.cdpWs || entry.cdpWs.readyState !== WebSocket.OPEN) return;
-  if (vp) {
-    await sendCdpCommand(entry, "Emulation.setDeviceMetricsOverride", {
-      width: vp.width,
-      height: vp.height,
-      deviceScaleFactor: vp.deviceScaleFactor ?? 2,
-      mobile: false,
-      scale: 1,
-    }).catch(() => {});
+  if (entry.viewportUpdateInFlight) {
+    if (vp) entry.pendingViewportUpdate = vp;
+    return;
   }
-  await startCdpScreencast(entry).catch(() => {});
+  entry.viewportUpdateInFlight = true;
+  let currentVp = vp;
+  try {
+    while (currentVp !== undefined || entry.pendingViewportUpdate !== null) {
+      const targetVp = currentVp ?? entry.pendingViewportUpdate!;
+      currentVp = undefined;
+      entry.pendingViewportUpdate = null;
+      if (!entry.cdpWs || entry.cdpWs.readyState !== WebSocket.OPEN) break;
+      await sendCdpCommand(entry, "Emulation.setDeviceMetricsOverride", {
+        width: targetVp.width,
+        height: targetVp.height,
+        deviceScaleFactor: targetVp.deviceScaleFactor ?? 2,
+        mobile: false,
+        scale: 1,
+      }).catch(() => {});
+      await startCdpScreencast(entry).catch(() => {});
+    }
+    scheduleSettledScreenshot(entry, 50);
+  } finally {
+    entry.viewportUpdateInFlight = false;
+  }
 }
 
 async function refreshCdpTargetOrScreencast(entry: StreamEntry): Promise<void> {
@@ -874,14 +1056,69 @@ async function refreshCdpTargetOrScreencast(entry: StreamEntry): Promise<void> {
   if (pageWsUrl && pageWsUrl !== entry.cdpTargetUrl) {
     closeCdpSocket(entry);
     await connectCdp(entry, pageWsUrl).catch(() => {});
-    return;
-  }
-  if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
-    await startCdpScreencast(entry).catch(() => {});
   }
 }
 
+async function readPageSelectionText(entry: StreamEntry): Promise<string> {
+  try {
+    const res = (await sendCdpCommand(entry, "Runtime.evaluate", {
+      expression: `(() => {
+        const el = document.activeElement;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+          const inp = el;
+          if (typeof inp.selectionStart === "number" && typeof inp.selectionEnd === "number") {
+            return String(inp.value || "").slice(inp.selectionStart, inp.selectionEnd);
+          }
+        }
+        return window.getSelection ? String(window.getSelection() || "") : "";
+      })()`,
+      returnByValue: true,
+    })) as { result?: { value?: unknown } } | null;
+    return typeof res?.result?.value === "string" ? res.result.value : "";
+  } catch {
+    return "";
+  }
+}
+
+function probeAndEmitCursorStyle(entry: StreamEntry, x: number, y: number): void {
+  const now = Date.now();
+  if (entry.cursorStyleInFlight || now - entry.lastCursorStyleAt < CURSOR_STYLE_THROTTLE_MS) {
+    return;
+  }
+  if (!entry.cdpWs || entry.cdpWs.readyState !== WebSocket.OPEN) return;
+  entry.cursorStyleInFlight = true;
+  entry.lastCursorStyleAt = now;
+  void sendCdpCommand(entry, "Runtime.evaluate", {
+    expression: `(() => {
+      const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
+      if (!el) return "default";
+      const c = getComputedStyle(el).cursor;
+      if (c && c !== "auto") return c;
+      if (el.closest("a,button,[role=button],summary,select,[onclick]")) return "pointer";
+      if (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName)) return "text";
+      return "default";
+    })()`,
+    returnByValue: true,
+  })
+    .then((res) => {
+      const val = (res as { result?: { value?: unknown } } | null)?.result?.value;
+      if (typeof val === "string" && val && val !== entry.lastCursorStyle) {
+        entry.lastCursorStyle = val;
+        broadcast(entry, { type: "cursor_style", cursor: val });
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      entry.cursorStyleInFlight = false;
+    });
+}
+
 async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload): Promise<void> {
+  if (payload.type === "insert_text") {
+    await sendCdpCommand(entry, "Input.insertText", { text: payload.text });
+    scheduleSettledScreenshot(entry, 60);
+    return;
+  }
   if (payload.type === "input_mouse") {
     await sendCdpCommand(entry, "Input.dispatchMouseEvent", {
       type: payload.eventType,
@@ -894,10 +1131,25 @@ async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload
       ...(payload.deltaY !== undefined ? { deltaY: payload.deltaY } : {}),
       ...(payload.modifiers !== undefined ? { modifiers: payload.modifiers } : {}),
     });
+    if (payload.eventType === "mouseMoved" && (payload.buttons ?? 0) === 0) {
+      probeAndEmitCursorStyle(entry, payload.x, payload.y);
+    } else if (payload.eventType === "mouseWheel" || payload.eventType === "mouseReleased") {
+      scheduleSettledScreenshot(entry, 100);
+    }
     return;
   }
   if (payload.type === "input_keyboard") {
     const k = normalizeKeyboardInput(payload);
+    const mod = k.modifiers ?? 0;
+    const isCopyOrCut =
+      k.eventType === "keyDown" &&
+      ((mod & 2) !== 0 || (mod & 4) !== 0) &&
+      (mod & 1) === 0 &&
+      (k.key?.toLowerCase() === "c" || k.key?.toLowerCase() === "x");
+    let preCutSelection = "";
+    if (isCopyOrCut && k.key?.toLowerCase() === "x") {
+      preCutSelection = await readPageSelectionText(entry);
+    }
     await sendCdpCommand(entry, "Input.dispatchKeyEvent", {
       type: k.eventType,
       ...(k.key !== undefined ? { key: k.key } : {}),
@@ -915,6 +1167,18 @@ async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload
       ...(k.isKeypad !== undefined ? { isKeypad: k.isKeypad } : {}),
       ...(k.location !== undefined ? { location: k.location } : {}),
     });
+    if (isCopyOrCut) {
+      const copied =
+        k.key?.toLowerCase() === "x"
+          ? preCutSelection
+          : await readPageSelectionText(entry);
+      if (copied) {
+        broadcast(entry, { type: "clipboard_copy", text: copied });
+      }
+    }
+    if (k.eventType === "keyDown") {
+      scheduleSettledScreenshot(entry, 80);
+    }
     return;
   }
   if (payload.type === "input_touch") {
@@ -927,6 +1191,10 @@ async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload
 }
 
 function closeCdpSocket(entry: StreamEntry): void {
+  if (entry.settledCaptureTimer) {
+    clearTimeout(entry.settledCaptureTimer);
+    entry.settledCaptureTimer = null;
+  }
   for (const [, p] of entry.cdpPending) {
     clearTimeout(p.timer);
     p.reject(new Error("CDP connection closed."));
@@ -941,16 +1209,165 @@ function closeCdpSocket(entry: StreamEntry): void {
     entry.cdpWs = null;
   }
   entry.cdpTargetUrl = null;
+  entry.cdpTargetId = null;
+  entry.cdpMainFrameId = null;
+}
+
+function closeCdpBrowserSocket(entry: StreamEntry): void {
+  if (entry.popupSwitchTimer) {
+    clearTimeout(entry.popupSwitchTimer);
+    entry.popupSwitchTimer = null;
+  }
+  if (entry.cdpBrowserWs) {
+    try {
+      entry.cdpBrowserWs.close();
+    } catch {
+      /* ignore */
+    }
+    entry.cdpBrowserWs = null;
+  }
+  entry.cdpBrowserUrl = null;
+}
+
+function switchCdpToTargetId(entry: StreamEntry, targetId: string, url?: string): void {
+  if (!entry.cdpBrowserUrl || entry.cdpTargetId === targetId) return;
+  try {
+    const browserUrl = new URL(entry.cdpBrowserUrl);
+    if (!isLoopbackHostString(browserUrl.hostname)) return;
+    const nextPageWsUrl = `ws://${browserUrl.host}/devtools/page/${targetId}`;
+    if (entry.popupSwitchTimer) {
+      clearTimeout(entry.popupSwitchTimer);
+      entry.popupSwitchTimer = null;
+    }
+    closeCdpSocket(entry);
+    void connectCdp(entry, nextPageWsUrl).then((ok) => {
+      if (ok && url && url !== "about:blank") {
+        broadcast(entry, { type: "url", url });
+        scheduleUrlSync(entry, url);
+      }
+    }).catch(() => {});
+  } catch {
+    /* ignore invalid browser url */
+  }
+}
+
+function ensureBrowserTargetWatcher(entry: StreamEntry, browserWsUrl: string): void {
+  if (typeof WebSocket === "undefined") return;
+  if (
+    entry.cdpBrowserWs &&
+    entry.cdpBrowserWs.readyState === WebSocket.OPEN &&
+    entry.cdpBrowserUrl === browserWsUrl
+  ) {
+    return;
+  }
+  closeCdpBrowserSocket(entry);
+  let bws: WebSocket;
+  try {
+    bws = new WebSocket(browserWsUrl);
+  } catch {
+    return;
+  }
+  entry.cdpBrowserWs = bws;
+  entry.cdpBrowserUrl = browserWsUrl;
+  let bId = 1;
+
+  bws.addEventListener("open", () => {
+    try {
+      bws.send(
+        JSON.stringify({
+          id: bId++,
+          method: "Target.setDiscoverTargets",
+          params: { discover: true },
+        }),
+      );
+    } catch {
+      /* ignore */
+    }
+  });
+
+  bws.addEventListener("message", (ev) => {
+    if (typeof ev.data !== "string") return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(ev.data) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const method = msg.method;
+    const params =
+      msg.params && typeof msg.params === "object"
+        ? (msg.params as Record<string, unknown>)
+        : undefined;
+    if (!method || !params) return;
+
+    if (method === "Target.targetCreated" || method === "Target.targetInfoChanged") {
+      const info =
+        params.targetInfo && typeof params.targetInfo === "object"
+          ? (params.targetInfo as {
+              targetId?: string;
+              type?: string;
+              url?: string;
+              openerId?: string;
+              attached?: boolean;
+            })
+          : null;
+      if (
+        info?.type === "page" &&
+        typeof info.targetId === "string" &&
+        info.targetId !== entry.cdpTargetId &&
+        info.openerId &&
+        !isIgnoredInternalTargetUrl(info.url)
+      ) {
+        if (info.url && info.url !== "about:blank") {
+          switchCdpToTargetId(entry, info.targetId, info.url);
+        } else if (!entry.popupSwitchTimer) {
+          const targetId = info.targetId;
+          entry.popupSwitchTimer = setTimeout(() => {
+            entry.popupSwitchTimer = null;
+            switchCdpToTargetId(entry, targetId);
+          }, 120);
+          if (typeof entry.popupSwitchTimer.unref === "function") {
+            entry.popupSwitchTimer.unref();
+          }
+        }
+      }
+    } else if (
+      method === "Target.targetDestroyed" &&
+      typeof params.targetId === "string" &&
+      params.targetId === entry.cdpTargetId
+    ) {
+      closeCdpSocket(entry);
+      void connectCdp(entry).catch(() => {});
+    }
+  });
+
+  bws.addEventListener("close", () => {
+    if (entry.cdpBrowserWs === bws) {
+      entry.cdpBrowserWs = null;
+    }
+  });
+  bws.addEventListener("error", () => {});
 }
 
 async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<boolean> {
   if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) return true;
   if (typeof WebSocket === "undefined") return false;
-  const pageWsUrl = preResolvedUrl ?? (await resolveLoopbackCdpPageTarget(entry.key));
-  if (!pageWsUrl) return false;
+  let pageWsUrl = preResolvedUrl ?? null;
+  let browserWsUrl = entry.cdpBrowserUrl;
+  let targetId = preResolvedUrl ? extractTargetIdFromWsUrl(preResolvedUrl) : null;
+  if (!pageWsUrl) {
+    const resolved = await resolveLoopbackCdpTargets(entry.key);
+    if (!resolved) return false;
+    pageWsUrl = resolved.pageWsUrl;
+    browserWsUrl = resolved.browserWsUrl;
+    targetId = resolved.targetId;
+  }
   if (streams.get(entry.key) !== entry || !getBrowserSession(entry.key)) return false;
 
   closeCdpSocket(entry);
+  if (browserWsUrl) {
+    ensureBrowserTargetWatcher(entry, browserWsUrl);
+  }
 
   await new Promise<void>((resolve, reject) => {
     const ws = new WebSocket(pageWsUrl);
@@ -973,12 +1390,28 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
       entry.cdpMode = true;
       entry.cdpWs = ws;
       entry.cdpTargetUrl = pageWsUrl;
+      entry.cdpTargetId = targetId ?? extractTargetIdFromWsUrl(pageWsUrl);
       entry.backoffMs = RECONNECT_BASE_MS;
       settled = true;
       void (async () => {
         await sendCdpCommand(entry, "Page.enable").catch(() => {});
         await sendCdpCommand(entry, "Runtime.enable").catch(() => {});
+        const frameTree = (await sendCdpCommand(entry, "Page.getFrameTree").catch(() => null)) as {
+          frameTree?: { frame?: { id?: string } };
+        } | null;
+        if (frameTree?.frameTree?.frame?.id) {
+          entry.cdpMainFrameId = frameTree.frameTree.frame.id;
+        }
+        const vp = getEntryViewport(entry);
+        await sendCdpCommand(entry, "Emulation.setDeviceMetricsOverride", {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: vp.deviceScaleFactor,
+          mobile: false,
+          scale: 1,
+        }).catch(() => {});
         await startCdpScreencast(entry).catch(() => {});
+        scheduleSettledScreenshot(entry, 35);
       })();
       broadcast(entry, { type: "status", streaming: true, engine: "cdp-png" });
       resolve();
@@ -1025,16 +1458,24 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
           params.metadata && typeof params.metadata === "object"
             ? (params.metadata as Partial<BrowserFrameMetadata>)
             : {};
+        const vp = getEntryViewport(entry);
+        const rawW = typeof rawMeta.deviceWidth === "number" ? rawMeta.deviceWidth : vp.width;
+        const rawH = typeof rawMeta.deviceHeight === "number" ? rawMeta.deviceHeight : vp.height;
+        const deviceWidth = Math.abs(rawW - vp.width) <= 2 ? vp.width : Math.round(rawW);
+        const deviceHeight = Math.abs(rawH - vp.height) <= 2 ? vp.height : Math.round(rawH);
+        const pngDims = parsePngHeaderDimensions(params.data);
+        const actualDpr = pngDims
+          ? Number((pngDims.width / Math.max(1, deviceWidth)).toFixed(3))
+          : vp.deviceScaleFactor;
         const seq = ++entry.frameSeq;
         const frameEvt: Extract<BrowserStreamEvent, { type: "frame" }> = {
           type: "frame",
           seq,
           data: params.data,
           metadata: {
-            deviceWidth:
-              typeof rawMeta.deviceWidth === "number" ? rawMeta.deviceWidth : 1280,
-            deviceHeight:
-              typeof rawMeta.deviceHeight === "number" ? rawMeta.deviceHeight : 800,
+            deviceWidth,
+            deviceHeight,
+            deviceScaleFactor: actualDpr,
             ...(typeof rawMeta.pageScaleFactor === "number"
               ? { pageScaleFactor: rawMeta.pageScaleFactor }
               : {}),
@@ -1050,18 +1491,52 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
         };
         entry.latestFrame = frameEvt;
         broadcast(entry, frameEvt);
+
+        const expectedPxW = Math.round(vp.width * vp.deviceScaleFactor);
+        const expectedPxH = Math.round(vp.height * vp.deviceScaleFactor);
+        if (
+          !pngDims ||
+          Math.abs(pngDims.width - expectedPxW) > 1 ||
+          Math.abs(pngDims.height - expectedPxH) > 1
+        ) {
+          scheduleSettledScreenshot(entry, SETTLED_CAPTURE_DELAY_MS);
+        }
       } else if (method === "Page.frameNavigated") {
         const frame =
           params.frame && typeof params.frame === "object"
-            ? (params.frame as { parentId?: unknown; url?: unknown })
+            ? (params.frame as { id?: unknown; parentId?: unknown; url?: unknown })
             : null;
         if (frame && !frame.parentId && typeof frame.url === "string") {
+          if (typeof frame.id === "string") entry.cdpMainFrameId = frame.id;
           broadcast(entry, { type: "url", url: frame.url });
-          scheduleUrlSync(entry);
+          scheduleUrlSync(entry, frame.url);
+          scheduleSettledScreenshot(entry, 90);
         }
       } else if (method === "Page.navigatedWithinDocument" && typeof params.url === "string") {
+        if (
+          entry.cdpMainFrameId &&
+          typeof params.frameId === "string" &&
+          params.frameId !== entry.cdpMainFrameId
+        ) {
+          return;
+        }
         broadcast(entry, { type: "url", url: params.url });
-        scheduleUrlSync(entry);
+        scheduleUrlSync(entry, params.url);
+        scheduleSettledScreenshot(entry, 90);
+      } else if (method === "Page.javascriptDialogOpening") {
+        const dialogType = typeof params.type === "string" ? params.type : "alert";
+        const message = typeof params.message === "string" ? params.message : "";
+        const url = typeof params.url === "string" ? params.url : undefined;
+        const accept = dialogType === "alert" || dialogType === "beforeunload";
+        sendCdpFireAndForget(entry, "Page.handleJavaScriptDialog", { accept });
+        emitBrowserConsole(entry.key, { type: "dialog", dialogType, message, handled: true });
+        broadcast(entry, {
+          type: "dialog",
+          dialogType,
+          message,
+          ...(url ? { url } : {}),
+          handled: true,
+        });
       } else if (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") {
         emitBrowserConsole(entry.key, params);
         broadcast(entry, { type: "console", entry: params });
@@ -1173,10 +1648,25 @@ function broadcast(entry: StreamEntry, evt: BrowserStreamEvent): void {
   }
 }
 
-function scheduleUrlSync(entry: StreamEntry): void {
+function scheduleUrlSync(entry: StreamEntry, urlHint?: string): void {
   if (entry.syncTimer) clearTimeout(entry.syncTimer);
   entry.syncTimer = setTimeout(() => {
     entry.syncTimer = null;
+    if (urlHint && entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
+      void sendCdpCommand(entry, "Runtime.evaluate", {
+        expression: "document.title || ''",
+        returnByValue: true,
+      })
+        .then((res) => {
+          const title = (res as { result?: { value?: unknown } } | null)?.result?.value;
+          return syncSessionState(entry.key, true, {
+            url: urlHint,
+            ...(typeof title === "string" ? { title } : {}),
+          });
+        })
+        .catch(() => syncSessionState(entry.key, true, { url: urlHint }));
+      return;
+    }
     void syncSessionState(entry.key, true).catch(() => {});
   }, 120);
 }
@@ -1460,7 +1950,49 @@ const CODE_VK_MAP: Record<string, number> = {
   Quote: 222,
 };
 
-const NON_PRINTABLE_EDIT_KEYS = new Set(["Backspace", "Delete", "Del"]);
+const NON_PRINTABLE_KEYS = new Set([
+  "Backspace",
+  "Delete",
+  "Del",
+  "Escape",
+  "Esc",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Up",
+  "Down",
+  "Left",
+  "Right",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Insert",
+  "Clear",
+  "Pause",
+  "CapsLock",
+  "NumLock",
+  "ScrollLock",
+  "ContextMenu",
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  "OS",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+]);
 
 function resolveVirtualKeyCode(key?: string, code?: string): number | undefined {
   if (key && key in SPECIAL_KEY_VK_MAP) return SPECIAL_KEY_VK_MAP[key];
@@ -1503,8 +2035,14 @@ export function normalizeKeyboardInput(
       ? payload.nativeVirtualKeyCode
       : vk;
   const modifiers = payload.modifiers ?? 0;
-  const hasNonShiftModifier = (modifiers & 7) !== 0; // Alt(1) | Ctrl(2) | Meta(4)
-  const isEditingKey = Boolean(payload.key && NON_PRINTABLE_EDIT_KEYS.has(payload.key));
+  // AltGraph arrives as Ctrl(2) + Alt(1) without Meta(4); allow printable single-char text for it.
+  const isAltGraph =
+    (modifiers & 3) === 3 &&
+    (modifiers & 4) === 0 &&
+    typeof payload.key === "string" &&
+    payload.key.length === 1;
+  const hasShortcutModifier = (modifiers & 7) !== 0 && !isAltGraph;
+  const isNonPrintableKey = Boolean(payload.key && NON_PRINTABLE_KEYS.has(payload.key));
 
   const out: Extract<BrowserInputPayload, { type: "input_keyboard" }> = {
     ...payload,
@@ -1512,7 +2050,7 @@ export function normalizeKeyboardInput(
     ...(nvk !== undefined ? { nativeVirtualKeyCode: nvk } : {}),
   };
 
-  if (payload.eventType === "keyUp" || isEditingKey || hasNonShiftModifier) {
+  if (payload.eventType === "keyUp" || isNonPrintableKey || hasShortcutModifier) {
     delete out.text;
     delete out.unmodifiedText;
     return out;
@@ -1548,7 +2086,16 @@ export async function sendBrowserInput(
     return { ok: false, error: "No active browser session." };
   }
 
+  const entry = getOrCreateEntry(key);
   if (payload.type === "insert_text") {
+    if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
+      try {
+        await dispatchCdpInput(entry, payload);
+        return { ok: true };
+      } catch {
+        /* fall back to CLI below */
+      }
+    }
     const r = await runBrowserCli(["keyboard", "inserttext", payload.text], key);
     if (!r.ok) return { ok: false, error: r.error || "Failed to insert text." };
     return { ok: true };
@@ -1557,7 +2104,6 @@ export async function sendBrowserInput(
   const outboundPayload =
     payload.type === "input_keyboard" ? normalizeKeyboardInput(payload) : payload;
 
-  const entry = getOrCreateEntry(key);
   try {
     await connectEntry(entry);
   } catch (e) {
@@ -1602,6 +2148,7 @@ export function closeBrowserStream(sessionKey: string): void {
   if (entry.syncTimer) clearTimeout(entry.syncTimer);
   if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
   closeCdpSocket(entry);
+  closeCdpBrowserSocket(entry);
   closeSocket(entry);
   for (const client of [...entry.relayClients]) {
     client.closed = true;

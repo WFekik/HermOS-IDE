@@ -18,6 +18,7 @@ vi.mock("@/lib/browser", async () => {
   return {
     browserEvents: new EventEmitter(),
     getCleanSessionKey: (k = "default") => k.trim() || "default",
+    getSessionViewport: () => ({ width: 1280, height: 800, deviceScaleFactor: 2 }),
     runBrowserCli: runBrowserCliMock,
     getBrowserSession: getBrowserSessionMock,
     syncSessionState: syncSessionStateMock,
@@ -350,9 +351,15 @@ describe("browser-stream", () => {
     const events: BrowserStreamEvent[] = [];
     const unsub = subscribeBrowserStream("user_stream", (evt) => events.push(evt));
 
-    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
-    const cdpWs = FakeWebSocket.instances[0];
-    expect(cdpWs.url).toBe("ws://127.0.0.1:59876/devtools/page/page-1");
+    await vi.waitFor(() =>
+      expect(
+        FakeWebSocket.instances.some((w) => w.url === "ws://127.0.0.1:59876/devtools/page/page-1"),
+      ).toBe(true),
+    );
+    const cdpWs = FakeWebSocket.instances.find(
+      (w) => w.url === "ws://127.0.0.1:59876/devtools/page/page-1",
+    )!;
+    expect(cdpWs).toBeDefined();
 
     // Respond to Page.enable, Runtime.enable, Page.stopScreencast, Page.startScreencast
     await vi.waitFor(() =>
@@ -441,6 +448,167 @@ describe("browser-stream", () => {
     expect(large[1]).toBe(127);
     expect(Number(large.readBigUInt64BE(2))).toBe(70_000);
     expect(large.subarray(10).length).toBe(70_000);
+  });
+
+  it("handles AltGraph printable chars, strips text from navigation keys, dispatches insert_text via CDP, auto-dismisses JS dialogs, ignores iframe URLs, and switches to target=_blank popups", async () => {
+    const altGrAt = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "@",
+      code: "Digit0",
+      modifiers: 3, // Ctrl + Alt (AltGraph)
+    });
+    expect(altGrAt.text).toBe("@");
+    expect(altGrAt.unmodifiedText).toBe("@");
+
+    const esc = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Escape",
+      code: "Escape",
+      text: "x",
+      modifiers: 0,
+    });
+    expect(esc.windowsVirtualKeyCode).toBe(27);
+    expect(esc.text).toBeUndefined();
+
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-cdp-ux",
+      url: "https://example.com",
+      title: "Example",
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) => {
+      if (args[0] === "get" && args[1] === "cdp-url") {
+        return {
+          ok: true,
+          stdout: "ws://127.0.0.1:59877/devtools/browser/test-id",
+          stderr: "",
+        };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [
+          {
+            id: "page-main",
+            type: "page",
+            url: "https://example.com",
+            webSocketDebuggerUrl: "ws://127.0.0.1:59877/devtools/page/page-main",
+          },
+        ],
+      }),
+    );
+
+    // Build a valid 24-byte PNG header (1000x750) base64 for settled screenshot verification
+    const pngHdr = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHdr, 0);
+    pngHdr.writeUInt32BE(13, 8);
+    pngHdr.write("IHDR", 12, "ascii");
+    pngHdr.writeUInt32BE(1000, 16);
+    pngHdr.writeUInt32BE(750, 20);
+    const fakePngB64 = pngHdr.toString("base64");
+
+    FakeWebSocket.onSend = (ws, raw) => {
+      const parsed = JSON.parse(raw) as { id?: number; method?: string };
+      if (typeof parsed.id === "number" && parsed.method !== "Page.screencastFrameAck") {
+        queueMicrotask(() => {
+          if (parsed.method === "Page.getFrameTree") {
+            ws.emit("message", {
+              data: JSON.stringify({ id: parsed.id, result: { frameTree: { frame: { id: "main-frame" } } } }),
+            });
+          } else if (parsed.method === "Page.captureScreenshot") {
+            ws.emit("message", {
+              data: JSON.stringify({ id: parsed.id, result: { data: fakePngB64 } }),
+            });
+          } else {
+            ws.emit("message", { data: JSON.stringify({ id: parsed.id, result: {} }) });
+          }
+        });
+      }
+    };
+
+    const events: BrowserStreamEvent[] = [];
+    const unsub = subscribeBrowserStream("user_stream", (evt) => events.push(evt));
+
+    await vi.waitFor(() =>
+      expect(
+        FakeWebSocket.instances.some((w) => w.url.endsWith("/devtools/page/page-main")),
+      ).toBe(true),
+    );
+    const pageWs = FakeWebSocket.instances.find((w) => w.url.endsWith("/devtools/page/page-main"))!;
+    const browserWs = FakeWebSocket.instances.find((w) => w.url.includes("/devtools/browser/"))!;
+
+    // 1) insert_text goes over CDP Input.insertText without spawning CLI
+    const insertRes = await sendBrowserInput("user_stream", {
+      type: "insert_text",
+      text: "pasted text",
+    });
+    expect(insertRes.ok).toBe(true);
+    expect(pageWs.sent.some((s) => s.includes('"Input.insertText"') && s.includes("pasted text"))).toBe(true);
+
+    // 2) JS alert auto-dismisses and emits dialog event
+    pageWs.emit("message", {
+      data: JSON.stringify({
+        method: "Page.javascriptDialogOpening",
+        params: { type: "alert", message: "Saved!", url: "https://example.com" },
+      }),
+    });
+    expect(
+      pageWs.sent.some((s) => s.includes('"Page.handleJavaScriptDialog"') && s.includes('"accept":true')),
+    ).toBe(true);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "dialog", dialogType: "alert", message: "Saved!", handled: true }),
+    );
+
+    // 3) Child iframe navigatedWithinDocument is ignored, main frame SPA URL updates
+    await vi.waitFor(() => expect(pageWs.sent.some((s) => s.includes('"Page.getFrameTree"'))).toBe(true));
+    pageWs.emit("message", {
+      data: JSON.stringify({
+        method: "Page.navigatedWithinDocument",
+        params: { frameId: "sub-iframe-1", url: "https://ads.example/embed" },
+      }),
+    });
+    expect(events.some((e) => e.type === "url" && e.url.includes("ads.example"))).toBe(false);
+
+    pageWs.emit("message", {
+      data: JSON.stringify({
+        method: "Page.navigatedWithinDocument",
+        params: { frameId: "main-frame", url: "https://example.com/spa-route" },
+      }),
+    });
+    expect(events).toContainEqual({ type: "url", url: "https://example.com/spa-route" });
+
+    // 4) target="_blank" popup opens and attaches automatically
+    browserWs.emit("message", {
+      data: JSON.stringify({
+        method: "Target.targetInfoChanged",
+        params: {
+          targetInfo: {
+            targetId: "page-popup",
+            type: "page",
+            openerId: "page-main",
+            url: "https://example.com/popup",
+          },
+        },
+      }),
+    });
+    await vi.waitFor(() =>
+      expect(
+        FakeWebSocket.instances.some((w) => w.url.endsWith("/devtools/page/page-popup")),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(events).toContainEqual({ type: "url", url: "https://example.com/popup" }),
+    );
+
+    unsub();
   });
 });
 
