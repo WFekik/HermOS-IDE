@@ -1,6 +1,13 @@
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  computeContextBudget,
+  fitCompactionPrompt,
+  planCompaction,
+  runStreamingCompaction,
+  shouldTriggerCompaction,
+} from "@/lib/ai/context";
 
 const executorSrc = fs.readFileSync(
   path.resolve(__dirname, "..", "..", "src", "lib", "ai", "executor.ts"),
@@ -41,5 +48,59 @@ describe("Realtime auto-compact trigger integrity", () => {
     expect(after).toContain("autoCompactTriggered = true");
     expect(after).toContain("mapHistory(applyCompactionWindow(cachedRows))");
     expect(after).toContain("pruneOldToolOutputs(history, ctxConfig, tokenOf)");
+  });
+});
+
+describe("Realtime streaming compaction & reserve-budget contracts", () => {
+  it("computes local-model compaction thresholds and streams compaction phases/deltas", async () => {
+    const budget = computeContextBudget({ contextWindow: 8192, systemTokens: 600 });
+    expect(budget).toBeDefined();
+    const decision = shouldTriggerCompaction({
+      currentInputTokens: budget!.triggerThresholdTokens,
+      contextWindow: 8192,
+      systemTokens: 600,
+    });
+    expect(decision.shouldCompact).toBe(true);
+
+    const plan = planCompaction({
+      messages: [
+        { role: "user", content: "Anchor" },
+        { role: "assistant", content: "work 1" },
+        { role: "tool", content: "x".repeat(4000) },
+        { role: "user", content: "recent 1" },
+        { role: "assistant", content: "recent 2" },
+      ],
+      contextWindow: 8192,
+      systemTokens: 600,
+    });
+    expect(plan).not.toBeNull();
+
+    const fitted = fitCompactionPrompt({
+      messages: plan!.droppedMessages,
+      maxPromptTokens: budget!.usableInputBudget,
+    });
+    expect(fitted.estimatedTokens).toBeLessThanOrEqual(budget!.usableInputBudget);
+
+    const phases: string[] = [];
+    const chunks: string[] = [];
+    const result = await runStreamingCompaction({
+      via: "auto",
+      messages: plan!.droppedMessages,
+      maxPromptTokens: budget!.usableInputBudget,
+      callbacks: {
+        onStart: (e) => phases.push(`start:${e.phase}`),
+        onPhase: (e) => phases.push(`phase:${e.phase}`),
+        onDelta: (e) => chunks.push(e.content),
+        onDone: (e) => phases.push(`done:${e.usedFallback}`),
+      },
+      streamSummary: async (_prompt, onDelta) => {
+        onDelta("chunk-1 ");
+        onDelta("chunk-2");
+        return "chunk-1 chunk-2";
+      },
+    });
+    expect(phases).toEqual(["start:pruning", "phase:summarizing", "done:false"]);
+    expect(chunks).toEqual(["chunk-1 ", "chunk-2"]);
+    expect(result.summaryText).toBe("chunk-1 chunk-2");
   });
 });

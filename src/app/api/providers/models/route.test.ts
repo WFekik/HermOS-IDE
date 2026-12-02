@@ -183,3 +183,111 @@ describe("POST /api/providers/models (GitHub Copilot)", () => {
     expect(isResponsesRequired("github-copilot", baseUrl, "gpt-4o")).toBe(false);
   });
 });
+
+describe("POST /api/providers/models (Local runtime context detection)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.requireUser.mockResolvedValue({ id: "user-1" });
+    mocks.update.mockResolvedValue({});
+  });
+
+  it("detects Ollama live /api/ps context_length and omits hardcoded 4096 fallback when unknown", async () => {
+    mocks.resolveProviderAuth.mockResolvedValue({
+      provider: "ollama",
+      apiKey: "",
+      baseUrl: "http://localhost:11434/v1",
+      row: { id: "pk-ol", provider: "ollama", encryptedKey: "", baseUrl: null, models: null, isActive: true },
+    });
+
+    mocks.fetchWithSsrf.mockImplementation(async (url: string) => {
+      if (url === "http://localhost:11434/v1/models") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: "qwen3:8b" }, { id: "mystery-local-model" }],
+          }),
+        };
+      }
+      if (url === "http://localhost:11434/api/ps") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            models: [{ name: "qwen3:8b", context_length: 32768 }],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const req = new NextRequest("http://localhost/api/providers/models", {
+      method: "POST",
+      body: JSON.stringify({ provider: "ollama" }),
+    });
+    const res = await POST(req);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.models).toEqual([
+      expect.objectContaining({ id: "qwen3:8b", contextWindow: 32768, serverContextWindow: 32768 }),
+      expect.objectContaining({ id: "mystery-local-model" }),
+    ]);
+    expect(json.models[1].contextWindow).toBeUndefined();
+    expect(mocks.lookupModelInRegistry).toHaveBeenCalledWith(
+      "mystery-local-model",
+      "ollama",
+      expect.objectContaining({ nonBlocking: true }),
+    );
+  });
+
+  it("detects LM Studio loaded_context_length over max_context_length and never substitutes 4096", async () => {
+    mocks.resolveProviderAuth.mockResolvedValue({
+      provider: "lmstudio",
+      apiKey: "",
+      baseUrl: "http://127.0.0.1:1234/v1",
+      row: { id: "pk-lms", provider: "lmstudio", encryptedKey: "", baseUrl: null, models: null, isActive: true },
+    });
+
+    mocks.fetchWithSsrf.mockImplementation(async (url: string) => {
+      if (url === "http://127.0.0.1:1234/v1/models") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: "codestral-22b" }, { id: "unconfigured-model" }],
+          }),
+        };
+      }
+      if (url === "http://127.0.0.1:1234/api/v0/models") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              {
+                id: "codestral-22b",
+                state: "loaded",
+                loaded_context_length: 24576,
+                max_context_length: 32768,
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const req = new NextRequest("http://localhost/api/providers/models", {
+      method: "POST",
+      body: JSON.stringify({ provider: "lmstudio" }),
+    });
+    const res = await POST(req);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.models).toEqual([
+      expect.objectContaining({ id: "codestral-22b", contextWindow: 24576, serverContextWindow: 24576 }),
+      expect.objectContaining({ id: "unconfigured-model" }),
+    ]);
+    expect(json.models[1].contextWindow).toBeUndefined();
+  });
+});

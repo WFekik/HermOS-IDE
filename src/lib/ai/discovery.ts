@@ -66,10 +66,20 @@ export async function buildDiscoveryBlock(
       OR: [{ userId }, ...(systemId ? [{ userId: systemId }] : [])],
     };
 
-    const mcpRows = await db.mcpServer.findMany({
-      where: ownerFilter,
-      orderBy: { createdAt: "asc" },
-    });
+    const [mcpRows, allPlugins, diskSkills] = await Promise.all([
+      db.mcpServer.findMany({
+        where: ownerFilter,
+        orderBy: { createdAt: "asc" },
+      }),
+      db.plugin.findMany({
+        where: {
+          ...ownerFilter,
+          NOT: { name: { startsWith: "__" } },
+        },
+        orderBy: { createdAt: "asc" },
+      }),
+      Promise.resolve().then(() => scanWorkspaceSkills(opts?.workspaceDir)),
+    ]);
 
     const dedupedMcp = new Map<string, (typeof mcpRows)[number]>();
     for (const row of mcpRows) {
@@ -110,14 +120,6 @@ export async function buildDiscoveryBlock(
       }
     }
 
-    const allPlugins = await db.plugin.findMany({
-      where: {
-        ...ownerFilter,
-        NOT: { name: { startsWith: "__" } },
-      },
-      orderBy: { createdAt: "asc" },
-    });
-
     const dedupedPlugins = new Map<string, (typeof allPlugins)[number]>();
     for (const row of allPlugins) {
       const existing = dedupedPlugins.get(row.name);
@@ -128,7 +130,6 @@ export async function buildDiscoveryBlock(
 
     const activeEntries = Array.from(dedupedPlugins.values()).filter((p) => p.enabled);
     const dbSkills = activeEntries.filter((p) => p.type === "skill");
-    const diskSkills = scanWorkspaceSkills(opts?.workspaceDir);
 
     const skillLines: string[] = [];
     const seenSkillNames = new Set<string>();

@@ -37,39 +37,74 @@ export function extractPricing(m: any): ModelRate | null {
   return { in: input, out: output };
 }
 
+function parsePositiveInt(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    return Math.floor(val);
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+function firstPositiveInt(candidates: readonly unknown[]): number | undefined {
+  for (const val of candidates) {
+    const n = parsePositiveInt(val);
+    if (n !== undefined) return n;
+  }
+  return undefined;
+}
+
 export function extractCapabilities(
   m: any,
-  provider?: string,
-  modelId?: string,
+  _provider?: string,
+  _modelId?: string,
 ): { contextWindow?: number; maxOutput?: number } {
   if (!m || typeof m !== "object") return {};
-  const ctxCandidates = [
-    m.context_window, m.contextWindow, m.context_length,
-    m.contextLength, m.max_context_length, m.max_position_embeddings,
-    m.max_model_len, m.max_seq_len, m.max_tokens, m.maxTokens,
-    m.loaded_context_length, m.loadedContextLength, m.context_window_size,
-  ];
-  let contextWindow: number | undefined;
-  for (const val of ctxCandidates) {
-    if (typeof val === "number" && val > 0) { contextWindow = val; break; }
-    if (typeof val === "string" && !isNaN(parseInt(val, 10))) {
-      const parsed = parseInt(val, 10);
-      if (parsed > 0) { contextWindow = parsed; break; }
-    }
-  }
-  const outCandidates = [
-    m.max_output, m.maxOutput, m.max_output_tokens, m.max_completion_tokens,
-    m.per_request_limits?.completion_tokens, m.top_provider?.max_completion_tokens,
-    m.max_tokens, m.maxTokens,
-  ];
-  let maxOutput: number | undefined;
-  for (const val of outCandidates) {
-    if (typeof val === "number" && val > 0) { maxOutput = val; break; }
-    if (typeof val === "string" && !isNaN(parseInt(val, 10))) {
-      const parsed = parseInt(val, 10);
-      if (parsed > 0) { maxOutput = parsed; break; }
-    }
-  }
+
+  const loadedInstanceCtx = Array.isArray(m.loaded_instances)
+    ? m.loaded_instances
+        .map((inst: any) => inst?.config?.context_length ?? inst?.context_length)
+        .find((v: unknown) => parsePositiveInt(v) !== undefined)
+    : undefined;
+
+  // Priority: active/loaded runtime context -> explicit context window -> architectural ceiling.
+  // Never include `max_tokens` here since OpenAI-compatible APIs use it for max output tokens.
+  const contextWindow = firstPositiveInt([
+    m.loaded_context_length,
+    m.loadedContextLength,
+    loadedInstanceCtx,
+    m.default_generation_settings?.n_ctx,
+    m.n_ctx,
+    m.num_ctx,
+    m.capabilities?.limits?.max_context_window_tokens,
+    m.context_window,
+    m.contextWindow,
+    m.context_length,
+    m.contextLength,
+    m.max_model_len,
+    m.context_window_size,
+    m.max_context_length,
+    m.max_seq_len,
+    m.max_position_embeddings,
+    m.meta?.n_ctx_train,
+  ]);
+
+  let maxOutput = firstPositiveInt([
+    m.max_output,
+    m.maxOutput,
+    m.max_output_tokens,
+    m.max_completion_tokens,
+    m.capabilities?.limits?.max_output_tokens,
+    m.per_request_limits?.completion_tokens,
+    m.top_provider?.max_completion_tokens,
+    m.max_tokens,
+    m.maxTokens,
+  ]);
+
   if (contextWindow !== undefined && maxOutput !== undefined && maxOutput >= contextWindow) {
     maxOutput = undefined;
   }
@@ -112,6 +147,362 @@ export function extractOllamaContextLength(show: unknown): number | undefined {
     }
   }
   return undefined;
+}
+
+export interface LocalContextProbeResult {
+  /** Effective runtime/loaded context window (or server-configured window when unloaded). */
+  contextWindow?: number;
+  /** Architectural ceiling if distinct from loaded context. */
+  maxContextWindow?: number;
+  /** Source of the detected value. */
+  source?: "ollama_ps" | "ollama_show" | "lmstudio_v0" | "llamacpp_props" | "models_endpoint";
+  /** True when confirmed as currently loaded/allocated on the local server. */
+  isLoaded?: boolean;
+}
+
+function getOrigin(baseUrl: string): string | null {
+  if (!baseUrl) return null;
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+function lookupWithLatestAlias<T>(map: ReadonlyMap<string, T>, id: string): T | undefined {
+  const exact = map.get(id);
+  if (exact !== undefined) return exact;
+  const lower = id.toLowerCase();
+  for (const [k, v] of map) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  const bare = lower.endsWith(":latest") ? lower.slice(0, -7) : `${lower}:latest`;
+  for (const [k, v] of map) {
+    if (k.toLowerCase() === bare) return v;
+  }
+  return undefined;
+}
+
+/**
+ * Parses Ollama `GET /api/ps` payload (`{ models: [{ name, model, context_length }] }`),
+ * which reports the ACTUAL loaded KV-cache context window for running models.
+ */
+export function extractOllamaRunningContextWindows(psPayload: unknown): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!psPayload || typeof psPayload !== "object") return out;
+  const models = (psPayload as { models?: unknown }).models;
+  if (!Array.isArray(models)) return out;
+  for (const item of models) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { name?: unknown; model?: unknown; context_length?: unknown };
+    const ctx = parsePositiveInt(rec.context_length);
+    if (ctx === undefined) continue;
+    for (const key of [rec.name, rec.model]) {
+      if (typeof key === "string" && key.trim()) {
+        out.set(key.trim(), ctx);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Probes Ollama's `GET /api/ps` endpoint to read live loaded `context_length` values.
+ * Returns `{ map, reachable }` so callers know whether the server answered as Ollama.
+ */
+export async function resolveOllamaRunningContextWindows(
+  baseUrl: string,
+): Promise<Map<string, number>> {
+  const origin = getOrigin(baseUrl);
+  if (!origin) return new Map();
+  try {
+    const resp = await fetchWithSsrf(`${origin}/api/ps`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(LOCAL_PROBE_TIMEOUT_MS),
+    });
+    if (!resp.ok) return new Map();
+    return extractOllamaRunningContextWindows(await resp.json().catch(() => null));
+  } catch {
+    return new Map();
+  }
+}
+
+export interface LmStudioModelContext {
+  contextWindow?: number;
+  loadedContextWindow?: number;
+  maxContextWindow?: number;
+  isLoaded: boolean;
+}
+
+/**
+ * Parses LM Studio `/api/v0/models` (`data[].loaded_context_length`, `max_context_length`, `state`)
+ * or `/api/v1/models` (`models[].loaded_instances[0].config.context_length`).
+ */
+export function extractLmStudioContextWindows(payload: unknown): Map<string, LmStudioModelContext> {
+  const out = new Map<string, LmStudioModelContext>();
+  if (!payload || typeof payload !== "object") return out;
+  const rec = payload as { data?: unknown; models?: unknown };
+  const list = Array.isArray(rec.data) ? rec.data : Array.isArray(rec.models) ? rec.models : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    const id = typeof m.id === "string" ? m.id.trim() : typeof m.key === "string" ? m.key.trim() : "";
+    if (!id) continue;
+
+    const loadedInstanceCtx = Array.isArray(m.loaded_instances)
+      ? m.loaded_instances
+          .map((inst) =>
+            inst && typeof inst === "object"
+              ? parsePositiveInt((inst as { config?: { context_length?: unknown }; context_length?: unknown }).config?.context_length ?? (inst as { context_length?: unknown }).context_length)
+              : undefined,
+          )
+          .find((v): v is number => v !== undefined)
+      : undefined;
+
+    const loadedContextWindow =
+      parsePositiveInt(m.loaded_context_length ?? m.loadedContextLength) ?? loadedInstanceCtx;
+    const maxContextWindow = parsePositiveInt(
+      m.max_context_length ?? m.maxContextLength ?? m.context_length ?? m.contextLength,
+    );
+    const isLoaded =
+      m.state === "loaded" ||
+      (Array.isArray(m.loaded_instances) && m.loaded_instances.length > 0) ||
+      loadedContextWindow !== undefined;
+    const contextWindow = isLoaded && loadedContextWindow !== undefined
+      ? loadedContextWindow
+      : (loadedContextWindow ?? maxContextWindow);
+
+    if (contextWindow !== undefined || maxContextWindow !== undefined) {
+      out.set(id, {
+        contextWindow,
+        loadedContextWindow,
+        maxContextWindow,
+        isLoaded,
+      });
+    }
+  }
+  return out;
+}
+
+/** Probes LM Studio `/api/v0/models` (falling back to `/api/v1/models` on 404). */
+export async function resolveLmStudioContextWindows(
+  baseUrl: string,
+): Promise<Map<string, LmStudioModelContext>> {
+  const origin = getOrigin(baseUrl);
+  if (!origin) return new Map();
+  for (const suffix of ["/api/v0/models", "/api/v1/models"]) {
+    try {
+      const resp = await fetchWithSsrf(`${origin}${suffix}`, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(LOCAL_PROBE_TIMEOUT_MS),
+      });
+      if (resp.status === 404) continue;
+      if (!resp.ok) return new Map();
+      const parsed = extractLmStudioContextWindows(await resp.json().catch(() => null));
+      if (parsed.size > 0) return parsed;
+      return new Map();
+    } catch {
+      return new Map();
+    }
+  }
+  return new Map();
+}
+
+/** Parses llama.cpp `GET /props` (`default_generation_settings.n_ctx` / `n_ctx`). */
+export function extractLlamaCppContextWindow(
+  propsPayload: unknown,
+): { contextWindow?: number; modelAlias?: string } {
+  if (!propsPayload || typeof propsPayload !== "object") return {};
+  const p = propsPayload as {
+    default_generation_settings?: { n_ctx?: unknown };
+    n_ctx?: unknown;
+    model_alias?: unknown;
+  };
+  const contextWindow = firstPositiveInt([
+    p.default_generation_settings?.n_ctx,
+    p.n_ctx,
+  ]);
+  const modelAlias = typeof p.model_alias === "string" && p.model_alias.trim()
+    ? p.model_alias.trim()
+    : undefined;
+  return { contextWindow, modelAlias };
+}
+
+/** Probes llama.cpp `GET /props` for the server's active `n_ctx`. */
+export async function resolveLlamaCppContextWindow(
+  baseUrl: string,
+): Promise<{ contextWindow?: number; modelAlias?: string } | undefined> {
+  const origin = getOrigin(baseUrl);
+  if (!origin) return undefined;
+  try {
+    const resp = await fetchWithSsrf(`${origin}/props`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(LOCAL_PROBE_TIMEOUT_MS),
+    });
+    if (!resp.ok) return undefined;
+    const extracted = extractLlamaCppContextWindow(await resp.json().catch(() => null));
+    return extracted.contextWindow ? extracted : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves live runtime/server context windows for local inference servers:
+ * - Ollama: `/api/ps` (active loaded `context_length`) -> `/api/show` (`num_ctx` / `model_info`)
+ * - LM Studio: `/api/v0/models` & `/api/v1/models` (`loaded_context_length` -> `max_context_length`)
+ * - llama.cpp / vLLM / custom local servers: `/props` (`n_ctx`), `/api/v0/models`, `/api/ps`, and optional `/models`
+ */
+export async function resolveLocalContextWindows(opts: {
+  provider?: string;
+  baseUrl: string;
+  modelIds: readonly string[];
+  probeModelsEndpoint?: boolean;
+}): Promise<Map<string, LocalContextProbeResult>> {
+  const out = new Map<string, LocalContextProbeResult>();
+  const { provider, baseUrl, modelIds } = opts;
+  if (!baseUrl || modelIds.length === 0) return out;
+
+  if (provider === "ollama") {
+    const psMap = await resolveOllamaRunningContextWindows(baseUrl);
+    const missing: string[] = [];
+    for (const id of modelIds) {
+      const live = lookupWithLatestAlias(psMap, id);
+      if (live !== undefined) {
+        out.set(id, { contextWindow: live, source: "ollama_ps", isLoaded: true });
+      } else {
+        missing.push(id);
+      }
+    }
+    if (missing.length > 0) {
+      const showMap = await resolveOllamaContextWindows(baseUrl, missing);
+      for (const id of missing) {
+        const win = lookupWithLatestAlias(showMap, id);
+        if (win !== undefined) {
+          out.set(id, { contextWindow: win, maxContextWindow: win, source: "ollama_show", isLoaded: false });
+        }
+      }
+    }
+    return out;
+  }
+
+  if (provider === "lmstudio") {
+    const lmsMap = await resolveLmStudioContextWindows(baseUrl);
+    for (const id of modelIds) {
+      const hit = lookupWithLatestAlias(lmsMap, id);
+      if (hit?.contextWindow) {
+        out.set(id, {
+          contextWindow: hit.contextWindow,
+          maxContextWindow: hit.maxContextWindow,
+          source: "lmstudio_v0",
+          isLoaded: hit.isLoaded,
+        });
+      }
+    }
+    return out;
+  }
+
+  // Generic/custom local OpenAI-compatible servers (llama.cpp, vLLM, SGLang, or custom Ollama/LM Studio URLs).
+  const fetchModelsCaps = async (): Promise<Map<string, number>> => {
+    const map = new Map<string, number>();
+    if (!opts.probeModelsEndpoint) return map;
+    const modelsUrl = resolveModelsUrl(baseUrl);
+    if (!modelsUrl) return map;
+    try {
+      const resp = await fetchWithSsrf(modelsUrl, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(LOCAL_PROBE_TIMEOUT_MS),
+      });
+      if (!resp.ok) return map;
+      const json = (await resp.json().catch(() => null)) as {
+        data?: Array<Record<string, unknown>>;
+        models?: Array<Record<string, unknown>>;
+      } | null;
+      const list = json?.data ?? json?.models ?? [];
+      for (const item of list) {
+        const id = typeof item?.id === "string" ? item.id : undefined;
+        if (!id) continue;
+        const caps = extractCapabilities(item, provider, id);
+        if (caps.contextWindow) map.set(id, caps.contextWindow);
+      }
+    } catch { /* fail soft */ }
+    return map;
+  };
+
+  const [propsInfo, lmsMap, psMap, modelsCaps] = await Promise.all([
+    resolveLlamaCppContextWindow(baseUrl),
+    resolveLmStudioContextWindows(baseUrl),
+    resolveOllamaRunningContextWindows(baseUrl),
+    fetchModelsCaps(),
+  ]);
+
+  const missingForOllamaShow: string[] = [];
+  for (const id of modelIds) {
+    const psHit = lookupWithLatestAlias(psMap, id);
+    if (psHit !== undefined) {
+      out.set(id, { contextWindow: psHit, source: "ollama_ps", isLoaded: true });
+      continue;
+    }
+    const lmsHit = lookupWithLatestAlias(lmsMap, id);
+    if (lmsHit?.contextWindow !== undefined) {
+      out.set(id, {
+        contextWindow: lmsHit.contextWindow,
+        maxContextWindow: lmsHit.maxContextWindow,
+        source: "lmstudio_v0",
+        isLoaded: lmsHit.isLoaded,
+      });
+      continue;
+    }
+    if (propsInfo?.contextWindow !== undefined && (modelIds.length === 1 || !propsInfo.modelAlias || propsInfo.modelAlias === id)) {
+      out.set(id, {
+        contextWindow: propsInfo.contextWindow,
+        source: "llamacpp_props",
+        isLoaded: true,
+      });
+      continue;
+    }
+    const modelCap = lookupWithLatestAlias(modelsCaps, id);
+    if (modelCap !== undefined) {
+      out.set(id, {
+        contextWindow: modelCap,
+        source: "models_endpoint",
+        isLoaded: true,
+      });
+      continue;
+    }
+    missingForOllamaShow.push(id);
+  }
+
+  // If Ollama /api/ps had no running match and nothing else hit, try /api/show only when
+  // the URL looks like Ollama or /api/ps wasn't 404 — wait: avoid extra probes when
+  // props/lms already responded. If nothing responded yet, probe /api/show for single-model lookups.
+  if (missingForOllamaShow.length > 0 && out.size === 0 && !propsInfo && lmsMap.size === 0 && missingForOllamaShow.length <= 4) {
+    const showMap = await resolveOllamaContextWindows(baseUrl, missingForOllamaShow);
+    for (const id of missingForOllamaShow) {
+      const win = lookupWithLatestAlias(showMap, id);
+      if (win !== undefined) {
+        out.set(id, { contextWindow: win, maxContextWindow: win, source: "ollama_show", isLoaded: false });
+      }
+    }
+  }
+
+  return out;
+}
+
+/** Single-model runtime context probe for executor/chat-loop resolution. */
+export async function probeLocalModelContextWindow(opts: {
+  provider?: string;
+  baseUrl: string;
+  modelId: string;
+}): Promise<LocalContextProbeResult | undefined> {
+  if (!opts.baseUrl || !opts.modelId) return undefined;
+  const map = await resolveLocalContextWindows({
+    provider: opts.provider,
+    baseUrl: opts.baseUrl,
+    modelIds: [opts.modelId],
+    probeModelsEndpoint: true,
+  });
+  return map.get(opts.modelId);
 }
 
 /**
@@ -313,20 +704,27 @@ export async function refreshProviderModels(
       return existing;
     }
     const existingById = new Map(existing.map((m) => [m.id, m]));
-    // Ollama reports context lengths only on its native /api/show endpoint —
-    // probe them so truncation and auto-compact have a real window to work with.
-    const ollamaWins = provider === "ollama" ? await resolveOllamaContextWindows(baseUrl, deduped) : undefined;
+    // Probe live runtime context windows for local inference servers
+    // (Ollama /api/ps + /api/show, LM Studio /api/v0/models, llama.cpp /props).
+    const localWins = isLocal
+      ? await resolveLocalContextWindows({ provider, baseUrl, modelIds: deduped })
+      : undefined;
 
     const merged: ProviderModelConfig[] = await Promise.all(
       deduped.map(async (id) => {
         const item = list.find((m) => m?.id === id);
-        const caps = extractCapabilities(item);
+        const caps = extractCapabilities(item, provider, id);
+        const localProbe = localWins?.get(id);
+        const detectedServerCtx =
+          localProbe?.isLoaded && localProbe.contextWindow !== undefined
+            ? localProbe.contextWindow
+            : (caps.contextWindow ?? localProbe?.contextWindow);
         const prev = existingById.get(id);
         // Persist only core capacity facts (contextWindow/maxOutput) from registry; reasoning facts are scoped separately.
         const reg = await lookupModelInRegistry(id, provider, { core: true, nonBlocking: isLocal });
-        const { contextWindow, contextWindowSource } = resolveModelContextWindow(
+        const { contextWindow, serverContextWindow, contextWindowSource } = resolveModelContextWindow(
           prev,
-          caps.contextWindow ?? ollamaWins?.get(id),
+          detectedServerCtx,
           [reg.contextWindow, lookupContextWindow(id)],
         );
         return {
@@ -334,6 +732,7 @@ export async function refreshProviderModels(
           enabled: prev ? prev.enabled : true,
           thinkingLevel: normalizeThinkingLevel(prev?.thinkingLevel),
           contextWindow,
+          ...(serverContextWindow !== undefined ? { serverContextWindow } : {}),
           contextWindowSource,
           maxOutput: caps.maxOutput ?? reg.maxOutput,
           pricing: extractPricing(item) ?? prev?.pricing,

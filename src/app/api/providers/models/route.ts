@@ -9,13 +9,13 @@ import {
   audit,
 } from "@/app/api/_lib/helpers";
 import { encrypt } from "@/lib/encryption";
-import { PROVIDERS, getProvider, isKeylessProvider } from "@/lib/ai/providers";
+import { PROVIDERS, getProvider, isKeylessProvider, isLocalProvider } from "@/lib/ai/providers";
 import { ProviderAuthError, resolveProviderAuth, type ResolvedProviderAuth } from "@/lib/ai/provider-auth";
 import { db } from "@/lib/db";
 import { z } from "zod";
 import { providerIdSchema, thinkingLevelSchema } from "@/lib/validation";
 import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, shouldPersistFetchedModels, type ModelRate, type ProviderModelConfig } from "@/lib/provider-models";
-import { extractCapabilities, extractPricing, extractReasoningCapabilities, resolveOllamaContextWindows } from "@/lib/provider-fetch";
+import { extractCapabilities, extractPricing, extractReasoningCapabilities, resolveLocalContextWindows } from "@/lib/provider-fetch";
 import { normalizeThinkingLevel } from "@/lib/reasoning";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import type { ModelReasoningCapabilities } from "@/lib/reasoning";
@@ -297,9 +297,12 @@ async function fetchProviderModels(
         .map((m) => m?.id)
         .filter((id): id is string => typeof id === "string");
       const deduped = dedupeByIds(ids);
-      // Ollama reports context lengths only on its native /api/show endpoint —
-      // probe them so truncation and auto-compact have a real window to work with.
-      const ollamaWins = provider === "ollama" ? await resolveOllamaContextWindows(activeBaseUrl, deduped) : undefined;
+      const isLocal = isLocalProvider(provider, activeBaseUrl);
+      // Probe live runtime context windows for local servers (Ollama /api/ps + /api/show,
+      // LM Studio /api/v0/models, llama.cpp /props, vLLM/custom /v1/models).
+      const localWins = isLocal
+        ? await resolveLocalContextWindows({ provider, baseUrl: activeBaseUrl, modelIds: deduped })
+        : undefined;
       const models = await Promise.all(
         deduped.map(async (id) => {
           const item = activeList.find((m) => m?.id === id);
@@ -313,7 +316,7 @@ async function fetchProviderModels(
               markResponsesRequired(activeBaseUrl, id);
             }
           }
-          const rawCaps = extractCapabilities(item);
+          const rawCaps = extractCapabilities(item, provider, id);
           const nestedLimits =
             item?.capabilities && typeof item.capabilities === "object"
               ? (item.capabilities as { limits?: Record<string, unknown> }).limits
@@ -326,10 +329,18 @@ async function fetchProviderModels(
             typeof nestedLimits?.max_output_tokens === "number" && nestedLimits.max_output_tokens > 0
               ? nestedLimits.max_output_tokens
               : undefined;
-          const serverCtx = rawCaps.contextWindow ?? nestedCtx ?? ollamaWins?.get(id);
+          const localProbe = localWins?.get(id);
+          // Live loaded runtime context (e.g. Ollama /api/ps, LM Studio loaded_context_length,
+          // llama.cpp /props) takes precedence over static /models architectural ceilings.
+          const serverCtx =
+            localProbe?.isLoaded && localProbe.contextWindow !== undefined
+              ? localProbe.contextWindow
+              : (rawCaps.contextWindow ?? nestedCtx ?? localProbe?.contextWindow);
           const maxOut = rawCaps.maxOutput ?? nestedOut;
-          const reg = serverCtx !== undefined && maxOut !== undefined ? {} : await lookupModelInRegistry(id, provider, { core: true });
-          const cw = serverCtx ?? reg.contextWindow ?? lookupContextWindow(id) ?? (provider === "ollama" || provider === "lmstudio" ? 4096 : undefined);
+          const reg = serverCtx !== undefined && maxOut !== undefined
+            ? {}
+            : await lookupModelInRegistry(id, provider, { core: true, nonBlocking: isLocal });
+          const cw = serverCtx ?? reg.contextWindow ?? lookupContextWindow(id);
           return {
             id,
             name: id,
@@ -442,6 +453,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
 
   // Persist the freshly-fetched id list to the models column (preserving any
   // per-model enabled/thinkingLevel overrides the user previously set).
+  const isLocal = isLocalProvider(provider, auth.baseUrl);
   const existingById = new Map(existing.map((m) => [m.id, m]));
   const merged: ProviderModelConfig[] = await Promise.all(
     result.models.map(async (m) => {
@@ -450,7 +462,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
       // the per-model facts that narrow each model's thinking surface —
       // `reasoning`, `reasoning_options`, `interleaved.field` — see
       // mergeReasoningCapability.
-      const reg = await lookupModelInRegistry(m.id, provider);
+      const reg = await lookupModelInRegistry(m.id, provider, { nonBlocking: isLocal });
       const { contextWindow, serverContextWindow, contextWindowSource } = resolveModelContextWindow(
         prev,
         m.serverContextWindow ?? m.contextWindow,

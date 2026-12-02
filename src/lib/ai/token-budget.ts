@@ -118,11 +118,9 @@ export function trimMessagesToBudget<T extends TokenBudgetMessage>(
     if (isContextSummary(messages[i])) kept.add(i);
   }
 
-  const keptTokens = (set: Set<number>): number => {
-    let t = 0;
-    for (const idx of set) t += tokenFor(messages[idx]);
-    return t;
-  };
+  const tokenCosts = messages.map((m) => tokenFor(m));
+  let runningTokens = 0;
+  for (const idx of kept) runningTokens += tokenCosts[idx];
 
   // A kept assistant tool-call message keeps its trailing tool results
   // (never drop results of a call we're sending). Applies to both protocols:
@@ -132,7 +130,10 @@ export function trimMessagesToBudget<T extends TokenBudgetMessage>(
     if (kept.has(i) && ((messages[i].role === "assistant" && hasToolCalls(messages[i])) || isResponsesCall(messages[i]))) {
       let j = i + 1;
       while (j < messages.length && isToolResult(messages[j])) {
-        kept.add(j);
+        if (!kept.has(j)) {
+          kept.add(j);
+          runningTokens += tokenCosts[j];
+        }
         j += 1;
       }
     }
@@ -159,13 +160,17 @@ export function trimMessagesToBudget<T extends TokenBudgetMessage>(
     }
   }
 
-  // 3. Drop chunks oldest-first until the kept set fits the budget.
+  // 3. Drop chunks oldest-first in O(1) per message until the kept set fits the budget.
   for (const chunk of chunks) {
-    if (keptTokens(kept) <= budget) break;
-    for (const idx of chunk) kept.delete(idx);
+    if (runningTokens <= budget) break;
+    for (const idx of chunk) {
+      if (kept.delete(idx)) {
+        runningTokens -= tokenCosts[idx];
+      }
+    }
   }
 
-  const promptTokens = keptTokens(kept);
+  const promptTokens = runningTokens;
   const trimmed = messages.filter((_, idx) => kept.has(idx));
   const dropped = messages.length - trimmed.length;
 
@@ -245,7 +250,7 @@ export function fitPayloadToBudget(
       // fall into the trim path.
       const promptTokens = measure(current, 0, withTools);
       const maxOut = Math.max(1, Math.min(currentMax, target - promptTokens));
-      if (measure(current, maxOut, withTools) <= target) {
+      if (promptTokens + maxOut <= target) {
         return {
           messages: current,
           maxTokens: maxOut,

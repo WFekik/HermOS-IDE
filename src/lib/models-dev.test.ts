@@ -177,4 +177,23 @@ describe("offline resilience (cooldown & stale cache fallback)", () => {
     });
     expect(res.contextWindow).toBe(32768);
   });
+
+  it("normalizes custom:* provider IDs to custom scope in registry lookup", async () => {
+    await fs.mkdir(path.dirname(CACHE_PATH), { recursive: true });
+    await fs.writeFile(
+      CACHE_PATH,
+      JSON.stringify({
+        ts: Date.now(),
+        entries: [["custom/my-local-model", { contextWindow: 65536, maxOutput: 8192 }]],
+      }),
+      "utf-8",
+    );
+
+    const res = await lookupModelInRegistry("my-local-model", "custom:vllm", {
+      core: true,
+      nonBlocking: true,
+    });
+    expect(res.contextWindow).toBe(65536);
+    expect(res.maxOutput).toBe(8192);
+  });
 });

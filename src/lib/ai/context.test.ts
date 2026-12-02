@@ -16,6 +16,11 @@ import {
   isCompactionMarker,
   extractCompactionSummary,
   resolvePreserveRecentBudget,
+  computeContextBudget,
+  shouldTriggerCompaction,
+  planCompaction,
+  fitCompactionPrompt,
+  runStreamingCompaction,
   TOOL_OUTPUT_CLEARED,
   DEFAULT_CONTEXT_CONFIG,
   type CompactionCutMessage,
@@ -716,5 +721,210 @@ describe("isCompactionMarker & extractCompactionSummary", () => {
     expect(extractCompactionSummary(raw)).toBe("Objective:\nUser greeted.");
     expect(extractCompactionSummary("No tags here")).toBe("No tags here");
     expect(extractCompactionSummary("")).toBe("");
+  });
+});
+
+describe("pruneOldToolOutputs — small/local context window scaling", () => {
+  it("scales protection window proportionally on 8k local models instead of locking at 40k", () => {
+    const toolContent = "word ".repeat(900); // ~900 tokens each
+    const msgs = [
+      { role: "user", content: "start" },
+      { role: "tool", content: toolContent, toolCallId: "t1" },
+      { role: "tool", content: toolContent, toolCallId: "t2" },
+      { role: "tool", content: toolContent, toolCallId: "t3" },
+      { role: "tool", content: toolContent, toolCallId: "t4" },
+      { role: "assistant", content: "working on latest step" },
+    ];
+    // On an 8192 context window (~2867 token protect window), t1 & t2 must be pruned
+    // while recent tool outputs survive.
+    const res = pruneOldToolOutputs(msgs, { contextWindow: 8192 });
+    expect(res.tokensFreed).toBeGreaterThan(0);
+    expect(res.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
+    expect(res.messages[4].content).toBe(toolContent);
+  });
+});
+
+describe("computeContextBudget & shouldTriggerCompaction", () => {
+  it("returns undefined / shouldCompact=false when window is unknown", () => {
+    expect(computeContextBudget({})).toBeUndefined();
+    expect(shouldTriggerCompaction({ currentInputTokens: 50_000 })).toEqual({
+      shouldCompact: false,
+      reason: "none",
+      budget: undefined,
+    });
+  });
+
+  it("reserves output and compaction buffers sensibly on both 8k local and 128k cloud models", () => {
+    const small = computeContextBudget({ contextWindow: 8192, systemTokens: 800 })!;
+    expect(small.usableInputBudget).toBeGreaterThan(4000);
+    expect(small.usableInputBudget).toBeLessThan(8192);
+    expect(small.triggerThresholdTokens).toBeLessThan(small.usableInputBudget);
+    expect(small.preserveRecentTokens).toBeLessThan(small.usableInputBudget);
+
+    const cloud = computeContextBudget({
+      contextWindow: 128_000,
+      maxOutputTokens: 16_384,
+      systemTokens: 4_000,
+    })!;
+    expect(cloud.reservedOutput).toBe(16_384);
+    expect(cloud.usableInputBudget).toBeLessThan(128_000 - 16_384);
+    expect(cloud.triggerThresholdTokens).toBeGreaterThan(70_000);
+  });
+
+  it("distinguishes threshold vs overflow triggers", () => {
+    const budget = computeContextBudget({ contextWindow: 32_768, maxOutputTokens: 4096 })!;
+    expect(
+      shouldTriggerCompaction({
+        currentInputTokens: budget.triggerThresholdTokens - 100,
+        contextWindow: 32_768,
+        maxOutputTokens: 4096,
+      }).reason,
+    ).toBe("none");
+
+    expect(
+      shouldTriggerCompaction({
+        currentInputTokens: budget.triggerThresholdTokens,
+        contextWindow: 32_768,
+        maxOutputTokens: 4096,
+      }).reason,
+    ).toBe("threshold");
+
+    expect(
+      shouldTriggerCompaction({
+        currentInputTokens: budget.usableInputBudget + 500,
+        contextWindow: 32_768,
+        maxOutputTokens: 4096,
+      }).reason,
+    ).toBe("overflow");
+  });
+});
+
+describe("planCompaction & fitCompactionPrompt", () => {
+  it("plans two-stage pruning + tail cut and extracts previous summary", () => {
+    const msgs: CompactionCutMessage[] = [
+      { role: "user", content: "Root objective" },
+      { role: "user", content: '<context_summary compacted="true">\nPrior summary\n</context_summary>' },
+      { role: "assistant", content: "step 1" },
+      { role: "tool", content: "big output ".repeat(2000) },
+      { role: "user", content: "turn 2" },
+      { role: "assistant", content: "reply 2" },
+      { role: "user", content: "turn 3" },
+      { role: "assistant", content: "reply 3" },
+    ];
+    const plan = planCompaction({
+      messages: msgs,
+      contextWindow: 8192,
+      systemTokens: 500,
+    });
+    expect(plan).not.toBeNull();
+    expect(plan!.previousSummary).toBe("Prior summary");
+    expect(plan!.droppedMessages.length).toBeGreaterThanOrEqual(2);
+    expect(plan!.keptTailMessages.length).toBeGreaterThanOrEqual(2);
+    expect(plan!.pruneTokensFreed).toBeGreaterThan(0);
+  });
+
+  it("fits large transcripts dynamically within small maxPromptTokens without dropping the task anchor", () => {
+    const msgs: HistoryMessage[] = [
+      { role: "user", content: "ANCHOR_GOAL: build streaming compaction" },
+    ];
+    for (let i = 0; i < 20; i++) {
+      msgs.push({ role: "assistant", content: `Step ${i}: ` + "detail ".repeat(30) });
+      msgs.push({ role: "tool", content: `Tool result ${i}: ` + "output ".repeat(400) });
+    }
+    const fitted = fitCompactionPrompt({
+      messages: msgs,
+      maxPromptTokens: 2500,
+    });
+    expect(fitted.estimatedTokens).toBeLessThanOrEqual(2500);
+    expect(fitted.transcript).toContain("ANCHOR_GOAL: build streaming compaction");
+    expect(fitted.includedMessages).toBeLessThan(msgs.length);
+    expect(fitted.truncatedForBudget).toBe(true);
+  });
+
+  it("includes >40 short messages when maxPromptTokens is generous (no 40-msg cliff)", () => {
+    const msgs: HistoryMessage[] = Array.from({ length: 55 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `short msg ${i}`,
+    }));
+    const fitted = fitCompactionPrompt({
+      messages: msgs,
+      maxPromptTokens: 64_000,
+    });
+    expect(fitted.includedMessages).toBe(55);
+    expect(fitted.truncatedForBudget).toBe(false);
+  });
+});
+
+describe("runStreamingCompaction", () => {
+  it("streams pruning -> summarizing phases, live deltas, and done callback", async () => {
+    const events: string[] = [];
+    const deltas: string[] = [];
+    const res = await runStreamingCompaction({
+      via: "auto",
+      messages: [
+        { role: "user", content: "Build feature X" },
+        { role: "assistant", content: "Working on X" },
+      ],
+      maxPromptTokens: 16_000,
+      callbacks: {
+        onStart: (e) => events.push(`start:${e.via}:${e.phase}`),
+        onPhase: (e) => events.push(`phase:${e.phase}`),
+        onDelta: (e) => deltas.push(e.content),
+        onDone: (e) => events.push(`done:${e.usedFallback}:${e.summaryText}`),
+      },
+      streamSummary: async (_prompt, onDelta) => {
+        onDelta("## Objective\n");
+        onDelta("- Build feature X");
+        return "## Objective\n- Build feature X";
+      },
+    });
+
+    expect(res.usedFallback).toBe(false);
+    expect(res.summaryText).toBe("## Objective\n- Build feature X");
+    expect(deltas).toEqual(["## Objective\n", "- Build feature X"]);
+    expect(events[0]).toBe("start:auto:pruning");
+    expect(events[1]).toBe("phase:summarizing");
+    expect(events[2]).toContain("done:false:");
+  });
+
+  it("falls back to compactConversation and streams fallback delta when model call fails", async () => {
+    const deltas: string[] = [];
+    let doneUsedFallback = false;
+    const res = await runStreamingCompaction({
+      via: "overflow",
+      messages: [
+        { role: "user", content: "Fix local context detection" },
+        { role: "assistant", content: '{"tool":"read_file","args":{"path":"src/lib/provider-fetch.ts"}}' },
+      ],
+      maxPromptTokens: 16_000,
+      callbacks: {
+        onDelta: (e) => deltas.push(e.content),
+        onDone: (e) => { doneUsedFallback = e.usedFallback; },
+      },
+      streamSummary: async () => {
+        throw new Error("provider 503");
+      },
+    });
+
+    expect(res.usedFallback).toBe(true);
+    expect(doneUsedFallback).toBe(true);
+    expect(res.summaryText).toContain("Fix local context detection");
+    expect(deltas.join("")).toContain("src/lib/provider-fetch.ts");
+  });
+
+  it("does not run fallback when signal is aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const res = await runStreamingCompaction({
+      via: "command",
+      messages: [
+        { role: "user", content: "Hello" },
+        { role: "assistant", content: "World" },
+      ],
+      signal: controller.signal,
+      streamSummary: async () => "should not run",
+    });
+    expect(res.summaryText).toBe("");
+    expect(res.usedFallback).toBe(false);
   });
 });

@@ -63,6 +63,7 @@ export function resetRegistryCache(): void {
 function registryScopeProvider(providerId?: string): string | undefined {
   if (providerId === "nvidia" || providerId === "zen" || providerId === "zen-go") return "custom";
   if (providerId === "copilot") return "github-copilot";
+  if (providerId?.startsWith("custom:")) return "custom";
   return providerId;
 }
 

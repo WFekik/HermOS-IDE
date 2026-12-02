@@ -39,4 +39,15 @@ describe("lookupContextWindow", () => {
   it("should return undefined for invalid numbers", () => {
     expect(lookupContextWindow("model-0k")).toBeUndefined();
   });
+
+  it("should parse colon-delimited Ollama tags and explicit ctx markers without quantization false positives", () => {
+    expect(lookupContextWindow("qwen2.5:7b-32k")).toBe(32000);
+    expect(lookupContextWindow("llama3:128k")).toBe(128000);
+    expect(lookupContextWindow("mistral:1.5m")).toBe(1_500_000);
+    expect(lookupContextWindow("custom-model-ctx32k")).toBe(32000);
+    expect(lookupContextWindow("custom-model-ctx32768")).toBe(32768);
+    expect(lookupContextWindow("custom-model-ctx_16384")).toBe(16384);
+    expect(lookupContextWindow("llama3.1:8b-instruct-q4_K_M")).toBeUndefined();
+    expect(lookupContextWindow("qwen2.5-coder:7b-q8_0")).toBeUndefined();
+  });
 });

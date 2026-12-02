@@ -26,9 +26,15 @@ vi.mock("@/lib/models-dev", () => ({
 }));
 
 import {
+  extractCapabilities,
+  extractLlamaCppContextWindow,
+  extractLmStudioContextWindows,
   extractOllamaContextLength,
+  extractOllamaRunningContextWindows,
   probeLocalEndpoint,
+  probeLocalModelContextWindow,
   refreshProviderModels,
+  resolveLocalContextWindows,
   resolveOllamaContextWindows,
 } from "@/lib/provider-fetch";
 import { lookupModelInRegistry } from "@/lib/models-dev";
@@ -208,5 +214,201 @@ describe("probeLocalEndpoint", () => {
     const res = await probeLocalEndpoint("http://127.0.0.1:1234/v1");
     expect(res.reachable).toBe(false);
     expect(res.error).toContain("ECONNREFUSED");
+  });
+});
+
+describe("extractCapabilities — runtime context precedence & max_tokens separation", () => {
+  it("prioritizes loaded_context_length over architectural max_context_length", () => {
+    const caps = extractCapabilities({
+      id: "qwen2.5-coder",
+      loaded_context_length: 16384,
+      max_context_length: 131072,
+      max_position_embeddings: 131072,
+    });
+    expect(caps.contextWindow).toBe(16384);
+  });
+
+  it("extracts vLLM max_model_len and llama.cpp default_generation_settings.n_ctx", () => {
+    expect(extractCapabilities({ max_model_len: 65536 }).contextWindow).toBe(65536);
+    expect(
+      extractCapabilities({ default_generation_settings: { n_ctx: 24576 }, meta: { n_ctx_train: 131072 } })
+        .contextWindow,
+    ).toBe(24576);
+  });
+
+  it("does not misclassify max_tokens (output cap) as contextWindow", () => {
+    const caps = extractCapabilities({ id: "open-model", max_tokens: 4096 });
+    expect(caps.contextWindow).toBeUndefined();
+    expect(caps.maxOutput).toBe(4096);
+  });
+});
+
+describe("Local runtime extractors (/api/ps, LM Studio /api/v0/models, llama.cpp /props)", () => {
+  it("extracts live Ollama running context lengths from /api/ps", () => {
+    const map = extractOllamaRunningContextWindows({
+      models: [
+        { name: "qwen2.5-coder:7b", model: "qwen2.5-coder:7b", context_length: 32768 },
+        { name: "llama3.2:latest", context_length: 8192 },
+      ],
+    });
+    expect(map.get("qwen2.5-coder:7b")).toBe(32768);
+    expect(map.get("llama3.2:latest")).toBe(8192);
+  });
+
+  it("extracts LM Studio loaded_context_length and max_context_length from v0 and v1 payloads", () => {
+    const v0 = extractLmStudioContextWindows({
+      data: [
+        { id: "loaded-model", state: "loaded", loaded_context_length: 16384, max_context_length: 131072 },
+        { id: "idle-model", state: "not-loaded", max_context_length: 65536 },
+      ],
+    });
+    expect(v0.get("loaded-model")).toEqual({
+      contextWindow: 16384,
+      loadedContextWindow: 16384,
+      maxContextWindow: 131072,
+      isLoaded: true,
+    });
+    expect(v0.get("idle-model")).toEqual({
+      contextWindow: 65536,
+      loadedContextWindow: undefined,
+      maxContextWindow: 65536,
+      isLoaded: false,
+    });
+
+    const v1 = extractLmStudioContextWindows({
+      models: [
+        {
+          key: "qwen3-8b",
+          max_context_length: 40960,
+          loaded_instances: [{ id: "inst-1", config: { context_length: 12288 } }],
+        },
+      ],
+    });
+    expect(v1.get("qwen3-8b")?.contextWindow).toBe(12288);
+    expect(v1.get("qwen3-8b")?.isLoaded).toBe(true);
+  });
+
+  it("extracts llama.cpp /props n_ctx", () => {
+    expect(
+      extractLlamaCppContextWindow({
+        default_generation_settings: { n_ctx: 49152 },
+        model_alias: "qwen3-32b",
+      }),
+    ).toEqual({ contextWindow: 49152, modelAlias: "qwen3-32b" });
+  });
+});
+
+describe("resolveLocalContextWindows & probeLocalModelContextWindow", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("prefers Ollama /api/ps live context over /api/show architectural max", async () => {
+    mocks.fetchWithSsrf.mockImplementation(async (url: string) => {
+      if (url.endsWith("/api/ps")) {
+        return {
+          ok: true,
+          json: async () => ({
+            models: [{ name: "qwen3:8b", context_length: 32768 }],
+          }),
+        };
+      }
+      if (url.endsWith("/api/show")) {
+        return {
+          ok: true,
+          json: async () => ({
+            model_info: { "qwen3.context_length": 131072 },
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const res = await resolveLocalContextWindows({
+      provider: "ollama",
+      baseUrl: "http://localhost:11434/v1",
+      modelIds: ["qwen3:8b", "llama3:8b"],
+    });
+    expect(res.get("qwen3:8b")).toEqual({
+      contextWindow: 32768,
+      source: "ollama_ps",
+      isLoaded: true,
+    });
+    expect(res.get("llama3:8b")).toEqual({
+      contextWindow: 131072,
+      maxContextWindow: 131072,
+      source: "ollama_show",
+      isLoaded: false,
+    });
+  });
+
+  it("probes LM Studio /api/v0/models for loaded_context_length", async () => {
+    mocks.fetchWithSsrf.mockImplementation(async (url: string) => {
+      if (url.endsWith("/api/v0/models")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [{ id: "deepseek-r1-distill", state: "loaded", loaded_context_length: 24576, max_context_length: 131072 }],
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const hit = await probeLocalModelContextWindow({
+      provider: "lmstudio",
+      baseUrl: "http://127.0.0.1:1234/v1",
+      modelId: "deepseek-r1-distill",
+    });
+    expect(hit).toEqual({
+      contextWindow: 24576,
+      maxContextWindow: 131072,
+      source: "lmstudio_v0",
+      isLoaded: true,
+    });
+  });
+
+  it("probes llama.cpp /props and vLLM /v1/models on custom local endpoints", async () => {
+    mocks.fetchWithSsrf.mockImplementation(async (url: string) => {
+      if (url.endsWith("/props")) {
+        return {
+          ok: true,
+          json: async () => ({ default_generation_settings: { n_ctx: 16384 } }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const llamaCppHit = await probeLocalModelContextWindow({
+      provider: "custom:llamacpp",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      modelId: "local-gguf",
+    });
+    expect(llamaCppHit).toEqual({
+      contextWindow: 16384,
+      source: "llamacpp_props",
+      isLoaded: true,
+    });
+
+    mocks.fetchWithSsrf.mockImplementation(async (url: string) => {
+      if (url.endsWith("/v1/models")) {
+        return {
+          ok: true,
+          json: async () => ({ data: [{ id: "vllm-qwen", max_model_len: 65536 }] }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const vllmHit = await probeLocalModelContextWindow({
+      provider: "custom:vllm",
+      baseUrl: "http://localhost:8000/v1",
+      modelId: "vllm-qwen",
+    });
+    expect(vllmHit).toEqual({
+      contextWindow: 65536,
+      source: "models_endpoint",
+      isLoaded: true,
+    });
   });
 });
