@@ -26,7 +26,6 @@ import {
   ShieldCheck,
   Download,
   Terminal,
-  FolderInput,
   Code2,
   MessageSquare,
   Cpu,
@@ -49,14 +48,17 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { SnapshotView } from "@/components/browser/snapshot-view";
 import { ScreenshotDialog } from "@/components/browser/screenshot-dialog";
+import { BrowserDownloadsPopover } from "@/components/browser/downloads-popover";
+import {
+  buildKeyboardInputPayload,
+  getKeyboardModifiers,
+  isComposingKeyEvent,
+  isGlobalIdeShortcut,
+  type KeyboardEventLike,
+} from "@/components/browser/keyboard";
 import {
   browserKeys,
   openBrowser,
@@ -72,7 +74,7 @@ import {
   reloadBrowser,
   fetchScreenshot,
   fetchDownloads,
-  copyDownloadToWorkspace,
+  revealDownload,
   fetchBrowserConsole,
   fetchBrowserRuntime,
   provisionBrowserRuntime,
@@ -82,6 +84,8 @@ import {
   toErrorMessage,
   PRESSABLE_KEYS,
   type ScrollDirection,
+  type BrowserDownloadItem,
+  type BrowserDownloadsResponse,
   type BrowserSession,
   type BrowserRuntimeStatus,
   type BrowserViewportConfig,
@@ -248,26 +252,6 @@ function mapMouseButton(btn: number): "left" | "middle" | "right" | "none" {
   return "none";
 }
 
-function eventModifiers(e: {
-  altKey?: boolean;
-  ctrlKey?: boolean;
-  metaKey?: boolean;
-  shiftKey?: boolean;
-}): number {
-  let mod = 0;
-  if (e.altKey) mod |= 1;
-  if (e.ctrlKey) mod |= 2;
-  if (e.metaKey) mod |= 4;
-  if (e.shiftKey) mod |= 8;
-  return mod;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function safeHttpHref(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
@@ -347,8 +331,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const [textDraft, setTextDraft] = React.useState("");
   const [consoleFeed, setConsoleFeed] = React.useState<string[]>([]);
   const [shotOpen, setShotOpen] = React.useState(false);
+  const [liveDownloadsDir, setLiveDownloadsDir] = React.useState<string | undefined>(undefined);
+  const [viewportFocused, setViewportFocused] = React.useState(false);
 
   const urlInputFocusedRef = React.useRef(false);
+  const urlInputElRef = React.useRef<HTMLInputElement | null>(null);
   const viewportOuterRef = React.useRef<HTMLDivElement | null>(null);
   const viewportRef = React.useRef<HTMLDivElement | null>(null);
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
@@ -358,12 +345,16 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const streamWsRef = React.useRef<WebSocket | null>(null);
   const pendingBitmapRef = React.useRef<{
     bitmap: ImageBitmap;
+    ticket: number;
     seq?: number;
     deviceWidth: number;
     deviceHeight: number;
   } | null>(null);
   const decodeTicketRef = React.useRef(0);
   const paintedTicketRef = React.useRef(0);
+  const isComposingRef = React.useRef(false);
+  const handledKeyEventsRef = React.useRef(new WeakSet<Event>());
+  const inFlightHttpInputRef = React.useRef<Promise<void> | null>(null);
   const frameSrcRef = React.useRef<string>("");
   const pendingFrameSrcRef = React.useRef<string | null>(null);
   const framePaintRafRef = React.useRef<number | null>(null);
@@ -453,10 +444,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     setTextDraft("");
     setRefDraft("");
     setUrlInput(initialUrl ?? "");
+    setLiveDownloadsDir(undefined);
+    setViewportFocused(false);
+    isComposingRef.current = false;
     lastConsoleEntryRef.current = null;
   }, [normalizedSessionKey, initialUrl, clearFrameBuffers]);
 
-  const paintBitmapPending = React.useCallback((ticket?: number) => {
+  const paintBitmapPending = React.useCallback((fallbackTicket?: number) => {
     const canvas = canvasRef.current;
     const pending = pendingBitmapRef.current;
     if (!canvas || !pending) return false;
@@ -469,12 +463,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     }
     const ctx = canvas.getContext("2d", { alpha: false });
     if (ctx) {
-      ctx.imageSmoothingEnabled =
-        canvas.width !== pending.bitmap.width || canvas.height !== pending.bitmap.height;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
       ctx.drawImage(pending.bitmap, 0, 0);
     }
-    if (ticket !== undefined) {
-      paintedTicketRef.current = Math.max(paintedTicketRef.current, ticket);
+    const resolvedTicket = pending.ticket ?? fallbackTicket;
+    if (resolvedTicket !== undefined) {
+      paintedTicketRef.current = Math.max(paintedTicketRef.current, resolvedTicket);
     }
     try {
       pending.bitmap.close();
@@ -518,7 +513,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 /* ignore */
               }
             }
-            pendingBitmapRef.current = { bitmap, seq, deviceWidth, deviceHeight };
+            pendingBitmapRef.current = { bitmap, ticket, seq, deviceWidth, deviceHeight };
             if (framePaintRafRef.current !== null) return;
             const flushCanvasPaint = () => {
               framePaintRafRef.current = null;
@@ -532,6 +527,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             }
           })
           .catch(() => {
+            if (ticket < paintedTicketRef.current) return;
             pendingFrameSrcRef.current = nextSrc;
             if (imgRef.current && imgRef.current.src !== nextSrc) {
               imgRef.current.src = nextSrc;
@@ -650,7 +646,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
               trust?: BrowserTrustTier;
               seq?: number;
               closed?: boolean;
-              file?: { fileName: string; sizeBytes: number; modifiedAt: number };
+              downloadsDir?: string;
+              file?: BrowserDownloadItem;
               entry?: unknown;
               action?: AgentCursorAction;
               x?: number;
@@ -690,8 +687,35 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
               return;
             }
             if (payload.type === "download" && payload.file) {
+              const file = payload.file;
+              const dir = payload.downloadsDir;
+              if (dir) setLiveDownloadsDir(dir);
+              queryClient.setQueryData<BrowserDownloadsResponse>(sessionKeySet.downloads, (cur) => {
+                const prevList = cur?.downloads ?? [];
+                const filtered = prevList.filter((item) => item.fileName !== file.fileName);
+                return {
+                  downloadsDir: dir ?? cur?.downloadsDir,
+                  downloads: [file, ...filtered],
+                };
+              });
               void queryClient.invalidateQueries({ queryKey: sessionKeySet.downloads });
-              toast.success(`Downloaded ${payload.file.fileName}`);
+              const targetHint = file.filePath || dir;
+              toast.success(
+                `Downloaded ${file.fileName}`,
+                targetHint
+                  ? {
+                      description: `Saved to ${targetHint}`,
+                      action: {
+                        label: "Open folder",
+                        onClick: () => {
+                          void revealDownload(file.fileName, normalizedSessionKey).catch((err) =>
+                            toast.error(toErrorMessage(err)),
+                          );
+                        },
+                      },
+                    }
+                  : undefined,
+              );
               return;
             }
             if (payload.type === "console" && payload.entry !== undefined) {
@@ -812,8 +836,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             if (now - lastQualityUpgradeAtRef.current >= 2500) {
               lastQualityUpgradeAtRef.current = now;
               const infoUrl = normalizedSessionKey
-                ? `/api/browser/stream?mode=info&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
-                : "/api/browser/stream?mode=info";
+                ? `/api/browser/stream?mode=info&upgrade=1&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
+                : "/api/browser/stream?mode=info&upgrade=1";
               void fetch(infoUrl).catch(() => {});
             }
           }
@@ -936,11 +960,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     };
   }, [session?.id, normalizedSessionKey, scheduleFramePaint, appendConsoleEntry, clearFrameBuffers]);
 
-  // Dynamic HiDPI viewport resize sync matching actual panel dimensions 1:1
+  // Dynamic HiDPI viewport resize sync matching actual panel dimensions & DPR 1:1
   React.useEffect(() => {
     const outer = viewportOuterRef.current;
     if (!outer || typeof ResizeObserver === "undefined") return;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let dprMql: MediaQueryList | null = null;
 
     const measureAndSync = () => {
       const outerRect = outer.getBoundingClientRect();
@@ -951,10 +976,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         if (prev && prev.width === outerW && prev.height === outerH) return prev;
         return { width: outerW, height: outerH };
       });
-      const rect = outer.getBoundingClientRect();
-      if (rect.width < 320 || rect.height < 240) return;
-      const width = Math.max(320, Math.min(1920, Math.floor(rect.width)));
-      const height = Math.max(240, Math.min(1440, Math.floor(rect.height)));
+      if (outerRect.width < 50 || outerRect.height < 50) return;
+      const width = Math.max(240, Math.min(1920, Math.floor(outerRect.width)));
+      const height = Math.max(200, Math.min(1440, Math.floor(outerRect.height)));
       const deviceScaleFactor =
         typeof window !== "undefined"
           ? Math.min(3, Math.max(1, Number((window.devicePixelRatio || 1).toFixed(2))))
@@ -967,14 +991,35 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       debounceTimer = setTimeout(() => {
         appliedViewportRef.current = nextKey;
         void setBrowserViewport({ width, height, deviceScaleFactor }, normalizedSessionKey).catch(() => {});
-      }, 80);
+      }, 60);
+    };
+
+    const watchDpr = () => {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+      dprMql?.removeEventListener?.("change", onDprChange);
+      const dpr = window.devicePixelRatio || 1;
+      dprMql = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      dprMql.addEventListener?.("change", onDprChange);
+    };
+
+    const onDprChange = () => {
+      measureAndSync();
+      watchDpr();
     };
 
     measureAndSync();
+    watchDpr();
     const ro = new ResizeObserver(measureAndSync);
     ro.observe(outer);
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", measureAndSync);
+    }
     return () => {
       ro.disconnect();
+      dprMql?.removeEventListener?.("change", onDprChange);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("resize", measureAndSync);
+      }
       if (debounceTimer) clearTimeout(debounceTimer);
     };
   }, [session?.id, normalizedSessionKey]);
@@ -1070,7 +1115,26 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           /* fall through to HTTP */
         }
       }
-      void sendBrowserInput(payload, normalizedSessionKey).catch(() => {});
+      if (payload.type === "input_mouse") {
+        void sendBrowserInput(payload, normalizedSessionKey).catch(() => {});
+        return;
+      }
+      const prev = inFlightHttpInputRef.current;
+      let nextPromise: Promise<void>;
+      if (!prev) {
+        // Dispatch immediately so idle keyboard inputs fire synchronously with zero queueing delay.
+        nextPromise = sendBrowserInput(payload, normalizedSessionKey).catch(() => {});
+      } else {
+        nextPromise = prev
+          .then(() => sendBrowserInput(payload, normalizedSessionKey))
+          .catch(() => {});
+      }
+      inFlightHttpInputRef.current = nextPromise;
+      void nextPromise.finally(() => {
+        if (inFlightHttpInputRef.current === nextPromise) {
+          inFlightHttpInputRef.current = null;
+        }
+      });
     },
     [normalizedSessionKey],
   );
@@ -1090,7 +1154,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         y,
         deltaX: Number(e.deltaX.toFixed(2)),
         deltaY: Number(e.deltaY.toFixed(2)),
-        modifiers: eventModifiers(e),
+        modifiers: getKeyboardModifiers(e),
       });
     };
     el.addEventListener("wheel", onWheel, { passive: false });
@@ -1250,18 +1314,30 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     onError: reportError,
   });
 
+  const shouldAutoFocusViewportRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (hasLiveFrame && shouldAutoFocusViewportRef.current && viewportRef.current) {
+      shouldAutoFocusViewportRef.current = false;
+      viewportRef.current.focus({ preventScroll: true });
+    }
+  }, [hasLiveFrame]);
+
   const handleGo = () => {
     const url = normalizeBrowserUrl(urlInput);
     if (!url) {
       toast.error(t("browser_enter_url_error"));
       return;
     }
+    shouldAutoFocusViewportRef.current = true;
+    urlInputElRef.current?.blur();
     setUrlInput(url);
     void openMut.mutate(url);
   };
 
   const handleQuickLink = (host: string) => {
     const normalized = normalizeBrowserUrl(host);
+    shouldAutoFocusViewportRef.current = true;
     setUrlInput(normalized);
     void openMut.mutate(normalized);
   };
@@ -1269,7 +1345,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!session) return;
     const { x, y } = projectCoords(e.clientX, e.clientY);
-    pendingMoveRef.current = { x, y, modifiers: eventModifiers(e) };
+    pendingMoveRef.current = { x, y, modifiers: getKeyboardModifiers(e) };
     if (moveRafRef.current !== null) return;
     const flushMove = () => {
       moveRafRef.current = null;
@@ -1306,7 +1382,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       y,
       button: mapMouseButton(e.button),
       clickCount: e.detail || 1,
-      modifiers: eventModifiers(e),
+      modifiers: getKeyboardModifiers(e),
     });
   };
 
@@ -1320,49 +1396,82 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       y,
       button: mapMouseButton(e.button),
       clickCount: e.detail || 1,
-      modifiers: eventModifiers(e),
+      modifiers: getKeyboardModifiers(e),
     });
   };
 
-  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!session) return;
-    // Preserve global IDE shortcuts (Cmd/Ctrl + K, J, B, L, \, comma, /)
-    const meta = e.metaKey || e.ctrlKey;
-    if (meta && ["k", "j", "b", "l", "\\", ",", "/", "?"].includes(e.key.toLowerCase())) {
-      return;
-    }
-    // Allow paste event to handle Cmd/Ctrl+V cleanly via insert_text
-    if (meta && e.key.toLowerCase() === "v") return;
+  const forwardViewportKey = React.useCallback(
+    (
+      e: KeyboardEventLike & {
+        preventDefault: () => void;
+        stopPropagation: () => void;
+        nativeEvent?: Event;
+      },
+      eventType: "keyDown" | "keyUp",
+      rawEvent?: Event,
+    ) => {
+      if (!session) return;
+      const nativeEvt = rawEvent ?? e.nativeEvent;
+      if (nativeEvt && handledKeyEventsRef.current.has(nativeEvt)) {
+        return;
+      }
+      if (isComposingRef.current || isComposingKeyEvent(e)) {
+        return;
+      }
+      if (isGlobalIdeShortcut(e)) {
+        return;
+      }
+      // Allow paste event to handle Cmd/Ctrl+V cleanly via insert_text
+      if (
+        eventType === "keyDown" &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "v"
+      ) {
+        return;
+      }
+      if (nativeEvt) {
+        handledKeyEventsRef.current.add(nativeEvt);
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchLiveInput(buildKeyboardInputPayload(e, eventType));
+    },
+    [session, dispatchLiveInput],
+  );
 
-    e.preventDefault();
-    e.stopPropagation();
-    const isChar = e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
-    const keyText = isChar ? e.key : e.key === "Enter" ? "\r" : undefined;
-    dispatchLiveInput({
-      type: "input_keyboard",
-      eventType: "keyDown",
-      key: e.key,
-      code: e.code,
-      ...(keyText !== undefined ? { text: keyText, unmodifiedText: keyText } : {}),
-      modifiers: eventModifiers(e),
-    });
+  // Capture-phase listener when the live viewport holds focus so Backspace,
+  // Delete, Tab, Escape, and Arrow keys never leak to host IDE/WebView bindings.
+  React.useEffect(() => {
+    if (!session || !hasLiveFrame || typeof window === "undefined") return;
+    const onCaptureKey = (e: KeyboardEvent) => {
+      if (document.activeElement !== viewportRef.current) return;
+      forwardViewportKey(e, e.type === "keydown" ? "keyDown" : "keyUp", e);
+    };
+    window.addEventListener("keydown", onCaptureKey, true);
+    window.addEventListener("keyup", onCaptureKey, true);
+    return () => {
+      window.removeEventListener("keydown", onCaptureKey, true);
+      window.removeEventListener("keyup", onCaptureKey, true);
+    };
+  }, [session, hasLiveFrame, forwardViewportKey]);
+
+  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    forwardViewportKey(e, "keyDown", e.nativeEvent);
   };
 
   const handleViewportKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!session) return;
-    const meta = e.metaKey || e.ctrlKey;
-    if (meta && ["k", "j", "b", "l", "\\", ",", "/", "?"].includes(e.key.toLowerCase())) {
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    dispatchLiveInput({
-      type: "input_keyboard",
-      eventType: "keyUp",
-      key: e.key,
-      code: e.code,
-      modifiers: eventModifiers(e),
-    });
+    forwardViewportKey(e, "keyUp", e.nativeEvent);
+  };
+
+  const handleViewportCompositionStart = () => {
+    isComposingRef.current = true;
+  };
+
+  const handleViewportCompositionEnd = (e: React.CompositionEvent<HTMLDivElement>) => {
+    isComposingRef.current = false;
+    if (!session || !e.data) return;
+    dispatchLiveInput({ type: "insert_text", text: e.data });
   };
 
   const handleViewportPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
@@ -1370,11 +1479,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     const text = e.clipboardData.getData("text");
     if (!text) return;
     e.preventDefault();
-    void sendBrowserInput({ type: "insert_text", text }, normalizedSessionKey).catch(() => {});
+    e.stopPropagation();
+    dispatchLiveInput({ type: "insert_text", text });
   };
 
   const snapshot = (snapshotQuery.data?.snapshot as string | undefined) ?? "";
   const downloads = downloadsQuery.data?.downloads ?? [];
+  const downloadsDir = downloadsQuery.data?.downloadsDir ?? liveDownloadsDir;
   const runtimeStatus = runtimeQuery.data?.status;
   const anyLoading =
     openMut.isPending ||
@@ -1469,6 +1580,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
               </div>
             )}
             <Input
+              ref={urlInputElRef}
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
               onFocus={() => {
@@ -1528,86 +1640,14 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           )}
 
           {/* Downloads Popover */}
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="relative size-7 rounded-full p-0"
-                disabled={!session}
-                aria-label="Downloads"
-                title="Downloads"
-              >
-                <Download className="size-3.5" />
-                {downloads.length > 0 && (
-                  <span className="absolute -top-0.5 -end-0.5 flex size-3.5 items-center justify-center rounded-full bg-foreground text-[9px] font-mono text-background">
-                    {downloads.length > 9 ? "9+" : downloads.length}
-                  </span>
-                )}
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-72 p-2">
-              <div className="flex items-center justify-between border-b pb-1.5 mb-1.5">
-                <span className="text-xs font-medium">Downloads</span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 px-1.5 text-[10px]"
-                  onClick={() => void downloadsQuery.refetch()}
-                >
-                  Refresh
-                </Button>
-              </div>
-              {downloads.length === 0 ? (
-                <p className="py-4 text-center text-xs text-muted-foreground">
-                  No downloaded files yet.
-                </p>
-              ) : (
-                <ul className="max-h-60 space-y-1 overflow-y-auto">
-                  {downloads.map((d) => {
-                    const dlHref = normalizedSessionKey
-                      ? `/api/browser/downloads/${encodeURIComponent(d.fileName)}?sessionKey=${encodeURIComponent(normalizedSessionKey)}`
-                      : `/api/browser/downloads/${encodeURIComponent(d.fileName)}`;
-                    return (
-                      <li
-                        key={d.fileName}
-                        className="flex items-center justify-between gap-2 rounded border px-2 py-1.5 text-xs"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate font-mono text-[11px]">{d.fileName}</p>
-                          <p className="text-[10px] text-muted-foreground">{formatBytes(d.sizeBytes)}</p>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <a
-                            href={dlHref}
-                            download={d.fileName}
-                            className="inline-flex size-6 items-center justify-center rounded hover:bg-accent"
-                            title="Save to device"
-                          >
-                            <Download className="size-3" />
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void copyDownloadToWorkspace(d.fileName, undefined, normalizedSessionKey)
-                                .then((res) =>
-                                  toast.success(`Saved to workspace: ${res.destPath ?? d.fileName}`),
-                                )
-                                .catch((err) => toast.error(toErrorMessage(err)));
-                            }}
-                            className="inline-flex size-6 items-center justify-center rounded hover:bg-accent"
-                            title="Copy to workspace"
-                          >
-                            <FolderInput className="size-3" />
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </PopoverContent>
-          </Popover>
+          <BrowserDownloadsPopover
+            downloads={downloads}
+            downloadsDir={downloadsDir}
+            sessionKey={normalizedSessionKey}
+            hasSession={Boolean(session)}
+            isFetching={downloadsQuery.isFetching}
+            onRefresh={() => void downloadsQuery.refetch()}
+          />
 
           {chatLayoutMode === "collapsed" && (
             <ToolbarIconButton
@@ -1656,10 +1696,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       {/* Loading bar */}
       {anyLoading && (
         <div
-          className="h-0.5 w-full bg-brand/60 animate-pulse shrink-0"
+          className="h-0.5 w-full overflow-hidden bg-brand/15 shrink-0"
           role="status"
           aria-label={t("browser_action_in_progress")}
-        />
+        >
+          <div className="h-full w-1/3 bg-brand animate-[pulse_1.1s_ease-in-out_infinite] rounded-full" />
+        </div>
       )}
 
       {/* Dismissible navigation / action error banner */}
@@ -1717,7 +1759,14 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 onContextMenu={(e) => e.preventDefault()}
                 onKeyDown={handleViewportKeyDown}
                 onKeyUp={handleViewportKeyUp}
+                onCompositionStart={handleViewportCompositionStart}
+                onCompositionEnd={handleViewportCompositionEnd}
                 onPaste={handleViewportPaste}
+                onFocus={() => setViewportFocused(true)}
+                onBlur={() => {
+                  setViewportFocused(false);
+                  isComposingRef.current = false;
+                }}
                 style={{
                   width: `${fittedViewport.width}px`,
                   height: `${fittedViewport.height}px`,
@@ -1725,13 +1774,17 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   maxHeight: "100%",
                   aspectRatio: `${frameDims.deviceWidth} / ${frameDims.deviceHeight}`,
                 }}
-                className="relative overflow-hidden bg-white select-none cursor-default focus:outline-none"
+                className={cn(
+                  "relative overflow-hidden bg-white select-none cursor-default focus:outline-none transition-shadow duration-150",
+                  viewportFocused && "ring-1 ring-inset ring-brand/30",
+                )}
                 aria-label={`Live browser viewport for ${session.url}`}
               >
                 {canUseBitmapCanvas() ? (
                   <canvas
                     ref={canvasRef}
                     aria-label={session.title || session.url}
+                    style={{ imageRendering: "auto" }}
                     className="block size-full object-contain pointer-events-none"
                   />
                 ) : (
@@ -1740,6 +1793,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                     width={frameDims.deviceWidth}
                     height={frameDims.deviceHeight}
                     alt={session.title || session.url}
+                    style={{ imageRendering: "auto" }}
                     className="block size-full object-contain pointer-events-none"
                     draggable={false}
                   />

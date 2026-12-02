@@ -12,6 +12,12 @@ import {
   projectCursorToViewport,
 } from "./browser-panel";
 import { openBrowser, sendBrowserInput } from "@/components/browser/types";
+import {
+  buildKeyboardInputPayload,
+  isComposingKeyEvent,
+  isGlobalIdeShortcut,
+  resolveVirtualKeyCode,
+} from "@/components/browser/keyboard";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet, apiPost } from "@/lib/api-client";
 
@@ -66,8 +72,10 @@ function renderPanel() {
 }
 
 describe("BrowserPanel Unified Live Preview", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    const { subscribeBrowserEvents } = await import("@/lib/browser-client");
+    vi.mocked(subscribeBrowserEvents).mockImplementation(() => () => {});
     MockEventSource.instances = [];
     vi.stubGlobal("EventSource", MockEventSource);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }))));
@@ -81,6 +89,8 @@ describe("BrowserPanel Unified Live Preview", () => {
 
   afterEach(() => {
     cleanup();
+    MockEventSource.instances = [];
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -735,6 +745,418 @@ describe("BrowserPanel Unified Live Preview", () => {
     const inputHttpCalls = vi.mocked(fetch).mock.calls.filter((c) => c[0] === "/api/browser/input");
     expect(inputHttpCalls).toHaveLength(0);
   });
+
+  it("forwards Backspace/Delete with CDP virtual key codes without double-firing, supports IME composition, and serializes HTTP key input", async () => {
+    let resolveFirstFetch!: () => void;
+    let firstKeyFetchPending = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (body.type === "input_keyboard" && body.key === "Backspace" && firstKeyFetchPending) {
+          firstKeyFetchPending = false;
+          await new Promise<void>((resolve) => {
+            resolveFirstFetch = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      }),
+    );
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-kbd",
+            url: "https://www.google.com",
+            title: "Google",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
+    const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream")!;
+    act(() => {
+      streamEs.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "ZmFrZQ==",
+          metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for https://www.google.com");
+    fireEvent.mouseDown(viewport, { button: 0, clientX: 200, clientY: 200 });
+    expect(document.activeElement).toBe(viewport);
+
+    // 1. Capture-phase native Backspace + Delete while viewport is focused (no double-dispatch)
+    const backspaceEvt = new KeyboardEvent("keydown", {
+      key: "Backspace",
+      code: "Backspace",
+      bubbles: true,
+      cancelable: true,
+    });
+    viewport.dispatchEvent(backspaceEvt);
+    expect(backspaceEvt.defaultPrevented).toBe(true);
+
+    // Second key arrives while first Backspace HTTP fetch is still pending -> queued in order
+    const deleteEvt = new KeyboardEvent("keydown", {
+      key: "Delete",
+      code: "Delete",
+      bubbles: true,
+      cancelable: true,
+    });
+    viewport.dispatchEvent(deleteEvt);
+    expect(deleteEvt.defaultPrevented).toBe(true);
+
+    // Before first fetch resolves, Delete must wait in FIFO queue
+    const kbdPayloadsBeforeResolve = vi
+      .mocked(fetch)
+      .mock.calls.filter((c) => c[0] === "/api/browser/input")
+      .map((c) => JSON.parse((c[1] as { body: string }).body))
+      .filter((p) => p.type === "input_keyboard");
+    expect(kbdPayloadsBeforeResolve).toHaveLength(1);
+    expect(kbdPayloadsBeforeResolve[0]).toMatchObject({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+      nativeVirtualKeyCode: 8,
+    });
+    expect(kbdPayloadsBeforeResolve[0].text).toBeUndefined();
+
+    resolveFirstFetch();
+    await waitFor(() => {
+      const kbdPayloads = vi
+        .mocked(fetch)
+        .mock.calls.filter((c) => c[0] === "/api/browser/input")
+        .map((c) => JSON.parse((c[1] as { body: string }).body))
+        .filter((p) => p.type === "input_keyboard");
+      expect(kbdPayloads).toHaveLength(2);
+      expect(kbdPayloads[1]).toMatchObject({
+        type: "input_keyboard",
+        eventType: "keyDown",
+        key: "Delete",
+        code: "Delete",
+        windowsVirtualKeyCode: 46,
+        nativeVirtualKeyCode: 46,
+      });
+      expect(kbdPayloads[1].text).toBeUndefined();
+    });
+
+    // 2. IME composition ignores intermediate keyDown and commits via insert_text
+    fireEvent.compositionStart(viewport);
+    fireEvent.keyDown(viewport, { key: "a", code: "KeyA" });
+    fireEvent.compositionEnd(viewport, { data: "日本語" });
+
+    await waitFor(() => {
+      const calls = vi
+        .mocked(fetch)
+        .mock.calls.filter((c) => c[0] === "/api/browser/input")
+        .map((c) => JSON.parse((c[1] as { body: string }).body));
+      expect(calls).toContainEqual({ type: "insert_text", text: "日本語" });
+      expect(calls.some((c) => c.type === "input_keyboard" && c.key === "a")).toBe(false);
+    });
+  });
+
+  it("renders crisp HiDPI frames onto canvas with high-quality smoothing and requests PNG upgrade on JPEG frames", async () => {
+    const drawImage = vi.fn();
+    const ctxMock = {
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: "low" as ImageSmoothingQuality,
+      drawImage,
+      clearRect: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctxMock as any);
+
+    const mockBitmap = { width: 1600, height: 1000, close: vi.fn() };
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(mockBitmap));
+
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static instances: MockWebSocket[] = [];
+      readyState = 0;
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        MockWebSocket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = MockWebSocket.OPEN;
+          this.onopen?.();
+        });
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: string) => {
+        if (input.includes("mode=info")) {
+          return new Response(
+            JSON.stringify({ port: 49334, wsUrl: "ws://127.0.0.1:49334/?pacing=ack&maxFps=0" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      }),
+    );
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-hidpi",
+            url: "https://example.com",
+            title: "Example",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const ws = MockWebSocket.instances[0];
+
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 12,
+          data: "/9j/ZmFrZWpwZWc=",
+          metadata: { deviceWidth: 800, deviceHeight: 500 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for https://example.com");
+    const canvas = viewport.querySelector("canvas") as HTMLCanvasElement;
+    expect(canvas).toBeTruthy();
+
+    await waitFor(() => {
+      expect(drawImage).toHaveBeenCalledWith(mockBitmap, 0, 0);
+    });
+    expect(canvas.width).toBe(1600);
+    expect(canvas.height).toBe(1000);
+    expect(ctxMock.imageSmoothingEnabled).toBe(true);
+    expect(ctxMock.imageSmoothingQuality).toBe("high");
+    expect(ws.sent).toContain(JSON.stringify({ type: "ack", seq: 12 }));
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/browser/stream?mode=info&upgrade=1");
+  });
+
+  it("displays real OS Downloads directory, live SSE download toast, and quick actions (open / open folder / copy path / copy to workspace)", async () => {
+    const { subscribeBrowserEvents } = await import("@/lib/browser-client");
+    let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
+    vi.mocked(subscribeBrowserEvents).mockImplementation((onEvt) => {
+      emitBrowserEvent = onEvt;
+      return () => {};
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-dl",
+            url: "https://example.com/files",
+            title: "Files",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) {
+        return {
+          downloadsDir: "C:\\Users\\Test\\Downloads",
+          downloads: [
+            {
+              fileName: "report.pdf",
+              filePath: "C:\\Users\\Test\\Downloads\\report.pdf",
+              sizeBytes: 2048,
+              modifiedAt: 1700000000000,
+              state: "completed",
+            },
+          ],
+        } as any;
+      }
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    vi.mocked(apiPost).mockResolvedValue({ ok: true } as any);
+
+    renderPanel();
+
+    const trigger = await screen.findByTestId("browser-downloads-trigger");
+    await waitFor(() => expect(trigger.textContent).toContain("1"));
+
+    // Emit SSE download event -> updates badge & shows actionable toast with OS path
+    act(() => {
+      emitBrowserEvent?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({
+            type: "download",
+            sessionKey: "u1",
+            downloadsDir: "C:\\Users\\Test\\Downloads",
+            file: {
+              fileName: "archive.zip",
+              filePath: "C:\\Users\\Test\\Downloads\\archive.zip",
+              sizeBytes: 4096,
+              modifiedAt: 1700000005000,
+              state: "completed",
+            },
+          }),
+        }),
+      );
+    });
+
+    expect(vi.mocked(toast.success)).toHaveBeenCalledWith(
+      "Downloaded archive.zip",
+      expect.objectContaining({
+        description: "Saved to C:\\Users\\Test\\Downloads\\archive.zip",
+      }),
+    );
+
+    // Open popover and verify OS Downloads directory + Open / Folder / Copy path / Copy to workspace
+    fireEvent.click(trigger);
+
+    const dirEl = await screen.findByTestId("browser-downloads-dir");
+    expect(dirEl.textContent).toBe("C:\\Users\\Test\\Downloads");
+
+    fireEvent.click(screen.getByLabelText("Open report.pdf"));
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/downloads",
+        { action: "open", fileName: "report.pdf" },
+      );
+    });
+
+    fireEvent.click(screen.getByLabelText("Open folder for report.pdf"));
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/downloads",
+        { action: "reveal", fileName: "report.pdf" },
+      );
+    });
+
+    fireEvent.click(screen.getByLabelText("Copy path for report.pdf"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("C:\\Users\\Test\\Downloads\\report.pdf");
+    });
+
+    fireEvent.click(screen.getByLabelText("Copy downloads folder path"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("C:\\Users\\Test\\Downloads");
+    });
+
+    fireEvent.click(screen.getByLabelText("Open downloads folder"));
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/downloads",
+        { action: "reveal" },
+      );
+    });
+  });
+
+  it("reports clamped HiDPI viewport dimensions and deviceScaleFactor via ResizeObserver", async () => {
+    const origDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 1.5, configurable: true });
+    class MockResizeObserver {
+      private cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+      }
+      observe() {
+        this.cb();
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 280,
+      height: 520,
+      left: 0,
+      top: 0,
+      right: 280,
+      bottom: 520,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-dpr",
+            url: "https://example.com",
+            title: "Example",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+    vi.mocked(apiPost).mockResolvedValue({ ok: true } as any);
+
+    renderPanel();
+
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith("/api/browser/viewport", {
+        width: 280,
+        height: 520,
+        deviceScaleFactor: 1.5,
+      });
+    });
+
+    Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
+  });
 });
 
 describe("computeFittedViewportDimensions", () => {
@@ -875,6 +1297,7 @@ describe("AgentCursorOverlay & projectCursorToViewport", () => {
       return () => {};
     });
 
+    MockEventSource.instances = [];
     vi.stubGlobal("EventSource", MockEventSource);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }))));
 
@@ -955,5 +1378,59 @@ describe("AgentCursorOverlay & projectCursorToViewport", () => {
     expect(screen.getByTestId("agent-cursor-ripple")).toBeTruthy();
     expect(panelRenders).toBe(rendersBeforeCursor);
     expect(sessionGetCount).toBe(sessionCallsBeforeCursor);
+  });
+});
+
+describe("browser keyboard helpers", () => {
+  it("maps Backspace, Delete, Enter, Tab, Navigation keys, Shortcuts, and AltGraph accurately", () => {
+    expect(buildKeyboardInputPayload({ key: "Backspace", code: "Backspace" }, "keyDown")).toEqual({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+      nativeVirtualKeyCode: 8,
+      modifiers: 0,
+    });
+    expect(buildKeyboardInputPayload({ key: "Delete", code: "Delete" }, "keyDown")).toEqual({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Delete",
+      code: "Delete",
+      windowsVirtualKeyCode: 46,
+      nativeVirtualKeyCode: 46,
+      modifiers: 0,
+    });
+    expect(buildKeyboardInputPayload({ key: "Enter", code: "Enter" }, "keyDown")).toMatchObject({
+      windowsVirtualKeyCode: 13,
+      text: "\r",
+      unmodifiedText: "\r",
+    });
+    expect(buildKeyboardInputPayload({ key: "Tab", code: "Tab" }, "keyDown")).toMatchObject({
+      windowsVirtualKeyCode: 9,
+      text: "\t",
+      unmodifiedText: "\t",
+    });
+    expect(buildKeyboardInputPayload({ key: "a", code: "KeyA", ctrlKey: true }, "keyDown")).toEqual({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "a",
+      code: "KeyA",
+      windowsVirtualKeyCode: 65,
+      nativeVirtualKeyCode: 65,
+      modifiers: 2,
+    });
+    expect(
+      buildKeyboardInputPayload({ key: "@", code: "Digit0", ctrlKey: true, altKey: true }, "keyDown"),
+    ).toMatchObject({
+      text: "@",
+      unmodifiedText: "@",
+      modifiers: 3,
+    });
+    expect(resolveVirtualKeyCode("ArrowLeft", "ArrowLeft")).toBe(37);
+    expect(resolveVirtualKeyCode("Escape", "Escape")).toBe(27);
+    expect(isGlobalIdeShortcut({ key: "k", ctrlKey: true })).toBe(true);
+    expect(isGlobalIdeShortcut({ key: "a", ctrlKey: true })).toBe(false);
+    expect(isComposingKeyEvent({ key: "Process", code: "KeyA", isComposing: false })).toBe(true);
   });
 });

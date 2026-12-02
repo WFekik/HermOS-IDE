@@ -73,11 +73,15 @@ export interface BrowserCloseResponse {
 
 export interface BrowserDownloadItem {
   fileName: string;
+  filePath?: string;
   sizeBytes: number;
   modifiedAt: number;
+  url?: string;
+  state?: "completed" | "in_progress" | "failed";
 }
 
 export interface BrowserDownloadsResponse {
+  downloadsDir?: string;
   downloads: BrowserDownloadItem[];
 }
 
@@ -130,7 +134,12 @@ export type BrowserInputPayload =
       code?: string;
       text?: string;
       unmodifiedText?: string;
+      windowsVirtualKeyCode?: number;
+      nativeVirtualKeyCode?: number;
       modifiers?: number;
+      autoRepeat?: boolean;
+      isKeypad?: boolean;
+      location?: number;
     }
   | {
       type: "insert_text";
@@ -337,6 +346,35 @@ export async function copyDownloadToWorkspace(
       ),
     ),
     "Failed to copy downloaded file to workspace.",
+  );
+}
+
+export async function openDownload(
+  fileName: string,
+  sessionKey?: string | null,
+): Promise<{ ok: boolean; error?: string; fileName?: string; filePath?: string }> {
+  return assertBrowserOk(
+    await apiPost<{ ok: boolean; error?: string; fileName?: string; filePath?: string }>(
+      "/api/browser/downloads",
+      withSessionBody({ action: "open", fileName }, sessionKey),
+    ),
+    "Failed to open downloaded file.",
+  );
+}
+
+export async function revealDownload(
+  fileName?: string,
+  sessionKey?: string | null,
+): Promise<{ ok: boolean; error?: string; filePath?: string; downloadsDir?: string }> {
+  return assertBrowserOk(
+    await apiPost<{ ok: boolean; error?: string; filePath?: string; downloadsDir?: string }>(
+      "/api/browser/downloads",
+      withSessionBody(
+        { action: "reveal", ...(fileName ? { fileName } : {}) },
+        sessionKey,
+      ),
+    ),
+    "Failed to open downloads folder.",
   );
 }
 
