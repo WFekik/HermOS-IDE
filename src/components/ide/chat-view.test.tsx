@@ -207,4 +207,43 @@ describe("ChatView", () => {
     expect(screen.queryByTestId("live-compaction-banner")).toBeNull();
     expect(screen.getByText("Context Compacted")).toBeTruthy();
   });
+
+  it("shows Queued badge, enables Edit while streaming, and cancels queued message via store", async () => {
+    const cancelSpy = vi.fn(async () => true);
+    useAppStore.setState({
+      activeConversationId: "conv-q-ui",
+      streamingStateByConversation: {
+        "conv-q-ui": { isStreaming: true, streamingMessageId: "asst-live" },
+      },
+      messages: [
+        {
+          id: "msg-queued-1",
+          role: "user",
+          content: "Queued follow-up",
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      queuedMessagesByConversation: {
+        "conv-q-ui": [
+          {
+            id: "msg-queued-1",
+            conversationId: "conv-q-ui",
+            text: "Queued follow-up",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+      cancelQueuedMessage: cancelSpy,
+    });
+
+    render(<ChatView />);
+    expect(screen.getByText("Queued")).toBeTruthy();
+    const editBtn = screen.getByRole("button", { name: "Edit" }) as HTMLButtonElement;
+    expect(editBtn.disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel queued message" }));
+    await waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledWith("conv-q-ui", "msg-queued-1");
+    });
+  });
 });

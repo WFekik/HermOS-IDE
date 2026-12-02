@@ -57,6 +57,15 @@ function isValidOfficePath(value: unknown): value is string {
  * Keyed by conversationId — at most one live stream per conversation.
  */
 export const activeStreamControllers: Map<string, AbortController> = new Map();
+const stopRefreshTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+
+function cancelStopRefreshTimer(conversationId: string): void {
+  const timer = stopRefreshTimers.get(conversationId);
+  if (timer) {
+    clearTimeout(timer);
+    stopRefreshTimers.delete(conversationId);
+  }
+}
 
 // High-performance streaming batch buffers (single-rAF throttled to 60fps
 // when visible, low-rate fallback when tab is hidden). Module-level so every
@@ -275,11 +284,20 @@ function stopChatStream(conversationId?: string): void {
     useAppStore.getState().setQuestionPrompt(null, conversationId);
     useAppStore.getState().setPermissionPrompt(null, conversationId);
     apiPost("/api/agents/chat/stop", { conversationId })
-      .then(() => { void useAppStore.getState().refreshMessages(conversationId); })
+      .then(() => {
+        if (!activeStreamControllers.has(conversationId)) {
+          void useAppStore.getState().refreshMessages(conversationId);
+        }
+      })
       .catch(() => {});
-    setTimeout(() => {
-      void useAppStore.getState().refreshMessages(conversationId);
+    cancelStopRefreshTimer(conversationId);
+    const timer = setTimeout(() => {
+      stopRefreshTimers.delete(conversationId);
+      if (!activeStreamControllers.has(conversationId)) {
+        void useAppStore.getState().refreshMessages(conversationId);
+      }
     }, 2500);
+    stopRefreshTimers.set(conversationId, timer);
     return;
   }
 
@@ -1027,6 +1045,7 @@ function useChatStreamActionsInternal(
     if (!convId) return;
     // Allow parallel streams for different conversations
     if (activeStreamControllers.has(convId)) return;
+    cancelStopRefreshTimer(convId);
 
     const store = useAppStore.getState();
     onErrorRef.current?.(null);
@@ -1050,7 +1069,7 @@ function useChatStreamActionsInternal(
         createdAt: new Date().toISOString(),
         ...(opts?.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
       };
-      store.appendUserMessage(userMsg);
+      store.appendUserMessage(userMsg, convId);
       req.messageId = userMsgId;
     }
 
@@ -1142,8 +1161,7 @@ function useChatStreamActionsInternal(
     // button's checkpoint check has up-to-date data when it becomes enabled.
     try {
       const st = useAppStore.getState();
-      const cid = st.activeConversationId;
-      if (cid) await st.refreshCheckpoints(cid);
+      await st.refreshCheckpoints(convId);
     } catch (e) { console.warn("[HermOS] post-stream checkpoint refresh failed:", e); }
 
     try {
@@ -1177,6 +1195,7 @@ function useChatStreamActionsInternal(
   const regenerate = useCallback(
     async (conversationId: string, messageId: string): Promise<void> => {
       if (activeStreamControllers.has(conversationId)) return;
+      cancelStopRefreshTimer(conversationId);
       onErrorRef.current?.(null);
       const store = useAppStore.getState();
       store.setStreamError(null);

@@ -1,18 +1,80 @@
 import { NextRequest } from "next/server";
+import { z } from "zod";
 import { requireUser } from "@/lib/session";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { queueMessageSchema } from "@/lib/validation";
-import { enqueueUserTurn } from "@/lib/ai/user-queue";
+import {
+  enqueueUserTurn,
+  hasQueuedUserTurn,
+  removeQueuedUserTurn,
+} from "@/lib/ai/user-queue";
 import { parseMentions } from "@/lib/mentions";
 import {
   buildMentionContext,
   extractAttachmentPreview,
   resolveAttachments,
 } from "@/lib/ai/executor";
+import { isAgentRunning } from "@/lib/agent-abort";
 import { withErrorHandler, parseJson, ok, apiError } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
+
+const queueEditSchema = z.object({
+  conversationId: z.string().trim().min(1).max(64),
+  messageId: z.string().trim().uuid(),
+  message: z.string().trim().min(1).max(200000),
+});
+
+const queueCancelSchema = z.object({
+  conversationId: z.string().trim().min(1).max(64),
+  messageId: z.string().trim().uuid(),
+});
+
+async function buildQueueContent(
+  userId: string,
+  conversationId: string,
+  message: string,
+  attachmentIds: string[],
+): Promise<{ augmentedMessage: string; attachmentsJson: string | null }> {
+  const resolvedAtts = await resolveAttachments(attachmentIds, userId, conversationId);
+  const mentions = parseMentions(message);
+  let augmentedMessage = message;
+  if (mentions.length > 0) {
+    const { contextBlock } = await buildMentionContext(userId, mentions);
+    if (contextBlock) {
+      augmentedMessage = contextBlock + "\n\n" + message;
+    }
+  }
+  if (resolvedAtts.length > 0) {
+    const previews = resolvedAtts.map((a) => extractAttachmentPreview(a));
+    augmentedMessage += "\n\n## Attached files\n" + previews.join("\n\n");
+  }
+  const attachmentsJson = resolvedAtts.length > 0
+    ? JSON.stringify(resolvedAtts.map((a) => ({ id: a.id, name: a.name, type: a.type, size: a.size })))
+    : null;
+  return { augmentedMessage, attachmentsJson };
+}
+
+async function hasSubsequentAssistantResponse(
+  conversationId: string,
+  msg: { id: string; createdAt: Date },
+): Promise<boolean> {
+  const later = await db.message.findMany({
+    where: {
+      conversationId,
+      role: "assistant",
+      createdAt: { gte: msg.createdAt },
+    },
+    select: { id: true, createdAt: true, content: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+  });
+  return later.some(
+    (m) =>
+      (m.createdAt.getTime() > msg.createdAt.getTime() || m.id > msg.id) &&
+      m.content.trim().length > 0,
+  );
+}
 
 /**
  * POST /api/agents/chat/queue
@@ -56,22 +118,12 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   // will actually see: @file:<path> context inlined, attachment previews
   // appended. The @agent systemPromptOverride cannot apply — the running run
   // already built its system prompt.
-  const resolvedAtts = await resolveAttachments(attachmentIds ?? [], user.id, conversationId);
-  const mentions = parseMentions(message);
-  let augmentedMessage = message;
-  if (mentions.length > 0) {
-    const { contextBlock } = await buildMentionContext(user.id, mentions);
-    if (contextBlock) {
-      augmentedMessage = contextBlock + "\n\n" + message;
-    }
-  }
-  if (resolvedAtts.length > 0) {
-    const previews = resolvedAtts.map((a) => extractAttachmentPreview(a));
-    augmentedMessage += "\n\n## Attached files\n" + previews.join("\n\n");
-  }
-  const attachmentsJson = resolvedAtts.length > 0
-    ? JSON.stringify(resolvedAtts.map((a) => ({ id: a.id, name: a.name, type: a.type, size: a.size })))
-    : null;
+  const { augmentedMessage, attachmentsJson } = await buildQueueContent(
+    user.id,
+    conversationId,
+    message,
+    attachmentIds ?? [],
+  );
 
   // Persist the user turn as a real row so the running loop's delta history
   // fetch sees it next iteration and the transcript reflects it immediately.
@@ -112,4 +164,120 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   }
 
   return ok({ queued: true, messageId });
+});
+
+/**
+ * PATCH /api/agents/chat/queue
+ * Edit a queued user message while it is still pending (not yet picked up by
+ * the running executor or fallback-dispatched).
+ */
+export const PATCH = withErrorHandler(async (req: NextRequest) => {
+  const user = await requireUser();
+  const body = await parseJson<unknown>(req);
+  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
+
+  const limited = await withRateLimit(req, `chat:${user.id}`, RATE_LIMITS.chat);
+  if (limited) return limited;
+
+  const parsed = queueEditSchema.safeParse(body);
+  if (!parsed.success) {
+    return apiError("Invalid queue edit request.", 400, { details: parsed.error.flatten() });
+  }
+  const { conversationId, messageId, message } = parsed.data;
+
+  const conversation = await db.conversation.findUnique({
+    where: { id: conversationId },
+    select: { userId: true },
+  });
+  if (!conversation || conversation.userId !== user.id) {
+    return apiError("Conversation not found.", 404);
+  }
+
+  const existing = await db.message.findUnique({
+    where: { id: messageId },
+    select: { id: true, conversationId: true, role: true, attachments: true, createdAt: true },
+  });
+  if (!existing || existing.conversationId !== conversationId || existing.role !== "user") {
+    return apiError("Queued message not found.", 404);
+  }
+
+  if (
+    (isAgentRunning(conversationId) && !hasQueuedUserTurn(user.id, conversationId, messageId)) ||
+    (await hasSubsequentAssistantResponse(conversationId, existing))
+  ) {
+    return apiError("Queued message is already being processed.", 409);
+  }
+
+  let existingAttachmentIds: string[] = [];
+  if (existing.attachments) {
+    try {
+      const parsedAtts = JSON.parse(existing.attachments) as Array<{ id?: string }>;
+      if (Array.isArray(parsedAtts)) {
+        existingAttachmentIds = parsedAtts.map((a) => a.id).filter((id): id is string => typeof id === "string");
+      }
+    } catch {
+      existingAttachmentIds = [];
+    }
+  }
+
+  const { augmentedMessage } = await buildQueueContent(
+    user.id,
+    conversationId,
+    message,
+    existingAttachmentIds,
+  );
+
+  await db.message.update({
+    where: { id: messageId },
+    data: { content: augmentedMessage },
+  });
+
+  return ok({ updated: true, messageId, content: augmentedMessage });
+});
+
+/**
+ * DELETE /api/agents/chat/queue
+ * Cancel a queued user message if it has not been drained by the executor yet.
+ */
+export const DELETE = withErrorHandler(async (req: NextRequest) => {
+  const user = await requireUser();
+  const body = await parseJson<unknown>(req);
+  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
+
+  const limited = await withRateLimit(req, `chat:${user.id}`, RATE_LIMITS.chat);
+  if (limited) return limited;
+
+  const parsed = queueCancelSchema.safeParse(body);
+  if (!parsed.success) {
+    return apiError("Invalid queue cancel request.", 400, { details: parsed.error.flatten() });
+  }
+  const { conversationId, messageId } = parsed.data;
+
+  const conversation = await db.conversation.findUnique({
+    where: { id: conversationId },
+    select: { userId: true },
+  });
+  if (!conversation || conversation.userId !== user.id) {
+    return apiError("Conversation not found.", 404);
+  }
+
+  const existing = await db.message.findUnique({
+    where: { id: messageId },
+    select: { id: true, conversationId: true, role: true, createdAt: true },
+  });
+  if (!existing || existing.conversationId !== conversationId || existing.role !== "user") {
+    removeQueuedUserTurn(user.id, conversationId, messageId);
+    return ok({ cancelled: true, messageId });
+  }
+
+  const removedFromQueue = removeQueuedUserTurn(user.id, conversationId, messageId);
+  if (
+    (!removedFromQueue && isAgentRunning(conversationId)) ||
+    (await hasSubsequentAssistantResponse(conversationId, existing))
+  ) {
+    return apiError("Queued message is already being processed.", 409);
+  }
+
+  await db.message.delete({ where: { id: messageId } });
+  return ok({ cancelled: true, messageId });
 });

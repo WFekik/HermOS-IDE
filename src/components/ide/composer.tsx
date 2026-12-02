@@ -274,6 +274,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
   const [modeOpen, setModeOpen] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [attachments, setAttachments] = React.useState<AttachPreview[]>([]);
+  const submittingRef = React.useRef(false);
   const attachmentsRef = React.useRef<AttachPreview[]>([]);
   React.useEffect(() => {
     attachmentsRef.current = attachments;
@@ -399,7 +400,9 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
 
   const submit = async () => {
     const value = text.trim();
-    if ((!value && attachments.length === 0) || disabled) return;
+    if ((!value && attachments.length === 0) || disabled || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
 
     // A1 — guard: default provider "puter" requires a key; new users otherwise
     // see a cryptic streaming error. Check before any upload/queue.
@@ -426,6 +429,29 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     }
 
     if (isEditMode && editingMessageId) {
+      const msgId = editingMessageId;
+      const cid = activeConversationId;
+      const isQueuedEdit = Boolean(
+        cid && (useAppStore.getState().queuedMessagesByConversation[cid] ?? []).some((q) => q.id === msgId),
+      );
+      if (isQueuedEdit && cid) {
+        if (!value) return;
+        const ok = await useAppStore.getState().editQueuedMessage(cid, msgId, value);
+        if (ok) {
+          if (syncTimerRef.current) {
+            clearTimeout(syncTimerRef.current);
+            syncTimerRef.current = null;
+          }
+          lastSyncedRef.current = "";
+          textRef.current = "";
+          setTextState("");
+          toast.success(t("edit_saved_regenerated"));
+          requestAnimationFrame(() => {
+            if (taRef.current) taRef.current.style.height = "auto";
+          });
+        }
+        return;
+      }
       if (isStreaming) {
         // Edits interrupt the run and regenerate — they can't be queued.
         // Stop first, then save the edit. The Stop button stays visible
@@ -433,8 +459,9 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
         toast.info(t("stop_run_before_edit"));
         return;
       }
-      const msgId = editingMessageId;
+      if (!value) return;
       try {
+        const attachmentIds = targetEditMsg?.attachments?.map((a) => a.id).filter(Boolean);
         await commitMessageEdit(msgId, value, {
           activeConversationId,
           selectedProvider,
@@ -442,6 +469,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
           composerMode,
           systemPrompt,
           mcpServers,
+          attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
           updateMessageContent,
           removeMessagesAfter,
           setEditingMessageId,
@@ -450,10 +478,19 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
           stop,
           noActiveConversationText: t("no_active_conversation"),
         });
-        toast.success(t("edit_saved_regenerated"));
+        if (!useAppStore.getState().rateLimitRetry && !useAppStore.getState().streamError) {
+          toast.success(t("edit_saved_regenerated"));
+        }
       } catch {
         toast.error(t("failed_save_edit"));
       } finally {
+        if (syncTimerRef.current) {
+          clearTimeout(syncTimerRef.current);
+          syncTimerRef.current = null;
+        }
+        lastSyncedRef.current = "";
+        textRef.current = "";
+        setTextState("");
         requestAnimationFrame(() => {
           if (taRef.current) taRef.current.style.height = "auto";
         });
@@ -554,6 +591,9 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     requestAnimationFrame(() => {
       if (taRef.current) taRef.current.style.height = "auto";
     });
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   const cancelEdit = () => {
@@ -1201,6 +1241,17 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
                     // With a draft, a Queue button sits next to it; the
                     // draft becomes the next iteration's user turn.
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {hasDraft && isEditMode && (
+                        <Button
+                          size="sm"
+                          className="size-7 p-0 rounded-lg bg-brand hover:bg-brand/90 text-brand-foreground transition-all text-xs font-medium shrink-0 flex items-center justify-center shadow-2xs"
+                          onClick={() => void submit()}
+                          title={t("save_edit")}
+                          aria-label={t("save_edit")}
+                        >
+                          <Pencil className="size-3.5" />
+                        </Button>
+                      )}
                       {hasDraft && !isEditMode && (
                         <Button
                           size="sm"
@@ -1610,8 +1661,9 @@ async function commitMessageEdit(
     composerMode: import("@/lib/types").AgentMode;
     systemPrompt: string;
     mcpServers: import("@/lib/types").McpServerDTO[];
-    updateMessageContent: (id: string, c: string) => void;
-    removeMessagesAfter: (id: string) => void;
+    attachmentIds?: string[];
+    updateMessageContent: (id: string, c: string, conversationId?: string) => void;
+    removeMessagesAfter: (id: string, conversationId?: string) => void;
     setEditingMessageId: (id: string | null) => void;
     setComposerDraft: (s: string) => void;
     stream: (
@@ -1629,22 +1681,29 @@ async function commitMessageEdit(
     return;
   }
 
-  // 1. Stop any in-progress stream FIRST — before touching any local state.
-  deps.stop(cid);
+  // 1. Stop any in-progress stream ONLY if actually streaming (avoids firing
+  //    spurious /stop + refreshMessages races on idle edits).
+  const storeState = useAppStore.getState();
+  if (storeState.streamingStateByConversation[cid]?.isStreaming) {
+    deps.stop(cid);
+  }
 
   // 2. Exit edit mode and clear the draft immediately.
   deps.setEditingMessageId(null);
   deps.setComposerDraft("");
 
   // 3. Optimistic local update: update the target message content in-place,
-  //    then drop everything that came after it (stale assistant responses).
-  //    We do NOT remove the target itself — no remove-and-re-add dance needed.
-  deps.updateMessageContent(messageId, newContent);
-  deps.removeMessagesAfter(messageId);
+  //    then drop & tombstone everything that came after it (stale assistant responses).
+  deps.updateMessageContent(messageId, newContent, cid);
+  deps.removeMessagesAfter(messageId, cid);
 
-  // 4. Re-stream — skip appending a new user message (the edited one is already
-  //    in the list). Pass editMessageId so the executor updates the DB row and
-  //    deletes stale assistant messages atomically before running the agent loop.
+  // 4. Persist the edit + truncation via PATCH so a subsequent stream failure
+  //    (429 / network error / abort) does not lose the edit on refresh.
+  await storeState.persistMessageEdit(cid, messageId, newContent);
+
+  // 5. Re-stream — skip appending a new user message (the edited one is already
+  //    in the list). Pass editMessageId so the executor updates the DB row with
+  //    expanded @mentions/attachments and runs the agent loop.
   const ctxConfig = useAppStore.getState().contextConfig;
   await deps.stream(
     {
@@ -1658,6 +1717,7 @@ async function commitMessageEdit(
       mcpServerIds: deps.mcpServers
         .filter((s) => s.status === "connected")
         .map((s) => s.id),
+      ...(deps.attachmentIds && deps.attachmentIds.length > 0 ? { attachmentIds: deps.attachmentIds } : {}),
       editMessageId: messageId,
       contextConfig: ctxConfig,
     },

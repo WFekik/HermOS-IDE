@@ -80,7 +80,7 @@ export function ConfirmUndoDialog({ state, confirming, onCancel, onConfirm }: Co
           <span className="text-sm font-medium">{t("revert_file_changes")}</span>
         </label>
 
-        {revertFiles && files.length === 0 && (
+        {revertFiles && files.length === 0 && dirsRemoved === 0 && (
           <p className="text-xs text-muted-foreground px-1">
             {t("undo_no_file_changes")}
           </p>

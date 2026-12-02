@@ -2612,5 +2612,47 @@ describe("useAppStore Unit Test Suite", () => {
       await slowPromise;
       expect(useAppStore.getState().activeConversationId).toBe("conv-fast");
     });
+
+    it("persists queued messages across hydrate() and supports edit/cancel/markQueuedAnswered", async () => {
+      await withMockLocalStorage(async (storageMap) => {
+        const cid = "conv-queue-persist";
+        useAppStore.setState({
+          activeConversationId: cid,
+          messages: [],
+          messagesByConversation: { [cid]: [] },
+          queuedMessagesByConversation: {},
+        });
+        mockApiPost.mockResolvedValueOnce({ queued: true });
+        mockApiPatch.mockResolvedValueOnce({ updated: true });
+        mockApiDelete.mockResolvedValueOnce({ cancelled: true });
+
+        const ok = await useAppStore.getState().queueUserMessage(cid, "Queued item");
+        expect(ok).toBe(true);
+        const qId = useAppStore.getState().queuedMessagesByConversation[cid]?.[0]?.id;
+        expect(qId).toBeDefined();
+        expect(storageMap.get("hermos:queued-messages")).toContain("Queued item");
+
+        // Edit queued item
+        const edited = await useAppStore.getState().editQueuedMessage(cid, qId!, "Edited queued item");
+        expect(edited).toBe(true);
+        expect(useAppStore.getState().messages.find((m) => m.id === qId)?.content).toBe("Edited queued item");
+
+        // Simulate reload via hydrate()
+        useAppStore.setState({ queuedMessagesByConversation: {} });
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/auth/me") return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          if (path === "/api/providers") return { providers: [] };
+          if (path === "/api/conversations") return { conversations: [] };
+          return {};
+        });
+        await useAppStore.getState().hydrate();
+        expect(useAppStore.getState().queuedMessagesByConversation[cid]?.[0]?.text).toBe("Edited queued item");
+
+        // Cancel queued item
+        const cancelled = await useAppStore.getState().cancelQueuedMessage(cid, qId!);
+        expect(cancelled).toBe(true);
+        expect(useAppStore.getState().queuedMessagesByConversation[cid]).toBeUndefined();
+      });
+    });
   });
 });

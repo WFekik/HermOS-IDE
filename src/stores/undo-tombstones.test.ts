@@ -63,4 +63,34 @@ describe("undo tombstones (no resurrection of undone messages)", () => {
     const ids = (useAppStore.getState().messagesByConversation[convId] ?? []).map((m) => m.id);
     expect(ids).toEqual(["keep"]);
   });
+
+  it("removeMessagesAfter tombstones truncated ids and ignores stale in-flight refreshMessages", async () => {
+    const msgs = [
+      { id: "keep", role: "user", content: "original", createdAt: new Date(1000).toISOString() },
+      { id: "old-reply", role: "assistant", content: "stale answer", createdAt: new Date(2000).toISOString() },
+    ];
+    useAppStore.setState({
+      activeConversationId: convId,
+      messages: msgs as never[],
+      messagesByConversation: { [convId]: msgs as never[] },
+    });
+
+    let resolveStale!: (v: unknown) => void;
+    mockApiGet.mockImplementationOnce(
+      () => new Promise((r) => { resolveStale = r; }) as Promise<never>,
+    );
+
+    const staleRefresh = useAppStore.getState().refreshMessages(convId);
+    useAppStore.getState().updateMessageContent("keep", "edited prompt", convId);
+    useAppStore.getState().removeMessagesAfter("keep", convId);
+
+    resolveStale({
+      conversation: { id: convId, isAgentRunning: false, messages: msgs },
+    });
+    await staleRefresh;
+
+    const finalMsgs = useAppStore.getState().messagesByConversation[convId] ?? [];
+    expect(finalMsgs.map((m) => [m.id, m.content])).toEqual([["keep", "edited prompt"]]);
+    expect(isUndoneMessage(convId, "old-reply")).toBe(true);
+  });
 });

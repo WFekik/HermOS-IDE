@@ -113,4 +113,17 @@ describe("ConfirmUndoDialog", () => {
     );
     expect(screen.getByText("No file changes — only the transcript will be trimmed.")).toBeTruthy();
   });
+
+  it("hides the no-file-changes note when folders will be removed", () => {
+    render(
+      <ConfirmUndoDialog
+        state={{ messageId: "m1", preview: { files: [], expected: [], attempted: 1, dirsRemoved: 2 } }}
+        confirming={false}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(screen.queryByText("No file changes — only the transcript will be trimmed.")).toBeNull();
+    expect(screen.getByText("2 folder(s) will be removed")).toBeTruthy();
+  });
 });

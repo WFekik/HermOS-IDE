@@ -244,4 +244,59 @@ describe("Composer", () => {
       expect(resolveSpy).toHaveBeenCalledTimes(2);
     });
   });
+
+  it("prevents duplicate queue submissions while onQueue is in flight", async () => {
+    let resolveQueue!: (v: boolean) => void;
+    const onQueue = vi.fn(
+      () => new Promise<boolean>((r) => { resolveQueue = r; }),
+    );
+    useAppStore.setState({
+      activeConversationId: "conv-q-dedupe",
+      streamingStateByConversation: {
+        "conv-q-dedupe": { isStreaming: true, streamingMessageId: "asst-1" },
+      },
+      composerDraft: "Follow-up task",
+    });
+
+    render(<Composer onSend={vi.fn()} onQueue={onQueue} onStop={vi.fn()} />);
+    const qBtn = screen.getByRole("button", { name: /^queue$/i });
+    fireEvent.click(qBtn);
+    fireEvent.click(qBtn);
+
+    expect(onQueue).toHaveBeenCalledTimes(1);
+    resolveQueue(true);
+    await vi.waitFor(() => {
+      expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+    });
+  });
+
+  it("edits a queued message while streaming without stopping the stream", async () => {
+    const editQueuedSpy = vi.fn(async () => true);
+    const stopSpy = vi.fn();
+    useAppStore.setState({
+      activeConversationId: "conv-q-edit",
+      streamingStateByConversation: {
+        "conv-q-edit": { isStreaming: true, streamingMessageId: "asst-1" },
+      },
+      editingMessageId: "msg-q-edit",
+      composerDraft: "Updated queued text",
+      messages: [
+        { id: "msg-q-edit", role: "user", content: "Old queued text", createdAt: new Date().toISOString() },
+      ],
+      queuedMessagesByConversation: {
+        "conv-q-edit": [
+          { id: "msg-q-edit", conversationId: "conv-q-edit", text: "Old queued text", createdAt: new Date().toISOString() },
+        ],
+      },
+      editQueuedMessage: editQueuedSpy,
+    });
+
+    render(<Composer onSend={vi.fn()} onQueue={vi.fn()} onStop={stopSpy} />);
+    fireEvent.click(screen.getByRole("button", { name: /save edit/i }));
+
+    await vi.waitFor(() => {
+      expect(editQueuedSpy).toHaveBeenCalledWith("conv-q-edit", "msg-q-edit", "Updated queued text");
+    });
+    expect(stopSpy).not.toHaveBeenCalled();
+  });
 });

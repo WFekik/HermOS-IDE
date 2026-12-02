@@ -43,9 +43,14 @@ export async function hashFileOnDisk(absPath: string): Promise<string | null> {
   }
 }
 
+function normalizePathForCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function isInsideDir(parentDir: string, targetPath: string): boolean {
-  const root = path.resolve(parentDir);
-  const target = path.resolve(targetPath);
+  const root = normalizePathForCompare(parentDir);
+  const target = normalizePathForCompare(targetPath);
   return target === root || target.startsWith(root + path.sep);
 }
 
@@ -133,11 +138,12 @@ async function withManifestLock<T>(
 }
 
 async function removeEmptyParentDirs(startPath: string, stopAt?: string): Promise<void> {
-  const stop = stopAt ? path.resolve(stopAt) : null;
+  const stop = stopAt ? normalizePathForCompare(stopAt) : null;
   let current = path.dirname(startPath);
   while (current && current.length > 3) {
     // Never climb above the workspace root.
-    if (stop && (current === stop || !current.startsWith(stop + path.sep))) break;
+    const cmp = normalizePathForCompare(current);
+    if (stop && (cmp === stop || !cmp.startsWith(stop + path.sep))) break;
     try {
       const files = await fs.readdir(current);
       if (files.length === 0) {
@@ -316,6 +322,12 @@ export async function snapshotFile(
     // reader snapshot post-first-edit content as "original".
     if (existsSync(target)) return;
 
+    const existingManifest = await readManifest(userId, conversationId, checkpointId);
+    // If this checkpoint already created the file as new, do NOT snapshot it
+    // as pre-existing — otherwise restoreCheckpoint would recreate it after
+    // deleting newFiles.
+    if (existingManifest.newFiles?.includes(filePath)) return;
+
     // Read original file content. ENOENT (truly new file) → skip silently
     // so the caller tracks it as created; any OTHER read error (EACCES,
     // locks, transient I/O) must throw so the caller never misclassifies an
@@ -401,7 +413,7 @@ export async function listCheckpoints(
       conversationId,
     });
   }
-  out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  out.sort((a, b) => timestampFromId(b.id) - timestampFromId(a.id));
   return out;
 }
 
@@ -517,7 +529,9 @@ export async function restoreCheckpoint(
   }
 
   // Restore original content of pre-existing files
+  const newFilesSet = new Set(manifest.newFiles ?? []);
   for (const [absPath] of Object.entries(manifest.files)) {
+    if (newFilesSet.has(absPath)) continue;
     const relPath = getSafeRelativePath(absPath);
     const snapshotPath = path.join(dir, "files", relPath);
     try {
@@ -705,22 +719,25 @@ export async function buildUndoPreview(
   // an oldest touch of `files` means that snapshot's content.
   const oldestTouch = new Map<
     string,
-    { kind: "new" } | { kind: "files"; dir: string }
+    { kind: "new"; absPath: string } | { kind: "files"; absPath: string; dir: string }
   >();
   let dirsRemoved = 0;
   for (const cp of [...target].reverse()) {
-    const located = await locateCheckpoint(userId, cp.id);
-    if (!located) continue;
-    const manifest = await readManifest(userId, located.conversationId, cp.id);
+    const dir = checkpointDir(userId, conversationId, cp.id);
+    const manifest = await readManifest(userId, conversationId, cp.id);
     for (const f of manifest.newFiles ?? []) {
-      if (!oldestTouch.has(f)) oldestTouch.set(f, { kind: "new" });
+      const key = normalizePathForCompare(f);
+      if (!oldestTouch.has(key)) oldestTouch.set(key, { kind: "new", absPath: f });
     }
     for (const absPath of Object.keys(manifest.files)) {
-      if (!oldestTouch.has(absPath)) {
-        oldestTouch.set(absPath, { kind: "files", dir: located.dir });
+      const key = normalizePathForCompare(absPath);
+      if (!oldestTouch.has(key)) {
+        oldestTouch.set(key, { kind: "files", absPath, dir });
       }
     }
-    dirsRemoved += (manifest.newDirs ?? []).length;
+    for (const d of manifest.newDirs ?? []) {
+      if (existsSync(d)) dirsRemoved += 1;
+    }
   }
 
   const files: UndoPreviewFile[] = [];
@@ -743,8 +760,9 @@ export async function buildUndoPreview(
   };
 
   // Paths deleted outright (oldest touch is agent-created).
-  for (const [absPath, touch] of oldestTouch) {
+  for (const touch of oldestTouch.values()) {
     if (touch.kind !== "new") continue;
+    const { absPath } = touch;
     try {
       if (opts.workspaceRoot || opts.conversationArtifactDir) {
         assertInsideUndoBoundary(absPath, opts.workspaceRoot, convArtifactDir, artifactUserDir);
@@ -752,9 +770,10 @@ export async function buildUndoPreview(
     } catch {
       continue;
     }
-    const current = await fs.readFile(absPath, "utf-8").catch(() => null);
-    if (current === null) continue; // already gone — nothing to show or verify
-    const hash = sha1Hex(current);
+    const curBuf = await fs.readFile(absPath).catch(() => null);
+    if (curBuf === null) continue; // already gone — nothing to show or verify
+    const hash = sha1Hex(curBuf);
+    const current = curBuf.toString("utf-8");
     files.push({
       path: absPath,
       display: displayOf(absPath),
@@ -770,9 +789,9 @@ export async function buildUndoPreview(
   // Every tracked path joins `expected` (even unchanged ones) so the confirm
   // verification covers files dirtied anywhere in the preview→verify window —
   // clean-at-preview files must not escape the 409.
-  for (const [absPath, touch] of oldestTouch) {
+  for (const touch of oldestTouch.values()) {
     if (touch.kind !== "files") continue;
-    const { dir } = touch;
+    const { absPath, dir } = touch;
     try {
       if (opts.workspaceRoot || opts.conversationArtifactDir) {
         assertInsideUndoBoundary(absPath, opts.workspaceRoot, convArtifactDir, artifactUserDir);
@@ -781,13 +800,13 @@ export async function buildUndoPreview(
       continue;
     }
     const relPath = getSafeRelativePath(absPath);
-    const [snapRaw, curRaw] = await Promise.all([
+    const [snapRaw, curBuf] = await Promise.all([
       fs.readFile(path.join(dir, "files", relPath)).catch(() => null),
-      fs.readFile(absPath, "utf-8").catch(() => null),
+      fs.readFile(absPath).catch(() => null),
     ]);
     if (snapRaw === null) continue; // snapshot unreadable — restore would fail loudly; preview skips
-    const hash = curRaw === null ? null : sha1Hex(curRaw);
-    if (curRaw === null) {
+    const hash = curBuf === null ? null : sha1Hex(curBuf);
+    if (curBuf === null) {
       // Deleted since the snapshot: undo recreates the whole file.
       files.push({
         path: absPath,
@@ -800,11 +819,12 @@ export async function buildUndoPreview(
       expected.push({ path: absPath, hash });
       continue;
     }
+    const curRaw = curBuf.toString("utf-8");
     const snapText = snapRaw.toString("utf-8");
     let restored = 0;
     let removed = 0;
-    if (snapText !== curRaw) {
-      if (snapRaw.length > PREVIEW_READ_CAP || curRaw.length > PREVIEW_READ_CAP) {
+    if (!snapRaw.equals(curBuf)) {
+      if (snapRaw.length > PREVIEW_READ_CAP || curBuf.length > PREVIEW_READ_CAP) {
         const s = countLines(snapText);
         const c = countLines(curRaw);
         restored = Math.max(0, s - c);

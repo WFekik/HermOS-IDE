@@ -136,8 +136,12 @@ describe("Messages [msgId] Route Handler (Milestone 1)", () => {
         createdAt,
       } as any);
 
+      mockDb.message.findMany.mockResolvedValueOnce([
+        { id: "msg-1" },
+        { id: "msg-2" },
+      ] as any);
       mockDb.message.update.mockResolvedValueOnce({} as any);
-      mockDb.message.deleteMany.mockResolvedValueOnce({ count: 2 } as any);
+      mockDb.message.deleteMany.mockResolvedValueOnce({ count: 1 } as any);
       mockDb.toolExecution.deleteMany.mockResolvedValueOnce({ count: 1 } as any);
 
       const req = new NextRequest("http://localhost:3000/api/conversations/conv-1/messages/msg-1", {
@@ -152,7 +156,43 @@ describe("Messages [msgId] Route Handler (Milestone 1)", () => {
       expect(res.status).toBe(200);
       const json = await res.json();
       expect(json.ok).toBe(true);
+      expect(mockDb.message.deleteMany).toHaveBeenCalledWith({
+        where: { id: { in: ["msg-2"] } },
+      });
       expect(mockDb.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it("supports long user message edits (>8000 chars) and deterministic timestamp tie-breaking", async () => {
+      const sameTs = new Date("2026-08-17T12:00:00Z");
+      mockDb.conversation.findUnique.mockResolvedValueOnce({
+        id: "conv-1",
+        userId: "desktop-user",
+      } as any);
+      mockDb.message.findUnique.mockResolvedValueOnce({
+        id: "msg-1",
+        conversationId: "conv-1",
+        role: "user",
+        createdAt: sameTs,
+      } as any);
+      mockDb.message.findMany.mockResolvedValueOnce([
+        { id: "msg-0" },
+        { id: "msg-1" },
+        { id: "msg-2-same-ms" },
+      ] as any);
+      mockDb.message.update.mockResolvedValueOnce({} as any);
+      mockDb.message.deleteMany.mockResolvedValueOnce({ count: 1 } as any);
+      mockDb.toolExecution.deleteMany.mockResolvedValueOnce({ count: 0 } as any);
+
+      const longText = "x".repeat(12000);
+      const req = new NextRequest("http://localhost:3000/api/conversations/conv-1/messages/msg-1", {
+        method: "PATCH",
+        body: JSON.stringify({ content: longText }),
+      });
+      const res = await PATCH(req, { params: Promise.resolve({ id: "conv-1", msgId: "msg-1" }) });
+      expect(res.status).toBe(200);
+      expect(mockDb.message.deleteMany).toHaveBeenCalledWith({
+        where: { id: { in: ["msg-2-same-ms"] } },
+      });
     });
 
     it("successfully edits an assistant message without transactional truncation", async () => {

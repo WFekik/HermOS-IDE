@@ -439,5 +439,43 @@ describe("Undo truth propagation (no silent partial success)", () => {
     expect(res.ok).toBe(false);
     expect(await fs.readFile(outsideFile, "utf-8")).toBe("keep me\n");
   });
+
+  it("computes binary-safe expected hashes in buildUndoPreview matching hashFileOnDisk", async () => {
+    const { hashFileOnDisk } = await import("@/lib/checkpoints");
+    const binFile = path.join(tmpDir, "image.bin");
+    const originalBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00]);
+    const modifiedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xd8, 0x00, 0x99]);
+    await fs.writeFile(binFile, originalBytes);
+
+    const t0 = Date.now();
+    const cp = await createCheckpoint(userId, conversationId, "binary-edit");
+    await snapshotFile(userId, conversationId, cp.id, binFile);
+    await fs.writeFile(binFile, modifiedBytes);
+
+    const preview = await buildUndoPreview(userId, conversationId, t0, { workspaceRoot: tmpDir });
+    const actualHash = await hashFileOnDisk(binFile);
+    expect(preview.expected).toEqual([{ path: binFile, hash: actualHash }]);
+    expect(preview.files).toHaveLength(1);
+  });
+
+  it("does not recreate a newly created file when edited again in the same checkpoint", async () => {
+    const createdFile = path.join(tmpDir, "same-turn-new.txt");
+    const t0 = Date.now();
+    const cp = await createCheckpoint(userId, conversationId, "same-turn-create-edit");
+
+    await fs.writeFile(createdFile, "v1\n", "utf-8");
+    await trackNewFile(userId, conversationId, cp.id, createdFile);
+    // Second tool call in same turn attempts to snapshot before editing:
+    await snapshotFile(userId, conversationId, cp.id, createdFile);
+    await fs.writeFile(createdFile, "v2\n", "utf-8");
+
+    const preview = await buildUndoPreview(userId, conversationId, t0, { workspaceRoot: tmpDir });
+    expect(preview.files).toHaveLength(1);
+    expect(preview.files[0]).toMatchObject({ status: "created", restored: 0 });
+
+    const res = await restoreCheckpointsSinceTimestamp(userId, conversationId, t0, { workspaceRoot: tmpDir });
+    expect(res.ok).toBe(true);
+    expect(await fs.stat(createdFile).catch(() => null)).toBeNull();
+  });
 });
 

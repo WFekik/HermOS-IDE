@@ -6,6 +6,7 @@ import { apiGet, apiPost, apiPatch, apiDelete, ApiRequestError } from "@/lib/api
 import type {
   AgentMode,
   AgentPresetDTO,
+  AttachmentDTO,
   BackgroundCommandStatusItem,
   ConversationDTO,
   McpServerDTO,
@@ -375,7 +376,59 @@ export interface PendingConversation extends ConversationDTO {
 const PENDING_CONVERSATIONS_KEY = "hermos:pending-conversations";
 const COMPOSER_DRAFTS_KEY = "hermos:composer-drafts";
 const ACTIVE_CONVERSATION_KEY = "hermos:active-conversation";
+const QUEUED_MESSAGES_KEY = "hermos:queued-messages";
 const MAX_STORED_DRAFTS = 20;
+
+export interface QueuedUserMessage {
+  id: string;
+  conversationId: string;
+  text: string;
+  attachmentIds?: string[];
+  attachmentMetas?: AttachmentDTO[];
+  createdAt: string;
+}
+
+function loadQueuedMessages(): Record<string, QueuedUserMessage[]> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(QUEUED_MESSAGES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, QueuedUserMessage[]> = {};
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const [convId, items] of Object.entries(parsed)) {
+      if (!convId || !Array.isArray(items)) continue;
+      const valid = items.filter(
+        (q): q is QueuedUserMessage =>
+          q &&
+          typeof q.id === "string" &&
+          typeof q.conversationId === "string" &&
+          typeof q.text === "string" &&
+          (!q.createdAt || new Date(q.createdAt).getTime() > cutoff),
+      );
+      if (valid.length > 0) out[convId] = valid.slice(0, 20);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveQueuedMessages(map: Record<string, QueuedUserMessage[]>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const nonEmpty: Record<string, QueuedUserMessage[]> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v && v.length > 0) nonEmpty[k] = v.slice(0, 20);
+    }
+    if (Object.keys(nonEmpty).length === 0) {
+      window.localStorage.removeItem(QUEUED_MESSAGES_KEY);
+    } else {
+      window.localStorage.setItem(QUEUED_MESSAGES_KEY, JSON.stringify(nonEmpty));
+    }
+  } catch {}
+}
 
 function loadActiveConversationId(): string | null {
   if (typeof window === "undefined") return null;
@@ -917,6 +970,8 @@ interface AppState {
 
   /** Queued-turn IDs answered in the last run to avoid re-sending. */
   queuedAnsweredByConversation: Record<string, string[]>;
+  /** Mid-run queued user messages per conversation (persisted across refresh). */
+  queuedMessagesByConversation: Record<string, QueuedUserMessage[]>;
 
   /* Streaming */
   isStreaming: boolean;
@@ -1438,6 +1493,19 @@ interface AppState {
   markQueuedAnswered: (conversationId: string, ids: string[]) => void;
   /** Clear a conversation's answered-id report once the fallback consumed it. */
   clearQueuedAnswered: (conversationId: string) => void;
+  /** Enqueue a user message into a running loop (optimistic append + DB persist + fallback tracking). */
+  queueUserMessage: (
+    conversationId: string,
+    text: string,
+    attachmentIds?: string[],
+    attachmentMetas?: AttachmentDTO[],
+  ) => Promise<boolean>;
+  /** Cancel a still-pending queued user message. */
+  cancelQueuedMessage: (conversationId: string, messageId: string) => Promise<boolean>;
+  /** Edit a still-pending queued user message without interrupting the running stream. */
+  editQueuedMessage: (conversationId: string, messageId: string, newContent: string) => Promise<boolean>;
+  /** Drop pending queued fallback markers for a conversation (e.g. on explicit user stop). */
+  clearQueuedMessages: (conversationId: string) => void;
 
   /* UI controls */
   setRightPanelOpen: (v: boolean) => void;
@@ -1468,11 +1536,11 @@ interface AppState {
 
   /* Message actions: copy / regenerate / edit / branch */
   /** Remove a single message (rollback for a failed optimistic append). */
-  removeMessage: (messageId: string, conversationId?: string) => void;
-  removeMessageAndAfter: (messageId: string) => void;
+  removeMessage: (messageId: string, conversationId?: string, opts?: { tombstone?: boolean }) => void;
+  removeMessageAndAfter: (messageId: string, conversationId?: string) => void;
   /** Remove all messages strictly AFTER messageId, keeping the target itself. */
-  removeMessagesAfter: (messageId: string) => void;
-  updateMessageContent: (messageId: string, content: string) => void;
+  removeMessagesAfter: (messageId: string, conversationId?: string) => void;
+  updateMessageContent: (messageId: string, content: string, conversationId?: string) => void;
   persistMessageEdit: (
     conversationId: string,
     messageId: string,
@@ -1819,6 +1887,80 @@ let securitySettingsSeq = 0;
 /** In-flight conversation snapshot GETs — dedupes rapid switches and parallel refreshes. */
 const conversationSnapshotInFlight = new Map<string, Promise<{ conversation: ConversationDTO }>>();
 
+/** Per-conversation mutation counter — invalidates in-flight refreshMessages started before an edit/undo/cancel. */
+const conversationMutationSeq = new Map<string, number>();
+
+/** Message IDs observed from server snapshots per conversation (distinguishes deleted rows from optimistic local rows). */
+const seenOnServerIdsByConv = new Map<string, Set<string>>();
+
+/** Queued message IDs cancelled/stopped while their POST /api/agents/chat/queue was still in-flight. */
+const cancelledQueueIds = new Set<string>();
+
+function getConversationMutationSeq(conversationId: string): number {
+  return conversationMutationSeq.get(conversationId) ?? 0;
+}
+
+function bumpConversationMutation(conversationId: string): void {
+  if (!conversationId) return;
+  conversationMutationSeq.set(conversationId, (conversationMutationSeq.get(conversationId) ?? 0) + 1);
+  conversationSnapshotInFlight.delete(conversationId);
+}
+
+/** True when a real (non-error, non-empty) assistant reply follows `messageId` in `msgs`. */
+export function hasRealAssistantResponseAfter(msgs: UIMessage[], messageId: string): boolean {
+  const idx = msgs.findIndex((m) => m.id === messageId);
+  if (idx < 0) return false;
+  return msgs
+    .slice(idx + 1)
+    .some((m) => m.role === "assistant" && !m.error && (m.content ?? "").trim().length > 0);
+}
+
+function truncateConversationMessages(
+  get: () => AppState,
+  set: (fn: (s: AppState) => Partial<AppState> | AppState) => void,
+  messageId: string,
+  inclusive: boolean,
+  conversationId?: string,
+): void {
+  const convId = conversationId ?? get().activeConversationId ?? "";
+  const current =
+    (convId ? get().messagesByConversation[convId] : undefined) ??
+    (convId === (get().activeConversationId ?? "") ? get().messages : []);
+  const idx = current.findIndex((m) => m.id === messageId);
+  if (idx === -1) return;
+  const sliceEnd = inclusive ? idx + 1 : idx;
+  const droppedIds = current.slice(sliceEnd).map((m) => m.id);
+  if (convId) {
+    if (droppedIds.length > 0) addUndoTombstones(convId, droppedIds);
+    bumpConversationMutation(convId);
+  }
+  const droppedSet = new Set(droppedIds);
+  set((s) => {
+    const list =
+      (convId ? s.messagesByConversation[convId] : undefined) ??
+      (convId === (s.activeConversationId ?? "") ? s.messages : []);
+    const i = list.findIndex((m) => m.id === messageId);
+    if (i === -1) return s;
+    const truncated = list.slice(0, inclusive ? i + 1 : i);
+    const nextQueued = convId
+      ? (s.queuedMessagesByConversation[convId] ?? []).filter((q) => !droppedSet.has(q.id))
+      : [];
+    const nextQueuedMap = { ...s.queuedMessagesByConversation };
+    if (convId) {
+      if (nextQueued.length > 0) nextQueuedMap[convId] = nextQueued;
+      else delete nextQueuedMap[convId];
+    }
+    return {
+      ...(convId === (s.activeConversationId ?? "") ? { messages: truncated } : {}),
+      messagesByConversation: convId
+        ? { ...s.messagesByConversation, [convId]: truncated }
+        : s.messagesByConversation,
+      queuedMessagesByConversation: nextQueuedMap,
+    };
+  });
+  saveQueuedMessages(get().queuedMessagesByConversation);
+}
+
 /** Deduplicates concurrent hydrate() invocations (e.g., React StrictMode double-mount). */
 let hydrateInFlight: Promise<void> | null = null;
 
@@ -1918,6 +2060,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   messages: [],
   messagesByConversation: {},
   queuedAnsweredByConversation: {},
+  queuedMessagesByConversation: {},
 
   isStreaming: false,
   streamingMessageId: null,
@@ -2301,6 +2444,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         pendingConversations: loadPendingConversations(),
         composerDrafts: loadComposerDrafts(),
+        queuedMessagesByConversation: loadQueuedMessages(),
       });
       // Critical path first: the shell needs conversations + providers to paint.
       // Everything else defers to idle so a cold SQLite DB (WAL setup +
@@ -2524,6 +2668,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       dockActiveConvTabByConversation: {},
       activeTodosByConversation: {},
       queuedAnsweredByConversation: {},
+      queuedMessagesByConversation: {},
       compactionByConversation: {},
       activeRuntimeContextByConversation: {},
       // Drop lazy conversations and unsent drafts from the previous session.
@@ -2547,7 +2692,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.localStorage.removeItem(PENDING_CONVERSATIONS_KEY);
       window.localStorage.removeItem(COMPOSER_DRAFTS_KEY);
       window.localStorage.removeItem(ACTIVE_CONVERSATION_KEY);
+      window.localStorage.removeItem(QUEUED_MESSAGES_KEY);
     } catch {}
+    seenOnServerIdsByConv.clear();
+    conversationMutationSeq.clear();
+    conversationSnapshotInFlight.clear();
+    cancelledQueueIds.clear();
   },
 
   refreshWorkspaces: async () => {
@@ -2900,12 +3050,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshMessages: async (conversationId: string) => {
+    const startMutationSeq = getConversationMutationSeq(conversationId);
     if (get().activeConversationId === conversationId) {
       set({ loadingMessages: true });
     }
     try {
       // The backend returns the full conversation with messages embedded.
       const data = await fetchConversationSnapshot(conversationId);
+      // If an undo/edit/cancel mutated this conversation while the snapshot GET
+      // was in-flight, drop the stale response so it can never clobber local state.
+      if (getConversationMutationSeq(conversationId) !== startMutationSeq) {
+        if (get().activeConversationId === conversationId) {
+          set({ loadingMessages: false });
+        }
+        return;
+      }
       const isRunning = data?.conversation?.isAgentRunning ?? false;
       const curStreamingState = get().streamingStateByConversation[conversationId];
       if (isRunning && !curStreamingState?.isStreaming) {
@@ -2916,7 +3075,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Drop tombstoned ids: a fetch started before an undo finished still
       // carries the just-deleted rows — without this they resurrect as
       // duplicates the moment the stale response resolves.
-      const list = (data?.conversation?.messages ?? []).filter(
+      const rawServerList = data?.conversation?.messages ?? [];
+      let seenOnServer = seenOnServerIdsByConv.get(conversationId);
+      if (!seenOnServer) {
+        seenOnServer = new Set<string>();
+        seenOnServerIdsByConv.set(conversationId, seenOnServer);
+      }
+      const prevSeenOnServer = new Set(seenOnServer);
+      for (const sm of rawServerList) seenOnServer.add(sm.id);
+      const list = rawServerList.filter(
         (m) => m.role !== "tool" && !isUndoneMessage(conversationId, m.id),
       );
       // Restore assistant live tool calls from persisted data
@@ -3058,12 +3225,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         }
         // Preserve local-only messages not yet persisted — except tombstoned
-        // ones (undone locally; re-appending them duplicates the transcript).
+        // ones or rows previously seen from the server that were deleted
+        // server-side (undo/edit/cancel in another tab or request).
         for (const local of existing) {
           if (
             !seen.has(local.id) &&
             !matchedLocalIds.has(local.id) &&
-            !isUndoneMessage(conversationId, local.id)
+            !isUndoneMessage(conversationId, local.id) &&
+            (local.streaming || !prevSeenOnServer.has(local.id))
           ) {
             merged.push(local);
           }
@@ -3098,6 +3267,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         const currentConvArtifacts = s.artifactsByConversation[conversationId] ?? [];
         const mergedArtifacts = Array.from(new Set([...currentConvArtifacts, ...detectedArtifacts]));
 
+        // Prune queued items that now have a real assistant response after them
+        // (or were dropped from the server transcript once settled).
+        const currentQueued = s.queuedMessagesByConversation[conversationId] ?? [];
+        const remainingQueued = currentQueued.filter((q) => {
+          if (isUndoneMessage(conversationId, q.id)) return false;
+          if (hasRealAssistantResponseAfter(merged, q.id)) return false;
+          if (!isRunning && !seen.has(q.id)) {
+            const ageMs = Date.now() - (Date.parse(q.createdAt) || 0);
+            if (ageMs > 10_000) return false;
+          }
+          return true;
+        });
+        const queuedChanged = remainingQueued.length !== currentQueued.length;
+
         const patch: Partial<AppState> = {
           messagesByConversation: {
             ...s.messagesByConversation,
@@ -3107,6 +3290,17 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...s.artifactsByConversation,
             [conversationId]: mergedArtifacts,
           },
+          ...(queuedChanged
+            ? {
+                queuedMessagesByConversation:
+                  remainingQueued.length > 0
+                    ? { ...s.queuedMessagesByConversation, [conversationId]: remainingQueued }
+                    : (() => {
+                        const { [conversationId]: _q, ...rest } = s.queuedMessagesByConversation;
+                        return rest;
+                      })(),
+              }
+            : {}),
         };
 
         if (data?.conversation && !s.conversations.some((c) => c.id === conversationId)) {
@@ -3135,6 +3329,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (insertedConv && conversationId === get().activeConversationId) {
         get().syncSelectionFromActive();
       }
+      saveQueuedMessages(get().queuedMessagesByConversation);
     } catch (e) {
       console.warn("[HermOS] refreshMessages failed for", conversationId, ":", e);
       if (e instanceof ApiRequestError && e.status === 404) {
@@ -3618,6 +3813,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         const { [id]: _dca, ...restDockConvActive } = s.dockActiveConvTabByConversation;
         const { [id]: _cmp, ...restCompaction } = s.compactionByConversation;
         const { [id]: _arc, ...restActiveRuntime } = s.activeRuntimeContextByConversation;
+        const { [id]: _qm, ...restQueued } = s.queuedMessagesByConversation;
+        const { [id]: _qa, ...restQueuedAns } = s.queuedAnsweredByConversation;
         const isActive = s.activeConversationId === id;
         const clearBrowser = isActive || s.browserActivity.conversationId === id;
         return {
@@ -3663,8 +3860,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           composerDrafts: restDrafts,
           compactionByConversation: restCompaction,
           activeRuntimeContextByConversation: restActiveRuntime,
+          queuedMessagesByConversation: restQueued,
+          queuedAnsweredByConversation: restQueuedAns,
         };
       });
+      saveQueuedMessages(get().queuedMessagesByConversation);
+      seenOnServerIdsByConv.delete(id);
+      bumpConversationMutation(id);
       broadcastTabSync("refresh_conversations");
       if (get().activeConversationId === null) {
         saveActiveConversationId(null);
@@ -4419,12 +4621,24 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   markQueuedAnswered: (conversationId, ids) => {
     if (!ids || ids.length === 0) return;
-    set((s) => ({
-      queuedAnsweredByConversation: {
-        ...s.queuedAnsweredByConversation,
-        [conversationId]: [...(s.queuedAnsweredByConversation[conversationId] ?? []), ...ids],
-      },
-    }));
+    const idSet = new Set(ids);
+    set((s) => {
+      const prevQueued = s.queuedMessagesByConversation[conversationId] ?? [];
+      const nextQueued = prevQueued.filter((q) => !idSet.has(q.id));
+      const nextQueuedMap = { ...s.queuedMessagesByConversation };
+      if (nextQueued.length > 0) nextQueuedMap[conversationId] = nextQueued;
+      else delete nextQueuedMap[conversationId];
+      return {
+        queuedMessagesByConversation: nextQueuedMap,
+        queuedAnsweredByConversation: {
+          ...s.queuedAnsweredByConversation,
+          [conversationId]: Array.from(
+            new Set([...(s.queuedAnsweredByConversation[conversationId] ?? []), ...ids]),
+          ),
+        },
+      };
+    });
+    saveQueuedMessages(get().queuedMessagesByConversation);
   },
 
   clearQueuedAnswered: (conversationId) => {
@@ -4434,6 +4648,184 @@ export const useAppStore = create<AppState>((set, get) => ({
         [conversationId]: [],
       },
     }));
+  },
+
+  queueUserMessage: async (conversationId, text, attachmentIds, attachmentMetas) => {
+    const messageId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    const queuedItem: QueuedUserMessage = {
+      id: messageId,
+      conversationId,
+      text,
+      ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
+      ...(attachmentMetas && attachmentMetas.length > 0 ? { attachmentMetas } : {}),
+      createdAt,
+    };
+
+    get().appendUserMessage(
+      {
+        id: messageId,
+        role: "user",
+        content: text,
+        createdAt,
+        ...(attachmentMetas && attachmentMetas.length > 0 ? { attachments: attachmentMetas } : {}),
+      },
+      conversationId,
+    );
+    set((s) => ({
+      queuedMessagesByConversation: {
+        ...s.queuedMessagesByConversation,
+        [conversationId]: [...(s.queuedMessagesByConversation[conversationId] ?? []), queuedItem],
+      },
+    }));
+    saveQueuedMessages(get().queuedMessagesByConversation);
+
+    try {
+      await apiPost("/api/agents/chat/queue", {
+        conversationId,
+        message: text,
+        messageId,
+        ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
+      });
+      if (cancelledQueueIds.delete(messageId)) {
+        void apiDelete("/api/agents/chat/queue", {
+          body: { conversationId, messageId },
+        }).catch(() => {});
+        return false;
+      }
+      return true;
+    } catch {
+      cancelledQueueIds.delete(messageId);
+      set((s) => {
+        const remaining = (s.queuedMessagesByConversation[conversationId] ?? []).filter(
+          (q) => q.id !== messageId,
+        );
+        const nextMap = { ...s.queuedMessagesByConversation };
+        if (remaining.length > 0) nextMap[conversationId] = remaining;
+        else delete nextMap[conversationId];
+        return { queuedMessagesByConversation: nextMap };
+      });
+      saveQueuedMessages(get().queuedMessagesByConversation);
+      get().removeMessage(messageId, conversationId, { tombstone: true });
+      toast.error(tOr("failed_queue_message", "Failed to queue message", get().language));
+      return false;
+    }
+  },
+
+  cancelQueuedMessage: async (conversationId, messageId) => {
+    cancelledQueueIds.add(messageId);
+    const prevQueue = get().queuedMessagesByConversation[conversationId] ?? [];
+    set((s) => {
+      const remaining = (s.queuedMessagesByConversation[conversationId] ?? []).filter(
+        (q) => q.id !== messageId,
+      );
+      const nextMap = { ...s.queuedMessagesByConversation };
+      if (remaining.length > 0) nextMap[conversationId] = remaining;
+      else delete nextMap[conversationId];
+      return {
+        queuedMessagesByConversation: nextMap,
+        editingMessageId: s.editingMessageId === messageId ? null : s.editingMessageId,
+      };
+    });
+    saveQueuedMessages(get().queuedMessagesByConversation);
+    try {
+      await apiDelete("/api/agents/chat/queue", {
+        body: { conversationId, messageId },
+      });
+      cancelledQueueIds.delete(messageId);
+      get().removeMessage(messageId, conversationId, { tombstone: true });
+      return true;
+    } catch (e) {
+      cancelledQueueIds.delete(messageId);
+      if (e instanceof ApiRequestError && e.status === 409) {
+        toast.info(
+          tOr(
+            "queued_already_processing",
+            "Queued message is already being processed",
+            get().language,
+          ),
+        );
+        void get().refreshMessages(conversationId);
+        return false;
+      }
+      // Restore queue marker on transient network failure so fallback isn't lost.
+      if (prevQueue.some((q) => q.id === messageId)) {
+        set((s) => ({
+          queuedMessagesByConversation: {
+            ...s.queuedMessagesByConversation,
+            [conversationId]: prevQueue,
+          },
+        }));
+        saveQueuedMessages(get().queuedMessagesByConversation);
+      }
+      toast.error(tOr("failed_cancel_queued_message", "Failed to cancel queued message", get().language));
+      return false;
+    }
+  },
+
+  editQueuedMessage: async (conversationId, messageId, newContent) => {
+    try {
+      await apiPatch("/api/agents/chat/queue", {
+        conversationId,
+        messageId,
+        message: newContent,
+      });
+      get().updateMessageContent(messageId, newContent, conversationId);
+      set((s) => ({
+        queuedMessagesByConversation: {
+          ...s.queuedMessagesByConversation,
+          [conversationId]: (s.queuedMessagesByConversation[conversationId] ?? []).map((q) =>
+            q.id === messageId ? { ...q, text: newContent } : q,
+          ),
+        },
+        editingMessageId: s.editingMessageId === messageId ? null : s.editingMessageId,
+        composerDraft: "",
+      }));
+      saveQueuedMessages(get().queuedMessagesByConversation);
+      return true;
+    } catch (e) {
+      if (e instanceof ApiRequestError && e.status === 409) {
+        set((s) => {
+          const remaining = (s.queuedMessagesByConversation[conversationId] ?? []).filter(
+            (q) => q.id !== messageId,
+          );
+          const nextMap = { ...s.queuedMessagesByConversation };
+          if (remaining.length > 0) nextMap[conversationId] = remaining;
+          else delete nextMap[conversationId];
+          return {
+            queuedMessagesByConversation: nextMap,
+            editingMessageId: s.editingMessageId === messageId ? null : s.editingMessageId,
+          };
+        });
+        saveQueuedMessages(get().queuedMessagesByConversation);
+        toast.info(
+          tOr(
+            "queued_already_processing",
+            "Queued message is already being processed",
+            get().language,
+          ),
+        );
+        return false;
+      }
+      toast.error(tOr("failed_save_edit", "Failed to save edit", get().language));
+      return false;
+    }
+  },
+
+  clearQueuedMessages: (conversationId) => {
+    const items = get().queuedMessagesByConversation[conversationId] ?? [];
+    for (const item of items) cancelledQueueIds.add(item.id);
+    set((s) => {
+      const nextMap = { ...s.queuedMessagesByConversation };
+      delete nextMap[conversationId];
+      const nextAnswered = { ...s.queuedAnsweredByConversation };
+      delete nextAnswered[conversationId];
+      return {
+        queuedMessagesByConversation: nextMap,
+        queuedAnsweredByConversation: nextAnswered,
+      };
+    });
+    saveQueuedMessages(get().queuedMessagesByConversation);
   },
 
   setStreaming: (v, conversationId?) => {
@@ -6398,6 +6790,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           scrollPositions: cleanMap(s.scrollPositions),
           compactionByConversation: cleanMap(s.compactionByConversation),
           activeRuntimeContextByConversation: cleanMap(s.activeRuntimeContextByConversation),
+          queuedMessagesByConversation: cleanMap(s.queuedMessagesByConversation),
+          queuedAnsweredByConversation: cleanMap(s.queuedAnsweredByConversation),
           permissionPromptsByConversation: cleanMap(s.permissionPromptsByConversation),
           permissionPromptQueue: cleanMap(s.permissionPromptQueue),
           questionPromptsByConversation: cleanMap(s.questionPromptsByConversation),
@@ -6413,6 +6807,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
 
       // Best-effort refresh so the sidebar reflects the server-side truth.
+      saveQueuedMessages(get().queuedMessagesByConversation);
+      for (const id of ids) {
+        seenOnServerIdsByConv.delete(id);
+        bumpConversationMutation(id);
+      }
       if (get().activeConversationId === null) {
         saveActiveConversationId(null);
       }
@@ -6433,16 +6832,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     return null;
   },
 
-  removeMessage: (messageId, conversationId?) => {
+  removeMessage: (messageId, conversationId?, opts?) => {
+    const convId = conversationId ?? get().activeConversationId ?? "";
+    if (convId) {
+      if (opts?.tombstone) addUndoTombstones(convId, [messageId]);
+      bumpConversationMutation(convId);
+    }
     set((s) => {
       // Remove message from target conversation
-      const convId = conversationId ?? s.activeConversationId ?? "";
+      const targetConvId = conversationId ?? s.activeConversationId ?? "";
+      const isActive = !targetConvId || targetConvId === s.activeConversationId;
 
-      // Clean messages from both active list and per-conversation cache
-      const filteredActive = s.messages.filter((m) => m.id !== messageId);
-      const activeChanged = filteredActive.length !== s.messages.length;
+      // Clean messages from active list (when targeting active conv) and per-conversation cache
+      const filteredActive = isActive ? s.messages.filter((m) => m.id !== messageId) : s.messages;
+      const activeChanged = isActive && filteredActive.length !== s.messages.length;
 
-      const prevConvList = convId ? (s.messagesByConversation[convId] ?? []) : [];
+      const prevConvList = targetConvId ? (s.messagesByConversation[targetConvId] ?? []) : [];
       const filteredConv = prevConvList.filter((m) => m.id !== messageId);
       const convChanged = filteredConv.length !== prevConvList.length;
 
@@ -6450,67 +6855,36 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       return {
         messages: activeChanged ? filteredActive : s.messages,
-        messagesByConversation: convChanged && convId
-          ? { ...s.messagesByConversation, [convId]: filteredConv }
+        messagesByConversation: convChanged && targetConvId
+          ? { ...s.messagesByConversation, [targetConvId]: filteredConv }
           : s.messagesByConversation,
       };
     });
   },
 
-  removeMessageAndAfter: (messageId) => {
-    // Tombstone first (outside set): any stale fetch resolving around this
-    // truncation must drop these ids instead of resurrecting them.
-    const convId = get().activeConversationId ?? "";
-    const current =
-      get().messagesByConversation[convId] ??
-      (convId === get().activeConversationId ? get().messages : []);
-    const idx = current.findIndex((m) => m.id === messageId);
-    if (idx !== -1) {
-      addUndoTombstones(
-        convId,
-        current.slice(idx).map((m) => m.id),
-      );
-    }
-    set((s) => {
-      const i = s.messages.findIndex((m) => m.id === messageId);
-      if (i === -1) return s;
-      const truncated = s.messages.slice(0, i);
-      const cid = s.activeConversationId ?? "";
-      return {
-        messages: truncated,
-        messagesByConversation: cid
-          ? { ...s.messagesByConversation, [cid]: truncated }
-          : s.messagesByConversation,
-      };
-    });
+  removeMessageAndAfter: (messageId, conversationId?) => {
+    truncateConversationMessages(get, set, messageId, false, conversationId);
   },
 
-  removeMessagesAfter: (messageId) => {
-    set((s) => {
-      const idx = s.messages.findIndex((m) => m.id === messageId);
-      if (idx === -1) return s;
-      // Keep messages[0..idx] inclusive — target stays, everything after is dropped.
-      const truncated = s.messages.slice(0, idx + 1);
-      const convId = s.activeConversationId ?? "";
-      return {
-        messages: truncated,
-        messagesByConversation: convId
-          ? { ...s.messagesByConversation, [convId]: truncated }
-          : s.messagesByConversation,
-      };
-    });
+  removeMessagesAfter: (messageId, conversationId?) => {
+    truncateConversationMessages(get, set, messageId, true, conversationId);
   },
 
-  updateMessageContent: (messageId, content) => {
+  updateMessageContent: (messageId, content, conversationId?) => {
+    const convId = conversationId ?? get().activeConversationId ?? "";
+    if (convId) bumpConversationMutation(convId);
     set((s) => {
-      const updated = s.messages.map((m) =>
+      const targetConvId = conversationId ?? s.activeConversationId ?? "";
+      const list =
+        (targetConvId ? s.messagesByConversation[targetConvId] : undefined) ??
+        (targetConvId === (s.activeConversationId ?? "") ? s.messages : []);
+      const updated = list.map((m) =>
         m.id === messageId ? { ...m, content } : m,
       );
-      const convId = s.activeConversationId ?? "";
       return {
-        messages: updated,
-        messagesByConversation: convId
-          ? { ...s.messagesByConversation, [convId]: updated }
+        ...(targetConvId === (s.activeConversationId ?? "") ? { messages: updated } : {}),
+        messagesByConversation: targetConvId
+          ? { ...s.messagesByConversation, [targetConvId]: updated }
           : s.messagesByConversation,
       };
     });

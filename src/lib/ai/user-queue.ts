@@ -37,11 +37,37 @@ export function enqueueUserTurn(userId: string, conversationId: string, messageI
   sweepExpired(Date.now());
   const key = queueKey(userId, conversationId);
   const entry = state.queued.get(key);
+  if (entry?.ids.includes(messageId)) {
+    entry.ts = Date.now();
+    return;
+  }
   const list = entry ? [...entry.ids, messageId] : [messageId];
   if (list.length > MAX_QUEUED_USER_TURNS) {
     list.shift();
   }
   state.queued.set(key, { ids: list, ts: Date.now() });
+}
+
+/** True when `messageId` is still waiting in the in-memory queue. */
+export function hasQueuedUserTurn(userId: string, conversationId: string, messageId: string): boolean {
+  sweepExpired(Date.now());
+  const entry = state.queued.get(queueKey(userId, conversationId));
+  return Boolean(entry?.ids.includes(messageId));
+}
+
+/** Remove a single queued turn before the executor drains it. Returns true if removed. */
+export function removeQueuedUserTurn(userId: string, conversationId: string, messageId: string): boolean {
+  sweepExpired(Date.now());
+  const key = queueKey(userId, conversationId);
+  const entry = state.queued.get(key);
+  if (!entry || !entry.ids.includes(messageId)) return false;
+  const remaining = entry.ids.filter((id) => id !== messageId);
+  if (remaining.length === 0) {
+    state.queued.delete(key);
+  } else {
+    state.queued.set(key, { ids: remaining, ts: Date.now() });
+  }
+  return true;
 }
 
 /**

@@ -19,6 +19,7 @@ import { dropQueuedReports } from "@/lib/ai/subagent-queue";
 import { clearAllWakeGrants, pauseConversationDelivery } from "@/lib/ai/subagent-delivery";
 import { pauseConversationToolExecution } from "@/lib/ai/subagent-executor";
 import { clearConversationCache } from "@/lib/ai/executor";
+import { clearQueuedUserTurns } from "@/lib/ai/user-queue";
 import { stopRunningCommand, clearCompletedCommand } from "@/lib/workspace";
 import {
   restoreCheckpointsSinceTimestamp,
@@ -55,7 +56,7 @@ async function resolveUndoWorkspaceRoot(
 export const dynamic = "force-dynamic";
 
 const patchSchema = z.object({
-  content: z.string().min(1).max(8000),
+  content: z.string().trim().min(1).max(200000),
 });
 
 async function resolveMessage(
@@ -124,17 +125,28 @@ export async function PATCH(
   }
 
   if (msg.role === "user") {
+    // Deterministic ordering avoids timestamp-collision under- or over-deletion
+    // when consecutive messages share the same millisecond.
+    const msgsInOrder = await db.message.findMany({
+      where: { conversationId },
+      select: { id: true },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    });
+    const targetIdx = msgsInOrder.findIndex((m) => m.id === msgId);
+    const idsAfter = targetIdx !== -1 ? msgsInOrder.slice(targetIdx + 1).map((m) => m.id) : [];
+
     await db.$transaction([
       db.message.update({
         where: { id: msgId },
         data: { content: parsed.data.content },
       }),
-      db.message.deleteMany({
-        where: {
-          conversationId,
-          createdAt: { gt: msg.createdAt },
-        },
-      }),
+      ...(idsAfter.length > 0
+        ? [
+            db.message.deleteMany({
+              where: { id: { in: idsAfter } },
+            }),
+          ]
+        : []),
       db.toolExecution.deleteMany({
         where: {
           conversationId,
@@ -390,6 +402,7 @@ function cleanupConversationState(
   abortAgentStream(conversationId);
   cancelPendingQuestionsForConversation(conversationId);
   clearConversationCache(conversationId);
+  clearQueuedUserTurns(userId, conversationId);
   stopRunningCommand(userId, conversationId);
   clearCompletedCommand(userId, conversationId);
 

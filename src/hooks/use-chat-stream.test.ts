@@ -758,6 +758,29 @@ describe("useChatStream — M3 Adversarial Tests", () => {
       expect(afterDone.questionPromptsByConversation[otherConvId]?.id).toBe("q-other");
       expect(afterDone.questionPrompt?.id).toBe("q-other");
     });
+
+    it("cancels pending stop() refreshMessages timer when a new stream starts on the same conversation", async () => {
+      vi.useFakeTimers();
+      try {
+        const hook = getHookInstance();
+        vi.mocked(apiClient.apiGet).mockClear();
+
+        hook.stop(convId);
+
+        const nextStream = createMockStreamResponse([
+          'data: {"type":"start","messageId":"msg-next"}\n\n',
+          'data: {"type":"delta","content":"Fresh response"}\n\n',
+        ]);
+        vi.mocked(apiClient.apiStream).mockResolvedValueOnce(nextStream);
+
+        await hook.stream({ conversationId: convId } as any, "edited prompt");
+        await vi.advanceTimersByTimeAsync(3000);
+
+        expect(apiClient.apiGet).not.toHaveBeenCalledWith(`/api/conversations/${convId}`);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });
 

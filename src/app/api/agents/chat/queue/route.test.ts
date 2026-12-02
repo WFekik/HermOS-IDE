@@ -1,0 +1,137 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { NextRequest } from "next/server";
+import { POST, PATCH, DELETE } from "./route";
+import { db } from "@/lib/db";
+import { requireUser } from "@/lib/session";
+import { isAgentRunning } from "@/lib/agent-abort";
+import {
+  clearQueuedUserTurns,
+  enqueueUserTurn,
+  hasQueuedUserTurn,
+  takeQueuedUserTurns,
+} from "@/lib/ai/user-queue";
+
+vi.mock("@/lib/session", () => ({
+  requireUser: vi.fn(),
+}));
+
+vi.mock("@/lib/rate-limit", () => ({
+  withRateLimit: vi.fn().mockResolvedValue(null),
+  RATE_LIMITS: { chat: { capacity: 30, refillPerSec: 1 } },
+}));
+
+vi.mock("@/lib/mentions", () => ({
+  parseMentions: vi.fn(() => []),
+}));
+
+vi.mock("@/lib/ai/executor", () => ({
+  buildMentionContext: vi.fn().mockResolvedValue({ contextBlock: "" }),
+  extractAttachmentPreview: vi.fn(() => ""),
+  resolveAttachments: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock("@/lib/agent-abort", () => ({
+  isAgentRunning: vi.fn(() => false),
+}));
+
+vi.mock("@/lib/db", () => ({
+  db: {
+    conversation: { findUnique: vi.fn() },
+    message: {
+      findUnique: vi.fn(),
+      findMany: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+    },
+  },
+}));
+
+const mockDb = vi.mocked(db);
+const mockRequireUser = vi.mocked(requireUser);
+const mockIsRunActive = vi.mocked(isAgentRunning);
+
+describe("/api/agents/chat/queue", () => {
+  const userId = "user-q-1";
+  const convId = "conv-q-1";
+  const msgId = "11111111-1111-4111-8111-111111111111";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearQueuedUserTurns(userId, convId);
+    mockRequireUser.mockResolvedValue({ id: userId } as never);
+    mockIsRunActive.mockReturnValue(false);
+    mockDb.conversation.findUnique.mockResolvedValue({ userId } as never);
+  });
+
+  it("POST queues a new user turn and records it in user-queue", async () => {
+    mockDb.message.create.mockResolvedValueOnce({ id: msgId } as never);
+    const req = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "POST",
+      body: JSON.stringify({ conversationId: convId, message: "Next step", messageId: msgId }),
+    });
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    expect(hasQueuedUserTurn(userId, convId, msgId)).toBe(true);
+  });
+
+  it("PATCH edits a still-queued turn and returns 409 if the running executor already drained it", async () => {
+    enqueueUserTurn(userId, convId, msgId);
+    mockIsRunActive.mockReturnValue(true);
+    mockDb.message.findUnique.mockResolvedValue({
+      id: msgId,
+      conversationId: convId,
+      role: "user",
+      attachments: null,
+      createdAt: new Date(1000),
+    } as never);
+    mockDb.message.findMany.mockResolvedValue([] as never);
+    mockDb.message.update.mockResolvedValue({} as never);
+
+    const okReq = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "PATCH",
+      body: JSON.stringify({ conversationId: convId, messageId: msgId, message: "Edited queued" }),
+    });
+    const okRes = await PATCH(okReq);
+    expect(okRes.status).toBe(200);
+
+    // Simulate executor draining the queue mid-run
+    takeQueuedUserTurns(userId, convId);
+    const conflictReq = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "PATCH",
+      body: JSON.stringify({ conversationId: convId, messageId: msgId, message: "Too late" }),
+    });
+    const conflictRes = await PATCH(conflictReq);
+    expect(conflictRes.status).toBe(409);
+  });
+
+  it("DELETE cancels a still-queued turn and returns 409 if already picked up by running agent", async () => {
+    enqueueUserTurn(userId, convId, msgId);
+    mockIsRunActive.mockReturnValue(true);
+    mockDb.message.findUnique.mockResolvedValue({
+      id: msgId,
+      conversationId: convId,
+      role: "user",
+      createdAt: new Date(1000),
+    } as never);
+    mockDb.message.findMany.mockResolvedValue([] as never);
+    mockDb.message.delete.mockResolvedValue({} as never);
+
+    const okReq = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "DELETE",
+      body: JSON.stringify({ conversationId: convId, messageId: msgId }),
+    });
+    const okRes = await DELETE(okReq);
+    expect(okRes.status).toBe(200);
+    expect(hasQueuedUserTurn(userId, convId, msgId)).toBe(false);
+    expect(mockDb.message.delete).toHaveBeenCalledWith({ where: { id: msgId } });
+
+    // If not in queue and agent is running -> 409
+    const conflictReq = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "DELETE",
+      body: JSON.stringify({ conversationId: convId, messageId: msgId }),
+    });
+    const conflictRes = await DELETE(conflictReq);
+    expect(conflictRes.status).toBe(409);
+  });
+});

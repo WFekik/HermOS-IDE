@@ -2,13 +2,13 @@
 
 import * as React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp, Pencil } from "lucide-react";
+import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp, Pencil, Clock, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageRenderer, cleanUserMessageContent, MarkdownContent } from "@/components/ide/message-renderer";
 import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
 import { Composer } from "@/components/ide/composer";
 import { EmptyState } from "@/components/ide/empty-state";
-import { useAppStore, isPendingConversationId } from "@/stores/app-store";
+import { useAppStore, isPendingConversationId, hasRealAssistantResponseAfter } from "@/stores/app-store";
 import { useChatStreamActions } from "@/hooks/use-chat-stream";
 import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import { apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
@@ -63,7 +63,6 @@ export const ChatView = React.memo(function ChatView() {
     [messages],
   );
   const activeConversationId = useAppStore((s) => s.activeConversationId);
-  const conversationCount = useAppStore((s) => s.conversations.length);
   const conversationWidth = useAppStore((s) => s.conversationWidth);
   const composerMode = useAppStore((s) => s.composerMode);
   const selectedProvider = useAppStore((s) => s.selectedProvider);
@@ -413,23 +412,6 @@ export const ChatView = React.memo(function ChatView() {
     return () => clearInterval(interval);
   }, [activeConversationId, isConversationStreaming, liveStreamingMessageId]);
 
-  // Messages queued into a RUNNING loop while the composer is streaming. The
-  // running executor picks them up at its next iteration; if the run ends
-  // before answering one, `flushQueuedFallback` re-sends it automatically.
-  const queuedPendingRef = React.useRef<
-    Array<{ id: string; text: string; attachmentIds?: string[]; attachmentMetas?: AttachmentDTO[]; conversationId: string }>
-  >([]);
-
-  // Prune fallback markers for conversations that no longer exist — the
-  // queue rows were deleted with the conversation, so a re-send would only
-  // produce a 404 error toast.
-  React.useEffect(() => {
-    const alive = new Set(useAppStore.getState().conversations.map((c) => c.id));
-    if (queuedPendingRef.current.some((p) => !alive.has(p.conversationId))) {
-      queuedPendingRef.current = queuedPendingRef.current.filter((p) => alive.has(p.conversationId));
-    }
-  }, [conversationCount]);
-
   const handleSend = React.useCallback(
     async (
       text: string,
@@ -444,13 +426,8 @@ export const ChatView = React.memo(function ChatView() {
         systemPrompt?: string;
       },
     ) => {
-      // The fallback re-send targets the QUEUED message's own conversation, not
-      // the currently-active one — the user may have switched conversations
-      // while the run was streaming (see flushQueuedFallback).
       let convId = opts?.conversationId ?? activeConversationId;
       if (!convId) {
-        // Auto-create a conversation if none is active — the user should be able
-        // to type and send immediately without first clicking "New conversation".
         try {
           await createConversation();
           convId = useAppStore.getState().activeConversationId;
@@ -463,8 +440,6 @@ export const ChatView = React.memo(function ChatView() {
         toast.error(t("no_active_conversation"));
         return;
       }
-      // Lazy conversations: a pending (never-persisted) chat materializes into
-      // a real DB row only now — on the first actual message.
       const realConvId = await ensureRealConversation(convId);
       if (!realConvId) {
         toast.error(t("failed_create_conversation"));
@@ -492,8 +467,6 @@ export const ChatView = React.memo(function ChatView() {
         text,
         {
           attachments: attachmentMetas,
-          // Fallback re-send: the queued row already exists (persisted by the
-          // queue route with this exact id) and is already in the transcript.
           skipUserAppend: !!opts?.messageId,
         },
       );
@@ -501,14 +474,9 @@ export const ChatView = React.memo(function ChatView() {
     [activeConversationId, createConversation, ensureRealConversation, stream, selectedProvider, selectedModel, composerMode, systemPrompt, mcpServers, t],
   );
 
-  // Queue a message into the running agent loop (no interrupt). Appends the
-  // message locally with a stable id, persists it via the queue route (same
-  // id → clean dedup on refresh), and tracks it for the end-of-run fallback.
-  // Resolves true when the turn was persisted+enqueued — the composer keeps
-  // its draft on failure so nothing the user typed is lost.
-  // useCallback (not a plain closure): Composer is memoized, so all three of
-  // its callback props must hold identity across ChatView renders — otherwise
-  // every panel resize would reconcile the entire composer subtree.
+  // Queue a message into the running agent loop (no interrupt). Persisted in
+  // app-store + localStorage so queued items survive refresh and can be
+  // edited/cancelled while pending.
   const handleQueue = React.useCallback(
     async (
       text: string,
@@ -529,129 +497,61 @@ export const ChatView = React.memo(function ChatView() {
         toast.error(t("no_active_conversation"));
         return false;
       }
-      // Lazy conversations: materialize the pending row before queueing into it.
       const realConvId = await ensureRealConversation(convId);
       if (!realConvId) {
         toast.error(t("failed_create_conversation"));
         return false;
       }
-      convId = realConvId;
-      const messageId = crypto.randomUUID();
-      useAppStore.getState().appendUserMessage({
-        id: messageId,
-        role: "user",
-        content: text,
-        createdAt: new Date().toISOString(),
-        ...(attachmentMetas && attachmentMetas.length > 0 ? { attachments: attachmentMetas } : {}),
-      });
-      queuedPendingRef.current.push({ id: messageId, text, attachmentIds, attachmentMetas, conversationId: convId });
-      try {
-        await apiPost("/api/agents/chat/queue", {
-          conversationId: convId,
-          message: text,
-          messageId,
-          ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
-        });
-        return true;
-      } catch {
-        // No DB row exists — roll back the optimistic copy, drop the marker.
-        // Target the conversation it was queued into: the user may have
-        // switched conversations while the request was in flight.
-        queuedPendingRef.current = queuedPendingRef.current.filter((p) => p.id !== messageId);
-        useAppStore.getState().removeMessage(messageId, convId);
-        toast.error(t("failed_queue_message"));
-        return false;
-      }
+      return useAppStore
+        .getState()
+        .queueUserMessage(realConvId, text, attachmentIds, attachmentMetas);
     },
     [activeConversationId, createConversation, ensureRealConversation, t],
   );
 
-  // Consume `done`'s answered-ids so the fallback drops those markers — its
-  // own same-run answer detection can't see the answer (the run's rows
-  // postdate the queued row).
-  const queuedAnswered = useAppStore((s) => s.queuedAnsweredByConversation);
-  React.useEffect(() => {
-    const consumed: string[] = [];
-    for (const [convId, ids] of Object.entries(queuedAnswered)) {
-      if (ids.length === 0) continue;
-      const idSet = new Set(ids);
-      const before = queuedPendingRef.current.length;
-      queuedPendingRef.current = queuedPendingRef.current.filter(
-        (p) => !(p.conversationId === convId && idSet.has(p.id)),
-      );
-      if (before > queuedPendingRef.current.length) consumed.push(convId);
-    }
-    if (consumed.length > 0) {
-      // Consumed — clear the report so it cannot re-apply on later renders.
-      const st = useAppStore.getState();
-      for (const convId of consumed) st.clearQueuedAnswered(convId);
-    }
-  }, [queuedAnswered]);
-
   // Auto-send queued messages a finished run never answered (a fresh run
-  // picks them up). Answered turns are left alone; the id is reused so the
-  // transcript row dedupes. Only this conversation's markers are cleared.
+  // picks them up). Re-checks live store state before each item so a single
+  // fallback run that answers multiple already-persisted queued rows never
+  // double-sends the remaining ones.
   const flushQueuedFallback = React.useCallback(
     async (convId: string) => {
-      const pending = queuedPendingRef.current.filter((p) => p.conversationId === convId);
-      if (pending.length === 0) return;
       const st = useAppStore.getState();
-      // A fresh run is already streaming: its history read includes the
-      // queued rows, so it will answer them — don't double-send.
+      const pending = st.queuedMessagesByConversation[convId] ?? [];
+      if (pending.length === 0) return;
       if (st.streamingStateByConversation[convId]?.isStreaming) return;
-      const msgs = st.messagesByConversation[convId] ?? st.messages;
-      const conv = st.conversations.find((c) => c.id === convId);
-      // Use the conversation's own config — the fallback can fire for a
-      // background conversation while a different one is being viewed.
-      const answered = new Set(st.queuedAnsweredByConversation[convId] ?? []);
-      const unanswered: typeof pending = [];
+      if (st.rateLimitRetry?.conversationId === convId) return;
+
       for (const p of pending) {
-        if (answered.has(p.id)) continue;
-        const idx = msgs.findIndex((m) => m.id === p.id);
-        // An assistant row counts only if it is a real answer — errored or
-        // empty shells (stream aborted before output) do not.
-        const hasResponse =
-          idx >= 0 &&
-          msgs
-            .slice(idx + 1)
-            .some(
-              (m) =>
-                m.role === "assistant" &&
-                !m.error &&
-                (m.content ?? "").trim().length > 0,
-            );
-        if (!hasResponse) unanswered.push(p);
-      }
-      if (unanswered.length === 0) {
-        // All answered — drop this conversation's markers.
-        queuedPendingRef.current = queuedPendingRef.current.filter(
-          (p) => p.conversationId !== convId,
-        );
-        return;
-      }
-      for (const p of unanswered) {
-        // Stale-snapshot guard: an earlier re-send's run can answer later
-        // queued turns too — skip if either signal is already gone.
-        if (!queuedPendingRef.current.some((q) => q.id === p.id)) continue;
-        if ((useAppStore.getState().queuedAnsweredByConversation[p.conversationId] ?? []).includes(p.id)) continue;
+        const latest = useAppStore.getState();
+        if (latest.streamingStateByConversation[convId]?.isStreaming) break;
+        if (latest.rateLimitRetry?.conversationId === convId) break;
+        const stillQueued = (latest.queuedMessagesByConversation[convId] ?? []).some((q) => q.id === p.id);
+        if (!stillQueued) continue;
+
+        const answered = new Set(latest.queuedAnsweredByConversation[convId] ?? []);
+        const msgs = latest.messagesByConversation[convId] ?? (convId === latest.activeConversationId ? latest.messages : []);
+        if (answered.has(p.id) || hasRealAssistantResponseAfter(msgs, p.id)) {
+          latest.markQueuedAnswered(convId, [p.id]);
+          continue;
+        }
+
+        const conv = latest.conversations.find((c) => c.id === convId);
         try {
           await handleSend(p.text, p.attachmentIds, p.attachmentMetas, {
             messageId: p.id,
-            conversationId: p.conversationId,
+            conversationId: convId,
             provider: conv?.provider,
             model: conv?.model,
             mode: conv?.mode,
             systemPrompt: conv?.systemPrompt ?? undefined,
           });
-          // The re-send started (a fresh run now owns the turn). Drop the
-          // marker only AFTER the send succeeds, so a mid-flush user run
-          // (silently dropped by the stream guard) or a failed send keeps it
-          // for the next stop transition instead of losing the message.
-          queuedPendingRef.current = queuedPendingRef.current.filter(
-            (q) => q.id !== p.id,
-          );
+          const after = useAppStore.getState();
+          if (after.rateLimitRetry?.conversationId === convId) {
+            break;
+          }
+          after.markQueuedAnswered(convId, [p.id]);
         } catch {
-          // Keep the marker — a later stop transition retries the re-send.
+          break;
         }
       }
     },
@@ -660,33 +560,24 @@ export const ChatView = React.memo(function ChatView() {
 
   // Explicit user stop: drop this conversation's queued-turn fallback markers
   // BEFORE stopping, so the stop-transition below doesn't immediately
-  // auto-start a fresh run answering them. The turns stay in the transcript
-  // (answered by the next run the user actually starts); a stop must halt,
-  // not silently re-launch. Shared by the composer Stop button and the
-  // rate-limit banner's Cancel Run — both are explicit user cancels.
+  // auto-start a fresh run answering them.
   const stopConversation = React.useCallback(
     (convId: string) => {
-      queuedPendingRef.current = queuedPendingRef.current.filter(
-        (p) => p.conversationId !== convId,
-      );
+      useAppStore.getState().clearQueuedMessages(convId);
       stop(convId);
     },
     [stop],
   );
 
-  // Stable Stop handler for the memoized composer (inline arrow would defeat
-  // the memo on every parent render — same reason as handleQueue above).
+  // Stable Stop handler for the memoized composer.
   const handleStop = React.useCallback(() => {
     const activeId = useAppStore.getState().activeConversationId;
     if (activeId) stopConversation(activeId);
     else stop();
   }, [stopConversation, stop]);
 
-  // Trigger the fallback for EVERY conversation that stops streaming — a
-  // background conversation's run settling is just as terminal for its own
-  // queued turns as the active one's. Delay slightly so the done event's
-  // queuedAnsweredIds propagate through the store before the fallback
-  // decides whether a re-send is needed — prevents redundant stop-then-run.
+  // Trigger the fallback for EVERY conversation that stops streaming.
+  // Delay slightly so the done event's queuedAnsweredIds propagate first.
   const streamingByConv = useAppStore((s) => s.streamingStateByConversation);
   const wasStreamingRef = React.useRef<Record<string, boolean>>({});
   const flushTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -698,7 +589,6 @@ export const ChatView = React.memo(function ChatView() {
       wasStreamingRef.current[convId] = !!st?.isStreaming;
     }
     for (const convId of stopped) {
-      // Clear any prior pending timer for this conversation.
       if (flushTimersRef.current[convId]) clearTimeout(flushTimersRef.current[convId]);
       flushTimersRef.current[convId] = setTimeout(() => {
         delete flushTimersRef.current[convId];
@@ -706,6 +596,20 @@ export const ChatView = React.memo(function ChatView() {
       }, 600);
     }
   }, [streamingByConv, flushQueuedFallback]);
+
+  // Also recover persisted queued messages after a page refresh if the server
+  // run already settled while the tab was away.
+  const activeQueuedCount = useAppStore((s) =>
+    activeConversationId ? (s.queuedMessagesByConversation[activeConversationId]?.length ?? 0) : 0,
+  );
+  React.useEffect(() => {
+    if (!activeConversationId || isConversationStreaming || activeQueuedCount === 0) return;
+    if (visibleMessages.length === 0) return;
+    const timer = setTimeout(() => {
+      void flushQueuedFallback(activeConversationId);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [activeConversationId, isConversationStreaming, activeQueuedCount, visibleMessages.length, flushQueuedFallback]);
 
   React.useEffect(() => {
     return () => {
@@ -949,19 +853,35 @@ function UserMessageRow({ message }: { message: UIMessage }) {
   const isStreaming = useAppStore(
     (s) => s.streamingStateByConversation[activeConversationId ?? ""]?.isStreaming ?? false,
   );
+  const isQueued = useAppStore((s) =>
+    activeConversationId
+      ? (s.queuedMessagesByConversation[activeConversationId] ?? []).some((q) => q.id === message.id)
+      : false,
+  );
   const setComposerDraft = useAppStore((s) => s.setComposerDraft);
   const removeMessageAndAfter = useAppStore((s) => s.removeMessageAndAfter);
   const closeAllFileTabs = useAppStore((s) => s.closeAllFileTabs);
   const setPreTurnCheckpoint = useAppStore((s) => s.setPreTurnCheckpoint);
   const branchConversation = useAppStore((s) => s.branchConversation);
   const setEditingMessageId = useAppStore((s) => s.setEditingMessageId);
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
 
   const startEdit = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (isStreaming || busy) return;
+    if ((isStreaming && !isQueued) || busy) return;
     setEditingMessageId(message.id);
     setComposerDraft(cleanUserMessageContent(message.content));
+  };
+
+  const cancelQueued = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!activeConversationId || busy) return;
+    setBusy(true);
+    try {
+      await useAppStore.getState().cancelQueuedMessage(activeConversationId, message.id);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const copyPrompt = async (e: React.MouseEvent) => {
@@ -1000,10 +920,10 @@ function UserMessageRow({ message }: { message: UIMessage }) {
   const [confirming, setConfirming] = React.useState(false);
 
   const finishUndoUi = React.useCallback(
-    (restoredCount: number) => {
+    (restoredCount: number, convId: string) => {
       setPreTurnCheckpoint(null);
       closeAllFileTabs();
-      removeMessageAndAfter(message.id);
+      removeMessageAndAfter(message.id, convId);
       setComposerDraft(cleanUserMessageContent(message.content));
       if (restoredCount > 0) {
         toast.success(t("all_files_reverted"));
@@ -1078,7 +998,8 @@ function UserMessageRow({ message }: { message: UIMessage }) {
   const confirmUndo = async (revertFiles: boolean) => {
     const cid = activeConversationId;
     const plan = confirmState?.preview;
-    if (!cid || !plan) return;
+    if (!cid || !plan || undoBusyRef.current) return;
+    undoBusyRef.current = true;
     setConfirming(true);
     try {
       const res = await runUndoDelete(cid, { expected: plan.expected, revertFiles });
@@ -1088,7 +1009,7 @@ function UserMessageRow({ message }: { message: UIMessage }) {
         return;
       }
       setConfirmState(null);
-      finishUndoUi(res.restoredFiles?.length ?? 0);
+      finishUndoUi(res.restoredFiles?.length ?? 0, cid);
       if ((res as { filesSkipped?: boolean }).filesSkipped) {
         // Containment had no workspace root: transcript trimmed, files
         // deliberately left alone — say so loudly, not as success.
@@ -1098,6 +1019,11 @@ function UserMessageRow({ message }: { message: UIMessage }) {
       // in-flight divergence without resurrecting tombstoned rows).
       try {
         await useAppStore.getState().refreshMessages(cid);
+      } catch {
+        /* best-effort */
+      }
+      try {
+        await useAppStore.getState().refreshCheckpoints(cid);
       } catch {
         /* best-effort */
       }
@@ -1154,6 +1080,26 @@ function UserMessageRow({ message }: { message: UIMessage }) {
       </div>
       {!message.streaming && (
         <div className="mt-1 flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100 transition-opacity pointer-coarse:opacity-100">
+          {isQueued && (
+            <>
+              <span className="inline-flex items-center gap-1 rounded-full bg-brand/10 px-2 py-0.5 text-[10px] font-medium text-brand me-auto">
+                <Clock className="size-2.5" />
+                {tOr("queued", "Queued", language)}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-5 px-1.5 gap-1 text-muted-foreground/75 hover:text-destructive text-[10px]"
+                onClick={cancelQueued}
+                disabled={busy}
+                aria-label={tOr("cancel_queued_message", "Cancel queued message", language)}
+                type="button"
+              >
+                <X className="size-3" />
+                <span>{t("cancel")}</span>
+              </Button>
+            </>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -1170,7 +1116,7 @@ function UserMessageRow({ message }: { message: UIMessage }) {
             size="sm"
             className="h-5 px-1.5 gap-1 text-muted-foreground/75 hover:text-foreground text-[10px]"
             onClick={startEdit}
-            disabled={isStreaming || busy}
+            disabled={(isStreaming && !isQueued) || busy}
             aria-label={t("edit")}
             type="button"
           >
