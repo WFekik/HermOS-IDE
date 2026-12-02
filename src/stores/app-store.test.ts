@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { useAppStore, DEFAULT_SYSTEM_PROMPT, type LiveToolCall } from "@/stores/app-store";
 import { apiGet, apiPost, apiPatch, apiDelete, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
@@ -2406,6 +2406,211 @@ describe("useAppStore Unit Test Suite", () => {
       expect(st.messages[2].thinking).toBe("pondering ");
       expect(st.messages[2].content).toBe("answer ");
       expect(st.compactionByConversation["conv-batch"]?.summaryText).toBe("summary");
+    });
+  });
+
+  describe("Refresh / Hard-Refresh Conversation Persistence & Race Safety", () => {
+    afterEach(() => {
+      mockApiGet.mockReset();
+      mockApiPost.mockReset();
+    });
+
+    function withMockLocalStorage(fn: (store: Map<string, string>) => Promise<void> | void) {
+      const storageMap = new Map<string, string>();
+      const prevWindow = (globalThis as { window?: unknown }).window;
+      (globalThis as { window: unknown }).window = {
+        setTimeout: globalThis.setTimeout,
+        localStorage: {
+          getItem: (k: string) => storageMap.get(k) ?? null,
+          setItem: (k: string, v: string) => { storageMap.set(k, v); },
+          removeItem: (k: string) => { storageMap.delete(k); },
+        },
+      };
+      return Promise.resolve(fn(storageMap)).finally(() => {
+        if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+        else (globalThis as { window: unknown }).window = prevWindow;
+      });
+    }
+
+    it("persists activeConversationId and restores it + its messages across hydrate() (refresh/hard-refresh)", async () => {
+      await withMockLocalStorage(async (storageMap) => {
+        const conv: ConversationDTO = {
+          id: "conv-persist-1",
+          title: "Saved Chat",
+          provider: "openai",
+          model: "gpt-4o",
+          systemPrompt: null,
+          mode: "agent",
+          pinned: false,
+          workspaceId: null,
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        };
+        const historyMsg: MessageDTO = {
+          id: "msg-hist-1",
+          role: "user",
+          content: "Keep my chat after refresh",
+          createdAt: "2026-01-01T00:00:01Z",
+        };
+
+        useAppStore.setState({ conversations: [conv] });
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/conversations/conv-persist-1") {
+            return { conversation: { ...conv, messages: [historyMsg] } };
+          }
+          return {};
+        });
+
+        await useAppStore.getState().selectConversation("conv-persist-1");
+        expect(storageMap.get("hermos:active-conversation")).toBe("conv-persist-1");
+
+        // Simulate full page reload / hard refresh (fresh in-memory store state)
+        useAppStore.setState({
+          conversations: [],
+          activeConversationId: null,
+          messages: [],
+          messagesByConversation: {},
+        });
+
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/auth/me") return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          if (path === "/api/providers") return { providers: [] };
+          if (path === "/api/conversations") return { conversations: [conv] };
+          if (path === "/api/conversations/conv-persist-1") {
+            return { conversation: { ...conv, messages: [historyMsg] } };
+          }
+          return {};
+        });
+
+        await useAppStore.getState().hydrate();
+        await vi.waitFor(() => {
+          expect(useAppStore.getState().messages).toHaveLength(1);
+        });
+
+        expect(useAppStore.getState().activeConversationId).toBe("conv-persist-1");
+        expect(useAppStore.getState().messages[0].content).toBe("Keep my chat after refresh");
+      });
+    });
+
+    it("updates persisted activeConversationId when a pending conversation materializes", async () => {
+      await withMockLocalStorage(async (storageMap) => {
+        const pending = await useAppStore.getState().createConversation({ title: "Lazy Chat" });
+        expect(pending).not.toBeNull();
+        expect(storageMap.get("hermos:active-conversation")).toBe(pending!.id);
+
+        const realConv: ConversationDTO = {
+          id: "conv-real-mat",
+          title: "Lazy Chat",
+          provider: "openai",
+          model: "gpt-4o",
+          systemPrompt: null,
+          mode: "agent",
+          pinned: false,
+          workspaceId: null,
+          createdAt: "2026-01-01T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        };
+        mockApiPost.mockResolvedValueOnce({ conversation: realConv });
+
+        const realId = await useAppStore.getState().ensureRealConversation(pending!.id);
+        expect(realId).toBe("conv-real-mat");
+        expect(storageMap.get("hermos:active-conversation")).toBe("conv-real-mat");
+      });
+    });
+
+    it("still fetches persisted messages on selectConversation when agent is running on server after refresh (streamingMessageId is null)", async () => {
+      const conv: ConversationDTO = {
+        id: "conv-bg-stream",
+        title: "Running Chat",
+        provider: "openai",
+        model: "gpt-4o",
+        systemPrompt: null,
+        mode: "agent",
+        pinned: false,
+        workspaceId: null,
+        isAgentRunning: true,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      const persistedMsg: MessageDTO = {
+        id: "msg-running-1",
+        role: "user",
+        content: "Mid-run prompt",
+        createdAt: "2026-01-01T00:00:01Z",
+      };
+      useAppStore.setState({
+        conversations: [conv],
+        streamingStateByConversation: {
+          "conv-bg-stream": { isStreaming: true, streamingMessageId: null },
+        },
+      });
+      mockApiGet.mockImplementation(async (path: string) => {
+        if (path === "/api/conversations/conv-bg-stream") {
+          return { conversation: { ...conv, messages: [persistedMsg] } };
+        }
+        return {};
+      });
+
+      await useAppStore.getState().selectConversation("conv-bg-stream");
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().messages).toHaveLength(1);
+      });
+      expect(useAppStore.getState().messages[0].content).toBe("Mid-run prompt");
+    });
+
+    it("clears stale activeConversationId on 404 and retries refreshConversations once on transient failure", async () => {
+      await withMockLocalStorage(async (storageMap) => {
+        storageMap.set("hermos:active-conversation", "conv-deleted-elsewhere");
+        let convListCalls = 0;
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/auth/me") return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          if (path === "/api/providers") return { providers: [] };
+          if (path === "/api/conversations") {
+            convListCalls += 1;
+            if (convListCalls === 1) throw new Error("Transient reset");
+            return { conversations: [] };
+          }
+          if (path === "/api/conversations/conv-deleted-elsewhere") {
+            throw new ApiRequestError("Conversation not found", "NOT_FOUND", 404);
+          }
+          return {};
+        });
+
+        await useAppStore.getState().hydrate();
+        await vi.waitFor(() => {
+          expect(useAppStore.getState().activeConversationId).toBeNull();
+        });
+        expect(convListCalls).toBe(2);
+        expect(storageMap.has("hermos:active-conversation")).toBe(false);
+      });
+    });
+
+    it("prevents an older slow selectConversation workspace switch from clobbering a newer selection", async () => {
+      let resolveSwitch!: (v: unknown) => void;
+      const slowSwitch = new Promise((r) => { resolveSwitch = r; });
+      mockApiPost.mockImplementationOnce(() => slowSwitch);
+      mockApiGet.mockResolvedValue({ conversation: { id: "conv-fast", messages: [] } });
+
+      useAppStore.setState({
+        selectedProjectId: "ws-1",
+        workspaces: [
+          { id: "ws-1", name: "W1", isActive: true },
+          { id: "ws-2", name: "W2", isActive: false },
+        ],
+        conversations: [
+          { id: "conv-slow", title: "Slow", workspaceId: "ws-2", provider: "openai", model: "gpt-4o", systemPrompt: null, mode: "agent", pinned: false, createdAt: "", updatedAt: "" },
+          { id: "conv-fast", title: "Fast", workspaceId: "ws-1", provider: "openai", model: "gpt-4o", systemPrompt: null, mode: "agent", pinned: false, createdAt: "", updatedAt: "" },
+        ],
+      });
+
+      const slowPromise = useAppStore.getState().selectConversation("conv-slow");
+      const fastPromise = useAppStore.getState().selectConversation("conv-fast");
+      await fastPromise;
+      expect(useAppStore.getState().activeConversationId).toBe("conv-fast");
+
+      resolveSwitch({ workspace: { id: "ws-2", name: "W2", isActive: true } });
+      await slowPromise;
+      expect(useAppStore.getState().activeConversationId).toBe("conv-fast");
     });
   });
 });

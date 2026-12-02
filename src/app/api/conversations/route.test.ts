@@ -58,6 +58,48 @@ describe("GET /api/conversations", () => {
 
     expect(json.conversations[0].title).toBe("New conversation");
     expect(json.conversations[1].title).toBe("Existing Custom Title");
+    expect(res.headers.get("Cache-Control")).toBe("no-store, no-cache, must-revalidate");
     expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns no-store Cache-Control on GET /api/conversations/[id] with messages", async () => {
+    const { GET: getConversationById } = await import("./[id]/route");
+    vi.spyOn(db.conversation, "findUnique").mockResolvedValue({
+      id: "conv-1",
+      userId: "user-123",
+      title: "Persisted Chat",
+      provider: "openai",
+      model: "gpt-4o",
+      systemPrompt: null,
+      mode: "agent",
+      pinned: false,
+      workspaceId: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      messages: [
+        {
+          id: "msg-1",
+          role: "user",
+          content: "Remember this",
+          thinking: null,
+          toolCalls: null,
+          toolCallId: null,
+          model: null,
+          provider: null,
+          tokensIn: 0,
+          tokensOut: 0,
+          latencyMs: 0,
+          createdAt: new Date(),
+        },
+      ],
+    } as any);
+
+    const req = new NextRequest("http://localhost/api/conversations/conv-1", { method: "GET" });
+    const res = await getConversationById(req, { params: Promise.resolve({ id: "conv-1" }) });
+    const json = await res.json();
+
+    expect(res.headers.get("Cache-Control")).toBe("no-store, no-cache, must-revalidate");
+    expect(json.conversation.messages).toHaveLength(1);
+    expect(json.conversation.messages[0].content).toBe("Remember this");
   });
 });

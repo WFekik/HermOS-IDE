@@ -31,7 +31,9 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
     skip,
   });
 
-  return ok({ conversations: rows.map(toConversationDTO) });
+  const res = ok({ conversations: rows.map(toConversationDTO) });
+  res.headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+  return res;
 });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {

@@ -715,4 +715,37 @@ describe("IdeShell", () => {
       );
     });
   });
+
+  it("blocks Mouse4/Mouse5 and BrowserBack/Alt+ArrowLeft back-navigation in Tauri desktop shell", () => {
+    const winObj = window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> };
+    const prevTauri = winObj.__TAURI_INTERNALS__;
+    winObj.__TAURI_INTERNALS__ = { invoke: vi.fn() };
+    try {
+      render(<IdeShell />);
+
+      const backKeyEv = new KeyboardEvent("keydown", { key: "BrowserBack", cancelable: true });
+      window.dispatchEvent(backKeyEv);
+      expect(backKeyEv.defaultPrevented).toBe(true);
+
+      const altLeftEv = new KeyboardEvent("keydown", { key: "ArrowLeft", altKey: true, cancelable: true });
+      window.dispatchEvent(altLeftEv);
+      expect(altLeftEv.defaultPrevented).toBe(true);
+
+      const mouse4Ev = new MouseEvent("mousedown", { button: 3, cancelable: true });
+      window.dispatchEvent(mouse4Ev);
+      expect(mouse4Ev.defaultPrevented).toBe(true);
+
+      const mouse5Ev = new MouseEvent("mouseup", { button: 4, cancelable: true });
+      window.dispatchEvent(mouse5Ev);
+      expect(mouse5Ev.defaultPrevented).toBe(true);
+
+      // Left click remains unaffected
+      const leftClickEv = new MouseEvent("mousedown", { button: 0, cancelable: true });
+      window.dispatchEvent(leftClickEv);
+      expect(leftClickEv.defaultPrevented).toBe(false);
+    } finally {
+      if (prevTauri === undefined) delete winObj.__TAURI_INTERNALS__;
+      else winObj.__TAURI_INTERNALS__ = prevTauri;
+    }
+  });
 });

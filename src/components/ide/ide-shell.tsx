@@ -67,6 +67,7 @@ import { useSubagentPermissionStream } from "@/hooks/use-subagent-permissions";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { isMacPlatform } from "@/lib/platform";
+import { isTauri } from "@/lib/tauri";
 import type { RightPanelTab } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 
@@ -579,6 +580,48 @@ export function IdeShell() {
     setFindInFilesOpen,
     t,
   ]);
+
+  // Prevent accidental WebView history back/forward navigation (Mouse4/Mouse5,
+  // BrowserBack/BrowserForward keys, Alt+Left/Right on Windows/Linux) from
+  // leaving the IDE or returning to splash.html in the desktop shell.
+  React.useEffect(() => {
+    if (!isTauri()) return;
+    const isMac = isMacPlatform();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "BrowserBack" || e.key === "BrowserForward") {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (
+        !isMac &&
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight")
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    const onMouseBackForward = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onMouseBackForward, true);
+    window.addEventListener("mouseup", onMouseBackForward, true);
+    window.addEventListener("auxclick", onMouseBackForward, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onMouseBackForward, true);
+      window.removeEventListener("mouseup", onMouseBackForward, true);
+      window.removeEventListener("auxclick", onMouseBackForward, true);
+    };
+  }, []);
 
   // Subagent polling is handled by SubagentsPanel (single source of truth).
   // Do NOT add a second interval here — it would cause duplicate requests.

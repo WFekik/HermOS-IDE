@@ -150,7 +150,23 @@
     }
   }
 
+  function recoverBackendIfReady() {
+    try {
+      var internals = window.__TAURI_INTERNALS__;
+      if (!internals || typeof internals.invoke !== "function") return;
+      var p = internals.invoke("get_backend_url");
+      if (p && typeof p.then === "function") {
+        p.then(function (url) {
+          if (typeof url === "string" && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(url)) {
+            window.location.replace(url);
+          }
+        }).catch(function () {});
+      }
+    } catch (e) {}
+  }
+
   function boot() {
+    recoverBackendIfReady();
     var ids = pickCluster();
     if (!ids) return;
     var all = [ids.min, ids.max, ids.close];
@@ -189,6 +205,8 @@
     } catch (e) {}
     // Otherwise: stay disabled (draggable window, no dead chrome).
   }
+
+  window.addEventListener("pageshow", recoverBackendIfReady);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", boot);

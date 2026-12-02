@@ -374,7 +374,26 @@ export interface PendingConversation extends ConversationDTO {
 
 const PENDING_CONVERSATIONS_KEY = "hermos:pending-conversations";
 const COMPOSER_DRAFTS_KEY = "hermos:composer-drafts";
+const ACTIVE_CONVERSATION_KEY = "hermos:active-conversation";
 const MAX_STORED_DRAFTS = 20;
+
+function loadActiveConversationId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_CONVERSATION_KEY);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveConversationId(id: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (!id) window.localStorage.removeItem(ACTIVE_CONVERSATION_KEY);
+    else window.localStorage.setItem(ACTIVE_CONVERSATION_KEY, id);
+  } catch {}
+}
 
 function loadPendingConversations(): PendingConversation[] {
   if (typeof window === "undefined") return [];
@@ -1800,6 +1819,12 @@ let securitySettingsSeq = 0;
 /** In-flight conversation snapshot GETs — dedupes rapid switches and parallel refreshes. */
 const conversationSnapshotInFlight = new Map<string, Promise<{ conversation: ConversationDTO }>>();
 
+/** Deduplicates concurrent hydrate() invocations (e.g., React StrictMode double-mount). */
+let hydrateInFlight: Promise<void> | null = null;
+
+/** Monotonic guard so slow workspace switches never clobber a newer selectConversation(). */
+let selectConversationSeq = 0;
+
 /** Coalesces concurrent git status refreshes into at most one follow-up fetch. */
 let gitRefreshInFlight: Promise<void> | null = null;
 let gitRefreshQueued = false;
@@ -2261,95 +2286,122 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   hydrate: async () => {
-    const savedLang = loadLanguage();
-    if (savedLang !== get().language) {
-      get().setLanguage(savedLang);
-    } else {
-      applyLanguageDocumentDir(get().language);
-    }
-    await get().refreshAuth();
-    if (!get().currentUser) return;
-    // Restore lazily-created conversations and unsent drafts from a previous
-    // session before any component reads them.
-    set({
-      pendingConversations: loadPendingConversations(),
-      composerDrafts: loadComposerDrafts(),
-    });
-    // Critical path first: the shell needs conversations + providers to paint.
-    // Everything else defers to idle so a cold SQLite DB (WAL setup +
-    // first-boot migrate) isn't hit with a 10-way query stampede before
-    // first paint.
-    await Promise.all([
-      get().refreshProviders(),
-      get().refreshConversations(),
-    ]);
-    const deferred = () => {
-      void get().refreshProviderKeys().catch(() => {});
-      void get().refreshMcpServers().catch(() => {});
-      void get().refreshPlugins().catch(() => {});
-      void get().refreshSkills().catch(() => {});
-      void get().refreshPresets().catch(() => {});
-      void get().refreshWorkspaces().catch(() => {});
-      void get().refreshGitStatus().catch(() => {});
-      void get().refreshSecuritySettings().catch(() => {});
-    };
-    if (
-      typeof window !== "undefined" &&
-      typeof (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback === "function"
-    ) {
-      // Idle timeout so a saturated main thread can't starve the deferred
-      // batch forever (same pattern as providers.tsx).
-      window.requestIdleCallback(deferred, { timeout: 5000 });
-    } else if (typeof window !== "undefined") {
-      window.setTimeout(deferred, 0);
-    } else {
-      deferred();
-    }
+    if (hydrateInFlight) return hydrateInFlight;
+    const run = (async () => {
+      const savedLang = loadLanguage();
+      if (savedLang !== get().language) {
+        get().setLanguage(savedLang);
+      } else {
+        applyLanguageDocumentDir(get().language);
+      }
+      await get().refreshAuth();
+      if (!get().currentUser) return;
+      // Restore lazily-created conversations and unsent drafts from a previous
+      // session before any component reads them.
+      set({
+        pendingConversations: loadPendingConversations(),
+        composerDrafts: loadComposerDrafts(),
+      });
+      // Critical path first: the shell needs conversations + providers to paint.
+      // Everything else defers to idle so a cold SQLite DB (WAL setup +
+      // first-boot migrate) isn't hit with a 10-way query stampede before
+      // first paint.
+      await Promise.all([
+        get().refreshProviders(),
+        get().refreshConversations(),
+      ]);
 
-    // Cross-tab synchronization listener
-    const ch = getTabSyncChannel();
-    if (ch && !ch.onmessage) {
-      ch.onmessage = (event) => {
-        const type = event.data?.type;
-        if (type === "refresh_conversations") {
-          void get().refreshConversations().catch(() => {});
-          // Another tab may have materialized a pending conversation — reload
-          // ours so this tab doesn't re-create the same chat on send.
-          set({ pendingConversations: loadPendingConversations() });
+      // Restore the last active conversation across refresh / hard refresh so
+      // the user does not land on an empty chat screen when reloading.
+      const savedConvId = loadActiveConversationId();
+      if (savedConvId && !get().activeConversationId) {
+        if (isPendingConversationId(savedConvId)) {
+          if (get().pendingConversations.some((p) => p.id === savedConvId)) {
+            await get().selectConversation(savedConvId);
+          } else {
+            saveActiveConversationId(null);
+          }
+        } else {
+          await get().selectConversation(savedConvId);
         }
-        if (type === "refresh_plugins") void get().refreshPlugins().catch(() => {});
-        if (type === "refresh_skills") void get().refreshSkills().catch(() => {});
-        if (type === "refresh_mcp") void get().refreshMcpServers().catch(() => {});
-        if (type === "refresh_integrations") {
-          void get().refreshMcpServers().catch(() => {});
-          void get().refreshPlugins().catch(() => {});
-          void get().refreshSkills().catch(() => {});
-        }
-        if (type === "refresh_workspaces") void get().refreshWorkspaces().catch(() => {});
+      }
+
+      const deferred = () => {
+        void get().refreshProviderKeys().catch(() => {});
+        void get().refreshMcpServers().catch(() => {});
+        void get().refreshPlugins().catch(() => {});
+        void get().refreshSkills().catch(() => {});
+        void get().refreshPresets().catch(() => {});
+        void get().refreshWorkspaces().catch(() => {});
+        void get().refreshGitStatus().catch(() => {});
+        void get().refreshSecuritySettings().catch(() => {});
       };
-    }
-    // Desktop: fetch active workspace root via Tauri.
-    // NOTE: workspaces load in the deferred batch above, so on a cold boot
-    // activeWorkspace may still be null here and this is a no-op — the
-    // workspaces refresh carries the server-side rootDir instead. This only
-    // patches the warm-boot case where the store already has an active id.
-    if (isTauri()) {
-      const activeWs = get().activeWorkspace;
-      if (activeWs?.id) {
-        getWorkspaceRoot(activeWs.id)
-          .then((rootDir) => {
-            if (rootDir) {
-              set((s) => ({
-                workspaces: s.workspaces.map((w) =>
-                  w.id === activeWs.id ? { ...w, rootDir } : w
-                ),
-                activeWorkspace: s.activeWorkspace?.id === activeWs.id
-                  ? { ...s.activeWorkspace!, rootDir }
-                  : s.activeWorkspace,
-              }));
-            }
-          })
-          .catch(() => {});
+      if (
+        typeof window !== "undefined" &&
+        typeof (window as unknown as { requestIdleCallback?: unknown }).requestIdleCallback === "function"
+      ) {
+        // Idle timeout so a saturated main thread can't starve the deferred
+        // batch forever (same pattern as providers.tsx).
+        window.requestIdleCallback(deferred, { timeout: 5000 });
+      } else if (typeof window !== "undefined") {
+        window.setTimeout(deferred, 0);
+      } else {
+        deferred();
+      }
+
+      // Cross-tab synchronization listener
+      const ch = getTabSyncChannel();
+      if (ch && !ch.onmessage) {
+        ch.onmessage = (event) => {
+          const type = event.data?.type;
+          if (type === "refresh_conversations") {
+            void get().refreshConversations().catch(() => {});
+            // Another tab may have materialized a pending conversation — reload
+            // ours so this tab doesn't re-create the same chat on send.
+            set({ pendingConversations: loadPendingConversations() });
+          }
+          if (type === "refresh_plugins") void get().refreshPlugins().catch(() => {});
+          if (type === "refresh_skills") void get().refreshSkills().catch(() => {});
+          if (type === "refresh_mcp") void get().refreshMcpServers().catch(() => {});
+          if (type === "refresh_integrations") {
+            void get().refreshMcpServers().catch(() => {});
+            void get().refreshPlugins().catch(() => {});
+            void get().refreshSkills().catch(() => {});
+          }
+          if (type === "refresh_workspaces") void get().refreshWorkspaces().catch(() => {});
+        };
+      }
+      // Desktop: fetch active workspace root via Tauri.
+      // NOTE: workspaces load in the deferred batch above, so on a cold boot
+      // activeWorkspace may still be null here and this is a no-op — the
+      // workspaces refresh carries the server-side rootDir instead. This only
+      // patches the warm-boot case where the store already has an active id.
+      if (isTauri()) {
+        const activeWs = get().activeWorkspace;
+        if (activeWs?.id) {
+          getWorkspaceRoot(activeWs.id)
+            .then((rootDir) => {
+              if (rootDir) {
+                set((s) => ({
+                  workspaces: s.workspaces.map((w) =>
+                    w.id === activeWs.id ? { ...w, rootDir } : w
+                  ),
+                  activeWorkspace: s.activeWorkspace?.id === activeWs.id
+                    ? { ...s.activeWorkspace!, rootDir }
+                    : s.activeWorkspace,
+                }));
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    })();
+    hydrateInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (hydrateInFlight === run) {
+        hydrateInFlight = null;
       }
     }
   },
@@ -2494,6 +2546,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       window.localStorage.removeItem(PENDING_CONVERSATIONS_KEY);
       window.localStorage.removeItem(COMPOSER_DRAFTS_KEY);
+      window.localStorage.removeItem(ACTIVE_CONVERSATION_KEY);
     } catch {}
   },
 
@@ -2812,7 +2865,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   refreshConversations: async () => {
     set({ loadingConversations: true });
     try {
-      const data = await apiGet<{ conversations: ConversationDTO[] }>("/api/conversations");
+      let data: { conversations: ConversationDTO[] } | undefined;
+      try {
+        data = await apiGet<{ conversations: ConversationDTO[] }>("/api/conversations");
+      } catch {
+        // Retry once after a brief pause in case a reload/hard-refresh raced
+        // with server warmup or connection reset.
+        await new Promise((r) => setTimeout(r, 80));
+        data = await apiGet<{ conversations: ConversationDTO[] }>("/api/conversations");
+      }
       const convs = data?.conversations ?? [];
       const runningPatch: Record<string, { isStreaming: boolean; streamingMessageId: string | null }> = {};
       for (const c of convs) {
@@ -2899,6 +2960,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return msg;
       });
 
+      let insertedConv = false;
       set((s) => {
         const existing = s.messagesByConversation[conversationId] ?? (conversationId === s.activeConversationId ? s.messages : []);
         const seen = new Set<string>();
@@ -3047,6 +3109,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
         };
 
+        if (data?.conversation && !s.conversations.some((c) => c.id === conversationId)) {
+          const { messages: _loadedMsgs, ...convMeta } = data.conversation;
+          patch.conversations = [convMeta, ...s.conversations];
+          insertedConv = true;
+        }
+
         if (conversationId === s.activeConversationId) {
           patch.loadingMessages = false;
           patch.messages = merged;
@@ -3064,8 +3132,22 @@ export const useAppStore = create<AppState>((set, get) => ({
 
         return patch;
       });
+      if (insertedConv && conversationId === get().activeConversationId) {
+        get().syncSelectionFromActive();
+      }
     } catch (e) {
       console.warn("[HermOS] refreshMessages failed for", conversationId, ":", e);
+      if (e instanceof ApiRequestError && e.status === 404) {
+        if (loadActiveConversationId() === conversationId) {
+          saveActiveConversationId(null);
+        }
+        set((s) => ({
+          ...(conversationId === s.activeConversationId
+            ? { activeConversationId: null, messages: [], loadingMessages: false }
+            : {}),
+        }));
+        return;
+      }
       set((s) => ({
         ...(conversationId === s.activeConversationId ? { loadingMessages: false } : {}),
         messagesByConversation: {
@@ -3119,6 +3201,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectConversation: async (id: string) => {
+    const mySeq = ++selectConversationSeq;
     const prevId = get().activeConversationId;
     const prevDraft = get().composerDraft;
 
@@ -3178,6 +3261,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const targetWsId = get().pendingConversations.find((p) => p.id === id)?.workspaceId;
       if (targetWsId && targetWsId !== get().selectedProjectId) {
         await get().switchWorkspace(targetWsId, undefined, { skipAutoSelectConversation: true });
+        if (selectConversationSeq !== mySeq) return;
       }
       // Adopt text typed while no conversation existed at all, so clicking
       // "New conversation" after typing in a fresh session brings the text back.
@@ -3221,6 +3305,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeArtifactPath: null,
         ...dockRestored,
       });
+      saveActiveConversationId(id);
       return;
     }
 
@@ -3229,9 +3314,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const targetWsId = targetConv?.workspaceId;
     if (targetWsId && targetWsId !== get().selectedProjectId) {
       await get().switchWorkspace(targetWsId, undefined, { skipAutoSelectConversation: true });
+      if (selectConversationSeq !== mySeq) return;
     }
 
     set({ activeConversationId: id });
+    saveActiveConversationId(id);
     // Reset conversation-scoped transient state
     set({
       contextTrimmed: null,
@@ -3272,9 +3359,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       toast.dismiss(`quest-${activeQuest.id}`);
     }
 
-    // Refresh from server in background for up-to-date data (skip if actively streaming to prevent empty server stubs from clobbering live state)
-    const isConvStreaming = get().streamingStateByConversation[id]?.isStreaming;
-    if (!isConvStreaming) {
+    // Refresh from server in background for up-to-date data (skip only when a
+    // live client SSE stream in this tab is actively feeding deltas; after a
+    // refresh with a background server run, streamingMessageId is null so we
+    // must still fetch persisted messages immediately).
+    const convStreaming = get().streamingStateByConversation[id];
+    const hasLiveClientStream = Boolean(convStreaming?.isStreaming && convStreaming?.streamingMessageId);
+    if (!hasLiveClientStream) {
       void get().refreshMessages(id);
     }
     get().syncSelectionFromActive();
@@ -3401,6 +3492,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
         savePendingConversations(get().pendingConversations);
         saveComposerDrafts(get().composerDrafts);
+        if (get().activeConversationId === created.id) {
+          saveActiveConversationId(created.id);
+        }
         broadcastTabSync("refresh_conversations");
         return created.id;
       } catch (e) {
@@ -3486,6 +3580,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       savePendingConversations(get().pendingConversations);
       saveComposerDrafts(get().composerDrafts);
+      if (get().activeConversationId === null) {
+        saveActiveConversationId(null);
+      }
       return true;
     }
     try {
@@ -3569,6 +3666,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         };
       });
       broadcastTabSync("refresh_conversations");
+      if (get().activeConversationId === null) {
+        saveActiveConversationId(null);
+      }
       return true;
     } catch (e) {
       const msg = e instanceof ApiRequestError ? e.message : "Failed to delete conversation";
@@ -6313,6 +6413,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
 
       // Best-effort refresh so the sidebar reflects the server-side truth.
+      if (get().activeConversationId === null) {
+        saveActiveConversationId(null);
+      }
       void get().refreshConversations();
       return deleted;
     } finally {

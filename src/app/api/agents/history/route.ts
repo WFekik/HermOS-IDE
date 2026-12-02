@@ -124,7 +124,9 @@ export async function GET(req: NextRequest): Promise<Response> {
   });
 
   if (conversations.length === 0) {
-    return ok({ history: [], total, page, limit });
+    const emptyRes = ok({ history: [], total, page, limit });
+    emptyRes.headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+    return emptyRes;
   }
 
   const ids = conversations.map((c) => c.id);
@@ -205,5 +207,7 @@ export async function GET(req: NextRequest): Promise<Response> {
     };
   });
 
-  return ok({ history, total, page, limit });
+  const res = ok({ history, total, page, limit });
+  res.headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+  return res;
 }

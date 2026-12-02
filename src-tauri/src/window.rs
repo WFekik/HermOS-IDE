@@ -1,10 +1,66 @@
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+/// Returns true when `url` targets the static `splash.html` asset.
+pub(crate) fn is_splash_url(url: &tauri::Url) -> bool {
+  let path = url.path().to_ascii_lowercase();
+  if path != "/splash.html" && !path.ends_with("/splash.html") {
+    return false;
+  }
+  let scheme = url.scheme().to_ascii_lowercase();
+  let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+  scheme == "tauri" || scheme == "file" || host == "tauri.localhost"
+}
+
+/// Returns true when `url` targets the local Next.js backend server.
+pub(crate) fn is_backend_app_url(url: &tauri::Url) -> bool {
+  let scheme = url.scheme().to_ascii_lowercase();
+  if scheme != "http" && scheme != "https" {
+    return false;
+  }
+  let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+  host == "127.0.0.1" || host == "localhost"
+}
+
+/// Pure navigation gate for the main window: once the backend app has been
+/// reached, never allow WebView back-navigation (Mouse4, Alt+Left, swipe) to
+/// return to `splash.html`.
+pub(crate) fn should_allow_main_navigation(url: &tauri::Url, has_left_splash: bool) -> bool {
+  !(has_left_splash && is_splash_url(url))
+}
+
+/// Replace `splash.html` in WebView history via `window.location.replace(...)`
+/// so `splash.html` does not linger as a back-navigation target, waiting briefly
+/// for the WebView URL to leave `splash.html`. Returns `false` if the caller
+/// should fall back to `window.navigate(url)`.
+pub(crate) fn replace_splash_location(
+  window: &tauri::WebviewWindow,
+  target_url: &str,
+) -> bool {
+  let Ok(quoted_url) = serde_json::to_string(target_url) else {
+    return false;
+  };
+  let script = format!("window.location.replace({quoted_url});");
+  if window.eval(&script).is_err() {
+    return false;
+  }
+  for _ in 0..20 {
+    if let Ok(current) = window.url() {
+      if !is_splash_url(&current) {
+        return true;
+      }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(25));
+  }
+  false
+}
 
 /// Create the single main desktop window (starting on `splash.html` while the
 /// Node sidecar boots in the background).
@@ -17,6 +73,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub(crate) fn create_main_window(
   app_handle: &tauri::AppHandle,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  let has_left_splash = Arc::new(AtomicBool::new(false));
+  let nav_left_splash = Arc::clone(&has_left_splash);
   let builder = WebviewWindowBuilder::new(
     app_handle,
     "main",
@@ -27,7 +85,13 @@ pub(crate) fn create_main_window(
   .min_inner_size(900.0, 600.0)
   .shadow(true)
   .resizable(true)
-  .center();
+  .center()
+  .on_navigation(move |url| {
+    if is_backend_app_url(url) {
+      nav_left_splash.store(true, Ordering::Release);
+    }
+    should_allow_main_navigation(url, nav_left_splash.load(Ordering::Acquire))
+  });
 
   #[cfg(target_os = "macos")]
   let builder = builder
@@ -231,5 +295,29 @@ mod tests {
   fn sanitize_dialog_text_preserves_newlines_and_strips_control_chars() {
     let clean = sanitize_dialog_text("Hello\0\x07\nWorld");
     assert_eq!(clean, "Hello\nWorld");
+  }
+
+  #[test]
+  fn splash_navigation_guard_allows_initial_load_and_blocks_return_to_splash() {
+    let win_splash: tauri::Url = "http://tauri.localhost/splash.html".parse().unwrap();
+    let mac_splash: tauri::Url = "tauri://localhost/splash.html".parse().unwrap();
+    let backend: tauri::Url = "http://127.0.0.1:3001/?v=1.1.5".parse().unwrap();
+
+    assert!(is_splash_url(&win_splash));
+    assert!(is_splash_url(&mac_splash));
+    assert!(!is_splash_url(&backend));
+    assert!(is_backend_app_url(&backend));
+    assert!(!is_backend_app_url(&win_splash));
+    assert!(!is_backend_app_url(&mac_splash));
+
+    // Initial boot: splash allowed before reaching backend.
+    assert!(should_allow_main_navigation(&win_splash, false));
+    assert!(should_allow_main_navigation(&mac_splash, false));
+    assert!(should_allow_main_navigation(&backend, false));
+
+    // Once backend app has loaded, returning to splash is blocked.
+    assert!(!should_allow_main_navigation(&win_splash, true));
+    assert!(!should_allow_main_navigation(&mac_splash, true));
+    assert!(should_allow_main_navigation(&backend, true));
   }
 }

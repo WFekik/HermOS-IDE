@@ -27,6 +27,7 @@ describe("API Client", () => {
         expect.objectContaining({
           method: "GET",
           headers: { Accept: "application/json" },
+          cache: "no-store",
           credentials: "include",
         }),
       );

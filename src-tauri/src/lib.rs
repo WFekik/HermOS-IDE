@@ -124,6 +124,9 @@ fn stop_node_sidecar(app: tauri::AppHandle) -> Result<bool, String> {
 /// post-spawn fatal exit — `process::exit` skips `RunEvent::Exit`, so
 /// without this the orphaned Node keeps the port + install-dir locks.
 fn kill_managed_child(app: &tauri::AppHandle) {
+  if let Some(url_state) = app.try_state::<SplashBackendUrl>() {
+    *url_state.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+  }
   // Same short-guard discipline as stop_node_sidecar: take, drop the guard,
   // then kill (which blocks).
   let child = if let Some(state) = app.try_state::<NodeProcess>() {
@@ -1087,6 +1090,17 @@ fn sweep_legacy_installations(app: &tauri::AppHandle) {
 fn sweep_legacy_installations(_app: &tauri::AppHandle) {}
 
 struct NodeProcess(Mutex<Option<Child>>);
+struct SplashBackendUrl(Mutex<Option<String>>);
+
+/// Tauri command: returns the ready backend URL once the sidecar is booted, so
+/// `splash.html` can immediately redirect via `window.location.replace(...)`
+/// if ever reached on initial load race or history back-navigation.
+#[tauri::command]
+fn get_backend_url(app: tauri::AppHandle) -> Option<String> {
+  app
+    .try_state::<SplashBackendUrl>()
+    .and_then(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
 
 /// Background boot: spawn the Node sidecar, wait for /api/health with the
 /// instance token, then navigate the splash window to the real app.
@@ -1367,12 +1381,20 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
         fail_startup(&app_handle, &format!("Backend URL is invalid ({}); cannot display the app.", e));
       }
     };
-    if let Err(e) = window.navigate(url) {
-      kill_managed_child(&app_handle);
-      fail_startup(
-        &app_handle,
-        &format!("Backend is ready but the window could not navigate: {}", e),
-      );
+    if let Some(state) = app_handle.try_state::<SplashBackendUrl>() {
+      *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(versioned_url.clone());
+    }
+    // Prefer replacing splash.html in WebView history so Back/Mouse4/Alt+Left
+    // cannot return to splash.html; fall back to window.navigate(url) if
+    // splash has not committed yet.
+    if !window::replace_splash_location(&window, &versioned_url) {
+      if let Err(e) = window.navigate(url) {
+        kill_managed_child(&app_handle);
+        fail_startup(
+          &app_handle,
+          &format!("Backend is ready but the window could not navigate: {}", e),
+        );
+      }
     }
     log::info!("Window navigated to {}", versioned_url);
   } else {
@@ -1419,11 +1441,13 @@ pub fn run() {
         .build(),
     )
     .manage(NodeProcess(Mutex::new(None)))
+    .manage(SplashBackendUrl(Mutex::new(None)))
     .invoke_handler(tauri::generate_handler![
       commands::pick_folder,
       commands::reveal_in_file_manager,
       commands::open_external_url,
       commands::is_msix_package,
+      get_backend_url,
       stop_node_sidecar,
       check_install_locks
     ]);

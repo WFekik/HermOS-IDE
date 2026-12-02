@@ -80,6 +80,7 @@ export async function apiGet<T>(
   const res = await fetch(withQuery(path, opts.query), {
     method: "GET",
     headers: { Accept: "application/json" },
+    cache: "no-store",
     signal: withTimeout(opts.signal, opts.timeoutMs),
     credentials: "include",
   });

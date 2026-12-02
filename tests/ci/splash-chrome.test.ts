@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -47,5 +47,42 @@ describe("splash window chrome", () => {
     expect(windowControls).toContain('data-tauri-drag-region="false"');
     expect(windowControls).toContain("min-w-11");
     expect(windowControls).toContain("min-h-11");
+  });
+
+  it("splash window script redirects cleanly if backend is already running on load or pageshow", async () => {
+    expect(chromeJs).toContain("get_backend_url");
+    expect(chromeJs).toContain("pageshow");
+    expect(chromeJs).toContain("location.replace");
+
+    const vm = await import("node:vm");
+    const replaceSpy = vi.fn();
+    const invokeSpy = vi.fn(async (cmd: string) =>
+      cmd === "get_backend_url" ? "http://127.0.0.1:3001/?v=1.1.5" : false,
+    );
+    const listeners: Record<string, Array<() => void>> = {};
+    const ctx = vm.createContext({
+      window: {
+        __TAURI_INTERNALS__: { invoke: invokeSpy },
+        location: { replace: replaceSpy },
+        addEventListener: (evt: string, cb: () => void) => {
+          (listeners[evt] ??= []).push(cb);
+        },
+      },
+      document: {
+        readyState: "complete",
+        getElementById: () => null,
+        addEventListener: () => {},
+      },
+      navigator: { platform: "Win32", userAgent: "Windows" },
+      setTimeout,
+    });
+    vm.runInContext(chromeJs, ctx);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(replaceSpy).toHaveBeenCalledWith("http://127.0.0.1:3001/?v=1.1.5");
+
+    replaceSpy.mockClear();
+    for (const cb of listeners.pageshow ?? []) cb();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(replaceSpy).toHaveBeenCalledWith("http://127.0.0.1:3001/?v=1.1.5");
   });
 });
