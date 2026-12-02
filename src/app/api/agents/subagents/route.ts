@@ -134,7 +134,10 @@ function toDTO(sa: Subagent): Subagent {
     status: sa.status,
     result: sa.result,
     error: sa.error,
+    partial: sa.partial,
+    pendingPermission: sa.pendingPermission,
     createdAt: sa.createdAt,
+    updatedAt: sa.updatedAt,
     completedAt: sa.completedAt,
   };
 }

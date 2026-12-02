@@ -12,7 +12,7 @@ import {
   retryAttemptLimit,
   retryBackoffMs,
 } from "@/lib/ai/retry-utils";
-import { PROVIDERS, getProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
+import { PROVIDERS, getProvider, isLocalProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
 import { type ProviderId } from "@/lib/types";
 import type {
   SubagentSession,
@@ -32,6 +32,7 @@ import {
   streamSubagentPartial,
   clearSubagentPartial,
   publishSubagentPermission,
+  subscribeSubagentUpdates,
   type SubagentPendingPermission,
 } from "./subagent-session";
 import {
@@ -116,12 +117,12 @@ import { db } from "@/lib/db";
 import { buildDiscoveryBlock } from "./discovery";
 import { getIntegrationsVersion } from "@/lib/integrations-cache";
 import { ConvergenceDetector } from "./convergence";
-import { refreshProviderModels } from "@/lib/provider-fetch";
+import { refreshProviderModels, probeLocalModelContextWindow } from "@/lib/provider-fetch";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
-import { truncateHistory, pruneOldToolOutputs, estimateTokens } from "@/lib/ai/context";
+import { truncateHistory, pruneOldToolOutputs, estimateTokens, estimateMessageTokens } from "@/lib/ai/context";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
-import { fitPayloadToBudget, recoverGroqTpmRateLimit } from "./token-budget";
+import { recoverGroqTpmRateLimit } from "./token-budget";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { peekModelInRegistry } from "@/lib/models-dev";
 
@@ -137,16 +138,17 @@ const MAX_SUBAGENT_SCREENSHOTS = 2;
 /** Subagent session read tracker to catch repeated reads of identical line ranges. */
 const subagentReadTracker = new Map<string, Set<string>>();
 
-/** Per-session screenshot dataUrls keyed by toolCallId (never serialized in session DTOs). */
-const subagentImages = new Map<string, Map<string, string>>();
+/** Per-session screenshot/rendered-page dataUrls keyed by toolCallId (never serialized in session DTOs). */
+const subagentImages = new Map<string, Map<string, string[]>>();
 
-function recordSubagentImage(sessionId: string, toolCallId: string, dataUrl: string): void {
+function recordSubagentImages(sessionId: string, toolCallId: string, dataUrls: string[]): void {
+  if (dataUrls.length === 0) return;
   let map = subagentImages.get(sessionId);
   if (!map) {
     map = new Map();
     subagentImages.set(sessionId, map);
   }
-  map.set(toolCallId, dataUrl);
+  map.set(toolCallId, dataUrls);
   while (map.size > MAX_SUBAGENT_SCREENSHOTS) {
     const oldestKey = map.keys().next().value;
     if (oldestKey === undefined) break;
@@ -369,6 +371,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       return;
     }
     let byok = initialByok;
+    let modelLimits = await resolveSubagentModelLimits(session.userId, session.provider, byok.model, byok.baseUrl);
     const availableTools = pickTools(session.allowedTools);
     let loadedIntegrationsVersion = getIntegrationsVersion(session.userId);
     let discoveryBlock = await buildDiscoveryBlock(session.userId);
@@ -505,88 +508,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         iterMeasured = undefined;
         lastFinishReason = undefined;
         try {
-          let maxTokens: number | undefined;
-          let subagentContextWindow: number | undefined = (
-            getProvider(session.provider as ProviderId) ?? PROVIDERS[session.provider as ProviderId]
-          )?.models.find((m) => m.id === byok.model)?.contextWindow;
-          try {
-            const row = await db.providerKey.findUnique({
-              where: { userId_provider: { userId: session.userId, provider: session.provider as ProviderId } },
-            });
-            if (row?.models) {
-              const parsed: unknown = JSON.parse(row.models);
-              if (Array.isArray(parsed)) {
-                const entry = parsed.find(
-                  (m: unknown) =>
-                    m && typeof m === "object" && "id" in m && (m as { id: string }).id === byok.model,
-                );
-                if (entry && typeof entry === "object") {
-                  const srvCap = "serverContextWindow" in entry && typeof (entry as { serverContextWindow: number }).serverContextWindow === "number"
-                    ? (entry as { serverContextWindow: number }).serverContextWindow
-                    : undefined;
-                  const usrCw = "contextWindow" in entry && typeof (entry as { contextWindow: number }).contextWindow === "number"
-                    ? (entry as { contextWindow: number }).contextWindow
-                    : undefined;
-                  if (srvCap !== undefined) {
-                    subagentContextWindow = usrCw !== undefined ? Math.min(usrCw, srvCap) : srvCap;
-                  } else if (usrCw !== undefined) {
-                    subagentContextWindow = usrCw;
-                  }
-                  if ("maxOutput" in entry && typeof (entry as { maxOutput: number }).maxOutput === "number") {
-                    const maxOut = (entry as { maxOutput: number }).maxOutput;
-                    if (subagentContextWindow === undefined || maxOut < subagentContextWindow) {
-                      maxTokens = maxOut;
-                    }
-                  }
-                }
-              }
-            }
-          } catch {
-            // fall through, limits stay default
-          }
-
-          if (session.provider === "anthropic" && maxTokens === undefined) {
-            await refreshProviderModels(session.userId, "anthropic");
-            try {
-              const row = await db.providerKey.findUnique({
-                where: { userId_provider: { userId: session.userId, provider: "anthropic" } },
-              });
-              if (row?.models) {
-                const parsed: unknown = JSON.parse(row.models);
-                if (Array.isArray(parsed)) {
-                  const entry = parsed.find(
-                    (m: unknown) =>
-                      m && typeof m === "object" && "id" in m && (m as { id: string }).id === byok.model,
-                  );
-                  if (entry && typeof entry === "object") {
-                    if ("contextWindow" in entry && typeof (entry as { contextWindow: number }).contextWindow === "number") {
-                      subagentContextWindow = (entry as { contextWindow: number }).contextWindow;
-                    }
-                    if ("maxOutput" in entry && typeof (entry as { maxOutput: number }).maxOutput === "number") {
-                      const maxOut = (entry as { maxOutput: number }).maxOutput;
-                      if (subagentContextWindow === undefined || maxOut < subagentContextWindow) {
-                        maxTokens = maxOut;
-                      }
-                    }
-                  }
-                }
-              }
-            } catch {
-              // fall through, limits stay default
-            }
-          }
-
-          if (subagentContextWindow === undefined || maxTokens === undefined) {
-            const reg = await peekModelInRegistry(byok.model, session.provider, { core: true });
-            if (subagentContextWindow === undefined && reg?.contextWindow !== undefined) {
-              subagentContextWindow = reg.contextWindow;
-            }
-            if (maxTokens === undefined && reg?.maxOutput !== undefined) {
-              if (reg.contextWindow === undefined || reg.maxOutput < reg.contextWindow) {
-                maxTokens = reg.maxOutput;
-              }
-            }
-          }
+          let maxTokens: number | undefined = modelLimits.maxOutput;
+          const effectiveContextWindow = modelLimits.contextWindow;
 
           // Budget retry override: if an earlier attempt hit
           // `finish_reason: "length"` and the models.dev registry documents a
@@ -599,10 +522,6 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
           // so the model sees its own past tool calls in history and doesn't
           // repeat the same call infinitely. The main executor (executor.ts)
           // preserves these fields — the subagent must do the same.
-          const effectiveContextWindow =
-            subagentContextWindow ??
-            lookupContextWindow(byok.model) ??
-            (session.provider === "ollama" || session.provider === "lmstudio" ? 4096 : undefined);
           interface SubagentTruncationMsg {
             role: string;
             content: string;
@@ -619,16 +538,24 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             toolCallId: m.toolCallId,
             toolCalls: m.toolCalls,
           }));
-          const { messages: prunedMsgs } = pruneOldToolOutputs(truncationMsgs, {
-            contextWindow: effectiveContextWindow,
-          });
+          const estimateMsg = (m: SubagentTruncationMsg): number => estimateMessageTokens(m, byok.model);
+          const subagentSystemPrompt =
+            scrubPromptString(session.systemPrompt + discoveryBlock, securitySettings) ?? "";
+          const systemTokens = estimateTokens(subagentSystemPrompt, byok.model);
+          const { messages: prunedMsgs } = pruneOldToolOutputs(
+            truncationMsgs,
+            { contextWindow: effectiveContextWindow },
+            estimateMsg,
+          );
           const truncatedRes = truncateHistory(
             prunedMsgs,
-            session.systemPrompt + discoveryBlock,
+            subagentSystemPrompt,
             {
               contextWindow: effectiveContextWindow,
+              systemTokens,
               // 0 = unknown — let provider default apply without reservation.
               maxOutputTokens: maxTokens ?? 0,
+              estimateToken: (m) => estimateMsg(m as SubagentTruncationMsg),
             },
           );
           const truncatedMsgs: SubagentSessionMessage[] = scrubHistoryForWire(
@@ -641,14 +568,12 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             })),
             securitySettings,
           );
-          const subagentSystemPrompt =
-            scrubPromptString(session.systemPrompt + discoveryBlock, securitySettings) ?? "";
 
           // Normalize thinking level; unknown resolves to "auto" allowing provider default.
           const tl = normalizeThinkingLevel(session.thinkingLevel);
 
           if (maxTokens !== undefined && effectiveContextWindow !== undefined && effectiveContextWindow > 0) {
-            const promptTokens = (truncatedRes.keptTokens ?? 0) + estimateTokens(subagentSystemPrompt);
+            const promptTokens = (truncatedRes.keptTokens ?? 0) + systemTokens;
             const remainingBudget = effectiveContextWindow - promptTokens;
             if (remainingBudget > 0) {
               maxTokens = Math.min(maxTokens, remainingBudget);
@@ -762,6 +687,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
                 apiKey: refreshed.apiKey,
                 refreshAuth: refreshed.refreshAuth,
               };
+              modelLimits = await resolveSubagentModelLimits(session.userId, session.provider, byok.model, byok.baseUrl);
               attempts = -1;
               continue;
             }
@@ -811,12 +737,9 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
                 sessionId,
                 `${is429 ? "Rate limited" : isNet ? "Network connection lost" : "Transient error"} — retrying in ${delaySec}s (attempt ${attempts + 2}/${maxAttempts})`,
               );
-              for (let sec = delaySec; sec > 0; sec--) {
-                const liveSession = internalGet(sessionId);
-                if (!liveSession || sessionAbort.signal.aborted) {
-                  return; // Session deleted/cancelled
-                }
-                await sleep(1000);
+              const waited = await sleepWithAbort(delaySec * 1000, sessionAbort.signal);
+              if (!waited || !internalGet(sessionId) || sessionAbort.signal.aborted) {
+                return; // Session deleted/cancelled
               }
               continue;
             }
@@ -1138,12 +1061,38 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             ) {
               const dataUrl = (result.result as { dataUrl: string }).dataUrl;
               if (parseImageDataUrl(dataUrl)) {
-                recordSubagentImage(sessionId, tc.id, dataUrl);
+                recordSubagentImages(sessionId, tc.id, [dataUrl]);
                 content = JSON.stringify({
                   ok: true,
                   screenshotCaptured: true,
                   note: "Screenshot image attached for visual inspection.",
                 });
+              } else {
+                content = formatResult(result.result);
+              }
+            } else if (
+              tc.name === "office_inspect" &&
+              result.ok &&
+              result.result &&
+              typeof result.result === "object" &&
+              "renderedPages" in result.result &&
+              Array.isArray((result.result as { renderedPages?: unknown }).renderedPages)
+            ) {
+              const rawObj = result.result as Record<string, unknown>;
+              const pages = rawObj.renderedPages as Array<Record<string, unknown>>;
+              const urls: string[] = [];
+              const sanitizedPages = pages.map((p) => {
+                if (p && typeof p === "object" && typeof p.dataUrl === "string" && parseImageDataUrl(p.dataUrl)) {
+                  urls.push(p.dataUrl);
+                  const { dataUrl: _omit, ...rest } = p;
+                  void _omit;
+                  return { ...rest, imageAttached: true };
+                }
+                return p;
+              });
+              if (urls.length > 0) {
+                recordSubagentImages(sessionId, tc.id, urls);
+                content = formatResult({ ...rawObj, renderedPages: sanitizedPages });
               } else {
                 content = formatResult(result.result);
               }
@@ -1230,11 +1179,13 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     );
   } catch (e) {
     clearSubagentPartial(sessionId);
-    finishSubagent(sessionId, {
-      status: "failed",
-      error: e instanceof Error ? e.message : "Subagent execution failed",
-      completedAt: Date.now(),
-    });
+    if (!sessionAbort.signal.aborted && !internalGet(sessionId)?.rolledBack) {
+      finishSubagent(sessionId, {
+        status: "failed",
+        error: e instanceof Error ? e.message : "Subagent execution failed",
+        completedAt: Date.now(),
+      });
+    }
   } finally {
     // Clean up partial streaming state, abort listeners, cached screenshots, and running commands on exit.
     clearSubagentPartial(sessionId);
@@ -1316,12 +1267,11 @@ export function reviveSubagent(
   // Fire-and-forget with the same crash boundary as spawnSubagent.
   runSubagentWorker(subagentId, { resume: true }).catch((err) => {
     console.error(`[subagent:${subagentId}] resumed worker crashed:`, err);
-    updateSession(subagentId, {
+    finishSubagent(subagentId, {
       status: "failed",
       error: err instanceof Error ? err.message : "Worker crashed unexpectedly",
       completedAt: Date.now(),
     });
-    void enqueueSubagentReport(userId, session.parentConversationId, subagentId);
   });
   return { ok: true, status: "resumed", note: "Subagent resumed — its next report will be delivered to you." };
 }
@@ -1449,11 +1399,123 @@ async function resolveProvider(
   }
 }
 
-function pickConcreteModel(list: Array<{ id: string }>): string {
-  // Free gateways reject the literal "auto" sentinel — pick any non-auto entry.
-  const concrete = list.find((m) => m.id && m.id !== "auto");
-  if (concrete) return concrete.id;
-  return list[0]?.id ?? "auto";
+/**
+ * Resolve model context window and output cap once per subagent run:
+ * 1) DB `providerKey` stored caps + local runtime probe (Ollama/LM Studio/llama.cpp/vLLM)
+ * 2) Static provider catalog
+ * 3) models.dev registry (and one-shot Anthropic refresh only if maxOutput still unknown)
+ * 4) Model-name suffix heuristic (e.g. `-8k`)
+ */
+async function resolveSubagentModelLimits(
+  userId: string,
+  provider: string,
+  model: string,
+  resolvedBaseUrl?: string,
+): Promise<{ contextWindow?: number; maxOutput?: number }> {
+  const providerId = provider as ProviderId;
+  const staticEntry = (getProvider(providerId) ?? PROVIDERS[providerId])?.models.find((m) => m.id === model);
+  let contextWindow: number | undefined = staticEntry?.contextWindow;
+  let maxOutput: number | undefined;
+  let rowBaseUrl: string | null = null;
+  let storedServerCap: number | undefined;
+  let storedUserCw: number | undefined;
+  let storedSource: string | undefined;
+
+  const applyModelsJson = (rawModels: string | null | undefined) => {
+    if (!rawModels) return;
+    try {
+      const parsed: unknown = JSON.parse(rawModels);
+      if (!Array.isArray(parsed)) return;
+      const entry = parsed.find(
+        (m: unknown) => m && typeof m === "object" && "id" in m && (m as { id: string }).id === model,
+      ) as Record<string, unknown> | undefined;
+      if (!entry) return;
+      if (typeof entry.serverContextWindow === "number" && entry.serverContextWindow > 0) {
+        storedServerCap = entry.serverContextWindow;
+      }
+      if (typeof entry.contextWindow === "number" && entry.contextWindow > 0) {
+        storedUserCw = entry.contextWindow;
+      }
+      if (typeof entry.contextWindowSource === "string") {
+        storedSource = entry.contextWindowSource;
+      }
+      if (typeof entry.maxOutput === "number" && entry.maxOutput > 0) {
+        maxOutput = entry.maxOutput;
+      }
+    } catch {
+      /* ignore malformed JSON */
+    }
+  };
+
+  try {
+    const row = await db.providerKey.findUnique({
+      where: { userId_provider: { userId, provider: providerId } },
+      select: { models: true, baseUrl: true },
+    });
+    if (row) {
+      rowBaseUrl = row.baseUrl ?? null;
+      applyModelsJson(row.models);
+    }
+  } catch {
+    /* fall through */
+  }
+
+  // Probe live local runtimes when server cap is missing or runtime may have reloaded the model.
+  if (isLocalProvider(provider, rowBaseUrl ?? resolvedBaseUrl) && (!storedServerCap || provider === "ollama" || provider === "lmstudio")) {
+    try {
+      const baseUrl = resolvedBaseUrl || rowBaseUrl;
+      if (baseUrl) {
+        const probed = await probeLocalModelContextWindow({ provider, baseUrl, modelId: model });
+        if (probed?.contextWindow && probed.contextWindow > 0) {
+          storedServerCap = probed.contextWindow;
+        }
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+
+  if (storedServerCap !== undefined) {
+    contextWindow =
+      storedSource === "user" && storedUserCw !== undefined
+        ? Math.min(storedUserCw, storedServerCap)
+        : storedUserCw !== undefined
+          ? Math.min(storedUserCw, storedServerCap)
+          : storedServerCap;
+  } else if (storedUserCw !== undefined) {
+    contextWindow = storedUserCw;
+  }
+
+  if (contextWindow === undefined || maxOutput === undefined) {
+    const reg = await peekModelInRegistry(model, provider, { core: true });
+    if (contextWindow === undefined && reg?.contextWindow && reg.contextWindow > 0) {
+      contextWindow = reg.contextWindow;
+    }
+    if (maxOutput === undefined && reg?.maxOutput && reg.maxOutput > 0) {
+      maxOutput = reg.maxOutput;
+    }
+  }
+
+  if (provider === "anthropic" && maxOutput === undefined) {
+    await refreshProviderModels(userId, "anthropic").catch(() => {});
+    try {
+      const refreshed = await db.providerKey.findUnique({
+        where: { userId_provider: { userId, provider: "anthropic" } },
+        select: { models: true },
+      });
+      applyModelsJson(refreshed?.models);
+    } catch {
+      /* fall through */
+    }
+  }
+
+  if (contextWindow === undefined) {
+    contextWindow = lookupContextWindow(model);
+  }
+  if (maxOutput !== undefined && contextWindow !== undefined && maxOutput >= contextWindow) {
+    maxOutput = undefined;
+  }
+  return { contextWindow, maxOutput };
 }
 
 function cleanBase(url: string): string {
@@ -1485,7 +1547,7 @@ export function toOpenAIMessages(
   msgs: SubagentSessionMessage[],
   systemPromptOverride?: string,
   reasoningEcho = false,
-  imageByToolCallId?: Map<string, string>,
+  imageByToolCallId?: Map<string, string | string[]>,
   supportsVision = false,
 ): OpenAIMessage[] {
   const out: OpenAIMessage[] = [];
@@ -1561,8 +1623,9 @@ export function toOpenAIMessages(
         content: m.content,
         tool_call_id: m.toolCallId ?? "",
       });
-      const dataUrl = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
-      if (dataUrl) pendingScreenshots.push(dataUrl);
+      const imgs = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
+      if (typeof imgs === "string") pendingScreenshots.push(imgs);
+      else if (Array.isArray(imgs)) pendingScreenshots.push(...imgs);
     }
   }
   flushPendingScreenshots();
@@ -1754,8 +1817,87 @@ export function buildReport(session: SubagentSession): { hasFinalAnswer: boolean
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+/** Abort-aware sleep: resolves `true` after `ms`, or `false` immediately when `signal` aborts. */
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let onAbort: (() => void) | undefined;
+    const timer = setTimeout(() => {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, Math.max(0, ms));
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function attachProviderErrorMeta(err: Error, resp: Response, bodyText: string): Error {
+  (err as Error & { status?: number }).status = resp.status;
+  (err as Error & { responseBody?: string }).responseBody = bodyText.slice(0, 1000);
+  if (isPermanentProviderFailure(bodyText)) {
+    (err as Error & { permanent?: boolean }).permanent = true;
+  }
+  const retryHeader =
+    resp.headers.get("retry-after") ||
+    resp.headers.get("x-ratelimit-reset") ||
+    resp.headers.get("ratelimit-reset") ||
+    resp.headers.get("x-ratelimit-reset-requests") ||
+    resp.headers.get("x-ratelimit-reset-tokens");
+  const retryAfterMs = parseRetryHeader(retryHeader);
+  if (retryAfterMs !== null) {
+    (err as Error & { retryAfterMs?: number }).retryAfterMs = retryAfterMs;
+    (err as Error & { retryAfter?: string | null }).retryAfter = retryHeader;
+  }
+  return err;
+}
+
+/** Shared SSE line-framed JSON iterator with idle timeout, final-line flush, and reader cancellation. */
+async function* iterSseJsonEvents(
+  resp: Response,
+  signal?: AbortSignal,
+): AsyncGenerator<"[DONE]" | Record<string, any>> {
+  if (!resp.body) throw new Error("Response body is null");
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const parseLine = (line: string): "[DONE]" | Record<string, any> | undefined => {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith("data:")) return undefined;
+    const payload = trimmed.slice(5).trim();
+    if (payload === "[DONE]") return "[DONE]";
+    try {
+      return JSON.parse(payload) as Record<string, any>;
+    } catch {
+      return undefined;
+    }
+  };
+  try {
+    while (true) {
+      const { value, done } = await readChunkWithIdleTimeout(reader, SUBAGENT_READ_TIMEOUT_MS, signal);
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const parsed = parseLine(line);
+        if (parsed !== undefined) yield parsed;
+      }
+    }
+    const tail = buffer + decoder.decode();
+    if (tail) {
+      for (const line of tail.split("\n")) {
+        const parsed = parseLine(line);
+        if (parsed !== undefined) yield parsed;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
 }
 
 /**
@@ -1887,6 +2029,7 @@ async function* streamOpenAICompatible(
   // OpenCode Zen hybrid failover (both directions) — see executor.ts.
   // Post-failover `body`/`url` reassigned so retries below use active protocol.
   if (await probeShouldFailoverProtocol(resp, providerId, baseUrl)) {
+    await resp.body?.cancel().catch(() => {});
     if (!useResponses) {
       markResponsesRequired(baseUrl, model);
       const fallbackBody = buildResponsesRequestBody({
@@ -1924,6 +2067,7 @@ async function* streamOpenAICompatible(
   }
 
   if ((resp.status === 400 || resp.status === 405 || resp.status === 422) && (body.reasoning_effort || body.reasoning || body.thinkingConfig)) {
+    await resp.body?.cancel().catch(() => {});
     sanitizeRejectedReasoningParams(body);
     resp = await fetchWithTimeout(url, {
       method: "POST",
@@ -1934,6 +2078,7 @@ async function* streamOpenAICompatible(
   }
 
   if (!resp.ok && (resp.status === 400 || resp.status === 405 || resp.status === 422) && body.tools) {
+    await resp.body?.cancel().catch(() => {});
     delete body.tools;
     delete body.tool_choice;
     resp = await fetchWithTimeout(url, {
@@ -2014,25 +2159,7 @@ async function* streamOpenAICompatible(
     if (!resp.ok || !resp.body) {
       const detail = describeProviderError(resp.status, text, providerId);
       const reason = detail.message || stripHtml(text.slice(0, 500)) || resp.statusText;
-      const err = new Error(`Provider returned ${resp.status}: ${reason}`);
-      (err as Error & { status?: number }).status = resp.status;
-      (err as Error & { responseBody?: string }).responseBody = text.slice(0, 1000);
-      // Free-tier client gate (429) never clears on retry — fail fast.
-      if (isPermanentProviderFailure(text)) {
-        (err as Error & { permanent?: boolean }).permanent = true;
-      }
-      const retryHeader =
-        resp.headers.get("retry-after") ||
-        resp.headers.get("x-ratelimit-reset") ||
-        resp.headers.get("ratelimit-reset") ||
-        resp.headers.get("x-ratelimit-reset-requests") ||
-        resp.headers.get("x-ratelimit-reset-tokens");
-      const retryAfterMs = parseRetryHeader(retryHeader);
-      if (retryAfterMs !== null) {
-        (err as any).retryAfterMs = retryAfterMs;
-        (err as any).retryAfter = retryHeader;
-      }
-      throw err;
+      throw attachProviderErrorMeta(new Error(`Provider returned ${resp.status}: ${reason}`), resp, text);
     }
   }
 
@@ -2071,9 +2198,6 @@ async function* streamOpenAICompatibleFromResponse(
   }
 
   if (!resp.body) throw new Error("Response body is null");
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   const acc = new Map<number, { id: string; name: string; args: string }>();
   let sawToolCalls = false;
   // Upstream finish_reason from the final SSE frame — surfaced so callers can
@@ -2101,192 +2225,177 @@ async function* streamOpenAICompatibleFromResponse(
     return summary;
   };
 
-  while (true) {
-    const { value, done } = await readChunkWithIdleTimeout(reader, SUBAGENT_READ_TIMEOUT_MS, signal);
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.startsWith("data:")) continue;
-      const payload = trimmed.slice(5).trim();
-      if (payload === "[DONE]") {
-        if (finishReason) yield { type: "finish", reason: finishReason };
-        if (subagentUsage) yield { type: "usage", usage: subagentUsage };
-        reportResponsesDedupDrops();
-        if (sawToolCalls && acc.size > 0) yield { type: "tool_calls", calls: flushAcc(acc) };
-        return;
+  for await (const json of iterSseJsonEvents(resp, signal)) {
+    if (json === "[DONE]") {
+      if (finishReason) yield { type: "finish", reason: finishReason };
+      if (subagentUsage) yield { type: "usage", usage: subagentUsage };
+      reportResponsesDedupDrops();
+      if (sawToolCalls && acc.size > 0) yield { type: "tool_calls", calls: flushAcc(acc) };
+      return;
+    }
+    if (json?.error) {
+      // Surface upstream SSE error frames if returned with HTTP 200.
+      const err = new Error(`Provider error: ${extractUpstreamError(json.error)}`) as Error & {
+        status?: number;
+        statuslessUpstream?: boolean;
+      };
+      if (typeof json.error?.status === "number") err.status = json.error.status;
+      if (err.status === undefined) err.statuslessUpstream = true;
+      throw err;
+    }
+    // Responses API event handling (e.g. OpenCode Zen Muse Spark /responses)
+    if (typeof json.type === "string" && json.type.startsWith("response.")) {
+      if (json.type === "response.failed") {
+        throw new Error(`Provider error: ${extractUpstreamError(json.error ?? json.response?.error)}`);
       }
-      let json: any;
-      try {
-        json = JSON.parse(payload);
-      } catch {
-        continue; // malformed line — skip
-      }
-      if (json?.error) {
-        // Surface upstream SSE error frames if returned with HTTP 200.
-        const err = new Error(`Provider error: ${extractUpstreamError(json.error)}`) as Error & {
-          status?: number;
-          statuslessUpstream?: boolean;
-        };
-        if (typeof json.error?.status === "number") err.status = json.error.status;
-        if (err.status === undefined) err.statuslessUpstream = true;
-        throw err;
-      }
-      // Responses API event handling (e.g. OpenCode Zen Muse Spark /responses)
-      if (typeof json.type === "string" && json.type.startsWith("response.")) {
-        if (json.type === "response.failed") {
-          throw new Error(`Provider error: ${extractUpstreamError(json.error ?? json.response?.error)}`);
-        }
-        if (json.type === "response.completed") {
-          finishReason = "stop";
-          if (json.response?.usage) {
-            const usage = extractOpenAIUsage(json.response.usage);
-            if (usage) subagentUsage = usage;
-          }
-          continue;
-        }
-        if (json.type === "response.output_item.added" && json.item?.type === "function_call") {
-          sawToolCalls = true;
-          const key = typeof json.output_index === "number" ? json.output_index : acc.size;
-          acc.set(key, {
-            id: json.item.call_id ?? json.item.id ?? "",
-            name: json.item.name ?? "",
-            args: json.item.arguments ?? "",
-          });
-          const pt = maybePartialTools();
-          if (pt) yield { type: "tool_call_progress", partialTools: pt };
-          continue;
-        }
-        if (json.type === "response.function_call_arguments.delta") {
-          sawToolCalls = true;
-          let target: { id: string; name: string; args: string } | undefined;
-          if (typeof json.output_index === "number") target = acc.get(json.output_index);
-          if (!target && json.item_id) {
-            for (const item of acc.values()) {
-              if (item.id === json.item_id) { target = item; break; }
-            }
-          }
-          if (!target) {
-            const key = typeof json.output_index === "number" ? json.output_index : acc.size;
-            target = { id: json.item_id ?? "", name: "", args: "" };
-            acc.set(key, target);
-          }
-          if (json.delta) target.args += json.delta;
-          continue;
-        }
-        if (json.type === "response.function_call_arguments.done") {
-          sawToolCalls = true;
-          let target: { id: string; name: string; args: string } | undefined;
-          if (typeof json.output_index === "number") target = acc.get(json.output_index);
-          if (!target && json.item_id) {
-            for (const item of acc.values()) {
-              if (item.id === json.item_id) { target = item; break; }
-            }
-          }
-          if (target) {
-            if (json.arguments) target.args = json.arguments;
-            if (json.name) target.name = json.name;
-          }
-          continue;
-        }
-        if (json.type === "response.reasoning_text.delta" && typeof json.delta === "string") {
-          responsesReasoningDedup.onDelta(`${json.output_index ?? ""}:${json.item_id ?? ""}`, json.delta);
-          yield { type: "thinking", text: json.delta };
-          continue;
-        }
-        if (json.type === "response.output_text.delta" && typeof json.delta === "string") {
-          responsesOutputDedup.onDelta(
-            `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`,
-            json.delta,
-          );
-          yield { type: "content", text: json.delta };
-          continue;
-        }
-        // Collapsed-stream gateways may emit only `*.done` frames with the full
-        // text (no preceding `.delta`). Shared dedup yields only the unstreamed
-        // remainder so prose is never duplicated (parity with executor.ts).
-        if (json.type === "response.output_text.done") {
-          const text =
-            (typeof json.text === "string" && json.text) ||
-            (typeof json.delta === "string" && json.delta) ||
-            (typeof json.output_text === "string" && json.output_text) ||
-            "";
-          const remainder = responsesOutputDedup.onDone(
-            `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`,
-            text,
-          );
-          if (remainder) yield { type: "content", text: remainder };
-          continue;
-        }
-        if (json.type === "response.reasoning_text.done") {
-          const text =
-            (typeof json.text === "string" && json.text) ||
-            (typeof json.delta === "string" && json.delta) ||
-            "";
-          const remainder = responsesReasoningDedup.onDone(
-            `${json.output_index ?? ""}:${json.item_id ?? ""}`,
-            text,
-          );
-          if (remainder) yield { type: "thinking", text: remainder };
-          continue;
-        }
-        if (json.type === "response.output_item.done" && json.item?.type === "function_call" && json.item?.name) {
-          sawToolCalls = true;
-          const key = typeof json.output_index === "number" ? json.output_index : acc.size;
-          const existing = acc.get(key);
-          const args =
-            typeof json.item.arguments === "string"
-              ? json.item.arguments
-              : typeof json.arguments === "string"
-                ? json.arguments
-                : JSON.stringify(json.item.arguments ?? json.arguments ?? {});
-          if (!existing) {
-            acc.set(key, {
-              id: json.item.call_id ?? json.item.id ?? json.item_id ?? "",
-              name: json.item.name ?? json.name ?? "",
-              args,
-            });
-          } else {
-            if (!existing.name && json.item.name) existing.name = json.item.name;
-            if ((!existing.args || existing.args.length === 0) && args) existing.args = args;
-            if (!existing.id && (json.item.call_id ?? json.item.id)) existing.id = json.item.call_id ?? json.item.id ?? existing.id;
-          }
-          continue;
+      if (json.type === "response.completed") {
+        finishReason = "stop";
+        if (json.response?.usage) {
+          const usage = extractOpenAIUsage(json.response.usage);
+          if (usage) subagentUsage = usage;
         }
         continue;
       }
-      const finishReasonFrame = json?.choices?.[0]?.finish_reason;
-      if (typeof finishReasonFrame === "string") finishReason = finishReasonFrame;
-      if (json?.usage) {
-        const usage = extractOpenAIUsage(json.usage);
-        if (usage) subagentUsage = usage;
+      if (json.type === "response.output_item.added" && json.item?.type === "function_call") {
+        sawToolCalls = true;
+        const key = typeof json.output_index === "number" ? json.output_index : acc.size;
+        acc.set(key, {
+          id: json.item.call_id ?? json.item.id ?? "",
+          name: json.item.name ?? "",
+          args: json.item.arguments ?? "",
+        });
+        const pt = maybePartialTools();
+        if (pt) yield { type: "tool_call_progress", partialTools: pt };
+        continue;
       }
-      const delta = json?.choices?.[0]?.delta;
-      if (!delta) continue;
-      try {
-        if (delta.tool_calls && delta.tool_calls.length > 0) {
-          sawToolCalls = true;
-          for (const tc of delta.tool_calls) {
-            const existing = acc.get(tc.index) ?? { id: "", name: "", args: "" };
-            if (tc.id) existing.id = tc.id;
-            if (tc.function?.name) existing.name += tc.function.name;
-            if (tc.function?.arguments) existing.args += tc.function.arguments;
-            acc.set(tc.index, existing);
+      if (json.type === "response.function_call_arguments.delta") {
+        sawToolCalls = true;
+        let target: { id: string; name: string; args: string } | undefined;
+        if (typeof json.output_index === "number") target = acc.get(json.output_index);
+        if (!target && json.item_id) {
+          for (const item of acc.values()) {
+            if (item.id === json.item_id) { target = item; break; }
           }
-          const pt = maybePartialTools();
-          if (pt) yield { type: "tool_call_progress", partialTools: pt };
-          continue;
         }
-        const { reasoningDelta, contentDelta } = parseSseReasoningChunk(delta);
-        if (reasoningDelta) yield { type: "thinking", text: reasoningDelta };
-        if (contentDelta) yield { type: "content", text: contentDelta };
-      } catch {
-        /* ignore */
+        if (!target) {
+          const key = typeof json.output_index === "number" ? json.output_index : acc.size;
+          target = { id: json.item_id ?? "", name: "", args: "" };
+          acc.set(key, target);
+        }
+        if (json.delta) target.args += json.delta;
+        continue;
       }
+      if (json.type === "response.function_call_arguments.done") {
+        sawToolCalls = true;
+        let target: { id: string; name: string; args: string } | undefined;
+        if (typeof json.output_index === "number") target = acc.get(json.output_index);
+        if (!target && json.item_id) {
+          for (const item of acc.values()) {
+            if (item.id === json.item_id) { target = item; break; }
+          }
+        }
+        if (target) {
+          if (json.arguments) target.args = json.arguments;
+          if (json.name) target.name = json.name;
+        }
+        continue;
+      }
+      if (json.type === "response.reasoning_text.delta" && typeof json.delta === "string") {
+        responsesReasoningDedup.onDelta(`${json.output_index ?? ""}:${json.item_id ?? ""}`, json.delta);
+        yield { type: "thinking", text: json.delta };
+        continue;
+      }
+      if (json.type === "response.output_text.delta" && typeof json.delta === "string") {
+        responsesOutputDedup.onDelta(
+          `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`,
+          json.delta,
+        );
+        yield { type: "content", text: json.delta };
+        continue;
+      }
+      // Collapsed-stream gateways may emit only `*.done` frames with the full
+      // text (no preceding `.delta`). Shared dedup yields only the unstreamed
+      // remainder so prose is never duplicated (parity with executor.ts).
+      if (json.type === "response.output_text.done") {
+        const text =
+          (typeof json.text === "string" && json.text) ||
+          (typeof json.delta === "string" && json.delta) ||
+          (typeof json.output_text === "string" && json.output_text) ||
+          "";
+        const remainder = responsesOutputDedup.onDone(
+          `${json.output_index ?? ""}:${json.item_id ?? json.content_index ?? ""}`,
+          text,
+        );
+        if (remainder) yield { type: "content", text: remainder };
+        continue;
+      }
+      if (json.type === "response.reasoning_text.done") {
+        const text =
+          (typeof json.text === "string" && json.text) ||
+          (typeof json.delta === "string" && json.delta) ||
+          "";
+        const remainder = responsesReasoningDedup.onDone(
+          `${json.output_index ?? ""}:${json.item_id ?? ""}`,
+          text,
+        );
+        if (remainder) yield { type: "thinking", text: remainder };
+        continue;
+      }
+      if (json.type === "response.output_item.done" && json.item?.type === "function_call" && json.item?.name) {
+        sawToolCalls = true;
+        const key = typeof json.output_index === "number" ? json.output_index : acc.size;
+        const existing = acc.get(key);
+        const args =
+          typeof json.item.arguments === "string"
+            ? json.item.arguments
+            : typeof json.arguments === "string"
+              ? json.arguments
+              : JSON.stringify(json.item.arguments ?? json.arguments ?? {});
+        if (!existing) {
+          acc.set(key, {
+            id: json.item.call_id ?? json.item.id ?? json.item_id ?? "",
+            name: json.item.name ?? json.name ?? "",
+            args,
+          });
+        } else {
+          if (!existing.name && json.item.name) existing.name = json.item.name;
+          if ((!existing.args || existing.args.length === 0) && args) existing.args = args;
+          if (!existing.id && (json.item.call_id ?? json.item.id)) existing.id = json.item.call_id ?? json.item.id ?? existing.id;
+        }
+        continue;
+      }
+      continue;
+    }
+    const finishReasonFrame = json?.choices?.[0]?.finish_reason;
+    if (typeof finishReasonFrame === "string") finishReason = finishReasonFrame;
+    if (json?.usage) {
+      const usage = extractOpenAIUsage(json.usage);
+      if (usage) subagentUsage = usage;
+    }
+    const delta = json?.choices?.[0]?.delta;
+    if (!delta) continue;
+    try {
+      if (delta.tool_calls && delta.tool_calls.length > 0) {
+        sawToolCalls = true;
+        for (const tc of delta.tool_calls) {
+          const existing = acc.get(tc.index) ?? { id: "", name: "", args: "" };
+          if (tc.id) existing.id = tc.id;
+          if (tc.function?.name) existing.name += tc.function.name;
+          if (tc.function?.arguments) existing.args += tc.function.arguments;
+          acc.set(tc.index, existing);
+        }
+        const pt = maybePartialTools();
+        if (pt) yield { type: "tool_call_progress", partialTools: pt };
+        continue;
+      }
+      const { reasoningDelta, contentDelta } = parseSseReasoningChunk(delta);
+      if (reasoningDelta) yield { type: "thinking", text: reasoningDelta };
+      if (contentDelta) yield { type: "content", text: contentDelta };
+    } catch {
+      /* ignore */
     }
   }
+  if (finishReason) yield { type: "finish", reason: finishReason };
   if (subagentUsage) yield { type: "usage", usage: subagentUsage };
   reportResponsesDedupDrops();
   if (sawToolCalls && acc.size > 0) yield { type: "tool_calls", calls: flushAcc(acc) };
@@ -2320,39 +2429,50 @@ async function* streamAnthropic(
   maxTokens?: number,
   thinkingLevel?: string,
   signal?: AbortSignal,
-  imageByToolCallId?: Map<string, string>,
+  imageByToolCallId?: Map<string, string | string[]>,
   supportsVision = false,
   turnKind?: "initial" | "tool_followup",
 ): AsyncGenerator<StreamChunk> {
-  // Track emitted tool_use IDs to ensure tool results follow valid tool_use blocks.
+  // Track emitted tool_use IDs to ensure tool results follow valid tool_use blocks,
+  // and merge consecutive user messages (multiple tool_result blocks or follow-up user prompts).
   const emittedToolUseIds = new Set<string>();
   const messagesOut: Array<Record<string, unknown>> = [];
+  const pushUserBlocks = (blocks: Array<Record<string, unknown>>) => {
+    const prev = messagesOut[messagesOut.length - 1];
+    if (prev && prev.role === "user") {
+      if (Array.isArray(prev.content)) {
+        (prev.content as Array<Record<string, unknown>>).push(...blocks);
+      } else {
+        prev.content = [{ type: "text", text: String(prev.content ?? "") }, ...blocks];
+      }
+    } else {
+      messagesOut.push({ role: "user", content: blocks });
+    }
+  };
   for (const m of history) {
     if (m.role === "tool") {
       if (!m.toolCallId || !emittedToolUseIds.has(m.toolCallId)) {
         continue; // Skip orphan / out-of-order tool results
       }
-      const imgUrl = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
-      const parsedImg = imgUrl ? parseImageDataUrl(imgUrl) : null;
-      const toolResultContent: unknown = parsedImg
+      const rawImgs = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
+      const imgUrls = typeof rawImgs === "string" ? [rawImgs] : Array.isArray(rawImgs) ? rawImgs : [];
+      const parsedImgs = imgUrls.map((u) => parseImageDataUrl(u)).filter((x): x is { mediaType: string; data: string } => x !== null);
+      const toolResultContent: unknown = parsedImgs.length > 0
         ? [
             { type: "text", text: m.content },
-            {
+            ...parsedImgs.map((parsedImg) => ({
               type: "image",
               source: {
                 type: "base64",
                 media_type: parsedImg.mediaType,
                 data: parsedImg.data,
               },
-            },
+            })),
           ]
         : m.content;
-      messagesOut.push({
-        role: "user",
-        content: [
-          { type: "tool_result", tool_use_id: m.toolCallId, content: toolResultContent },
-        ],
-      });
+      pushUserBlocks([
+        { type: "tool_result", tool_use_id: m.toolCallId, content: toolResultContent },
+      ]);
     } else if (m.role === "assistant" && m.toolCalls?.length) {
       const blocks: Array<Record<string, unknown>> = [];
       if (m.content) blocks.push({ type: "text", text: m.content });
@@ -2361,6 +2481,17 @@ async function* streamAnthropic(
         blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: parseArgs(tc.args) });
       }
       messagesOut.push({ role: "assistant", content: blocks });
+    } else if (m.role === "user") {
+      const prev = messagesOut[messagesOut.length - 1];
+      if (prev && prev.role === "user") {
+        if (typeof prev.content === "string") {
+          prev.content = `${prev.content}\n\n${m.content}`;
+        } else if (Array.isArray(prev.content)) {
+          (prev.content as Array<Record<string, unknown>>).push({ type: "text", text: m.content });
+        }
+      } else {
+        messagesOut.push({ role: "user", content: m.content });
+      }
     } else if (m.role !== "system") {
       messagesOut.push({ role: m.role, content: m.content });
     }
@@ -2402,93 +2533,85 @@ async function* streamAnthropic(
   });
   if (!resp.ok || !resp.body) {
     const text = await resp.text().catch(() => "");
-    const err = new Error(`Anthropic returned ${resp.status}: ${stripHtml(text.slice(0, 500)) || resp.statusText}`);
-    (err as Error & { status?: number }).status = resp.status;
-    (err as Error & { responseBody?: string }).responseBody = text.slice(0, 1000);
-    const retryHeader =
-      resp.headers.get("retry-after") ||
-      resp.headers.get("x-ratelimit-reset") ||
-      resp.headers.get("ratelimit-reset") ||
-      resp.headers.get("x-ratelimit-reset-requests") ||
-      resp.headers.get("x-ratelimit-reset-tokens");
-    const retryAfterMs = parseRetryHeader(retryHeader);
-    if (retryAfterMs !== null) {
-      (err as any).retryAfterMs = retryAfterMs;
-      (err as any).retryAfter = retryHeader;
-    }
-    throw err;
+    throw attachProviderErrorMeta(
+      new Error(`Anthropic returned ${resp.status}: ${stripHtml(text.slice(0, 500)) || resp.statusText}`),
+      resp,
+      text,
+    );
   }
 
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   const pending = new Map<number, { id: string; name: string; json: string }>();
   const completed: Array<{ id: string; name: string; arguments: string }> = [];
   // Measured usage: input + cache counts arrive on `message_start`, the
   // cumulative output count on `message_delta` (per the Anthropic streaming
   // spec). Merged and yielded once at stream end (parity with executor.ts).
   let anthropicUsage: MeasuredUsage | undefined;
+  let stopReason: string | undefined;
 
-  while (true) {
-    const { value, done } = await readChunkWithIdleTimeout(reader, SUBAGENT_READ_TIMEOUT_MS, signal);
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.startsWith("data:")) continue;
-      try {
-        const json = JSON.parse(trimmed.slice(5).trim());
-        if (json.type === "message_start" && json.message?.usage) {
-          const usage = extractAnthropicUsage(json.message.usage);
-          if (usage) anthropicUsage = { ...anthropicUsage, ...usage };
-        } else if (json.type === "message_delta" && json.usage) {
-          const usage = extractAnthropicUsage(json.usage);
-          if (usage?.completionTokens !== undefined) {
-            anthropicUsage = { ...anthropicUsage, completionTokens: usage.completionTokens };
-          }
-        } else if (json.type === "content_block_start" && json.content_block?.type === "tool_use") {
-          pending.set(json.index, {
-            id: json.content_block.id,
-            name: json.content_block.name,
-            json: "",
-          });
-          const partialTools: SubagentPartialToolCall[] = [
-            ...completed.map((c) => ({ id: c.id, name: c.name, status: "streaming" as const })),
-            ...Array.from(pending.values()).map((p) => ({
-              id: p.id,
-              name: p.name,
-              status: "streaming" as const,
-            })),
-          ];
-          yield { type: "tool_call_progress", partialTools };
-        } else if (json.type === "content_block_delta") {
-          if (json.delta?.type === "text_delta") {
-            yield { type: "content", text: json.delta.text as string };
-          } else if (json.delta?.type === "input_json_delta") {
-            const pt = pending.get(json.index);
-            if (pt) pt.json += json.delta.partial_json;
-          } else if (json.delta?.type === "thinking_delta") {
-            yield { type: "thinking", text: json.delta.thinking as string };
-          }
-        } else if (json.type === "content_block_stop") {
-          const pt = pending.get(json.index);
-          if (pt) {
-            completed.push({ id: pt.id, name: pt.name, arguments: pt.json || "{}" });
-            pending.delete(json.index);
-          }
+  for await (const json of iterSseJsonEvents(resp, signal)) {
+    if (json === "[DONE]") break;
+    if (json.type === "error") {
+      const err = new Error(`Anthropic error: ${extractUpstreamError(json.error ?? json)}`) as Error & {
+        status?: number;
+        statuslessUpstream?: boolean;
+      };
+      if (typeof json.error?.status === "number") err.status = json.error.status;
+      else if (json.error?.type === "overloaded_error") err.status = 529;
+      else if (json.error?.type === "rate_limit_error") err.status = 429;
+      else err.statuslessUpstream = true;
+      throw err;
+    }
+    if (json.type === "message_start" && json.message?.usage) {
+      const usage = extractAnthropicUsage(json.message.usage);
+      if (usage) anthropicUsage = { ...anthropicUsage, ...usage };
+    } else if (json.type === "message_delta") {
+      if (json.delta?.stop_reason === "max_tokens") {
+        stopReason = "length";
+      } else if (typeof json.delta?.stop_reason === "string") {
+        stopReason = json.delta.stop_reason;
+      }
+      if (json.usage) {
+        const usage = extractAnthropicUsage(json.usage);
+        if (usage?.completionTokens !== undefined) {
+          anthropicUsage = { ...anthropicUsage, completionTokens: usage.completionTokens };
         }
-      } catch {
-        /* ignore */
+      }
+    } else if (json.type === "content_block_start" && json.content_block?.type === "tool_use") {
+      pending.set(json.index, {
+        id: json.content_block.id,
+        name: json.content_block.name,
+        json: "",
+      });
+      const partialTools: SubagentPartialToolCall[] = [
+        ...completed.map((c) => ({ id: c.id, name: c.name, status: "streaming" as const })),
+        ...Array.from(pending.values()).map((p) => ({
+          id: p.id,
+          name: p.name,
+          status: "streaming" as const,
+        })),
+      ];
+      yield { type: "tool_call_progress", partialTools };
+    } else if (json.type === "content_block_delta") {
+      if (json.delta?.type === "text_delta") {
+        yield { type: "content", text: json.delta.text as string };
+      } else if (json.delta?.type === "input_json_delta") {
+        const pt = pending.get(json.index);
+        if (pt) pt.json += json.delta.partial_json;
+      } else if (json.delta?.type === "thinking_delta") {
+        yield { type: "thinking", text: json.delta.thinking as string };
+      }
+    } else if (json.type === "content_block_stop") {
+      const pt = pending.get(json.index);
+      if (pt) {
+        completed.push({ id: pt.id, name: pt.name, arguments: pt.json || "{}" });
+        pending.delete(json.index);
       }
     }
   }
+  if (stopReason) yield { type: "finish", reason: stopReason };
   if (completed.length > 0) yield { type: "tool_calls", calls: completed };
   if (anthropicUsage) yield { type: "usage", usage: anthropicUsage };
 }
-
-import { subscribeSubagentUpdates } from "./subagent-session";
 
 /** Block until each id reaches a terminal status (completed/failed/cancelled),
  *  or until `timeoutMs` elapses. Uses pub/sub so it wakes immediately
@@ -2519,7 +2642,7 @@ export async function awaitSubagents(
   // Track which ids we're still waiting on
   const pending = new Map<string, SubagentSession>();
   for (const id of ids) {
-    const session = getById(id);
+    const session = internalGet(id);
     if (!session || session.userId !== userId) {
       out.push({ id, name: id, status: "failed", report: null, error: "Subagent not found" });
       continue;
@@ -2530,6 +2653,10 @@ export async function awaitSubagents(
     }
     if (session.status === "failed") {
       out.push({ id, name: session.name, status: "failed", report: null, error: session.error ?? "Unknown failure" });
+      continue;
+    }
+    if (signal?.aborted) {
+      out.push({ id, name: session.name, status: "failed", report: null, error: "Timeout or aborted" });
       continue;
     }
     pending.set(id, session);
@@ -2560,7 +2687,7 @@ export async function awaitSubagents(
       const resolver = resolvers.get(updatedId);
       if (!resolver) return; // not one we're waiting on
 
-      const session = getById(updatedId);
+      const session = internalGet(updatedId);
       if (!session) {
         if (pending.has(updatedId)) {
           pending.delete(updatedId);
@@ -2584,13 +2711,17 @@ export async function awaitSubagents(
 
   // Also set a timeout/abort guard
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     const remaining = Math.max(0, deadline - Date.now());
     timer = setTimeout(() => reject(new Error("awaitSubagents timeout")), remaining);
-    signal?.addEventListener("abort", () => {
-      if (timer) clearTimeout(timer);
-      reject(new Error("awaitSubagents aborted"));
-    }, { once: true });
+    if (signal) {
+      onAbort = () => {
+        if (timer) clearTimeout(timer);
+        reject(new Error("awaitSubagents aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 
   try {
@@ -2602,7 +2733,7 @@ export async function awaitSubagents(
   } catch {
     // Timeout or abort — check individual subagent statuses before marking pending subagents as failed
     for (const [id, session] of pending) {
-      const latest = getById(id);
+      const latest = internalGet(id);
       if (latest?.status === "completed") {
         out.push({ id, name: latest.name ?? session.name, status: "completed", report: latest.report ?? null, error: null });
       } else if (latest?.status === "failed") {
@@ -2613,6 +2744,7 @@ export async function awaitSubagents(
     }
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     for (const unsub of unsubscribes) unsub();
   }
 
@@ -2623,17 +2755,12 @@ export async function awaitSubagents(
 
     try {
       const result = await waiters.get(id)!;
-      const session = getById(id);
+      const session = internalGet(id);
       out.push({ id, name: session?.name ?? id, ...result });
     } catch {
-      out.push({ id, name: getById(id)?.name ?? id, status: "failed", report: null, error: "Waiter rejected" });
+      out.push({ id, name: internalGet(id)?.name ?? id, status: "failed", report: null, error: "Waiter rejected" });
     }
   }
 
   return out;
-}
-
-/** Internal: read session by id only (no user ACL). Workers use this. */
-function getById(id: string): SubagentSession | null {
-  return internalGet(id);
 }

@@ -105,4 +105,28 @@ describe("subagent-stream-client", () => {
     expect(es.closed).toBe(true);
     expect(getActiveSubagentStreamCount()).toBe(0);
   });
+
+  it("replays cached partial to late subscribers and reconnects with backoff on error", () => {
+    vi.useFakeTimers();
+    const unsub1 = subscribeSubagentStream("conv-reconnect", {});
+    const es1 = MockEventSource.instances[0];
+    es1.open();
+    es1.emit("partial", { sessionId: "sa-1", partial: { content: "streaming..." } });
+
+    const latePartial = vi.fn();
+    const unsub2 = subscribeSubagentStream("conv-reconnect", { onPartial: latePartial });
+    expect(latePartial).toHaveBeenCalledWith("sa-1", { content: "streaming..." });
+
+    // Trigger error — closes socket and schedules backoff reconnect
+    es1.onerror?.();
+    expect(es1.closed).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    vi.advanceTimersByTime(1500);
+    expect(MockEventSource.instances).toHaveLength(2);
+
+    unsub1();
+    unsub2();
+    vi.useRealTimers();
+  });
 });

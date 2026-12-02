@@ -32,6 +32,7 @@ interface SubagentQueueState {
 // matching subagent-session.ts's registry.
 const g = globalThis as typeof globalThis & {
   __subagentQueue?: SubagentQueueState;
+  __subagentQueueListenersRegistered?: boolean;
 };
 if (!g.__subagentQueue) {
   g.__subagentQueue = {
@@ -63,10 +64,18 @@ export function enqueueSubagentReport(
     queue = [];
     state.reportQueues.set(key, queue);
   }
+  const content = buildSubagentReportContent(userId, conversationId, subagentId);
+  // Deduplicate in-queue reports for the same subagentId so retries/evictions
+  // cannot waste queue capacity or double-deliver.
+  const existingIdx = queue.findIndex((r) => r.subagentId === subagentId);
+  if (existingIdx >= 0) {
+    queue[existingIdx].content = content;
+    return;
+  }
   queue.push({
     id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     subagentId,
-    content: buildSubagentReportContent(userId, conversationId, subagentId),
+    content,
   });
   if (queue.length > MAX_QUEUED_REPORTS) {
     queue.shift();
@@ -261,17 +270,21 @@ function escapeName(name: string): string {
 
 // Sweep a deleted session's mailbox so per-session state can't leak for the
 // process lifetime (the worker that would have drained it is gone).
-registerSessionDeletion((session) => {
-  state.mailboxes.delete(session.id);
-  state.mailboxOwners.delete(session.id);
-});
+// Guarded so HMR reloads of this module don't stack duplicate listeners.
+if (!g.__subagentQueueListenersRegistered) {
+  g.__subagentQueueListenersRegistered = true;
+  registerSessionDeletion((session) => {
+    state.mailboxes.delete(session.id);
+    state.mailboxOwners.delete(session.id);
+  });
 
-registerSessionEviction((session) => {
-  if (session.status === "failed" && session.error?.startsWith("Evicted")) {
-    try {
-      enqueueSubagentReport(session.userId, session.parentConversationId, session.id);
-    } catch {
-      /* never let listener failures propagate */
+  registerSessionEviction((session) => {
+    if (session.status === "failed" && session.error?.startsWith("Evicted")) {
+      try {
+        enqueueSubagentReport(session.userId, session.parentConversationId, session.id);
+      } catch {
+        /* never let listener failures propagate */
+      }
     }
-  }
-});
+  });
+}

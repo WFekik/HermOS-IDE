@@ -19,12 +19,18 @@ interface StreamEntry {
   source: EventSource | null;
   subscribers: Set<SubagentStreamHandlers>;
   lastSnapshot: Subagent[] | null;
+  lastPartials: Map<string, SubagentPartial>;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
   backoffMs: number;
 }
 
 const entries = new Map<string, StreamEntry>();
+
+function jitteredBackoff(baseMs: number): number {
+  const jitter = 0.8 + Math.random() * 0.4; // ±20% jitter avoids reconnect storms
+  return Math.round(baseMs * jitter);
+}
 
 function notifyStatus(entry: StreamEntry, connected: boolean): void {
   for (const sub of [...entry.subscribers]) {
@@ -48,6 +54,8 @@ function clearTimers(entry: StreamEntry): void {
 function closeSource(entry: StreamEntry): void {
   if (!entry.source) return;
   try {
+    entry.source.onopen = null;
+    entry.source.onerror = null;
     entry.source.close();
   } catch {}
   entry.source = null;
@@ -55,7 +63,7 @@ function closeSource(entry: StreamEntry): void {
 
 function scheduleReconnect(conversationId: string, entry: StreamEntry): void {
   if (entry.reconnectTimer || entry.subscribers.size <= 0) return;
-  const delay = entry.backoffMs;
+  const delay = jitteredBackoff(entry.backoffMs);
   entry.backoffMs = Math.min(entry.backoffMs * 2, RECONNECT_MAX_MS);
   entry.reconnectTimer = setTimeout(() => {
     entry.reconnectTimer = null;
@@ -63,6 +71,26 @@ function scheduleReconnect(conversationId: string, entry: StreamEntry): void {
       connect(conversationId, entry);
     }
   }, delay);
+}
+
+function prunePartialsFromList(entry: StreamEntry, list: Subagent[]): void {
+  const activeIds = new Set<string>();
+  for (const item of list) {
+    const isTerminal =
+      item.status === "completed" || item.status === "failed" || item.status === "cancelled";
+    if (!isTerminal && item.partial) {
+      activeIds.add(item.id);
+      entry.lastPartials.set(item.id, item.partial);
+    }
+  }
+  for (const id of entry.lastPartials.keys()) {
+    if (!activeIds.has(id)) {
+      const match = list.find((s) => s.id === id);
+      if (!match || match.status === "completed" || match.status === "failed" || match.status === "cancelled" || !match.partial) {
+        entry.lastPartials.delete(id);
+      }
+    }
+  }
 }
 
 function connect(conversationId: string, entry: StreamEntry): void {
@@ -103,6 +131,7 @@ function connect(conversationId: string, entry: StreamEntry): void {
       const parsed = JSON.parse(ev.data) as { subagents?: Subagent[] };
       if (!Array.isArray(parsed.subagents)) return;
       entry.lastSnapshot = parsed.subagents;
+      prunePartialsFromList(entry, parsed.subagents);
       for (const sub of [...entry.subscribers]) {
         try {
           sub.onSnapshot?.(parsed.subagents);
@@ -116,6 +145,7 @@ function connect(conversationId: string, entry: StreamEntry): void {
       const parsed = JSON.parse(ev.data) as { subagents?: Subagent[] };
       if (!Array.isArray(parsed.subagents)) return;
       entry.lastSnapshot = parsed.subagents;
+      prunePartialsFromList(entry, parsed.subagents);
       for (const sub of [...entry.subscribers]) {
         try {
           sub.onUpdate?.(parsed.subagents);
@@ -131,6 +161,11 @@ function connect(conversationId: string, entry: StreamEntry): void {
         partial?: SubagentPartial | null;
       };
       if (typeof parsed.sessionId !== "string" || !parsed.sessionId) return;
+      if (parsed.partial) {
+        entry.lastPartials.set(parsed.sessionId, parsed.partial);
+      } else {
+        entry.lastPartials.delete(parsed.sessionId);
+      }
       for (const sub of [...entry.subscribers]) {
         try {
           sub.onPartial?.(parsed.sessionId, parsed.partial ?? null);
@@ -156,12 +191,17 @@ function connect(conversationId: string, entry: StreamEntry): void {
     }
   });
 
+  // Always close and use jittered exponential backoff rather than letting the
+  // browser hammer a downed/restarting server with tight EventSource retries.
   source.onerror = () => {
-    if (entry.source && entry.source.readyState === EventSource.CLOSED) {
-      closeSource(entry);
-      notifyStatus(entry, false);
-      scheduleReconnect(conversationId, entry);
+    if (entry.source !== source) return;
+    if (entry.watchdogTimer) {
+      clearTimeout(entry.watchdogTimer);
+      entry.watchdogTimer = null;
     }
+    closeSource(entry);
+    notifyStatus(entry, false);
+    scheduleReconnect(conversationId, entry);
   };
 }
 
@@ -182,6 +222,7 @@ export function subscribeSubagentStream(
       source: null,
       subscribers: new Set(),
       lastSnapshot: null,
+      lastPartials: new Map(),
       reconnectTimer: null,
       watchdogTimer: null,
       backoffMs: RECONNECT_BASE_MS,
@@ -198,6 +239,9 @@ export function subscribeSubagentStream(
     }
     if (entry.lastSnapshot) {
       handlers.onSnapshot?.(entry.lastSnapshot);
+    }
+    for (const [sid, partial] of entry.lastPartials) {
+      handlers.onPartial?.(sid, partial);
     }
   }
 

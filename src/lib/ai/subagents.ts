@@ -165,7 +165,7 @@ export function getSubagentStructuredReport(
   id: string,
 ): { text: string; findings: Array<{ file?: string; action: string; evidence: string }> } | null {
   const session = getSession(userId, id);
-  if (!session?.report) return null;
+  if (!session?.report || session.rolledBack) return null;
   return { text: formatSubagentReportText(session.report), findings: session.report.findings };
 }
 

@@ -36,12 +36,14 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
   const restoreChatLayout = useAppStore((s) => s.restoreChatLayout);
   const [subagent, setSubagent] = React.useState<Subagent | null>(null);
   const [messages, setMessages] = React.useState<SubagentMessage[] | null>(null);
+  const [uiMessages, setUiMessages] = React.useState<UIMessage[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [liveContent, setLiveContent] = React.useState("");
   const [liveThinking, setLiveThinking] = React.useState<string | undefined>(undefined);
   const [liveToolCalls, setLiveToolCalls] = React.useState<SubagentPartialToolCall[]>([]);
   const [liveCreatedAt, setLiveCreatedAt] = React.useState("");
+  const [sseConnected, setSseConnected] = React.useState(false);
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
@@ -49,10 +51,30 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
   // so the `update` handler refetches across multi-step tool turns as well.
   const lastSeenRef = React.useRef<string | null>(null);
   const hadDraftRef = React.useRef<boolean>(false);
-  // Sequencing guard: overlapping fetches (initial load, 5s poll, SSE-triggered
+  // Sequencing guard: overlapping fetches (initial load, fallback poll, SSE-triggered
   // refetch) can resolve out of order; only the LATEST request may apply its
   // snapshot, or an older one could overwrite a newer transcript.
   const fetchSeqRef = React.useRef(0);
+  // Cache previous UIMessage objects by id + signature so historical turns
+  // keep referential identity across polls/updates and React.memo skips them.
+  const uiMsgCacheRef = React.useRef<Map<string, { sig: string; msg: UIMessage }>>(new Map());
+
+  // Reset transient state immediately when switching to another subagentId.
+  React.useEffect(() => {
+    setSubagent(null);
+    setMessages(null);
+    setUiMessages([]);
+    setError(null);
+    setLiveContent("");
+    setLiveThinking(undefined);
+    setLiveToolCalls([]);
+    setLiveCreatedAt("");
+    setSseConnected(false);
+    lastSeenRef.current = null;
+    hadDraftRef.current = false;
+    stickRef.current = true;
+    uiMsgCacheRef.current.clear();
+  }, [subagentId]);
 
   // Load and poll subagent session details + message history
   const fetchHistory = React.useCallback(async (showLoading = false) => {
@@ -64,8 +86,11 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
         { query: { messages: "true" } }
       );
       if (seq !== fetchSeqRef.current) return; // superseded by a newer fetch
+      const nextMsgs = data.messages ?? [];
+      const fallbackTs = data.subagent?.createdAt != null ? String(data.subagent.createdAt) : "";
       setSubagent(data.subagent);
-      setMessages(data.messages ?? []);
+      setMessages(nextMsgs);
+      setUiMessages(mapSubagentMessages(nextMsgs, fallbackTs, uiMsgCacheRef.current));
       setError(null);
     } catch (err) {
       if (seq !== fetchSeqRef.current) return;
@@ -80,16 +105,15 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
     void fetchHistory(true);
   }, [fetchHistory]);
 
-  // Polling loop fallback for when the SSE subscription below can't be
-  // established (no EventSource / flaky proxy). Cheap and short-lived — only
-  // runs while the subagent is active.
+  const isRunning =
+    subagent?.status === "running" ||
+    subagent?.status === "pending" ||
+    subagent?.status === "awaiting_permission";
+
+  // Polling fallback ONLY when SSE is disconnected or EventSource is unavailable.
+  // Eliminates redundant 5s HTTP polling while live SSE is active.
   React.useEffect(() => {
-    if (!subagent) return;
-    const isRunning =
-      subagent.status === "running" ||
-      subagent.status === "pending" ||
-      subagent.status === "awaiting_permission";
-    if (!isRunning) return;
+    if (!isRunning || sseConnected) return;
 
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
@@ -97,7 +121,7 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [subagent, fetchHistory]);
+  }, [isRunning, sseConnected, fetchHistory]);
 
   // Live token-level & tool-call streaming via shared multiplexed SSE client.
   React.useEffect(() => {
@@ -108,6 +132,9 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
     let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
     const unsubscribe = subscribeSubagentStream(convId, {
+      onStatus: (connected) => {
+        setSseConnected(connected);
+      },
       onPartial: (sessionId, partial) => {
         if (sessionId !== subagentId || !partial) return;
         setLiveCreatedAt((prev) => prev || new Date().toISOString());
@@ -147,16 +174,22 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
 
     return () => {
       if (refreshTimer) clearTimeout(refreshTimer);
+      setSseConnected(false);
       unsubscribe();
     };
   }, [subagent?.conversationId, subagentId, fetchHistory]);
 
-  // Auto-scroll when messages update OR when live tokens/tools stream in.
+  // Coalesce auto-scroll with requestAnimationFrame to prevent per-token layout thrashing.
   React.useEffect(() => {
     if (!stickRef.current) return;
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    const raf = requestAnimationFrame(() => {
+      if (stickRef.current && scrollRef.current) {
+        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [messages, liveContent, liveThinking, liveToolCalls, subagent?.status]);
 
   const handleScroll = () => {
@@ -166,13 +199,8 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
     stickRef.current = nearBottom;
   };
 
-  // Map subagent logs to UIMessage structure for MessageRenderer
   const fallbackCreatedAt =
     subagent?.createdAt != null ? String(subagent.createdAt) : "";
-  const uiMessages = React.useMemo(() => {
-    if (!messages) return [];
-    return mapSubagentMessages(messages, fallbackCreatedAt);
-  }, [messages, fallbackCreatedAt]);
 
   const status = subagent?.status || "pending";
 
@@ -373,7 +401,25 @@ function buildLiveMessage(
   };
 }
 
-function mapSubagentMessages(messages: SubagentMessage[], fallbackCreatedAt = ""): UIMessage[] {
+function isFailedToolOutput(rawResult: string, parsedResult: unknown): boolean {
+  const trimmed = rawResult.trim();
+  if (trimmed.startsWith("Tool error:") || trimmed.startsWith("Error:")) return true;
+  if (
+    parsedResult &&
+    typeof parsedResult === "object" &&
+    !Array.isArray(parsedResult) &&
+    typeof (parsedResult as { error?: unknown }).error === "string"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function mapSubagentMessages(
+  messages: SubagentMessage[],
+  fallbackCreatedAt = "",
+  cache?: Map<string, { sig: string; msg: UIMessage }>,
+): UIMessage[] {
   const uiMessages: UIMessage[] = [];
 
   // Group tool messages by toolCallId for easy lookup
@@ -390,8 +436,19 @@ function mapSubagentMessages(messages: SubagentMessage[], fallbackCreatedAt = ""
       continue;
     }
 
+    const id = `sa-msg-${i}`;
+    const toolSig = msg.toolCalls
+      ? msg.toolCalls.map((tc) => `${tc.id}:${tc.name}:${tc.arguments}:${toolResults.get(tc.id)?.content ?? ""}`).join("|")
+      : "";
+    const sig = `${msg.role}\0${msg.content}\0${msg.thinking ?? ""}\0${toolSig}`;
+    const cached = cache?.get(id);
+    if (cached && cached.sig === sig) {
+      uiMessages.push(cached.msg);
+      continue;
+    }
+
     const uiMsg: UIMessage = {
-      id: `sa-msg-${i}`,
+      id,
       role: msg.role === "user" ? "user" : "assistant",
       content: msg.content || "",
       thinking: msg.thinking || undefined,
@@ -405,7 +462,7 @@ function mapSubagentMessages(messages: SubagentMessage[], fallbackCreatedAt = ""
         const resultMsg = toolResults.get(tc.id);
         const rawResult = resultMsg?.content ?? "";
         
-        let parsedResult: any = rawResult;
+        let parsedResult: unknown = rawResult;
         try {
           parsedResult = JSON.parse(rawResult);
         } catch {}
@@ -422,7 +479,7 @@ function mapSubagentMessages(messages: SubagentMessage[], fallbackCreatedAt = ""
             }
           })(),
           result: parsedResult,
-          ok: resultMsg ? !rawResult.startsWith("Tool error:") : undefined,
+          ok: resultMsg ? !isFailedToolOutput(rawResult, parsedResult) : undefined,
           status: resultMsg ? "done" : "running",
         };
       });
@@ -459,6 +516,7 @@ function mapSubagentMessages(messages: SubagentMessage[], fallbackCreatedAt = ""
       }
     }
 
+    cache?.set(id, { sig, msg: uiMsg });
     uiMessages.push(uiMsg);
   }
 

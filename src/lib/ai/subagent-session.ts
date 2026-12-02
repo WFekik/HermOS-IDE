@@ -1,4 +1,5 @@
 import type { AgentMode } from "@/lib/types";
+import { browserSubagentScopeKey, clearBrowserUseSession } from "./subagent-permissions";
 
 export type SubagentStatus =
   | "pending"
@@ -113,12 +114,17 @@ export interface SubagentReport {
   conclusion: string;
 }
 
-// Persist registry on globalThis across Next.js HMR reloads and warm restarts.
+// Persist registry, subscribers, and aborts on globalThis across Next.js HMR reloads and warm restarts.
 const g = globalThis as typeof globalThis & {
   __subagentRegistry?: Map<string, SubagentSession>;
   __subagentEvictionCbs?: Set<(session: SubagentSession) => void>;
   __subagentDeletionCbs?: Set<(session: SubagentSession) => void>;
+  __subagentUpdateSubs?: Map<string, Set<(sessionId: string) => void>>;
+  __subagentPartialSubs?: Map<string, Set<(sessionId: string) => void>>;
+  __subagentWakeSubs?: Map<string, Set<() => void>>;
+  __subagentSessionAborts?: Map<string, AbortController>;
   __userPermissionSubs?: Map<string, Set<(sessionId: string, conversationId: string) => void>>;
+  __subagentSweepTimer?: ReturnType<typeof setInterval>;
 };
 if (!g.__subagentRegistry) g.__subagentRegistry = new Map<string, SubagentSession>();
 const registry = g.__subagentRegistry;
@@ -195,7 +201,11 @@ export function createSession(
       if (evicted.status !== "completed" && evicted.status !== "failed") {
         evicted.status = "failed";
         evicted.error = "Evicted: session cap reached";
+        evicted.completedAt = evicted.completedAt ?? Date.now();
       }
+      // Abort any still-running worker so it does not linger as a zombie.
+      abortSession(evicted.id);
+      clearBrowserUseSession(browserSubagentScopeKey(evicted.userId, evicted.id));
       notifyEvicted(evicted);
       publish(evicted.id, evicted.userId, conversationId);
       registry.delete(evicted.id);
@@ -258,11 +268,57 @@ export function getSessions(
 }
 
 type SubagentSubscriber = (sessionId: string) => void;
-const subs = new Map<string, Set<SubagentSubscriber>>(); // key: `userId:conversationId`
+type PartialSubscriber = (sessionId: string) => void;
+type WakeSubscriber = () => void;
 
 function subKey(userId: string, conversationId: string): string {
   return `${userId}:${conversationId}`;
 }
+
+function getOrInitGlobalMap<K, V>(prop: keyof typeof g): Map<K, V> {
+  if (!g[prop]) (g as Record<string, unknown>)[prop as string] = new Map<K, V>();
+  return g[prop] as unknown as Map<K, V>;
+}
+
+function createKeyedChannel<Args extends unknown[]>(
+  prop: keyof typeof g,
+): {
+  subscribe: (key: string, listener: (...args: Args) => void) => () => void;
+  publish: (key: string, ...args: Args) => void;
+  clearKey: (key: string) => void;
+} {
+  const map = getOrInitGlobalMap<string, Set<(...args: Args) => void>>(prop);
+  return {
+    subscribe(key, listener) {
+      let set = map.get(key);
+      if (!set) {
+        set = new Set();
+        map.set(key, set);
+      }
+      set.add(listener);
+      return () => {
+        const cur = map.get(key);
+        if (!cur) return;
+        cur.delete(listener);
+        if (cur.size === 0) map.delete(key);
+      };
+    },
+    publish(key, ...args) {
+      const set = map.get(key);
+      if (!set) return;
+      for (const fn of set) {
+        try { fn(...args); } catch { /* ignore subscriber errors */ }
+      }
+    },
+    clearKey(key) {
+      map.delete(key);
+    },
+  };
+}
+
+const updateChannel = createKeyedChannel<[sessionId: string]>("__subagentUpdateSubs");
+const partialChannel = createKeyedChannel<[sessionId: string]>("__subagentPartialSubs");
+const wakeChannel = createKeyedChannel<[]>("__subagentWakeSubs");
 
 /** Subscribe to subagent updates for a conversation. Returns an unsubscribe function. */
 export function subscribeSubagentUpdates(
@@ -270,26 +326,11 @@ export function subscribeSubagentUpdates(
   conversationId: string,
   listener: SubagentSubscriber,
 ): () => void {
-  const key = subKey(userId, conversationId);
-  if (!subs.has(key)) subs.set(key, new Set());
-  subs.get(key)!.add(listener);
-  return () => {
-    const set = subs.get(key);
-    if (set) {
-      set.delete(listener);
-      if (set.size === 0) subs.delete(key);
-    }
-  };
+  return updateChannel.subscribe(subKey(userId, conversationId), listener);
 }
 
 function publish(sessionId: string, userId: string, conversationId: string): void {
-  const key = subKey(userId, conversationId);
-  const set = subs.get(key);
-  if (set) {
-    for (const fn of set) {
-      try { fn(sessionId); } catch { /* ignore subscriber errors */ }
-    }
-  }
+  updateChannel.publish(subKey(userId, conversationId), sessionId);
 }
 
 export function updateSession(id: string, patch: Partial<SubagentSession>): void {
@@ -322,8 +363,6 @@ export function appendMessage(id: string, msg: SubagentSessionMessage): void {
  * a partial every content chunk WITHOUT forcing the SSE endpoint to re-serialize
  * the entire subagent history each tick.
  */
-type PartialSubscriber = (sessionId: string) => void;
-const partialSubs = new Map<string, Set<PartialSubscriber>>();
 
 /** Subscribe to live partial-stream updates for a conversation. */
 export function subscribeSubagentPartials(
@@ -331,26 +370,7 @@ export function subscribeSubagentPartials(
   conversationId: string,
   listener: PartialSubscriber,
 ): () => void {
-  const key = subKey(userId, conversationId);
-  if (!partialSubs.has(key)) partialSubs.set(key, new Set());
-  partialSubs.get(key)!.add(listener);
-  return () => {
-    const set = partialSubs.get(key);
-    if (set) {
-      set.delete(listener);
-      if (set.size === 0) partialSubs.delete(key);
-    }
-  };
-}
-
-function publishPartial(sessionId: string, userId: string, conversationId: string): void {
-  const key = subKey(userId, conversationId);
-  const set = partialSubs.get(key);
-  if (set) {
-    for (const fn of set) {
-      try { fn(sessionId); } catch { /* ignore subscriber errors */ }
-    }
-  }
+  return partialChannel.subscribe(subKey(userId, conversationId), listener);
 }
 
 /**
@@ -371,7 +391,7 @@ export function streamSubagentPartial(
     thinking: thinking?.trim() ? thinking : undefined,
     ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
   };
-  publishPartial(id, s.userId, s.parentConversationId);
+  partialChannel.publish(subKey(s.userId, s.parentConversationId), id);
 }
 
 /**
@@ -380,8 +400,6 @@ export function streamSubagentPartial(
  * frontend listens on the subagents SSE route and responds by launching the
  * sentinel `autoWake` chat run that synthesizes the final answer.
  */
-type WakeSubscriber = () => void;
-const wakeSubs = new Map<string, Set<WakeSubscriber>>();
 
 /** Subscribe to wake events for a conversation (e.g. the SSE route). */
 export function subscribeSubagentWake(
@@ -389,26 +407,11 @@ export function subscribeSubagentWake(
   conversationId: string,
   listener: WakeSubscriber,
 ): () => void {
-  const key = subKey(userId, conversationId);
-  if (!wakeSubs.has(key)) wakeSubs.set(key, new Set());
-  wakeSubs.get(key)!.add(listener);
-  return () => {
-    const set = wakeSubs.get(key);
-    if (set) {
-      set.delete(listener);
-      if (set.size === 0) wakeSubs.delete(key);
-    }
-  };
+  return wakeChannel.subscribe(subKey(userId, conversationId), listener);
 }
 
 export function publishSubagentWake(userId: string, conversationId: string): void {
-  const key = subKey(userId, conversationId);
-  const set = wakeSubs.get(key);
-  if (set) {
-    for (const fn of set) {
-      try { fn(); } catch { /* ignore subscriber errors */ }
-    }
-  }
+  wakeChannel.publish(subKey(userId, conversationId));
 }
 
 /** Drop the live draft when the turn is committed to `messages`. */
@@ -426,22 +429,14 @@ export function clearSubagentPartial(id: string): void {
  * its approval must reach the user no matter which conversation is on screen.
  */
 type UserPermissionSubscriber = (sessionId: string, conversationId: string) => void;
-const userPermissionSubs = g.__userPermissionSubs ?? (g.__userPermissionSubs = new Map<string, Set<UserPermissionSubscriber>>());
+const userPermissionChannel = createKeyedChannel<[sessionId: string, conversationId: string]>("__userPermissionSubs");
 
 /** Subscribe to permission requests across all of a user's conversations. */
 export function subscribeUserSubagentPermissions(
   userId: string,
   listener: UserPermissionSubscriber,
 ): () => void {
-  if (!userPermissionSubs.has(userId)) userPermissionSubs.set(userId, new Set());
-  userPermissionSubs.get(userId)!.add(listener);
-  return () => {
-    const set = userPermissionSubs.get(userId);
-    if (set) {
-      set.delete(listener);
-      if (set.size === 0) userPermissionSubs.delete(userId);
-    }
-  };
+  return userPermissionChannel.subscribe(userId, listener);
 }
 
 export function publishSubagentPermission(
@@ -449,11 +444,7 @@ export function publishSubagentPermission(
   conversationId: string,
   sessionId: string,
 ): void {
-  const userSet = userPermissionSubs.get(userId);
-  if (!userSet) return;
-  for (const fn of userSet) {
-    try { fn(sessionId, conversationId); } catch { /* ignore subscriber errors */ }
-  }
+  userPermissionChannel.publish(userId, sessionId, conversationId);
 }
 
 /** Sessions of a user that are currently blocked on a permission decision. */
@@ -473,6 +464,7 @@ export function deleteSession(userId: string, id: string): boolean {
   const deleted = registry.delete(id);
   if (deleted) {
     abortSession(id);
+    clearBrowserUseSession(browserSubagentScopeKey(userId, id));
     notifyDeleted(s);
     publish(id, userId, s.parentConversationId);
   }
@@ -486,7 +478,7 @@ export function deleteSession(userId: string, id: string): boolean {
  * resolve immediately when the session is deleted instead of stalling until
  * their full timeout window elapses.
  */
-const sessionAborts = new Map<string, AbortController>();
+const sessionAborts = getOrInitGlobalMap<string, AbortController>("__subagentSessionAborts");
 
 export function registerSessionAbort(id: string, controller: AbortController): void {
   sessionAborts.set(id, controller);
@@ -508,11 +500,15 @@ export function abortSession(id: string): void {
 /** Remove all subagent sessions and SSE subscribers for a conversation. */
 export function clearConversationSubagents(userId: string, conversationId: string): void {
   const key = subKey(userId, conversationId);
-  subs.delete(key);
-  for (const [id, s] of registry) {
+  updateChannel.clearKey(key);
+  partialChannel.clearKey(key);
+  wakeChannel.clearKey(key);
+  for (const [id, s] of [...registry]) {
     if (s.parentConversationId === conversationId && s.userId === userId) {
       abortSession(id);
+      clearBrowserUseSession(browserSubagentScopeKey(userId, id));
       registry.delete(id);
+      notifyDeleted(s);
     }
   }
 }
@@ -572,12 +568,18 @@ function listSessionsByConversation(conversationId: string): SubagentSession[] {
   return out;
 }
 
-setInterval(() => {
-  const cutoff = Date.now() - SESSION_TTL_MS;
-  for (const [id, s] of registry) {
-    if (s.completedAt && s.completedAt < cutoff) {
-      notifyDeleted(s);
-      registry.delete(id);
+if (!g.__subagentSweepTimer) {
+  g.__subagentSweepTimer = setInterval(() => {
+    const cutoff = Date.now() - SESSION_TTL_MS;
+    for (const [id, s] of [...registry]) {
+      if (s.completedAt && s.completedAt < cutoff) {
+        abortSession(id);
+        clearBrowserUseSession(browserSubagentScopeKey(s.userId, id));
+        s.formattedResultCache = undefined;
+        notifyDeleted(s);
+        registry.delete(id);
+      }
     }
-  }
-}, 300_000).unref();
+  }, 300_000);
+  g.__subagentSweepTimer.unref();
+}

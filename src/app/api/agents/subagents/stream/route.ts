@@ -67,10 +67,25 @@ export async function GET(req: NextRequest): Promise<Response> {
   let cleanupPartials: (() => void) | undefined;
   let cleanupWake: (() => void) | undefined;
   let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
+  let updateTimer: ReturnType<typeof setTimeout> | null = null;
+  let partialTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+
+  const teardown = () => {
+    if (closed) return;
+    closed = true;
+    if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
+    if (partialTimer) { clearTimeout(partialTimer); partialTimer = null; }
+    cleanup?.();
+    cleanupPartials?.();
+    cleanupWake?.();
+    if (heartbeatInterval) { clearInterval(heartbeatInterval); heartbeatInterval = undefined; }
+  };
 
   const stream = new ReadableStream({
     start(controller) {
       const send = (event: string, data: unknown) => {
+        if (closed) return;
         try {
           controller.enqueue(
             encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`),
@@ -90,42 +105,64 @@ export async function GET(req: NextRequest): Promise<Response> {
         send("wake", { delivered: true });
       }
 
-      let timer: ReturnType<typeof setTimeout> | null = null;
       if (wantUpdates) {
+        // Trailing throttle (100ms): coalesces rapid bursts without starving
+        // continuous updates (unlike a resetting debounce).
+        let lastUpdateFlush = 0;
+        const flushUpdates = () => {
+          updateTimer = null;
+          lastUpdateFlush = Date.now();
+          const updated = getSubagents(user.id, conversationId);
+          send("update", { subagents: updated });
+        };
         cleanup = subscribeSubagentUpdates(user.id, conversationId, () => {
-          // Debounce rapid updates (e.g. multiple tool results in one iteration)
-          // to avoid flooding the SSE connection.
-          if (timer) clearTimeout(timer);
-          timer = setTimeout(() => {
-            timer = null;
-            const updated = getSubagents(user.id, conversationId);
-            send("update", { subagents: updated });
-          }, 100);
+          if (closed || updateTimer) return;
+          const elapsed = Date.now() - lastUpdateFlush;
+          if (elapsed >= 100) {
+            flushUpdates();
+          } else {
+            updateTimer = setTimeout(flushUpdates, 100 - elapsed);
+          }
         });
       }
 
-      // Token-level streaming: forward dirty live drafts without re-serializing
-      // the full subagent history every tick (`getSubagents` rebuilds the whole
-      // transcript, so we read the raw session instead).
-      let partialTimer: ReturnType<typeof setTimeout> | null = null;
+      // Token-level streaming: throttle per-conversation at 60ms while tracking
+      // all dirty sessionIds in a Set so concurrent subagents never clobber
+      // each other's partial updates and fast streams never starve.
       if (wantPartials) {
-        cleanupPartials = subscribeSubagentPartials(user.id, conversationId, (sessionId) => {
-          if (partialTimer) clearTimeout(partialTimer);
-          partialTimer = setTimeout(() => {
-            partialTimer = null;
-            const session = getSession(user.id, sessionId);
+        const dirtyPartials = new Set<string>();
+        let lastPartialFlush = 0;
+        const flushPartials = () => {
+          partialTimer = null;
+          lastPartialFlush = Date.now();
+          const ids = Array.from(dirtyPartials);
+          dirtyPartials.clear();
+          for (const sid of ids) {
+            const session = getSession(user.id, sid);
             if (
               session?.partial &&
               session.status !== "completed" &&
               session.status !== "failed"
             ) {
-              send("partial", { sessionId, partial: session.partial });
+              send("partial", { sessionId: sid, partial: session.partial });
             }
-          }, 60);
+          }
+        };
+        cleanupPartials = subscribeSubagentPartials(user.id, conversationId, (sessionId) => {
+          if (closed) return;
+          dirtyPartials.add(sessionId);
+          if (partialTimer) return;
+          const elapsed = Date.now() - lastPartialFlush;
+          if (elapsed >= 60) {
+            flushPartials();
+          } else {
+            partialTimer = setTimeout(flushPartials, 60 - elapsed);
+          }
         });
       }
 
       heartbeatInterval = setInterval(() => {
+        if (closed) return;
         try {
           controller.enqueue(encoder.encode(": keepalive\n\n"));
         } catch { /* stream may be closed */ }
@@ -140,20 +177,12 @@ export async function GET(req: NextRequest): Promise<Response> {
       }
 
       req.signal.addEventListener("abort", () => {
-        if (timer) clearTimeout(timer);
-        if (partialTimer) clearTimeout(partialTimer);
-        cleanup?.();
-        cleanupPartials?.();
-        cleanupWake?.();
-        if (heartbeatInterval) clearInterval(heartbeatInterval);
+        teardown();
         try { controller.close(); } catch { /* ignore */ }
-      });
+      }, { once: true });
     },
     cancel() {
-      cleanup?.();
-      cleanupPartials?.();
-      cleanupWake?.();
-      if (heartbeatInterval) clearInterval(heartbeatInterval);
+      teardown();
     },
   });
 

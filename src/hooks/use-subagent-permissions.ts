@@ -18,8 +18,11 @@ import { t } from "@/lib/i18n";
  */
 export function useSubagentPermissionStream(): void {
   React.useEffect(() => {
+    if (typeof EventSource === "undefined") return;
     let closed = false;
     let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let backoffMs = 1000;
 
     const handle = (e: MessageEvent) => {
       if (closed) return;
@@ -64,9 +67,10 @@ export function useSubagentPermissionStream(): void {
         typeof ttl === "number" && Number.isFinite(ttl) && ttl > 0
           ? Math.max(10_000, ttl - (Date.now() - event.permission.createdAt))
           : Infinity;
+      const detail = event.permission.action || event.permission.target || event.permission.toolName;
       toast(t("permission_requested", lang), {
         id: `perm-${event.permission.approvalId}`,
-        description: `${sessionTitle} · ${event.permission.action}`,
+        description: `${sessionTitle} · ${detail}`,
         duration: remainingTtl,
         action: {
           label: t("review", lang),
@@ -85,16 +89,52 @@ export function useSubagentPermissionStream(): void {
       });
     };
 
-    try {
-      es = new EventSource("/api/agents/subagents/permissions/stream");
-      es.addEventListener("permission", handle);
-    } catch {
-      /* SSE unavailable — the pending-approval recovery endpoint still covers it */
-    }
+    const scheduleReconnect = () => {
+      if (closed || reconnectTimer) return;
+      const delay = Math.round(backoffMs * (0.8 + Math.random() * 0.4));
+      backoffMs = Math.min(backoffMs * 2, 30_000);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!closed) connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (closed) return;
+      try {
+        const source = new EventSource("/api/agents/subagents/permissions/stream");
+        es = source;
+        source.onopen = () => {
+          backoffMs = 1000;
+        };
+        source.addEventListener("permission", handle);
+        source.onerror = () => {
+          if (closed || es !== source) return;
+          source.onopen = null;
+          source.onerror = null;
+          source.close();
+          es = null;
+          scheduleReconnect();
+        };
+      } catch {
+        scheduleReconnect();
+      }
+    };
+
+    connect();
 
     return () => {
       closed = true;
-      es?.close();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (es) {
+        es.onopen = null;
+        es.onerror = null;
+        es.close();
+        es = null;
+      }
     };
   }, []);
 }

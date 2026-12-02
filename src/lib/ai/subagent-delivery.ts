@@ -28,6 +28,10 @@ interface DeliveryEntry {
   pending: Set<string>;
   /** Subagent ids whose report has already been posted to the DB. */
   delivered: Set<string>;
+  /** All DB writes still in flight for this delivery batch (across staggered completions). */
+  inFlightWrites: Set<Promise<boolean>>;
+  /** True if any write in the current batch succeeded before the last pending item settled. */
+  persistedInBatch: boolean;
   /** Unsubscribe fn for the conversation's update subscription. */
   unsub?: () => void;
 }
@@ -37,11 +41,14 @@ const g = globalThis as typeof globalThis & {
   /** Ephemeral server-side grant that authorizes ONE autoWake chat run for a
    *  conversation (idempotent rate-limit bypass; consumed by the chat route). */
   __subagentWakeGrants?: Map<string, number>;
+  __subagentPausedDeliveries?: Set<string>;
 };
 if (!g.__subagentDeferredDelivery) g.__subagentDeferredDelivery = new Map();
 const registry = g.__subagentDeferredDelivery;
 if (!g.__subagentWakeGrants) g.__subagentWakeGrants = new Map();
 const wakeGrants = g.__subagentWakeGrants;
+if (!g.__subagentPausedDeliveries) g.__subagentPausedDeliveries = new Set();
+const pausedDeliveries = g.__subagentPausedDeliveries;
 
 /** Bounded registry size — prevents unbounded memory growth across many conversations. */
 const MAX_DELIVERY_CONVERSATIONS = 200;
@@ -90,6 +97,8 @@ export function deferSubagentDelivery(
       conversationId,
       pending: new Set(),
       delivered: new Set(),
+      inFlightWrites: new Set(),
+      persistedInBatch: false,
     };
     entry.unsub = subscribeSubagentUpdates(userId, conversationId, () => {
       maybeDeliver(entry!);
@@ -165,7 +174,14 @@ function maybeDeliver(entry: DeliveryEntry): void {
     // A live executor queue drain may have delivered this report first —
     // never double-post; just sync the local bookkeeping.
     if (isSubagentReportDelivered(entry.userId, entry.conversationId, id)) continue;
-    writes.push(postReport(entry, id));
+    const writePromise = postReport(entry, id).then((persisted) => {
+      if (persisted) entry.persistedInBatch = true;
+      return persisted;
+    }).finally(() => {
+      entry.inFlightWrites.delete(writePromise);
+    });
+    entry.inFlightWrites.add(writePromise);
+    writes.push(writePromise);
   }
 
   if (entry.pending.size === 0) {
@@ -174,17 +190,16 @@ function maybeDeliver(entry: DeliveryEntry): void {
     registry.delete(keyFor(entry.userId, entry.conversationId));
     // Only rolled-back work settled — there is nothing to synthesize, and a
     // wake would restart the agent on a transcript the user just discarded.
-    if (rolledBack.length > 0 && writes.length === 0) return;
-    // Deliver (fire) the wake only after all report writes have committed,
-    // so the autoWake run that the wake triggers reads the reports back. The
-    // grant that authorizes the sentinel (and replays a missed wake on SSE
-    // reconnect) is issued in the same settlement tick, so neither the live
-    // event nor a replay can race ahead of the persisted reports.
-    void Promise.allSettled(writes).then((results) => {
+    if (rolledBack.length > 0 && writes.length === 0 && entry.inFlightWrites.size === 0 && !entry.persistedInBatch) return;
+    // Deliver (fire) the wake only after ALL in-flight report writes (including
+    // earlier staggered completions in this batch) have committed, so the
+    // autoWake run reads every report back.
+    const pendingWrites = Array.from(new Set([...entry.inFlightWrites, ...writes]));
+    void Promise.allSettled(pendingWrites).then((results) => {
       // A live main-agent loop drains the report queue itself; skip the wake
       // so a concurrent autoWake sentinel can't duplicate the final answer.
       if (isRunActive(entry.userId, entry.conversationId)) return;
-      const anyPersisted = results.some((r) => r.status === "fulfilled" && r.value === true);
+      const anyPersisted = entry.persistedInBatch || results.some((r) => r.status === "fulfilled" && r.value === true);
       if (anyPersisted) {
         grantAndPublishWake(entry.userId, entry.conversationId);
       }
@@ -277,8 +292,6 @@ function sweepExpiredWakeGrants(): void {
     if (expiry <= now) wakeGrants.delete(key);
   }
 }
-
-const pausedDeliveries = new Set<string>();
 
 /** True while transcript undo owns a conversation — delivery into it must be deferred. */
 export function isConversationDeliveryPaused(conversationId: string): boolean {

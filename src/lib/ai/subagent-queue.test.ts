@@ -86,6 +86,17 @@ describe("enqueueSubagentReport / drainSubagentReports", () => {
     expect(drainSubagentReports(USER, CONV)).toEqual([]);
   });
 
+  it("deduplicates repeated enqueues for the same subagentId in the queue", () => {
+    const s = makeSession("Dedup");
+    updateSession(s.id, { status: "completed", report: { summary: "v1", findings: [], conclusion: "v1" } });
+    enqueueSubagentReport(USER, CONV, s.id);
+    updateSession(s.id, { status: "completed", report: { summary: "v2", findings: [], conclusion: "v2" } });
+    enqueueSubagentReport(USER, CONV, s.id);
+    const drained = drainSubagentReports(USER, CONV);
+    expect(drained).toHaveLength(1);
+    expect(drained[0].content).toContain("v2");
+  });
+
   it("unmarkSubagentReportDelivered re-enables delivery", () => {
     markSubagentReportDelivered(USER, CONV, "sa-1");
     enqueueSubagentReport(USER, CONV, "sa-1");

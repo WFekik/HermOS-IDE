@@ -142,9 +142,14 @@ export function SubagentsPanel() {
     [deleteSubagent, t],
   );
 
-  const runningCount = subagents.filter(
-    (s) => !TERMINAL_STATUSES.has(s.status),
-  ).length;
+  const handleSelect = React.useCallback((id: string) => {
+    setInlineSubagentId(id);
+  }, []);
+
+  const runningCount = React.useMemo(
+    () => subagents.filter((s) => !TERMINAL_STATUSES.has(s.status)).length,
+    [subagents],
+  );
   const isStale = subagentsConversationId !== activeConversationId;
   const isClaimedByDockTab = Boolean(
     activeSubagentId &&
@@ -250,8 +255,8 @@ export function SubagentsPanel() {
               <SubagentCard
                 key={s.id}
                 subagent={s}
-                onDelete={() => void handleDelete(s)}
-                onClick={() => setInlineSubagentId(s.id)}
+                onDelete={handleDelete}
+                onSelect={handleSelect}
               />
             ))}
           </ul>
@@ -263,132 +268,151 @@ export function SubagentsPanel() {
 
 /* ------------------------------ Subagent card ------------------------------ */
 
-function SubagentCard({
-  subagent,
-  onDelete,
-  onClick,
-}: {
-  subagent: Subagent;
-  onDelete: (e: React.MouseEvent) => void;
-  onClick: () => void;
-}) {
-  const { t } = useTranslation();
-  const status = subagent.status;
-  const isRunning = status === "running";
-  const isPending = status === "pending";
+const SubagentCard = React.memo(
+  function SubagentCardInner({
+    subagent,
+    onDelete,
+    onSelect,
+  }: {
+    subagent: Subagent;
+    onDelete: (subagent: Subagent) => void;
+    onSelect: (id: string) => void;
+  }) {
+    const { t } = useTranslation();
+    const status = subagent.status;
+    const isRunning = status === "running";
+    const isPending = status === "pending";
 
-  const createdLabel = React.useMemo(() => {
-    try {
-      return formatDistanceToNow(new Date(subagent.createdAt), {
-        addSuffix: true,
-      });
-    } catch {
-      return "";
-    }
-  }, [subagent.createdAt]);
+    const createdLabel = React.useMemo(() => {
+      try {
+        return formatDistanceToNow(new Date(subagent.createdAt), {
+          addSuffix: true,
+        });
+      } catch {
+        return "";
+      }
+    }, [subagent.createdAt]);
 
-  return (
-    <li
-      className={cn(
-        "group relative overflow-hidden rounded-lg border border-border/60 bg-card/80 dark:bg-zinc-950/40 transition-all duration-200 shadow-2xs hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-accent/20 dark:hover:bg-zinc-900/50 hover:shadow-xs",
-        status === "failed" && "border-rose-500/30 hover:border-rose-500/50",
-        status === "awaiting_permission" && "border-amber-500/40 hover:border-amber-500/60",
-        status === "completed" && "border-emerald-500/20 hover:border-emerald-500/40"
-      )}
-    >
-      <button
-        type="button"
-        onClick={onClick}
-        className="block w-full p-3 text-start cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
+    return (
+      <li
+        className={cn(
+          "group relative overflow-hidden rounded-lg border border-border/60 bg-card/80 dark:bg-zinc-950/40 transition-all duration-200 shadow-2xs hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-accent/20 dark:hover:bg-zinc-900/50 hover:shadow-xs",
+          status === "failed" && "border-rose-500/30 hover:border-rose-500/50",
+          status === "awaiting_permission" && "border-amber-500/40 hover:border-amber-500/60",
+          status === "completed" && "border-emerald-500/20 hover:border-emerald-500/40"
+        )}
       >
-        <div className="flex items-start justify-between gap-2 pe-6">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <StatusDot name={subagent.name} task={subagent.task} />
-            <span className="text-xs font-semibold text-foreground truncate tracking-tight" title={subagent.name}>
-              {subagent.name}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <StatusBadge status={status} />
-            <ChevronRight
-              aria-hidden="true"
-              className="size-3.5 text-muted-foreground/40 group-hover:text-muted-foreground group-hover:translate-x-0.5 transition-all shrink-0"
-            />
-          </div>
-        </div>
-
-        <p
-          className="mt-1.5 text-[11px] text-muted-foreground/85 line-clamp-2 leading-relaxed font-normal"
-          title={subagent.task}
+        <button
+          type="button"
+          onClick={() => onSelect(subagent.id)}
+          className="block w-full p-3 text-start cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
         >
-          {subagent.task}
-        </p>
+          <div className="flex items-start justify-between gap-2 pe-6">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <StatusDot name={subagent.name} task={subagent.task} />
+              <span className="text-xs font-semibold text-foreground truncate tracking-tight" title={subagent.name}>
+                {subagent.name}
+              </span>
+            </div>
 
-        <div className="mt-2 flex items-center justify-between text-[10px] text-muted-foreground/60 font-mono">
-          <div className="flex items-center gap-1.5 truncate">
-            <Clock className="size-2.5 shrink-0" />
-            <span>{createdLabel}</span>
+            <div className="flex items-center gap-1 shrink-0">
+              <StatusBadge status={status} />
+              <ChevronRight
+                aria-hidden="true"
+                className="size-3.5 text-muted-foreground/40 group-hover:text-muted-foreground group-hover:translate-x-0.5 transition-all shrink-0"
+              />
+            </div>
           </div>
-        </div>
 
-        {/* Awaiting-approval notice for blocked subagents */}
-        {status === "awaiting_permission" && subagent.pendingPermission && (
-          <div
-            className="mt-2 flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[10px] text-amber-600 dark:text-amber-400 font-mono truncate"
-            title={subagent.pendingPermission.target}
+          <p
+            className="mt-1.5 text-[11px] text-muted-foreground/85 line-clamp-2 leading-relaxed font-normal"
+            title={subagent.task}
           >
-            <ShieldAlert className="size-3 shrink-0" />
-            <span className="truncate">{subagent.pendingPermission.target}</span>
+            {subagent.task}
+          </p>
+
+          <div className="mt-2 flex items-center justify-between text-[10px] text-muted-foreground/60 font-mono">
+            <div className="flex items-center gap-1.5 truncate">
+              <Clock className="size-2.5 shrink-0" />
+              <span>{createdLabel}</span>
+            </div>
           </div>
-        )}
 
-        {/* Error message for failed subagents */}
-        {status === "failed" && subagent.error && (
-          <div className="mt-2 rounded border border-rose-500/20 bg-rose-500/5 px-2 py-1 text-[10px] text-rose-500 font-mono truncate" title={subagent.error}>
-            {subagent.error}
-          </div>
-        )}
-      </button>
-
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="absolute top-2.5 end-2.5 z-10 size-5 p-0 text-muted-foreground/60 hover:text-rose-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 transition-opacity"
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete(e);
-            }}
-            aria-label={t("delete_subagent", { name: subagent.name })}
-          >
-            <Trash2 className="size-3" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent side="left">{t("delete")}</TooltipContent>
-      </Tooltip>
-
-      {/* Ultra-thin progress bar for running / pending subagents */}
-      {(isRunning || isPending) && (
-        <div className="absolute bottom-0 start-0 end-0 h-[2px] bg-muted/20 overflow-hidden">
-          {subagent.progress != null &&
-          typeof subagent.progress === "number" &&
-          subagent.progress > 0 ? (
+          {/* Awaiting-approval notice for blocked subagents */}
+          {status === "awaiting_permission" && subagent.pendingPermission && (
             <div
-              className="h-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-[width] duration-300"
-              style={{
-                width: `${Math.min(100, Math.max(0, subagent.progress * 100))}%`,
-              }}
-            />
-          ) : (
-            <div className="h-full w-1/3 bg-gradient-to-r from-emerald-500 via-teal-500 to-emerald-500 hermos-indeterminate" />
+              className="mt-2 flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[10px] text-amber-600 dark:text-amber-400 font-mono truncate"
+              title={subagent.pendingPermission.target}
+            >
+              <ShieldAlert className="size-3 shrink-0" />
+              <span className="truncate">{subagent.pendingPermission.target}</span>
+            </div>
           )}
-        </div>
-      )}
-    </li>
-  );
-}
+
+          {/* Error message for failed subagents */}
+          {status === "failed" && subagent.error && (
+            <div className="mt-2 rounded border border-rose-500/20 bg-rose-500/5 px-2 py-1 text-[10px] text-rose-500 font-mono truncate" title={subagent.error}>
+              {subagent.error}
+            </div>
+          )}
+        </button>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="absolute top-2.5 end-2.5 z-10 size-5 p-0 text-muted-foreground/60 hover:text-rose-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 transition-opacity"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(subagent);
+              }}
+              aria-label={t("delete_subagent", { name: subagent.name })}
+            >
+              <Trash2 className="size-3" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="left">{t("delete")}</TooltipContent>
+        </Tooltip>
+
+        {/* Ultra-thin progress bar for running / pending subagents */}
+        {(isRunning || isPending) && (
+          <div className="absolute bottom-0 start-0 end-0 h-[2px] bg-muted/20 overflow-hidden">
+            {subagent.progress != null &&
+            typeof subagent.progress === "number" &&
+            subagent.progress > 0 ? (
+              <div
+                className="h-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-[width] duration-300"
+                style={{
+                  width: `${Math.min(100, Math.max(0, subagent.progress * 100))}%`,
+                }}
+              />
+            ) : (
+              <div className="h-full w-1/3 bg-gradient-to-r from-emerald-500 via-teal-500 to-emerald-500 hermos-indeterminate" />
+            )}
+          </div>
+        )}
+      </li>
+    );
+  },
+  (prev, next) => {
+    const a = prev.subagent;
+    const b = next.subagent;
+    return (
+      prev.onDelete === next.onDelete &&
+      prev.onSelect === next.onSelect &&
+      a.id === b.id &&
+      a.name === b.name &&
+      a.task === b.task &&
+      a.status === b.status &&
+      a.createdAt === b.createdAt &&
+      a.progress === b.progress &&
+      a.error === b.error &&
+      a.pendingPermission?.approvalId === b.pendingPermission?.approvalId &&
+      a.pendingPermission?.target === b.pendingPermission?.target
+    );
+  },
+);
 
 function StatusDot({ name, task }: { name?: string; task?: string }) {
   const text = `${name || ""} ${task || ""}`.toLowerCase();

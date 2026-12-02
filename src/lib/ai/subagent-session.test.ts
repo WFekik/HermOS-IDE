@@ -7,11 +7,16 @@ import {
   appendProgress,
   appendMessage,
   internalGet,
-  subscribeSubagentPermissions,
   subscribeUserSubagentPermissions,
   getPendingPermissionSessions,
   clearSubagentsRolledBack,
   publishSubagentPermission,
+  registerSessionAbort,
+  clearConversationSubagents,
+  subscribeSubagentPartials,
+  subscribeSubagentWake,
+  streamSubagentPartial,
+  publishSubagentWake,
 } from "./subagent-session";
 import type { SubagentSession } from "./subagent-session";
 import { pruneOldToolOutputs, TOOL_OUTPUT_CLEARED } from "./context";
@@ -603,6 +608,63 @@ describe("Subagent Session", () => {
       if (parsed.success) {
         expect(parsed.data.maxIterations).toBe(10_000);
       }
+    });
+  });
+
+  describe("Eviction & Conversation Cleanup", () => {
+    it("aborts an evicted running worker's AbortController immediately", () => {
+      const ac = new AbortController();
+      const conv = "conv-evict-abort";
+      const first = createSession(userId, conv, {
+        name: "first",
+        task: "run",
+        systemPrompt: "sp",
+        allowedTools: [],
+        provider: "openai",
+        model: "gpt-4o",
+      });
+      updateSession(first.id, { status: "running" });
+      registerSessionAbort(first.id, ac);
+
+      // Fill up to MAX_PER_CONVERSATION (10) + 1 so `first` is evicted.
+      for (let i = 0; i < 10; i++) {
+        const s = createSession(userId, conv, {
+          name: `w-${i}`,
+          task: "run",
+          systemPrompt: "sp",
+          allowedTools: [],
+          provider: "openai",
+          model: "gpt-4o",
+        });
+        updateSession(s.id, { status: "running" });
+      }
+
+      expect(ac.signal.aborted).toBe(true);
+      clearConversationSubagents(userId, conv);
+    });
+
+    it("clearConversationSubagents unsubscribes partial and wake channels", () => {
+      const conv = "conv-clear-channels";
+      const s = createSession(userId, conv, {
+        name: "worker",
+        task: "run",
+        systemPrompt: "sp",
+        allowedTools: [],
+        provider: "openai",
+        model: "gpt-4o",
+      });
+
+      const partials: string[] = [];
+      const wakes: number[] = [];
+      subscribeSubagentPartials(userId, conv, (id) => partials.push(id));
+      subscribeSubagentWake(userId, conv, () => wakes.push(1));
+
+      clearConversationSubagents(userId, conv);
+
+      streamSubagentPartial(s.id, "hello");
+      publishSubagentWake(userId, conv);
+      expect(partials).toEqual([]);
+      expect(wakes).toEqual([]);
     });
   });
 });

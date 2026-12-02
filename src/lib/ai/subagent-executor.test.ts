@@ -3,6 +3,7 @@ import {
   buildReport,
   toOpenAIMessages,
   readChunkWithIdleTimeout,
+  awaitSubagents,
 } from "./subagent-executor";
 import {
   createSession,
@@ -150,5 +151,41 @@ describe("subagent-executor reliability & multimodal outputs", () => {
 
     clearSubagentPartial(session.id);
     expect(getSession("user-sa-test", session.id)?.partial).toBeUndefined();
+  });
+
+  it("awaitSubagents resolves immediately when passed an already-aborted AbortSignal", async () => {
+    const session = createSession("user-sa-test", "conv-abort", {
+      name: "AbortedBeforeAwait",
+      task: "work",
+      systemPrompt: "sys",
+      allowedTools: [],
+      provider: "openai",
+      model: "gpt-4o",
+    });
+    createdIds.push(session.id);
+    const ac = new AbortController();
+    ac.abort();
+
+    const start = performance.now();
+    const res = await awaitSubagents("user-sa-test", [session.id], 60_000, ac.signal);
+    expect(performance.now() - start).toBeLessThan(100);
+    expect(res).toHaveLength(1);
+    expect(res[0].status).toBe("failed");
+    expect(res[0].error).toBe("Timeout or aborted");
+  });
+
+  it("toOpenAIMessages attaches multiple image_url parts for multi-page tool outputs", () => {
+    const img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const imgMap = new Map<string, string[]>([["tc-doc", [img, img]]]);
+    const msgs: SubagentSession["messages"] = [
+      { role: "user", content: "inspect doc" },
+      { role: "assistant", content: "", toolCalls: [{ id: "tc-doc", name: "office_inspect", arguments: "{}" }] },
+      { role: "tool", toolCallId: "tc-doc", content: '{"ok":true}' },
+    ];
+    const payload = toOpenAIMessages(msgs, undefined, false, imgMap, true);
+    const lastUser = payload[payload.length - 1];
+    expect(Array.isArray(lastUser.content)).toBe(true);
+    const parts = lastUser.content as Array<{ type: string }>;
+    expect(parts.filter((p) => p.type === "image_url")).toHaveLength(2);
   });
 });

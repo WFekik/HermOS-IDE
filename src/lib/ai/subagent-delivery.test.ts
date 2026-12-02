@@ -198,6 +198,41 @@ describe("subagent report delivery after the main turn ended", () => {
     });
     await vi.waitFor(() => expect(hasPendingWakeGrant(USER, CONV)).toBe(true));
   });
+
+  it("waits for all staggered in-flight report writes before publishing wake", async () => {
+    const a = makeSession("FirstSlow");
+    const b = makeSession("SecondFast");
+
+    let resolveFirst!: (val: { id: string }) => void;
+    const firstPromise = new Promise<{ id: string }>((r) => {
+      resolveFirst = r;
+    });
+
+    messageCreate
+      .mockImplementationOnce(() => firstPromise as never)
+      .mockImplementationOnce(async (args: { data: Record<string, unknown> }) => ({ id: "m-2", ...args.data }));
+
+    deferSubagentDelivery(USER, CONV, [a.id, b.id]);
+
+    updateSession(a.id, {
+      status: "completed",
+      report: { summary: "first", findings: [], conclusion: "first" },
+      completedAt: Date.now(),
+    });
+    updateSession(b.id, {
+      status: "completed",
+      report: { summary: "second", findings: [], conclusion: "second" },
+      completedAt: Date.now(),
+    });
+
+    // Wait a tick for b's write to settle; a's write is still in-flight so wake MUST NOT fire yet.
+    await new Promise((r) => setTimeout(r, 25));
+    expect(hasPendingWakeGrant(USER, CONV)).toBe(false);
+
+    // Once a's write resolves, wake fires.
+    resolveFirst({ id: "m-1" });
+    await vi.waitFor(() => expect(hasPendingWakeGrant(USER, CONV)).toBe(true));
+  });
 });
 
 describe("transcript rollback — rolled-back subagents are never reported", () => {

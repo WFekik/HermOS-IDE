@@ -2,7 +2,11 @@ import { extractRunCommand } from "@/lib/workspace";
 import type { PermissionAction } from "@/lib/permissions";
 
 const MAX_SESSION_BROWSER_GRANTS = 500;
-const browserUseSessionGrants = new Set<string>();
+const g = globalThis as typeof globalThis & {
+  __subagentBrowserUseGrants?: Set<string>;
+};
+if (!g.__subagentBrowserUseGrants) g.__subagentBrowserUseGrants = new Set<string>();
+const browserUseSessionGrants = g.__subagentBrowserUseGrants;
 
 /** Formats a human-readable target summary for a pending permission prompt. */
 export function buildPermissionTarget(
