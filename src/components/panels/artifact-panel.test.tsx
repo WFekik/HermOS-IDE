@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import * as React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import { ArtifactPanel } from "./artifact-panel";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet } from "@/lib/api-client";
@@ -237,6 +237,46 @@ describe("ArtifactPanel scoping", () => {
       const srcdoc = iframe?.getAttribute("srcdoc") ?? "";
       expect(srcdoc).toContain("<HEAD><meta http-equiv=\"Content-Security-Policy\"");
       expect(srcdoc).toContain("form-action 'none'; base-uri 'none';");
+    });
+  });
+
+  it("caches loaded artifacts across tab switches and forces reload on Refresh", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.includes("plan.md")) return { content: "# Plan" };
+      if (url.includes("notes.md")) return { content: "# Notes" };
+      return { content: "" };
+    });
+
+    useAppStore.setState({
+      activeConversationId: "conv-1",
+      artifactsList: ["plan.md", "notes.md"],
+      activeArtifactPath: "plan.md",
+    });
+
+    render(<ArtifactPanel />);
+    await waitFor(() => {
+      expect(screen.getByText("Plan")).toBeTruthy();
+    });
+    expect(vi.mocked(apiGet)).toHaveBeenCalledTimes(1);
+
+    // Switch to notes.md (fetches once)
+    fireEvent.click(screen.getByText("notes.md"));
+    await waitFor(() => {
+      expect(screen.getByText("Notes")).toBeTruthy();
+    });
+    expect(vi.mocked(apiGet)).toHaveBeenCalledTimes(2);
+
+    // Switch back to plan.md (cache hit — zero extra fetch)
+    fireEvent.click(screen.getByText("plan.md"));
+    await waitFor(() => {
+      expect(screen.getByText("Plan")).toBeTruthy();
+    });
+    expect(vi.mocked(apiGet)).toHaveBeenCalledTimes(2);
+
+    // Clicking Refresh forces a fresh fetch
+    fireEvent.click(screen.getByRole("button", { name: "refresh_artifact" }));
+    await waitFor(() => {
+      expect(vi.mocked(apiGet)).toHaveBeenCalledTimes(3);
     });
   });
 });

@@ -42,4 +42,28 @@ describe("flattenFileTree", () => {
       ["package.json", 0, null],
     ]);
   });
+
+  it("flattens a 5,000-node expanded tree in a single pass within budget", () => {
+    const expanded = new Set<string>();
+    const bigTree: FileNode[] = Array.from({ length: 100 }, (_, d) => {
+      const dirPath = `dir-${d}`;
+      expanded.add(dirPath);
+      return {
+        name: dirPath,
+        path: dirPath,
+        type: "dir",
+        children: Array.from({ length: 50 }, (__, f) => ({
+          name: `file-${f}.ts`,
+          path: `${dirPath}/file-${f}.ts`,
+          type: "file" as const,
+        })),
+      };
+    });
+
+    const t0 = performance.now();
+    const flat = flattenFileTree(bigTree, expanded);
+    const elapsedMs = performance.now() - t0;
+    expect(flat).toHaveLength(5100);
+    expect(elapsedMs).toBeLessThan(150);
+  });
 });

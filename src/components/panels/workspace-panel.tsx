@@ -91,6 +91,8 @@ import { useTranslation } from "@/hooks/use-translation";
 // Uses the global QueryClient from <Providers> so cache persists across tab
 // switches instead of refetching the entire tree on every mount.
 
+const EMPTY_TREE: FileNode[] = [];
+
 export interface WorkspacePanelProps {
   /**
    * When `null`: dedicated Explorer view (`Files` dock tab) — full-height file tree only.
@@ -135,6 +137,7 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
 
   const [treeCollapsed, setTreeCollapsed] = React.useState(false);
+  const [openFolderOpen, setOpenFolderOpen] = React.useState(false);
 
   const workspaceQuery = useQuery({
     queryKey: workspaceKeys.info,
@@ -150,12 +153,12 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
   const listQuery = useQuery({
     queryKey: workspaceKeys.list,
     queryFn: listWorkspaces,
+    enabled: openFolderOpen,
   });
 
   const [expanded, setExpanded] = React.useState<Set<string>>(
     () => new Set<string>(),
   );
-  const [openFolderOpen, setOpenFolderOpen] = React.useState(false);
   const [createOpen, setCreateOpen] = React.useState<{
     type: "file" | "dir";
     dir: string;
@@ -226,11 +229,13 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
     }
   }, [ws, treeQuery.data, expanded.size]);
 
-  // When the workspace changes (project switch), invalidate queries so the
-  // tree + file list reflect the new project immediately. The file tabs are
-  // managed per-project by the store's selectProject action, so we no longer
-  // clear them here (that would wipe the per-project tabs we just restored).
+  // Invalidate tree/file queries only when switching from one workspace to another
+  // (never on initial mount/hydration).
+  const prevWsIdRef = React.useRef<string | null | undefined>(ws?.id);
   React.useEffect(() => {
+    const prevId = prevWsIdRef.current;
+    prevWsIdRef.current = ws?.id;
+    if (!prevId || !ws?.id || prevId === ws.id) return;
     setExpanded(new Set());
     didAutoExpand.current = null;
     void queryClient.invalidateQueries({ queryKey: workspaceKeys.tree });
@@ -408,34 +413,37 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
     }) => putFile(path, content, opts),
     onSuccess: (data, vars) => {
       toast.success(t("file_saved"));
-      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.file(vars.path), (prev) =>
-        prev
-          ? {
-              ...prev,
-              content: vars.content,
-              hash: data?.hash ?? prev.hash,
-              mtimeMs: data?.mtimeMs ?? prev.mtimeMs,
-              size: data?.bytes ?? prev.size,
-            }
-          : prev,
-      );
-      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.fileFull(vars.path), (prev) =>
-        prev
-          ? {
-              ...prev,
-              content: vars.content,
-              hash: data?.hash ?? prev.hash,
-              mtimeMs: data?.mtimeMs ?? prev.mtimeMs,
-              size: data?.bytes ?? prev.size,
-            }
-          : prev,
-      );
-      void queryClient.invalidateQueries({
-        queryKey: workspaceKeys.file(vars.path),
+      let hadFileCache = false;
+      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.file(vars.path), (prev) => {
+        if (!prev) return prev;
+        hadFileCache = true;
+        return {
+          ...prev,
+          content: vars.content,
+          hash: data?.hash ?? prev.hash,
+          mtimeMs: data?.mtimeMs ?? prev.mtimeMs,
+          size: data?.bytes ?? prev.size,
+        };
       });
-      void queryClient.invalidateQueries({
-        queryKey: workspaceKeys.fileFull(vars.path),
+      let hadFullCache = false;
+      queryClient.setQueryData<WorkspaceFile>(workspaceKeys.fileFull(vars.path), (prev) => {
+        if (!prev) return prev;
+        hadFullCache = true;
+        return {
+          ...prev,
+          content: vars.content,
+          hash: data?.hash ?? prev.hash,
+          mtimeMs: data?.mtimeMs ?? prev.mtimeMs,
+          size: data?.bytes ?? prev.size,
+        };
       });
+      if (!hadFileCache) {
+        void queryClient.invalidateQueries({ queryKey: workspaceKeys.file(vars.path) });
+      }
+      if (!hadFullCache) {
+        void queryClient.invalidateQueries({ queryKey: workspaceKeys.fileFull(vars.path) });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["workspace", "file-range", vars.path] });
       void queryClient.invalidateQueries({ queryKey: workspaceKeys.tree });
       void queryClient.invalidateQueries({
         queryKey: workspaceKeys.lspDiagnostics(vars.path),
@@ -562,22 +570,25 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
     },
   });
 
-  const toggleExpand = (path: string) => {
+  const toggleExpand = React.useCallback((path: string) => {
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
       else next.add(path);
       return next;
     });
-  };
+  }, []);
 
-  const handleSelectFile = (path: string) => {
-    if (!isExplorerDock && splitEditorOpen && splitEditorActive === "right") {
-      setSplitEditorFile(path);
-      return;
-    }
-    openFileDockTab(path);
-  };
+  const handleSelectFile = React.useCallback(
+    (path: string) => {
+      if (!isExplorerDock && splitEditorOpen && splitEditorActive === "right") {
+        setSplitEditorFile(path);
+        return;
+      }
+      openFileDockTab(path);
+    },
+    [isExplorerDock, splitEditorOpen, splitEditorActive, setSplitEditorFile, openFileDockTab],
+  );
 
   // Clicking a tab in the file-tab bar:
   // - If the tab is currently the right-side file: focus the right pane.
@@ -607,33 +618,42 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
     }
   };
 
-  const handleSave = async (
-    path: string,
-    content: string,
-    opts?: SaveFileOptions,
-  ): Promise<WriteResponse> => {
-    return saveMut.mutateAsync({ path, content, opts });
-  };
+  const handleSave = React.useCallback(
+    async (
+      path: string,
+      content: string,
+      opts?: SaveFileOptions,
+    ): Promise<WriteResponse> => {
+      return saveMut.mutateAsync({ path, content, opts });
+    },
+    [saveMut],
+  );
 
-  const handleDelete = async (path: string) => {
-    await deleteMut.mutateAsync(path);
-  };
+  const handleDelete = React.useCallback(
+    async (path: string) => {
+      await deleteMut.mutateAsync(path);
+    },
+    [deleteMut],
+  );
 
-  const handleRename = async (from: string, to: string) => {
-    await renameMut.mutateAsync({ from, to });
-  };
+  const handleRename = React.useCallback(
+    async (from: string, to: string) => {
+      await renameMut.mutateAsync({ from, to });
+    },
+    [renameMut],
+  );
 
-  const handleCreateIn = (dirPath: string, type: "file" | "dir") => {
+  const handleCreateIn = React.useCallback((dirPath: string, type: "file" | "dir") => {
     setCreateOpen({ type, dir: dirPath });
-  };
+  }, []);
 
   const handleHeaderNew = (type: "file" | "dir") => {
     setCreateOpen({ type, dir: "" });
   };
 
-  const refreshAll = () => {
+  const refreshAll = React.useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
-  };
+  }, [queryClient]);
 
   const onResult = (result: {
     blocked?: boolean;
@@ -647,7 +667,8 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
     }
   };
 
-  const treeData = treeQuery.data?.tree ?? [];
+  const treeData = treeQuery.data?.tree ?? EMPTY_TREE;
+  const totalNodes = React.useMemo(() => countNodes(treeData), [treeData]);
   const wsName = ws?.name ?? null;
 
   // Render
@@ -668,7 +689,7 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
                 variant="outline"
                 className="ms-0.5 h-4 px-1 text-[10px] font-mono text-muted-foreground shrink-0"
               >
-                {t("files_count", { count: countNodes(treeData) })}
+                {t("files_count", { count: totalNodes })}
               </Badge>
             )}
             {treeQuery.isFetching && !treeQuery.isLoading && (
@@ -962,6 +983,8 @@ function FileEditorContainer({
       return fetchFile(path);
     },
     enabled: !!path,
+    staleTime: 60_000,
+    gcTime: 5 * 60_000,
   });
 
   React.useEffect(() => {
@@ -1159,15 +1182,17 @@ function SplitEditorContainer({
             </div>
           </ResizablePanel>
         </ResizablePanelGroup>
-        <SplitFilePicker
-          open={pickerOpen}
-          onOpenChange={setPickerOpen}
-          treeData={treeData}
-          onPick={(p) => {
-            onPickRightFile(p);
-            setPickerOpen(false);
-          }}
-        />
+        {pickerOpen && (
+          <SplitFilePicker
+            open={pickerOpen}
+            onOpenChange={setPickerOpen}
+            treeData={treeData}
+            onPick={(p) => {
+              onPickRightFile(p);
+              setPickerOpen(false);
+            }}
+          />
+        )}
       </>
     );
   }

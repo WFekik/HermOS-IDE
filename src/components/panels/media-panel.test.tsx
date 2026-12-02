@@ -20,6 +20,7 @@ describe("MediaPanel (JPG / JPEG / PNG / uploads / screenshots)", () => {
 
     const img = screen.getByRole("img", { name: "photo.jpeg" }) as HTMLImageElement;
     expect(img.getAttribute("src")).toBe("/api/attachments/att-jpg-1");
+    expect(img.getAttribute("decoding")).toBe("async");
     expect(screen.getByText("JPEG")).toBeTruthy();
     expect(screen.getByText("24.0 KB")).toBeTruthy();
 

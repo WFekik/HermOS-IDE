@@ -203,4 +203,13 @@ describe("WorkspacePanel dock mode layout", () => {
       expect(useAppStore.getState().splitEditorFile).toBe("GUIDE.md");
     });
   });
+
+  it("defers listWorkspaces until Open Folder is triggered and avoids initial-mount query invalidation", async () => {
+    const types = await import("@/components/workspace/types");
+    renderWithClient(<WorkspacePanel dockFilePath={null} />);
+
+    await screen.findByRole("button", { name: "tsconfig.app.json" });
+    expect(types.listWorkspaces).not.toHaveBeenCalled();
+    expect(types.fetchTree).toHaveBeenCalledTimes(1);
+  });
 });

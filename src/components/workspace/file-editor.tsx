@@ -147,6 +147,79 @@ const HOVER_DEBOUNCE_MS = 260;
 const COMPLETIONS_DEBOUNCE_MS = 160;
 const SLICE_PAGE_SIZE = 1000;
 
+const HIGHLIGHTER_CUSTOM_STYLE: React.CSSProperties = {
+  margin: 0,
+  padding: 0,
+  background: "transparent",
+  fontSize: "12px",
+  lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+  fontFamily: "var(--font-mono)",
+  tabSize: 2,
+  overflow: "visible",
+};
+
+const HIGHLIGHTER_CODE_TAG_PROPS = {
+  style: {
+    fontFamily: "var(--font-mono)",
+    fontSize: "12px",
+    lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+    tabSize: 2,
+  },
+};
+
+const MINIFIED_PRE_STYLE: React.CSSProperties = {
+  fontFamily: "var(--font-mono)",
+  tabSize: 2,
+};
+
+const HighlightedCodeOverlay = React.memo(function HighlightedCodeOverlay({
+  code,
+  language,
+  isDark,
+  hasMinifiedLongLine,
+  topPx,
+  paddingLeftPx,
+}: {
+  code: string;
+  language: string;
+  isDark: boolean;
+  hasMinifiedLongLine: boolean;
+  topPx: number;
+  paddingLeftPx: number;
+}) {
+  return (
+    <div
+      aria-hidden
+      className="pointer-events-none select-none absolute inset-x-0 [&_.token]:!font-normal [&_.token]:!not-italic"
+      style={{
+        top: `${topPx}px`,
+        paddingLeft: `${paddingLeftPx}px`,
+        paddingRight: "16px",
+      }}
+    >
+      {hasMinifiedLongLine ? (
+        <pre
+          className="m-0 font-mono text-[12px] leading-[20px] whitespace-pre text-foreground/90"
+          style={MINIFIED_PRE_STYLE}
+        >
+          {code}
+        </pre>
+      ) : (
+        <SyntaxHighlighter
+          language={language}
+          style={isDark ? oneDark : oneLight}
+          showLineNumbers={false}
+          customStyle={HIGHLIGHTER_CUSTOM_STYLE}
+          codeTagProps={HIGHLIGHTER_CODE_TAG_PROPS}
+          wrapLongLines={false}
+        >
+          {code}
+        </SyntaxHighlighter>
+      )}
+    </div>
+  );
+});
+
 export function FileEditor({
   path,
   file,
@@ -305,6 +378,22 @@ export function FileEditor({
     if (oldPath && oldPath !== path) {
       void clearLspBuffer(oldPath).catch(() => {});
     }
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (hoverAbortRef.current) {
+      hoverAbortRef.current.abort();
+      hoverAbortRef.current = null;
+    }
+    if (compTimerRef.current) {
+      clearTimeout(compTimerRef.current);
+      compTimerRef.current = null;
+    }
+    if (compAbortRef.current) {
+      compAbortRef.current.abort();
+      compAbortRef.current = null;
+    }
     prevPathRef.current = path;
     prevFileRef.current = undefined;
     setHasEdited(false);
@@ -326,6 +415,15 @@ export function FileEditor({
     baseHashRef.current = undefined;
     baseMtimeRef.current = undefined;
   }, [path]);
+
+  React.useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+      if (hoverAbortRef.current) hoverAbortRef.current.abort();
+      if (compTimerRef.current) clearTimeout(compTimerRef.current);
+      if (compAbortRef.current) compAbortRef.current.abort();
+    };
+  }, []);
 
   // Sync baseline only when a fresh/changed file response arrives while clean
   React.useEffect(() => {
@@ -1289,22 +1387,56 @@ export function FileEditor({
     return m;
   }, [lines]);
 
-  const visibleSlice = lines.slice(firstRenderedIdx, lastRenderedIdx + 1);
-  const hasMinifiedLongLine = React.useMemo(
-    () => visibleSlice.some((l) => l.length > 2500),
-    [visibleSlice],
-  );
-  const visibleCodeChunk = visibleSlice.join("\n");
+  const { hasMinifiedLongLine, visibleCodeChunk } = React.useMemo(() => {
+    const end = Math.min(lines.length, lastRenderedIdx + 1);
+    const slice = lines.slice(firstRenderedIdx, end);
+    let longLine = false;
+    for (let i = 0; i < slice.length; i++) {
+      if (slice[i].length > 2500) {
+        longLine = true;
+        break;
+      }
+    }
+    return {
+      hasMinifiedLongLine: longLine,
+      visibleCodeChunk: slice.join("\n"),
+    };
+  }, [lines, firstRenderedIdx, lastRenderedIdx]);
 
-  const diagByLine = React.useMemo(() => {
+  const visibleMatches = React.useMemo(() => {
+    if (matches.length === 0) return [];
+    let lo = 0;
+    let hi = matches.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (matches[mid].line - 1 < firstRenderedIdx) lo = mid + 1;
+      else hi = mid;
+    }
+    const out: Array<{ match: (typeof matches)[number]; idx: number }> = [];
+    for (let i = lo; i < matches.length; i++) {
+      const m = matches[i];
+      if (m.line - 1 > lastRenderedIdx) break;
+      out.push({ match: m, idx: i });
+    }
+    return out;
+  }, [matches, firstRenderedIdx, lastRenderedIdx]);
+
+  const { diagByLine, errorCount, warningCount } = React.useMemo(() => {
     const map = new Map<number, LspDiagnostic[]>();
+    let errors = 0;
+    let warnings = 0;
     for (const d of diagnostics) {
+      if (d.severity === "error") errors++;
+      else if (d.severity === "warning") warnings++;
       const list = map.get(d.line);
       if (list) list.push(d);
       else map.set(d.line, [d]);
     }
-    return map;
+    return { diagByLine: map, errorCount: errors, warningCount: warnings };
   }, [diagnostics]);
+
+  const lang = path ? langFromPath(path) : "text";
+  const prismLang = React.useMemo(() => normalizePrismLanguage(lang), [lang]);
 
   if (!path) {
     return (
@@ -1327,7 +1459,6 @@ export function FileEditor({
   const showCloseSplit = side === "right";
   const showMinimap = !!file && !loading && !error && !isBinaryFile && lines.length >= 30;
 
-  const lang = langFromPath(path);
   const gutterDigits = Math.max(2, String(lineOffset + lines.length).length);
   const gutterWidthPx = Math.max(40, gutterDigits * 8 + 20);
   const totalHeightPx =
@@ -1338,9 +1469,6 @@ export function FileEditor({
     320,
     Math.ceil(maxCols * charWidth + EDITOR_PADDING_LEFT_PX + 48),
   );
-
-  const errorCount = diagnostics.filter((d) => d.severity === "error").length;
-  const warningCount = diagnostics.filter((d) => d.severity === "warning").length;
 
   return (
     <div
@@ -2005,13 +2133,7 @@ export function FileEditor({
                       })}
 
                       {/* Search match highlights (visible rows only) */}
-                      {matches.map((m, idx) => {
-                        if (
-                          m.line - 1 < firstRenderedIdx ||
-                          m.line - 1 > lastRenderedIdx
-                        ) {
-                          return null;
-                        }
+                      {visibleMatches.map(({ match: m, idx }) => {
                         const isCurrent = idx === activeMatchIdx;
                         return (
                           <div
@@ -2032,88 +2154,50 @@ export function FileEditor({
                         );
                       })}
 
-                      {/* Inline LSP Diagnostic Squiggles */}
-                      {diagnostics.map((d, idx) => {
-                        const localIdx = d.line - 1 - lineOffset;
-                        if (
-                          localIdx < firstRenderedIdx ||
-                          localIdx > lastRenderedIdx
-                        ) {
-                          return null;
-                        }
-                        const startCol = Math.max(1, d.col);
-                        const spanCols =
-                          d.endLine === d.line
-                            ? Math.max(1, d.endCol - startCol)
-                            : 8;
-                        return (
-                          <div
-                            key={`${d.line}:${d.col}:${idx}`}
-                            className={cn(
-                              "absolute border-b-2 border-dotted",
-                              d.severity === "error"
-                                ? "border-destructive bg-destructive/10"
-                                : d.severity === "warning"
-                                  ? "border-amber-500 bg-amber-500/10"
-                                  : "border-sky-500",
-                            )}
-                            style={{
-                              top: `${EDITOR_PADDING_TOP_PX + localIdx * EDITOR_LINE_HEIGHT_PX}px`,
-                              left: `${EDITOR_PADDING_LEFT_PX + (startCol - 1) * charWidth}px`,
-                              width: `${Math.max(charWidth, spanCols * charWidth)}px`,
-                              height: `${EDITOR_LINE_HEIGHT_PX - 2}px`,
-                            }}
-                          />
-                        );
-                      })}
+                      {/* Inline LSP Diagnostic Squiggles (visible rows only) */}
+                      {diagByLine.size > 0 &&
+                        virtualItems.flatMap((vRow) => {
+                          const docLineNo = lineOffset + vRow.index + 1;
+                          const lineDiags = diagByLine.get(docLineNo);
+                          if (!lineDiags) return [];
+                          return lineDiags.map((d, idx) => {
+                            const startCol = Math.max(1, d.col);
+                            const spanCols =
+                              d.endLine === d.line
+                                ? Math.max(1, d.endCol - startCol)
+                                : 8;
+                            return (
+                              <div
+                                key={`${d.line}:${d.col}:${idx}`}
+                                className={cn(
+                                  "absolute border-b-2 border-dotted",
+                                  d.severity === "error"
+                                    ? "border-destructive bg-destructive/10"
+                                    : d.severity === "warning"
+                                      ? "border-amber-500 bg-amber-500/10"
+                                      : "border-sky-500",
+                                )}
+                                style={{
+                                  top: `${EDITOR_PADDING_TOP_PX + vRow.index * EDITOR_LINE_HEIGHT_PX}px`,
+                                  left: `${EDITOR_PADDING_LEFT_PX + (startCol - 1) * charWidth}px`,
+                                  width: `${Math.max(charWidth, spanCols * charWidth)}px`,
+                                  height: `${EDITOR_LINE_HEIGHT_PX - 2}px`,
+                                }}
+                              />
+                            );
+                          });
+                        })}
                     </div>
 
-                    {/* Virtualized Syntax Highlight Overlay */}
-                    <div
-                      aria-hidden
-                      className="pointer-events-none select-none absolute inset-x-0 [&_.token]:!font-normal [&_.token]:!not-italic"
-                      style={{
-                        top: `${EDITOR_PADDING_TOP_PX + firstRenderedIdx * EDITOR_LINE_HEIGHT_PX}px`,
-                        paddingLeft: `${EDITOR_PADDING_LEFT_PX}px`,
-                        paddingRight: "16px",
-                      }}
-                    >
-                      {hasMinifiedLongLine ? (
-                        <pre
-                          className="m-0 font-mono text-[12px] leading-[20px] whitespace-pre text-foreground/90"
-                          style={{ fontFamily: "var(--font-mono)", tabSize: 2 }}
-                        >
-                          {visibleCodeChunk}
-                        </pre>
-                      ) : (
-                        <SyntaxHighlighter
-                          language={normalizePrismLanguage(lang)}
-                          style={isDark ? oneDark : oneLight}
-                          showLineNumbers={false}
-                          customStyle={{
-                            margin: 0,
-                            padding: 0,
-                            background: "transparent",
-                            fontSize: "12px",
-                            lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
-                            fontFamily: "var(--font-mono)",
-                            tabSize: 2,
-                            overflow: "visible",
-                          }}
-                          codeTagProps={{
-                            style: {
-                              fontFamily: "var(--font-mono)",
-                              fontSize: "12px",
-                              lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
-                              tabSize: 2,
-                            },
-                          }}
-                          wrapLongLines={false}
-                        >
-                          {visibleCodeChunk}
-                        </SyntaxHighlighter>
-                      )}
-                    </div>
+                    {/* Virtualized Syntax Highlight Overlay (memoized so cursor/scroll/hover never re-tokenize Prism) */}
+                    <HighlightedCodeOverlay
+                      code={visibleCodeChunk}
+                      language={prismLang}
+                      isDark={isDark}
+                      hasMinifiedLongLine={hasMinifiedLongLine}
+                      topPx={EDITOR_PADDING_TOP_PX + firstRenderedIdx * EDITOR_LINE_HEIGHT_PX}
+                      paddingLeftPx={EDITOR_PADDING_LEFT_PX}
+                    />
 
                     {/* Synced Transparent Input Surface */}
                     <textarea
@@ -2282,7 +2366,7 @@ export function FileEditor({
                   content={activeContent}
                   lines={lines}
                   lineOffset={lineOffset}
-                  onScrollTo={(line) => navigateToLine(line)}
+                  onScrollTo={navigateToLine}
                   activeLine={highlightedLine ?? cursor.line}
                   viewport={minimapViewport}
                   className="static"

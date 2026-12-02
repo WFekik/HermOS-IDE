@@ -70,9 +70,29 @@ export interface FlatTreeRow {
   parentPath: string | null;
 }
 
+function flattenInto(
+  nodes: FileNode[],
+  expanded: Set<string>,
+  depth: number,
+  parentPath: string | null,
+  out: FlatTreeRow[],
+): void {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const isDir = node.type === "dir";
+    const children = node.children;
+    const hasChildren = isDir && (children?.length ?? 0) > 0;
+    const isOpen = isDir && expanded.has(node.path);
+    out.push({ node, depth, isOpen, hasChildren, parentPath });
+    if (isDir && isOpen && hasChildren) {
+      flattenInto(children!, expanded, depth + 1, node.path, out);
+    }
+  }
+}
+
 /**
- * Flatten only the currently visible nodes (respecting `expanded`) so large
- * repositories render smoothly through a virtualized list.
+ * Flatten only the currently visible nodes (respecting `expanded`) in a single
+ * pass with zero intermediate arrays so large repositories render smoothly.
  */
 export function flattenFileTree(
   nodes: FileNode[],
@@ -81,17 +101,7 @@ export function flattenFileTree(
   parentPath: string | null = null,
 ): FlatTreeRow[] {
   const out: FlatTreeRow[] = [];
-  for (const node of nodes) {
-    const isDir = node.type === "dir";
-    const hasChildren = isDir && (node.children?.length ?? 0) > 0;
-    const isOpen = isDir && expanded.has(node.path);
-    out.push({ node, depth, isOpen, hasChildren, parentPath });
-    if (isDir && isOpen && hasChildren) {
-      out.push(
-        ...flattenFileTree(node.children!, expanded, depth + 1, node.path),
-      );
-    }
-  }
+  flattenInto(nodes, expanded, depth, parentPath, out);
   return out;
 }
 
@@ -159,17 +169,21 @@ export const FileTree = React.memo(function FileTree(props: FileTreeProps) {
   const [deleting, setDeleting] = React.useState(false);
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const flatRowsRef = React.useRef(flatRows);
+  flatRowsRef.current = flatRows;
+
   const rowVirtualizer = useVirtualizer({
     count: flatRows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => TREE_ROW_HEIGHT_PX,
+    getItemKey: (index) => flatRows[index]?.node.path ?? index,
     overscan: 16,
     initialRect: { width: 280, height: 600 },
   });
 
   const focusRowByIndex = React.useCallback(
     (index: number) => {
-      const target = flatRows[index];
+      const target = flatRowsRef.current[index];
       if (!target) return;
       setFocusedPath(target.node.path);
       rowVirtualizer.scrollToIndex(index, { align: "auto" });
@@ -180,7 +194,7 @@ export const FileTree = React.memo(function FileTree(props: FileTreeProps) {
         el?.focus();
       });
     },
-    [flatRows, rowVirtualizer],
+    [rowVirtualizer],
   );
 
   const startRename = React.useCallback((node: FileNode) => {
@@ -288,15 +302,17 @@ export const FileTree = React.memo(function FileTree(props: FileTreeProps) {
           {virtualRows.map((vRow) => {
             const row = flatRows[vRow.index];
             if (!row) return null;
+            const isDir = row.node.type === "dir";
+            const isRowRenaming = renaming === row.node.path;
             return (
               <VirtualTreeRow
                 key={row.node.path}
                 row={row}
                 index={vRow.index}
                 topPx={vRow.start + 6}
-                flatRows={flatRows}
-                selectedPath={selectedPath}
-                focusedPath={activeFocusedPath}
+                flatRowsRef={flatRowsRef}
+                isSelected={!isDir && selectedPath === row.node.path}
+                isFocused={activeFocusedPath === row.node.path}
                 onFocusPath={setFocusedPath}
                 onFocusIndex={focusRowByIndex}
                 onToggleExpand={onToggleExpand}
@@ -304,12 +320,12 @@ export const FileTree = React.memo(function FileTree(props: FileTreeProps) {
                 onStartRename={startRename}
                 onDeleteRequest={handleDeleteRequest}
                 onCreateIn={onCreateIn}
-                renaming={renaming}
-                renameDraft={renameDraft}
+                isRenaming={isRowRenaming}
+                renameDraft={isRowRenaming ? renameDraft : ""}
                 onRenameDraftChange={setRenameDraft}
                 onCommitRename={commitRename}
                 onCancelRename={cancelRename}
-                gitMap={gitMap}
+                gitStatus={!isDir ? gitMap.get(row.node.path) : undefined}
               />
             );
           })}
@@ -371,9 +387,9 @@ interface VirtualTreeRowProps {
   row: FlatTreeRow;
   index: number;
   topPx: number;
-  flatRows: FlatTreeRow[];
-  selectedPath: string | null;
-  focusedPath: string | null;
+  flatRowsRef: React.RefObject<FlatTreeRow[]>;
+  isSelected: boolean;
+  isFocused: boolean;
   onFocusPath: (path: string) => void;
   onFocusIndex: (index: number) => void;
   onToggleExpand: (path: string) => void;
@@ -381,21 +397,21 @@ interface VirtualTreeRowProps {
   onStartRename: (node: FileNode) => void;
   onDeleteRequest: (path: string, type: "file" | "dir") => void;
   onCreateIn?: (dirPath: string, type: "file" | "dir") => void;
-  renaming: string | null;
+  isRenaming: boolean;
   renameDraft: string;
   onRenameDraftChange: (v: string) => void;
   onCommitRename: () => Promise<void>;
   onCancelRename: () => void;
-  gitMap: Map<string, GitFileStatus>;
+  gitStatus: GitFileStatus | undefined;
 }
 
 const VirtualTreeRow = React.memo(function VirtualTreeRow({
   row,
   index,
   topPx,
-  flatRows,
-  selectedPath,
-  focusedPath,
+  flatRowsRef,
+  isSelected: isActive,
+  isFocused,
   onFocusPath,
   onFocusIndex,
   onToggleExpand,
@@ -403,20 +419,17 @@ const VirtualTreeRow = React.memo(function VirtualTreeRow({
   onStartRename,
   onDeleteRequest,
   onCreateIn,
-  renaming,
+  isRenaming,
   renameDraft,
   onRenameDraftChange,
   onCommitRename,
   onCancelRename,
-  gitMap,
+  gitStatus,
 }: VirtualTreeRowProps) {
   const { t } = useTranslation();
   const { node, depth, isOpen, hasChildren, parentPath } = row;
   const isDir = node.type === "dir";
-  const isActive = !isDir && selectedPath === node.path;
-  const isRenaming = renaming === node.path;
 
-  const gitStatus = !isDir ? gitMap.get(node.path) : undefined;
   let statusColor = "";
   let statusChar = "";
   let statusBadgeColor = "";
@@ -447,6 +460,7 @@ const VirtualTreeRow = React.memo(function VirtualTreeRow({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    const rows = flatRowsRef.current;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       handleClick();
@@ -459,14 +473,14 @@ const VirtualTreeRow = React.memo(function VirtualTreeRow({
         onToggleExpand(node.path);
       } else if (isDir && isOpen && hasChildren) {
         e.preventDefault();
-        onFocusIndex(Math.min(flatRows.length - 1, index + 1));
+        onFocusIndex(Math.min(rows.length - 1, index + 1));
       }
     } else if (e.key === "ArrowLeft") {
       if (isDir && isOpen) {
         e.preventDefault();
         onToggleExpand(node.path);
       } else if (parentPath) {
-        const pIdx = flatRows.findIndex((r) => r.node.path === parentPath);
+        const pIdx = rows.findIndex((r) => r.node.path === parentPath);
         if (pIdx >= 0) {
           e.preventDefault();
           onFocusIndex(pIdx);
@@ -474,7 +488,7 @@ const VirtualTreeRow = React.memo(function VirtualTreeRow({
       }
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      onFocusIndex(Math.min(flatRows.length - 1, index + 1));
+      onFocusIndex(Math.min(rows.length - 1, index + 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       onFocusIndex(Math.max(0, index - 1));
@@ -483,7 +497,7 @@ const VirtualTreeRow = React.memo(function VirtualTreeRow({
       onFocusIndex(0);
     } else if (e.key === "End") {
       e.preventDefault();
-      onFocusIndex(Math.max(0, flatRows.length - 1));
+      onFocusIndex(Math.max(0, rows.length - 1));
     }
   };
 
@@ -498,7 +512,7 @@ const VirtualTreeRow = React.memo(function VirtualTreeRow({
           aria-level={depth + 1}
           aria-expanded={isDir ? isOpen : undefined}
           aria-selected={isActive || undefined}
-          tabIndex={focusedPath === node.path ? 0 : -1}
+          tabIndex={isFocused ? 0 : -1}
           onClick={handleClick}
           onFocus={() => onFocusPath(node.path)}
           onKeyDown={handleKeyDown}

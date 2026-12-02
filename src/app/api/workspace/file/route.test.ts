@@ -125,5 +125,63 @@ describe("GET /api/workspace/file — artifact confinement", () => {
     expect(body.content).toBe("hello hash\n");
     expect(body.file.isBinary).toBe(false);
     expect(body.file.hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(res.headers.get("etag")).toBeTruthy();
+
+    // Conditional revalidation returns 304 Not Modified without body
+    const etag = res.headers.get("etag")!;
+    const condReq = new NextRequest(
+      `http://127.0.0.1/api/workspace/file?path=${encodeURIComponent(absWorkspaceFile)}`,
+      { headers: { "if-none-match": etag } },
+    );
+    const notMod = await GET(condReq);
+    expect(notMod.status).toBe(304);
+  });
+
+  it("streams raw media with ETag, 304 revalidation, and 206 byte-range support", async () => {
+    const rawImg = path.join(DIRS.workspace, "bytes.png");
+    await fs.writeFile(rawImg, Buffer.from([10, 20, 30, 40, 50, 60]));
+
+    const res = await GET(fileRequest({ path: "bytes.png", raw: "true" }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("accept-ranges")).toBe("bytes");
+    expect(res.headers.get("content-length")).toBe("6");
+    const etag = res.headers.get("etag")!;
+    expect(etag).toBeTruthy();
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(Buffer.from([10, 20, 30, 40, 50, 60]));
+
+    const notMod = await GET(
+      new NextRequest("http://127.0.0.1/api/workspace/file?path=bytes.png&raw=true", {
+        headers: { "if-none-match": etag },
+      }),
+    );
+    expect(notMod.status).toBe(304);
+
+    const partial = await GET(
+      new NextRequest("http://127.0.0.1/api/workspace/file?path=bytes.png&raw=true", {
+        headers: { range: "bytes=1-3" },
+      }),
+    );
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("content-range")).toBe("bytes 1-3/6");
+    expect(partial.headers.get("content-length")).toBe("3");
+    expect(Buffer.from(await partial.arrayBuffer())).toEqual(Buffer.from([20, 30, 40]));
+
+    const badRange = await GET(
+      new NextRequest("http://127.0.0.1/api/workspace/file?path=bytes.png&raw=true", {
+        headers: { range: "bytes=99-120" },
+      }),
+    );
+    expect(badRange.status).toBe(416);
+  });
+
+  it("returns image metadata without reading file bytes on non-raw workspace image path", async () => {
+    const absImg = path.join(DIRS.workspace, "preview.png");
+    await fs.writeFile(absImg, Buffer.from([1, 2, 3, 4]));
+    const res = await GET(fileRequest({ path: absImg }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.file.isImage).toBe(true);
+    expect(body.file.mimeType).toBe("image/png");
+    expect(body.file.isBinary).toBe(true);
   });
 });

@@ -160,6 +160,7 @@ const artifactMarkdownComponents: Components = {
           alt={alt || "Artifact image"}
           className="max-w-full rounded-lg border bg-card shadow-xs object-contain max-h-[500px]"
           loading="lazy"
+          decoding="async"
           {...rest}
         />
         {alt && (
@@ -175,8 +176,69 @@ const artifactMarkdownComponents: Components = {
   },
 };
 
-export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: ArtifactPanelProps) {
+const REMARK_PLUGINS = [remarkGfm];
+const ARTIFACT_CACHE_MAX = 32;
+const ARTIFACT_CACHE_FRESH_MS = 5000;
+
+const ArtifactBody = React.memo(function ArtifactBody({
+  viewMode,
+  isHtmlOrSvg,
+  previewSrcDoc,
+  activeFileName,
+  activePath,
+  content,
+  processedMarkdown,
+}: {
+  viewMode: "markdown" | "preview" | "code";
+  isHtmlOrSvg: boolean;
+  previewSrcDoc: string;
+  activeFileName: string;
+  activePath: string;
+  content: string;
+  processedMarkdown: string;
+}) {
+  if (viewMode === "preview" && isHtmlOrSvg) {
+    return (
+      <div className="flex-1 w-full h-full bg-white relative overflow-hidden">
+        <iframe
+          srcDoc={previewSrcDoc}
+          title={activeFileName}
+          className="w-full h-full border-0"
+          sandbox="allow-scripts"
+        />
+      </div>
+    );
+  }
+  if (viewMode === "code") {
+    return (
+      <div className="flex-1 min-h-0 p-3 overflow-y-auto">
+        <CodeBlock
+          language={activePath.split(".").pop() || "text"}
+          value={content}
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overflow-x-hidden p-4 scroll-smooth">
+      <article className="max-w-none text-xs leading-relaxed break-words [word-break:break-word] min-w-0 w-full">
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          components={artifactMarkdownComponents}
+        >
+          {processedMarkdown}
+        </ReactMarkdown>
+      </article>
+    </div>
+  );
+});
+
+export const ArtifactPanel = React.memo(function ArtifactPanel({ activeArtifactPath: propArtifactPath }: ArtifactPanelProps) {
   const { t } = useTranslation();
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const storeActivePath = useAppStore((s) => s.activeArtifactPath);
   const storeArtifacts = useAppStore((s) => s.artifactsList);
@@ -189,6 +251,8 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
   const [copied, setCopied] = React.useState<boolean>(false);
   const [refreshCount, setRefreshCount] = React.useState<number>(0);
   const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cacheRef = React.useRef<Map<string, { content: string; fetchedAt: number }>>(new Map());
+  const lastRefreshRef = React.useRef<number>(0);
 
   React.useEffect(() => {
     return () => {
@@ -237,45 +301,86 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
   );
 
   React.useEffect(() => {
-    let cancelled = false;
-
     if (!activePath || !activeConversationId) {
       setContent("");
       setLoading(false);
       return;
     }
 
-    setLoading(true);
+    const cleanPath = activePath.startsWith("file://")
+      ? (() => {
+          try {
+            return decodeURIComponent(new URL(activePath).pathname).replace(/^\/([A-Z]:)/i, "$1");
+          } catch {
+            return activePath.replace(/^file:\/\//i, "").replace(/^\/([A-Z]:)/i, "$1");
+          }
+        })()
+      : activePath;
+
+    const cacheKey = `${activeConversationId}:${cleanPath}`;
+    const forceRefresh = refreshCount !== lastRefreshRef.current;
+    lastRefreshRef.current = refreshCount;
+
+    let hasCached = false;
+    if (!forceRefresh) {
+      const cached = cacheRef.current.get(cacheKey);
+      if (cached !== undefined) {
+        hasCached = true;
+        // Refresh LRU order and paint immediately without waiting on network
+        cacheRef.current.delete(cacheKey);
+        cacheRef.current.set(cacheKey, cached);
+        setContent(cached.content);
+        setLoading(false);
+        if (Date.now() - cached.fetchedAt < ARTIFACT_CACHE_FRESH_MS) {
+          return;
+        }
+      }
+    } else {
+      cacheRef.current.delete(cacheKey);
+    }
+
+    const ac = new AbortController();
+    if (!hasCached) setLoading(true);
 
     const run = async () => {
       try {
-        const cleanPath = activePath.startsWith("file://")
-          ? (() => {
-              try {
-                return decodeURIComponent(new URL(activePath).pathname).replace(/^\/([A-Z]:)/i, "$1");
-              } catch {
-                return activePath.replace(/^file:\/\//i, "").replace(/^\/([A-Z]:)/i, "$1");
-              }
-            })()
-          : activePath;
         const encodedPath = encodeURIComponent(cleanPath);
         const convParam = `&conversationId=${encodeURIComponent(activeConversationId)}`;
-        const res = await apiGet<{ content?: string }>(`/api/workspace/file?path=${encodedPath}${convParam}`);
-        if (cancelled) return;
-        if (res?.content) {
-          setContent(res.content);
+        const res = await apiGet<{ content?: string }>(
+          `/api/workspace/file?path=${encodedPath}${convParam}`,
+          { signal: ac.signal },
+        );
+        if (ac.signal.aborted) return;
+
+        let nextContent: string;
+        if (res?.content !== undefined) {
+          nextContent = res.content;
         } else {
           const filename = cleanPath.replace(/\\/g, "/").split("/").pop() || cleanPath;
-          const fallbackRes = await apiGet<{ content?: string }>(`/api/workspace/file?path=${encodeURIComponent(filename)}${convParam}`);
-          if (cancelled) return;
-          setContent(fallbackRes?.content ?? `# ${filename}\n\n${t("no_artifact_content") || "No content available."}`);
+          if (filename !== cleanPath) {
+            const fallbackRes = await apiGet<{ content?: string }>(
+              `/api/workspace/file?path=${encodeURIComponent(filename)}${convParam}`,
+              { signal: ac.signal },
+            );
+            if (ac.signal.aborted) return;
+            nextContent = fallbackRes?.content ?? `# ${filename}\n\n${tRef.current("no_artifact_content") || "No content available."}`;
+          } else {
+            nextContent = `# ${filename}\n\n${tRef.current("no_artifact_content") || "No content available."}`;
+          }
         }
+
+        if (cacheRef.current.size >= ARTIFACT_CACHE_MAX) {
+          const oldest = cacheRef.current.keys().next();
+          if (!oldest.done) cacheRef.current.delete(oldest.value);
+        }
+        cacheRef.current.set(cacheKey, { content: nextContent, fetchedAt: Date.now() });
+        setContent(nextContent);
       } catch {
-        if (cancelled) return;
-        const filename = activePath.replace(/\\/g, "/").split("/").pop() || t("artifact");
-        setContent(`# ${filename}\n\n*${t("unable_to_load_artifact") || "Unable to load artifact content."}*`);
+        if (ac.signal.aborted || hasCached) return;
+        const filename = activePath.replace(/\\/g, "/").split("/").pop() || tRef.current("artifact");
+        setContent(`# ${filename}\n\n*${tRef.current("unable_to_load_artifact") || "Unable to load artifact content."}*`);
       } finally {
-        if (!cancelled) {
+        if (!ac.signal.aborted) {
           setLoading(false);
         }
       }
@@ -284,9 +389,9 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
     void run();
 
     return () => {
-      cancelled = true;
+      ac.abort();
     };
-  }, [activePath, activeConversationId, refreshCount, t]);
+  }, [activePath, activeConversationId, refreshCount]);
 
   const handleCopy = async () => {
     if (!content) return;
@@ -304,22 +409,13 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
     }
   };
 
-  const activeFileName = activePath ? activePath.replace(/\\/g, "/").split("/").pop() : t("artifact_canvas");
+  const activeFileName = activePath ? activePath.replace(/\\/g, "/").split("/").pop() || t("artifact_canvas") : t("artifact_canvas");
 
   const [viewMode, setViewMode] = React.useState<"markdown" | "preview" | "code">("markdown");
 
   React.useEffect(() => {
     setViewMode("markdown");
   }, [activePath]);
-
-  const previewSrcDoc = React.useMemo(() => {
-    if (!content) return "";
-    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https:; form-action 'none'; base-uri 'none';">`;
-    if (/<head[^>]*>/i.test(content)) {
-      return content.replace(/<head[^>]*>/i, (match) => `${match}${cspMeta}`);
-    }
-    return `${cspMeta}${content}`;
-  }, [content]);
 
   const isHtmlOrSvg = React.useMemo(() => {
     if (!activePath) return false;
@@ -332,6 +428,20 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
         /^\s*(?:<!doctype\s+html\b|<html[\s>]|<svg[\s>]|<\?xml\b[\s\S]*<svg[\s>])/i.test(content),
     );
   }, [activePath, content]);
+
+  const previewSrcDoc = React.useMemo(() => {
+    if (viewMode !== "preview" || !isHtmlOrSvg || !content) return "";
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https:; form-action 'none'; base-uri 'none';">`;
+    if (/<head[^>]*>/i.test(content)) {
+      return content.replace(/<head[^>]*>/i, (match) => `${match}${cspMeta}`);
+    }
+    return `${cspMeta}${content}`;
+  }, [viewMode, isHtmlOrSvg, content]);
+
+  const processedMarkdown = React.useMemo(
+    () => (viewMode === "markdown" && content ? preprocessContent(content) : ""),
+    [viewMode, content],
+  );
 
   return (
     <div className="flex h-full min-h-0 min-w-0 w-full flex-col bg-background overflow-hidden">
@@ -445,34 +555,15 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
 
       {/* View Content */}
       {activePath && content ? (
-        viewMode === "preview" && isHtmlOrSvg ? (
-          <div className="flex-1 w-full h-full bg-white relative overflow-hidden">
-            <iframe
-              srcDoc={previewSrcDoc}
-              title={activeFileName}
-              className="w-full h-full border-0"
-              sandbox="allow-scripts"
-            />
-          </div>
-        ) : viewMode === "code" ? (
-          <div className="flex-1 min-h-0 p-3 overflow-y-auto">
-            <CodeBlock
-              language={activePath.split(".").pop() || "text"}
-              value={content}
-            />
-          </div>
-        ) : (
-          <div className="flex-1 min-h-0 min-w-0 w-full overflow-y-auto overflow-x-hidden p-4 scroll-smooth">
-            <article className="max-w-none text-xs leading-relaxed break-words [word-break:break-word] min-w-0 w-full">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                components={artifactMarkdownComponents}
-              >
-                {preprocessContent(content)}
-              </ReactMarkdown>
-            </article>
-          </div>
-        )
+        <ArtifactBody
+          viewMode={viewMode}
+          isHtmlOrSvg={isHtmlOrSvg}
+          previewSrcDoc={previewSrcDoc}
+          activeFileName={activeFileName}
+          activePath={activePath}
+          content={content}
+          processedMarkdown={processedMarkdown}
+        />
       ) : (
         <div className="flex flex-col items-center justify-center flex-1 min-h-[300px] text-center p-8 space-y-3 my-auto">
           <div className="rounded-full bg-brand/10 p-3 text-brand border border-brand/20">
@@ -486,5 +577,5 @@ export function ArtifactPanel({ activeArtifactPath: propArtifactPath }: Artifact
       )}
     </div>
   );
-}
+});
 

@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
-import { writeFile } from "fs/promises";
-import { existsSync, mkdirSync } from "fs";
+import { mkdir, writeFile } from "fs/promises";
+import { createWriteStream } from "fs";
 import path from "path";
 import { db } from "@/lib/db";
 import { UPLOADS_ROOT } from "@/lib/paths";
@@ -16,6 +16,8 @@ import { enforceLoopbackRequest } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
 
+const UPLOAD_CONCURRENCY = 4;
+
 /**
  * POST /api/conversations/[id]/attachments
  *
@@ -24,11 +26,6 @@ export const dynamic = "force-dynamic";
  *
  * Returns `{ attachments: AttachmentDTO[] }` where each entry has the
  * persisted `id` the client sends back on the next ChatRequest.
- *
- * Limits:
- *   - 50 MB per file (MAX_ATTACHMENT_BYTES)
- *   - 20 files total (MAX_ATTACHMENTS_PER_MESSAGE)
- *   - Only MIME types in ALLOWED_ATTACHMENT_TYPES (or image/* / text/*)
  */
 export async function POST(
   req: NextRequest,
@@ -51,7 +48,6 @@ export async function POST(
 
   const conversationId = (await params).id;
 
-  // Verify conversation ownership
   const conversation = await db.conversation.findUnique({
     where: { id: conversationId },
     select: { userId: true },
@@ -84,21 +80,8 @@ export async function POST(
     );
   }
 
-  // Ensure uploads directory exists
-  const uploadDir = path.join(UPLOADS_ROOT, user.id);
-  if (!existsSync(/* turbopackIgnore: true */ uploadDir)) {
-    mkdirSync(/* turbopackIgnore: true */ uploadDir, { recursive: true });
-  }
-
-  const results: Array<{
-    id: string;
-    name: string;
-    type: string;
-    size: number;
-  }> = [];
-
+  // Validate all files upfront before touching disk or DB.
   for (const file of files) {
-    // Validate size
     if (file.size > MAX_ATTACHMENT_BYTES) {
       return new Response(
         JSON.stringify({
@@ -107,8 +90,6 @@ export async function POST(
         { status: 413 },
       );
     }
-
-    // Validate MIME type
     const fileType = file.type || "application/octet-stream";
     if (!isAllowedAttachmentType(fileType)) {
       return new Response(
@@ -118,55 +99,118 @@ export async function POST(
         { status: 415 },
       );
     }
-
-    // Read bytes and write to disk
-    const buffer = Buffer.from(await file.arrayBuffer());
-
-    // Content-sniffing: if octet-stream but looks like text, reclassify
-    let resolvedType = fileType;
-    if (resolvedType === "application/octet-stream") {
-      if (looksLikeText(buffer)) {
-        resolvedType = "text/plain";
-      }
-    }
-
-    const ext = path.extname(file.name) || ".bin";
-    const id = crypto.randomUUID();
-    const safeName = `${id}${ext}`;
-    const dest = path.join(/* turbopackIgnore: true */ uploadDir, safeName);
-
-    // Write to disk
-    await writeFile(/* turbopackIgnore: true */ dest, buffer);
-
-    // Persist Attachment row
-    const attachment = await db.attachment.create({
-      data: {
-        conversationId,
-        userId: user.id,
-        name: file.name,
-        type: resolvedType,
-        size: file.size,
-        path: dest,
-      },
-    });
-
-    results.push({
-      id: attachment.id,
-      name: file.name,
-      type: resolvedType,
-      size: file.size,
-    });
   }
 
-  return NextResponse.json({ attachments: results });
+  const uploadDir = path.join(UPLOADS_ROOT, user.id);
+  await mkdir(/* turbopackIgnore: true */ uploadDir, { recursive: true });
+
+  const prepared: Array<{
+    name: string;
+    type: string;
+    size: number;
+    dest: string;
+  }> = new Array(files.length);
+
+  let cursor = 0;
+  const workerCount = Math.min(UPLOAD_CONCURRENCY, files.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < files.length) {
+        const idx = cursor++;
+        const file = files[idx];
+        const fileType = file.type || "application/octet-stream";
+        const ext = path.extname(file.name) || ".bin";
+        const dest = path.join(/* turbopackIgnore: true */ uploadDir, `${crypto.randomUUID()}${ext}`);
+        const resolvedType = await writeAttachmentAndSniffType(file, dest, fileType);
+        prepared[idx] = {
+          name: file.name,
+          type: resolvedType,
+          size: file.size,
+          dest,
+        };
+      }
+    }),
+  );
+
+  const created = await db.$transaction(
+    prepared.map((p) =>
+      db.attachment.create({
+        data: {
+          conversationId,
+          userId: user.id,
+          name: p.name,
+          type: p.type,
+          size: p.size,
+          path: p.dest,
+        },
+        select: { id: true, name: true, type: true, size: true },
+      }),
+    ),
+  );
+
+  return NextResponse.json({ attachments: created });
+}
+
+async function writeAttachmentAndSniffType(
+  file: File,
+  dest: string,
+  fileType: string,
+): Promise<string> {
+  const needsSniff = fileType === "application/octet-stream";
+  if (typeof file.stream === "function") {
+    const reader = file.stream().getReader();
+    const out = createWriteStream(/* turbopackIgnore: true */ dest);
+    let sniffedBytes = 0;
+    let sawNul = false;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (needsSniff && sniffedBytes < 1024 && !sawNul) {
+          const limit = Math.min(value.byteLength, 1024 - sniffedBytes);
+          for (let i = 0; i < limit; i++) {
+            if (value[i] === 0) {
+              sawNul = true;
+              break;
+            }
+          }
+          sniffedBytes += limit;
+        }
+        if (!out.write(value)) {
+          await new Promise<void>((resolve, reject) => {
+            out.once("drain", resolve);
+            out.once("error", reject);
+          });
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        out.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      });
+    } catch (err) {
+      out.destroy();
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
+
+    return needsSniff && !sawNul ? "text/plain" : fileType;
+  }
+
+  const buffer = Buffer.from(await file.arrayBuffer());
+  let resolvedType = fileType;
+  if (needsSniff && looksLikeText(buffer)) {
+    resolvedType = "text/plain";
+  }
+  await writeFile(/* turbopackIgnore: true */ dest, buffer);
+  return resolvedType;
 }
 
 function looksLikeText(buf: Buffer): boolean {
   if (buf.length === 0) return true;
-  // Scan first 1024 bytes; if no null bytes (common binary marker), treat as text.
-  const sample = buf.slice(0, Math.min(buf.length, 1024));
-  for (const b of sample) {
-    if (b === 0) return false;
+  const limit = Math.min(buf.length, 1024);
+  for (let i = 0; i < limit; i++) {
+    if (buf[i] === 0) return false;
   }
   return true;
 }

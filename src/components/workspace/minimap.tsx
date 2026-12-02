@@ -58,11 +58,32 @@ const BAR_STEP_PX = 2;
 const MAX_LINE_WIDTH_PCT = 100;
 const MIN_LINE_WIDTH_PCT = 6;
 const CHARS_PER_FULL_WIDTH = 80;
+const MAX_BUCKET_SAMPLES = 16;
 
 export interface MinimapBar {
   pct: number;
   startDocLine: number;
   endDocLine: number;
+}
+
+function trimmedStartLength(line: string): number {
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    const ch = line.charCodeAt(i);
+    if (ch !== 32 && ch !== 9 && ch !== 13 && ch !== 10 && ch !== 12 && ch !== 11) break;
+    i++;
+  }
+  return n - i;
+}
+
+function linePct(line: string): number {
+  const len = trimmedStartLength(line);
+  if (len === 0) return MIN_LINE_WIDTH_PCT;
+  return Math.max(
+    MIN_LINE_WIDTH_PCT,
+    Math.min(MAX_LINE_WIDTH_PCT, (len / CHARS_PER_FULL_WIDTH) * 100),
+  );
 }
 
 export function buildMinimapBars(
@@ -74,42 +95,83 @@ export function buildMinimapBars(
   if (count === 0) return [];
   const cap = Math.max(1, maxBars);
 
-  const linePct = (line: string) => {
-    const len = line.replace(/^\s+/, "").length;
-    if (len === 0) return MIN_LINE_WIDTH_PCT;
-    return Math.max(
-      MIN_LINE_WIDTH_PCT,
-      Math.min(MAX_LINE_WIDTH_PCT, (len / CHARS_PER_FULL_WIDTH) * 100),
-    );
-  };
-
   if (count <= cap) {
-    return lines.map((line, i) => ({
-      pct: linePct(line),
-      startDocLine: lineOffset + i + 1,
-      endDocLine: lineOffset + i + 1,
-    }));
+    const bars: MinimapBar[] = new Array(count);
+    for (let i = 0; i < count; i++) {
+      bars[i] = {
+        pct: linePct(lines[i]),
+        startDocLine: lineOffset + i + 1,
+        endDocLine: lineOffset + i + 1,
+      };
+    }
+    return bars;
   }
 
-  const bars: MinimapBar[] = [];
+  const bars: MinimapBar[] = new Array(cap);
   for (let i = 0; i < cap; i++) {
     const startIdx = Math.floor((i * count) / cap);
     const endIdx = Math.max(startIdx, Math.floor(((i + 1) * count) / cap) - 1);
+    const span = endIdx - startIdx + 1;
+    const step = span > MAX_BUCKET_SAMPLES ? Math.floor(span / MAX_BUCKET_SAMPLES) : 1;
     let maxPct = MIN_LINE_WIDTH_PCT;
-    for (let j = startIdx; j <= endIdx; j++) {
+    for (let j = startIdx; j <= endIdx; j += step) {
       const p = linePct(lines[j]);
-      if (p > maxPct) maxPct = p;
+      if (p > maxPct) {
+        maxPct = p;
+        if (maxPct >= MAX_LINE_WIDTH_PCT) break;
+      }
     }
-    bars.push({
+    bars[i] = {
       pct: maxPct,
       startDocLine: lineOffset + startIdx + 1,
       endDocLine: lineOffset + endIdx + 1,
-    });
+    };
   }
   return bars;
 }
 
-export function Minimap({
+function findActiveBarIndex(bars: MinimapBar[], activeLine: number | null | undefined): number {
+  if (activeLine == null || bars.length === 0) return -1;
+  let lo = 0;
+  let hi = bars.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const bar = bars[mid];
+    if (activeLine < bar.startDocLine) {
+      hi = mid - 1;
+    } else if (activeLine > bar.endDocLine) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+const MinimapBars = React.memo(function MinimapBars({
+  bars,
+  activeBarIdx,
+}: {
+  bars: MinimapBar[];
+  activeBarIdx: number;
+}) {
+  return (
+    <>
+      {bars.map((bar, i) => (
+        <div
+          key={i}
+          className={cn(
+            "h-px shrink-0 rounded-full",
+            i === activeBarIdx ? "bg-brand/80" : "bg-muted-foreground/45",
+          )}
+          style={{ width: `${bar.pct}%`, minWidth: "2px" }}
+        />
+      ))}
+    </>
+  );
+});
+
+export const Minimap = React.memo(function Minimap({
   content,
   lines: linesProp,
   onScrollTo,
@@ -120,7 +182,7 @@ export function Minimap({
 }: MinimapProps) {
   const { t } = useTranslation();
   const lines = React.useMemo(
-    () => linesProp ?? content.split("\n"),
+    () => linesProp ?? (content ? content.split("\n") : []),
     [linesProp, content],
   );
   const lineCount = lines.length;
@@ -149,6 +211,10 @@ export function Minimap({
   const bars = React.useMemo(
     () => buildMinimapBars(lines, maxBars, lineOffset),
     [lines, maxBars, lineOffset],
+  );
+  const activeBarIdx = React.useMemo(
+    () => findActiveBarIndex(bars, activeLine),
+    [bars, activeLine],
   );
   const isDownsampled = lineCount > maxBars;
 
@@ -262,22 +328,7 @@ export function Minimap({
           isDownsampled ? "h-full justify-between" : "justify-start gap-px max-h-full",
         )}
       >
-        {bars.map((bar, i) => {
-          const isActive =
-            activeLine != null &&
-            activeLine >= bar.startDocLine &&
-            activeLine <= bar.endDocLine;
-          return (
-            <div
-              key={i}
-              className={cn(
-                "h-px shrink-0 rounded-full",
-                isActive ? "bg-brand/80" : "bg-muted-foreground/45",
-              )}
-              style={{ width: `${bar.pct}%`, minWidth: "2px" }}
-            />
-          );
-        })}
+        <MinimapBars bars={bars} activeBarIdx={activeBarIdx} />
 
         {viewportStyle && (
           <div
@@ -289,4 +340,4 @@ export function Minimap({
       </div>
     </div>
   );
-}
+});

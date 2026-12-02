@@ -44,4 +44,15 @@ describe("buildMinimapBars", () => {
     fireEvent.click(slider, { clientY: 50 });
     expect(onScrollTo).toHaveBeenCalledTimes(1);
   });
+
+  it("computes bars on a 50,000-line file within budget without regex allocation", () => {
+    const lines = Array.from({ length: 50_000 }, (_, i) => `    const line${i} = "value_${i}";`);
+    const t0 = performance.now();
+    const bars = buildMinimapBars(lines, 200, 0);
+    const elapsedMs = performance.now() - t0;
+    expect(bars).toHaveLength(200);
+    expect(bars[0].startDocLine).toBe(1);
+    expect(bars[bars.length - 1].endDocLine).toBe(50_000);
+    expect(elapsedMs).toBeLessThan(200);
+  });
 });

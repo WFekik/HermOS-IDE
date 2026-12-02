@@ -51,7 +51,7 @@ function appendCacheBuster(url: string, nonce: number): string {
   return `${url}${sep}_t=${nonce}`;
 }
 
-export function MediaPanel({
+export const MediaPanel = React.memo(function MediaPanel({
   src,
   title,
   filePath,
@@ -62,18 +62,44 @@ export function MediaPanel({
   const [zoom, setZoom] = React.useState<"fit" | number>("fit");
   const [naturalDims, setNaturalDims] = React.useState<{ width: number; height: number } | null>(null);
   const [status, setStatus] = React.useState<"loading" | "ready" | "error">("loading");
-
-  React.useEffect(() => {
-    setNaturalDims(null);
-    setStatus(src ? "loading" : "error");
-    setZoom("fit");
-  }, [src, reloadNonce]);
+  const imgRef = React.useRef<HTMLImageElement | null>(null);
 
   const effectiveSrc = React.useMemo(() => appendCacheBuster(src, reloadNonce), [src, reloadNonce]);
+
+  React.useLayoutEffect(() => {
+    setZoom("fit");
+    if (!effectiveSrc) {
+      setNaturalDims(null);
+      setStatus("error");
+      return;
+    }
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNaturalDims({ width: img.naturalWidth, height: img.naturalHeight });
+      setStatus("ready");
+      return;
+    }
+    setNaturalDims(null);
+    setStatus("loading");
+  }, [effectiveSrc]);
+
   const formatLabel = React.useMemo(() => inferFormatLabel(title, mimeType), [title, mimeType]);
   const sizeLabel = React.useMemo(() => formatMediaBytes(sizeBytes), [sizeBytes]);
 
-  const handleZoomOut = () => {
+  const imgStyle = React.useMemo<React.CSSProperties | undefined>(
+    () =>
+      zoom === "fit" || !naturalDims
+        ? undefined
+        : {
+            width: `${Math.round(naturalDims.width * zoom)}px`,
+            height: `${Math.round(naturalDims.height * zoom)}px`,
+            maxWidth: "none",
+            maxHeight: "none",
+          },
+    [zoom, naturalDims],
+  );
+
+  const handleZoomOut = React.useCallback(() => {
     setZoom((prev) => {
       const cur = prev === "fit" ? 1 : prev;
       for (let i = ZOOM_STEPS.length - 1; i >= 0; i -= 1) {
@@ -81,9 +107,9 @@ export function MediaPanel({
       }
       return ZOOM_STEPS[0];
     });
-  };
+  }, []);
 
-  const handleZoomIn = () => {
+  const handleZoomIn = React.useCallback(() => {
     setZoom((prev) => {
       const cur = prev === "fit" ? 1 : prev;
       for (let i = 0; i < ZOOM_STEPS.length; i += 1) {
@@ -91,7 +117,7 @@ export function MediaPanel({
       }
       return ZOOM_STEPS[ZOOM_STEPS.length - 1];
     });
-  };
+  }, []);
 
   return (
     <div data-testid="media-panel" className="flex h-full min-h-0 flex-col bg-card text-foreground">
@@ -227,8 +253,10 @@ export function MediaPanel({
               </div>
             ) : (
               <img
+                ref={imgRef}
                 src={effectiveSrc}
                 alt={title}
+                decoding="async"
                 onLoad={(e) => {
                   const img = e.currentTarget;
                   if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -237,16 +265,7 @@ export function MediaPanel({
                   setStatus("ready");
                 }}
                 onError={() => setStatus("error")}
-                style={
-                  zoom === "fit" || !naturalDims
-                    ? undefined
-                    : {
-                        width: `${Math.round(naturalDims.width * zoom)}px`,
-                        height: `${Math.round(naturalDims.height * zoom)}px`,
-                        maxWidth: "none",
-                        maxHeight: "none",
-                      }
-                }
+                style={imgStyle}
                 className={cn(
                   "rounded-md border border-border/50 shadow-sm bg-[length:16px_16px] bg-background select-none transition-opacity",
                   zoom === "fit" && "max-h-full max-w-full w-auto h-auto object-contain",
@@ -260,4 +279,4 @@ export function MediaPanel({
       </div>
     </div>
   );
-}
+});
