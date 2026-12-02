@@ -31,13 +31,11 @@ import { Sidebar } from "@/components/ide/sidebar";
 import { TopBar } from "@/components/ide/top-bar";
 import { ChatView } from "@/components/ide/chat-view";
 import { StatusBar } from "@/components/ide/status-bar";
-import { KeyboardShortcuts } from "@/components/ide/keyboard-shortcuts";
 import { TaskProgress } from "@/components/ide/task-progress";
 import { MessageRenderer } from "@/components/ide/message-renderer";
 import { PermissionPromptCard } from "@/components/ide/composer";
 import { QuestionPromptCard } from "@/components/ide/question-prompt";
 import { RightPanel, RIGHT_PANEL_TABS } from "@/components/panels/right-panel";
-import { FindInFilesPanel } from "@/components/panels/find-in-files-panel";
 import {
   LAUNCHER_TAB_ID,
   browserDockTabId,
@@ -47,14 +45,24 @@ import {
   type DockTab,
 } from "@/lib/dock-tabs";
 import dynamic from "next/dynamic";
-// Code-split the settings dialog (~1.1k lines + providers/usage/permissions
-// modules) out of the initial bundle; an idle prefetch warms the chunks so
-// the first click opens instantly instead of paying a synchronous mount.
+// Code-split heavy modal overlays out of the initial `/` bundle; settings
+// chunks warm during idle while palette/shortcuts/grep load on first open.
 const SettingsDialog = dynamic(
   () => import("@/components/settings/settings-dialog").then((m) => ({ default: m.SettingsDialog })),
   { ssr: false, loading: () => null },
 );
-import { CommandPalette } from "@/components/ide/command-palette";
+const CommandPalette = dynamic(
+  () => import("@/components/ide/command-palette").then((m) => ({ default: m.CommandPalette })),
+  { ssr: false, loading: () => null },
+);
+const KeyboardShortcuts = dynamic(
+  () => import("@/components/ide/keyboard-shortcuts").then((m) => ({ default: m.KeyboardShortcuts })),
+  { ssr: false, loading: () => null },
+);
+const FindInFilesPanel = dynamic(
+  () => import("@/components/panels/find-in-files-panel").then((m) => ({ default: m.FindInFilesPanel })),
+  { ssr: false, loading: () => null },
+);
 import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { ErrorBoundary } from "@/components/ide/error-boundary";
 import { dispatchExportConversation } from "@/components/ide/chat-export-button";
@@ -125,8 +133,23 @@ export function IdeShell() {
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const setRightPanelOpen = useAppStore((s) => s.setRightPanelOpen);
   const setCommandOpen = useAppStore((s) => s.setCommandOpen);
+  const commandOpen = useAppStore((s) => s.commandOpen);
   const toggleShortcutsOpen = useAppStore((s) => s.toggleShortcutsOpen);
+  const shortcutsOpen = useAppStore((s) => s.shortcutsOpen);
   const setFindInFilesOpen = useAppStore((s) => s.setFindInFilesOpen);
+  const findInFilesOpen = useAppStore((s) => s.findInFilesOpen);
+  const [commandLoaded, setCommandLoaded] = React.useState(commandOpen);
+  const [shortcutsLoaded, setShortcutsLoaded] = React.useState(shortcutsOpen);
+  const [findInFilesLoaded, setFindInFilesLoaded] = React.useState(findInFilesOpen);
+  React.useEffect(() => {
+    if (commandOpen) setCommandLoaded(true);
+  }, [commandOpen]);
+  React.useEffect(() => {
+    if (shortcutsOpen) setShortcutsLoaded(true);
+  }, [shortcutsOpen]);
+  React.useEffect(() => {
+    if (findInFilesOpen) setFindInFilesLoaded(true);
+  }, [findInFilesOpen]);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const isStreaming = useAppStore((s) =>
     s.activeConversationId
@@ -818,15 +841,21 @@ export function IdeShell() {
             onTabChange={setSettingsTab}
           />
         </ErrorBoundary>
-        <ErrorBoundary fallbackTitle="Command palette encountered an error">
-          <CommandPalette />
-        </ErrorBoundary>
-        <ErrorBoundary fallbackTitle="Keyboard shortcuts encountered an error">
-          <KeyboardShortcuts />
-        </ErrorBoundary>
-        <ErrorBoundary fallbackTitle="Find in files encountered an error">
-          <FindInFilesPanel />
-        </ErrorBoundary>
+        {commandLoaded && (
+          <ErrorBoundary fallbackTitle="Command palette encountered an error">
+            <CommandPalette />
+          </ErrorBoundary>
+        )}
+        {shortcutsLoaded && (
+          <ErrorBoundary fallbackTitle="Keyboard shortcuts encountered an error">
+            <KeyboardShortcuts />
+          </ErrorBoundary>
+        )}
+        {findInFilesLoaded && (
+          <ErrorBoundary fallbackTitle="Find in files encountered an error">
+            <FindInFilesPanel />
+          </ErrorBoundary>
+        )}
       </div>
     </TooltipProvider>
   );

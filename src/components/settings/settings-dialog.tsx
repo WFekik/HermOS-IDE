@@ -63,9 +63,7 @@ import { useTheme } from "@/components/theme/theme-provider";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import type { AgentMode, ProviderId } from "@/lib/types";
-import { PermissionsSettings } from "@/components/settings/permissions-settings";
-import { UsageSettings } from "@/components/settings/usage-settings";
-import { DEFAULT_CONTEXT_CONFIG } from "@/lib/ai/context";
+import { DEFAULT_CONTEXT_CONFIG } from "@/lib/ai/context-budget";
 import { openExternalUrl } from "@/lib/open-external";
 
 interface SettingsDialogProps {
@@ -95,6 +93,12 @@ const TABS: { value: string; label: string; icon: React.ElementType }[] = [
 // subsequent opens are instant.
 const ProvidersTab = React.lazy(() =>
   import("@/components/settings/tabs/providers-tab").then((m) => ({ default: m.ProvidersTab })),
+);
+const PermissionsSettings = React.lazy(() =>
+  import("@/components/settings/permissions-settings").then((m) => ({ default: m.PermissionsSettings })),
+);
+const UsageSettings = React.lazy(() =>
+  import("@/components/settings/usage-settings").then((m) => ({ default: m.UsageSettings })),
 );
 
 /** Skeleton shown while a lazy tab chunk loads. */

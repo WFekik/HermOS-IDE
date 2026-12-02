@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import { motion } from "framer-motion";
 import { FileCode2, Bug, FileSearch, FlaskConical } from "lucide-react";
 import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { useAppStore } from "@/stores/app-store";
@@ -119,12 +118,9 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
 
   return (
     <div className={cn("flex min-h-full flex-col items-center justify-center p-6", className)}>
-      <motion.div
-        initial={{ opacity: 0, y: 12 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.4 }}
+      <div
         className={cn(
-          "w-full text-center",
+          "w-full text-center animate-fade-in",
           conversationWidth === "wide" ? "max-w-3xl" : conversationWidth === "narrow" ? "max-w-xl" : "max-w-2xl"
         )}
       >
@@ -138,18 +134,15 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
         </p>
 
         <div className="mt-7 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-start">
-          {suggestions.map((s, i) => {
+          {suggestions.map((s) => {
             const Icon = s.icon;
             const titleText = t(s.key);
             const descText = t(`${s.key}_desc`);
 
             return (
-              <motion.button
+              <button
                 key={s.key}
                 type="button"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3, delay: 0.05 + i * 0.05 }}
                 onClick={() => handlePick(s.key, s.prompt)}
                 className="group rounded-xl border bg-card p-3.5 text-start hover:-translate-y-0.5 hover:border-brand/40 hover:shadow-sm transition-all"
               >
@@ -164,7 +157,7 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
                     </div>
                   </div>
                 </div>
-              </motion.button>
+              </button>
             );
           })}
         </div>
@@ -179,7 +172,7 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
           </kbd>
           <span>{t("open_command_palette")}</span>
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 }

@@ -1,8 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { SyntaxHighlighter, oneDark, oneLight, normalizePrismLanguage } from "@/lib/prism";
 import { useTheme } from "@/components/theme/theme-provider";
+
+const CodeBlockPrism = React.lazy(() =>
+  import("@/components/ide/code-block-prism").then((m) => ({ default: m.CodeBlockPrism })),
+);
 import {
   Check,
   Copy,
@@ -191,41 +194,28 @@ export const CodeBlock = React.memo(function CodeBlock({
             {displayedValue}
           </pre>
         ) : (
-          <SyntaxHighlighter
-            language={normalizePrismLanguage(isTree ? "text" : lang)}
-            style={isDark ? oneDark : oneLight}
-            customStyle={{
-              margin: 0,
-              padding: "0.875rem 1rem",
-              background: "transparent",
-              fontSize: "13px",
-              lineHeight: "1.55",
-              whiteSpace: isTree || !wrap ? "pre" : undefined,
-            }}
-            codeTagProps={{
-              style: {
-                fontFamily:
-                  "var(--font-mono)",
-                whiteSpace: isTree || !wrap ? "pre" : undefined,
-              },
-            }}
-            wrapLongLines={wrap && !isTree}
-            showLineNumbers={showLineNumbers}
-            lineNumberStyle={{
-              minWidth: "2.25rem",
-              paddingRight: "0.75rem",
-              marginRight: "0.75rem",
-              userSelect: "none",
-              color: "var(--muted-foreground)",
-              opacity: 0.55,
-              textAlign: "right",
-              fontVariantNumeric: "tabular-nums",
-              fontFamily:
-                "var(--font-mono)",
-            }}
+          <React.Suspense
+            fallback={
+              <pre
+                className={
+                  wrap && !isTree
+                    ? "px-4 py-3.5 font-mono text-[13px] leading-[1.55] whitespace-pre-wrap break-words text-foreground/90"
+                    : "px-4 py-3.5 font-mono text-[13px] leading-[1.55] whitespace-pre text-foreground/90"
+                }
+              >
+                {displayedValue}
+              </pre>
+            }
           >
-            {displayedValue}
-          </SyntaxHighlighter>
+            <CodeBlockPrism
+              language={lang}
+              isDark={isDark}
+              wrap={wrap}
+              isTree={isTree}
+              showLineNumbers={showLineNumbers}
+              value={displayedValue}
+            />
+          </React.Suspense>
         )}
         {isCollapsed && (
           <div

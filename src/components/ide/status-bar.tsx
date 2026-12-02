@@ -31,7 +31,7 @@ import { useThemeToggle } from "@/hooks/use-theme-toggle";
 import { cn } from "@/lib/utils";
 import { AGENT_MODES } from "@/lib/agent-modes";
 import { lookupContextWindow } from "@/lib/model-context-windows";
-import { resolveEffectiveMaxInputBudget } from "@/lib/ai/context";
+import { resolveEffectiveMaxInputBudget } from "@/lib/ai/context-budget";
 import { aggregateMessageStats, type MessageStats } from "@/lib/message-stats";
 import type { ProviderId } from "@/lib/types";
 import { formatModelDisplayName } from "@/components/ide/model-selector";
