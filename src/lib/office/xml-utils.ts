@@ -141,15 +141,20 @@ export function escapeXmlText(raw: string): string {
 
 export function parseAttributes(raw: string): Record<string, string> {
   const attrs: Record<string, string> = {};
+  if (!raw || !raw.includes("=")) return attrs;
   const attrRe = /([A-Za-z0-9_.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m: RegExpExecArray | null;
   while ((m = attrRe.exec(raw)) !== null) {
     const key = m[1];
-    const val = decodeXmlEntities(m[2] ?? m[3] ?? "");
+    const rawVal = m[2] ?? m[3] ?? "";
+    const val = rawVal.includes("&") ? decodeXmlEntities(rawVal) : rawVal;
     attrs[key] = val;
-    const loc = localName(key);
-    if (!(loc in attrs)) {
-      attrs[loc] = val;
+    const colonIdx = key.indexOf(":");
+    if (colonIdx >= 0) {
+      const loc = key.slice(colonIdx + 1);
+      if (!(loc in attrs)) {
+        attrs[loc] = val;
+      }
     }
   }
   return attrs;
@@ -182,14 +187,16 @@ export function parseXml(xml: string): XmlNode | null {
       continue;
     }
     if (textChunk !== undefined) {
-      top.text += decodeXmlEntities(textChunk);
+      top.text += textChunk.includes("&") ? decodeXmlEntities(textChunk) : textChunk;
       continue;
     }
     if (!tagName) continue;
 
     if (isClosing) {
+      const colonIdx = tagName.indexOf(":");
+      const closeLoc = colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
       for (let i = stack.length - 1; i >= 1; i--) {
-        if (stack[i].tag === tagName || stack[i].local === localName(tagName)) {
+        if (stack[i].tag === tagName || stack[i].local === closeLoc) {
           stack.length = i;
           break;
         }
@@ -197,10 +204,11 @@ export function parseXml(xml: string): XmlNode | null {
       continue;
     }
 
+    const colonIdx = tagName.indexOf(":");
     const node: XmlNode = {
       tag: tagName,
-      local: localName(tagName),
-      attrs: rawAttrs ? parseAttributes(rawAttrs) : {},
+      local: colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName,
+      attrs: rawAttrs && rawAttrs.includes("=") ? parseAttributes(rawAttrs) : {},
       text: "",
       children: [],
     };
@@ -213,11 +221,19 @@ export function parseXml(xml: string): XmlNode | null {
   return root.children[0] ?? null;
 }
 
+function hasAlternateContent(nodes: XmlNode[]): boolean {
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].local === "AlternateContent") return true;
+  }
+  return false;
+}
+
 /**
  * Unwrap `mc:AlternateContent` transparently so `mc:Choice` (or fallback)
  * children appear in natural document order without double-rendering.
  */
 export function expandAlternateContent(nodes: XmlNode[]): XmlNode[] {
+  if (!hasAlternateContent(nodes)) return nodes;
   const out: XmlNode[] = [];
   for (const child of nodes) {
     if (child.local === "AlternateContent") {
@@ -236,21 +252,47 @@ export function expandAlternateContent(nodes: XmlNode[]): XmlNode[] {
 
 export function childElements(node: XmlNode | null | undefined, local?: string): XmlNode[] {
   if (!node) return [];
-  const expanded = expandAlternateContent(node.children);
-  return local ? expanded.filter((c) => c.local === local) : expanded;
+  const children = node.children;
+  if (children.length === 0) return [];
+  const list = hasAlternateContent(children) ? expandAlternateContent(children) : children;
+  if (!local) return list;
+  const out: XmlNode[] = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].local === local) out.push(list[i]);
+  }
+  return out;
 }
 
 export function firstChild(node: XmlNode | null | undefined, local: string): XmlNode | undefined {
-  return childElements(node, local)[0];
+  if (!node) return undefined;
+  const children = node.children;
+  for (let i = 0; i < children.length; i++) {
+    const c = children[i];
+    if (c.local === local) return c;
+    if (c.local === "AlternateContent") {
+      const chosen =
+        c.children.find((sub) => sub.local === "Choice") ??
+        c.children.find((sub) => sub.local === "Fallback");
+      if (chosen) {
+        const hit = firstChild(chosen, local);
+        if (hit) return hit;
+      }
+    }
+  }
+  return undefined;
 }
 
 export function collectDescendants(node: XmlNode | null | undefined, local: string): XmlNode[] {
   if (!node) return [];
   const res: XmlNode[] = [];
   const visit = (n: XmlNode) => {
-    for (const c of expandAlternateContent(n.children)) {
+    const children = hasAlternateContent(n.children)
+      ? expandAlternateContent(n.children)
+      : n.children;
+    for (let i = 0; i < children.length; i++) {
+      const c = children[i];
       if (c.local === local) res.push(c);
-      visit(c);
+      if (c.children.length > 0) visit(c);
     }
   };
   visit(node);
@@ -1038,4 +1080,98 @@ export function stripOrphanedRels(zip: AdmZip): { removedRels: number; removedPa
   }
 
   return { removedRels, removedParts };
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Mtime/Size-Keyed LRU Cache & Write Invalidation Hooks
+// ---------------------------------------------------------------------------
+
+export function normalizeOfficeCacheKey(absPath: string): string {
+  const resolved = path.resolve(absPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+interface MtimeCacheEntry<T> {
+  mtimeMs: number;
+  size: number;
+  approxBytes: number;
+  value: T;
+}
+
+export class MtimeLruCache<T> {
+  private readonly map = new Map<string, MtimeCacheEntry<T>>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxApproxBytes: number,
+  ) {}
+
+  get(absPath: string, mtimeMs: number, size: number): T | undefined {
+    const key = normalizeOfficeCacheKey(absPath);
+    const hit = this.map.get(key);
+    if (!hit) return undefined;
+    if (hit.mtimeMs !== mtimeMs || hit.size !== size) {
+      this.totalBytes -= hit.approxBytes;
+      this.map.delete(key);
+      return undefined;
+    }
+    // Refresh LRU recency
+    this.map.delete(key);
+    this.map.set(key, hit);
+    return hit.value;
+  }
+
+  set(absPath: string, mtimeMs: number, size: number, value: T, approxBytes = 1024): void {
+    const boundedBytes = Math.max(256, approxBytes);
+    if (boundedBytes > this.maxApproxBytes) return;
+    const key = normalizeOfficeCacheKey(absPath);
+    const existing = this.map.get(key);
+    if (existing) {
+      this.totalBytes -= existing.approxBytes;
+      this.map.delete(key);
+    }
+    while (
+      this.map.size >= this.maxEntries ||
+      (this.totalBytes + boundedBytes > this.maxApproxBytes && this.map.size > 0)
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      if (oldest) this.totalBytes -= oldest.approxBytes;
+      this.map.delete(oldestKey);
+    }
+    this.map.set(key, { mtimeMs, size, approxBytes: boundedBytes, value });
+    this.totalBytes += boundedBytes;
+  }
+
+  delete(absPath: string): void {
+    const key = normalizeOfficeCacheKey(absPath);
+    const existing = this.map.get(key);
+    if (existing) {
+      this.totalBytes -= existing.approxBytes;
+      this.map.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+}
+
+const officeCacheInvalidators = new Set<(absPath?: string) => void>();
+
+export function registerOfficeCacheInvalidator(fn: (absPath?: string) => void): void {
+  officeCacheInvalidators.add(fn);
+}
+
+export function notifyOfficeFileMutated(absPath?: string): void {
+  for (const fn of officeCacheInvalidators) {
+    fn(absPath);
+  }
 }

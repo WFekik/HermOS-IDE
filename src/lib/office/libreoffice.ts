@@ -21,6 +21,10 @@ export interface LibreOfficeConvertResult {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const AUTO_DETECT_CACHE_TTL_MS = 60_000;
+
+let cachedAutoBinary: { path: string | null; expiresAt: number } | null = null;
+let inflightAutoDetect: Promise<string | null> | null = null;
 
 async function isExecutableFile(candidate: string): Promise<boolean> {
   if (!candidate) return false;
@@ -32,15 +36,7 @@ async function isExecutableFile(candidate: string): Promise<boolean> {
   }
 }
 
-/**
- * Detects a locally installed LibreOffice (`soffice`) binary without throwing when absent.
- */
-export async function detectLibreOfficeBinary(): Promise<string | null> {
-  const envPath = process.env.LIBREOFFICE_PATH?.trim();
-  if (envPath && (await isExecutableFile(envPath))) {
-    return envPath;
-  }
-
+async function probeAutoLibreOfficeBinary(): Promise<string | null> {
   const staticCandidates =
     process.platform === "win32"
       ? [
@@ -51,32 +47,64 @@ export async function detectLibreOfficeBinary(): Promise<string | null> {
         ? ["/Applications/LibreOffice.app/Contents/MacOS/soffice"]
         : ["/usr/bin/soffice", "/usr/local/bin/soffice", "/usr/bin/libreoffice"];
 
-  for (const candidate of staticCandidates) {
-    if (await isExecutableFile(candidate)) {
-      return candidate;
-    }
+  const staticChecks = await Promise.all(staticCandidates.map((c) => isExecutableFile(c)));
+  const firstStaticIdx = staticChecks.indexOf(true);
+  if (firstStaticIdx >= 0) {
+    return staticCandidates[firstStaticIdx];
   }
 
   const lookupCmd = process.platform === "win32" ? "where" : "which";
-  for (const name of ["soffice", "libreoffice"]) {
-    try {
-      const { stdout } = await execFileAsync(lookupCmd, [name], {
-        timeout: 2000,
-        windowsHide: true,
-      });
-      const firstLine = stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find(Boolean);
-      if (firstLine && (await isExecutableFile(firstLine))) {
-        return firstLine;
+  const pathResults = await Promise.all(
+    ["soffice", "libreoffice"].map(async (name) => {
+      try {
+        const { stdout } = await execFileAsync(lookupCmd, [name], {
+          timeout: 2000,
+          windowsHide: true,
+        });
+        const firstLine = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean);
+        if (firstLine && (await isExecutableFile(firstLine))) {
+          return firstLine;
+        }
+      } catch {
+        // Binary not on PATH; continue probing.
       }
-    } catch {
-      // Binary not on PATH; continue probing.
-    }
+      return null;
+    }),
+  );
+
+  return pathResults.find((p): p is string => p !== null) ?? null;
+}
+
+/**
+ * Detects a locally installed LibreOffice (`soffice`) binary without throwing when absent.
+ * Caches auto-discovery results for 60s to avoid repeated subprocess spawns.
+ */
+export async function detectLibreOfficeBinary(): Promise<string | null> {
+  const envPath = process.env.LIBREOFFICE_PATH?.trim();
+  if (envPath && (await isExecutableFile(envPath))) {
+    return envPath;
   }
 
-  return null;
+  const now = Date.now();
+  if (cachedAutoBinary && now < cachedAutoBinary.expiresAt) {
+    return cachedAutoBinary.path;
+  }
+
+  if (!inflightAutoDetect) {
+    inflightAutoDetect = probeAutoLibreOfficeBinary()
+      .then((found) => {
+        cachedAutoBinary = { path: found, expiresAt: Date.now() + AUTO_DETECT_CACHE_TTL_MS };
+        return found;
+      })
+      .finally(() => {
+        inflightAutoDetect = null;
+      });
+  }
+
+  return inflightAutoDetect;
 }
 
 /**

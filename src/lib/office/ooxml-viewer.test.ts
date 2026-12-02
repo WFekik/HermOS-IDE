@@ -959,4 +959,50 @@ describe("ooxml-viewer", () => {
       else process.env.LIBREOFFICE_PATH = prevLo;
     }
   });
+
+  it("caches parsed OfficeRealView by mtime/size, invalidates on edit, and parses multi-slide PPTX fast", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-office-cache-"));
+    tempDirs.push(dir);
+    const docxPath = path.join(dir, "cached.docx");
+    await editDocxDocument(docxPath, [
+      { type: "insert_paragraph", text: "Version One" },
+    ]);
+
+    const first = await parseOfficeRealView(docxPath);
+    const second = await parseOfficeRealView(docxPath);
+    // Exact object reference returned from mtime/size-keyed LRU cache
+    expect(second).toBe(first);
+
+    const extracted = await extractOfficeText(docxPath);
+    expect(extracted.text).toContain("Version One");
+
+    // Mutating the document invalidates the cache immediately
+    await editDocxDocument(docxPath, [
+      { type: "replace_text", search: "Version One", replace: "Version Two" },
+    ]);
+    const third = await parseOfficeRealView(docxPath);
+    expect(third).not.toBe(first);
+    const extractedAfter = await extractOfficeText(docxPath);
+    expect(extractedAfter.text).toContain("Version Two");
+
+    // Multi-slide PPTX parsing reuses shared layout/master/theme parts across slides
+    const pptxPath = path.join(dir, "deck.pptx");
+    const slideOps = Array.from({ length: 20 }, (_, i) => ({
+      type: "append_slide" as const,
+      title: `Slide ${i + 1}`,
+      bullets: [`Point A for ${i + 1}`, `Point B for ${i + 1}`],
+    }));
+    await editPptxDeck(pptxPath, slideOps);
+    const t0 = performance.now();
+    const deck = await parseOfficeRealView(pptxPath);
+    const coldMs = performance.now() - t0;
+    const t1 = performance.now();
+    const deckCached = await parseOfficeRealView(pptxPath);
+    const warmMs = performance.now() - t1;
+
+    expect(deck.kind).toBe("pptx");
+    expect(deckCached).toBe(deck);
+    expect(coldMs).toBeLessThan(3000);
+    expect(warmMs).toBeLessThan(50);
+  });
 });

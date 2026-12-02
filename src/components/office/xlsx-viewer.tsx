@@ -26,6 +26,10 @@ const DEFAULT_COL_WIDTH_PX = 104;
 const DEFAULT_ROW_HEIGHT_PX = 24;
 const MIN_DISPLAY_COLS = 10;
 const MIN_DISPLAY_ROWS = 20;
+const VIRTUAL_ROW_THRESHOLD = 120;
+const VIRTUAL_ROW_OVERSCAN = 12;
+const JSDOM_FALLBACK_VISIBLE_ROWS = 80;
+const SHEET_WINDOW_CHUNK = 400;
 
 export function colIndexToLetters(col: number): string {
   let n = Math.max(1, Math.floor(col));
@@ -70,7 +74,222 @@ function isLightColorHex(hex?: string): boolean {
   return !isNaN(r) && !isNaN(g) && !isNaN(b) && (0.299 * r + 0.587 * g + 0.114 * b) > 180;
 }
 
-export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
+function findRowIndexAtOffset(offsets: Float64Array, targetY: number): number {
+  let lo = 0;
+  let hi = offsets.length - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= targetY) {
+      lo = mid + 1;
+    } else if (offsets[mid] > targetY) {
+      hi = mid - 1;
+    } else {
+      return mid;
+    }
+  }
+  return Math.max(0, Math.min(lo, Math.max(0, offsets.length - 2)));
+}
+
+interface XlsxSheetRowProps {
+  row: number;
+  sheetIndex: number;
+  rHeight: number;
+  isFrozenRow: boolean;
+  isFrozenRowEdge: boolean;
+  frozenTop: number | undefined;
+  frozenCols: number;
+  frozenLeftPx: Record<number, number>;
+  colIndices: number[];
+  cellMap: Map<string, XlsxCellView>;
+  mergeAnchorMap: Map<string, XlsxMergeRange>;
+  mergeCoveredSet: Set<string>;
+  selectedCol: number | null;
+  activeMatchCol: number | null;
+  searchHitCols: Set<number> | undefined;
+  showGridLines: boolean;
+  zoom: number;
+  onSelectCell: (row: number, col: number) => void;
+}
+
+const XlsxSheetRow = React.memo(function XlsxSheetRow({
+  row,
+  sheetIndex,
+  rHeight,
+  isFrozenRow,
+  isFrozenRowEdge,
+  frozenTop,
+  frozenCols,
+  frozenLeftPx,
+  colIndices,
+  cellMap,
+  mergeAnchorMap,
+  mergeCoveredSet,
+  selectedCol,
+  activeMatchCol,
+  searchHitCols,
+  showGridLines,
+  zoom,
+  onSelectCell,
+}: XlsxSheetRowProps) {
+  const isSelectedRow = selectedCol !== null;
+  const gridBorder = showGridLines ? "1px solid #E2E8F0" : undefined;
+
+  return (
+    <tr style={{ height: `${rHeight}px` }}>
+      <th
+        style={isFrozenRow ? { top: `${frozenTop}px` } : undefined}
+        className={cn(
+          "sticky left-0 border-b border-e border-slate-300 text-[11px] font-mono font-medium text-center select-none px-1",
+          isFrozenRow ? "z-30" : "z-20",
+          isSelectedRow
+            ? "bg-emerald-500/15 text-emerald-800 border-e-emerald-500"
+            : "bg-slate-100 text-slate-500",
+          isFrozenRowEdge && "border-b-2 border-b-emerald-500/60",
+        )}
+      >
+        {row}
+      </th>
+      {colIndices.map((col) => {
+        const key = `${row}:${col}`;
+        if (mergeCoveredSet.has(key)) {
+          return null;
+        }
+        const cell = cellMap.get(key);
+        const merge = mergeAnchorMap.get(key);
+        const isFrozenCol = col <= frozenCols;
+        const isFrozenColEdge = frozenCols > 0 && col === frozenCols;
+        const isSelected = selectedCol === col;
+        const isActiveMatch = activeMatchCol === col;
+        const isSearchHit = searchHitCols ? searchHitCols.has(col) : false;
+
+        const st = cell?.style;
+        const defaultAlign: React.CSSProperties["textAlign"] =
+          cell?.valueType === "number" || cell?.valueType === "date"
+            ? "right"
+            : cell?.valueType === "boolean" || cell?.valueType === "error"
+              ? "center"
+              : "left";
+        const textAlign = st?.horizontalAlign ?? defaultAlign;
+        const decorations: string[] = [];
+        if (st?.underline) decorations.push("underline");
+        if (st?.strike) decorations.push("line-through");
+
+        const safeHref = sanitizeHref(cell?.hyperlink);
+
+        const stickyPosStyle: React.CSSProperties = {};
+        if (isFrozenRow) stickyPosStyle.top = `${frozenTop}px`;
+        if (isFrozenCol) stickyPosStyle.left = `${frozenLeftPx[col]}px`;
+
+        const effectiveBg = st?.fillColor;
+        const fg = st?.color;
+        const cellColor =
+          cell?.valueType === "error"
+            ? "#DC2626"
+            : safeHref
+              ? "#2563EB"
+              : fg && isLightColorHex(fg) && (!effectiveBg || isLightColorHex(effectiveBg))
+                ? "#0F172A"
+                : fg || "#0F172A";
+
+        const cellStyle: React.CSSProperties = {
+          ...stickyPosStyle,
+          backgroundColor: effectiveBg || (isFrozenRow || isFrozenCol ? "#FFFFFF" : undefined),
+          color: cellColor,
+          fontWeight: st?.bold ? 700 : undefined,
+          fontStyle: st?.italic ? "italic" : undefined,
+          textDecoration: decorations.length > 0 ? decorations.join(" ") : undefined,
+          fontFamily: st?.fontFamily || undefined,
+          fontSize: st?.fontSizePt ? `${Math.round(st.fontSizePt * (96 / 72) * zoom)}px` : undefined,
+          textAlign,
+          verticalAlign: st?.verticalAlign ?? "middle",
+          borderTop: st?.borders?.top ?? gridBorder,
+          borderRight: st?.borders?.right ?? gridBorder,
+          borderBottom: st?.borders?.bottom ?? gridBorder,
+          borderLeft: st?.borders?.left ?? gridBorder,
+        };
+
+        const zClass =
+          isFrozenRow && isFrozenCol
+            ? "sticky z-25"
+            : isFrozenRow || isFrozenCol
+              ? "sticky z-10"
+              : "relative";
+
+        return (
+          <td
+            key={col}
+            id={cellDomId(sheetIndex, row, col)}
+            data-cell-ref={cell?.ref ?? `${colIndexToLetters(col)}${row}`}
+            colSpan={merge ? merge.endCol - merge.startCol + 1 : undefined}
+            rowSpan={merge ? merge.endRow - merge.startRow + 1 : undefined}
+            onClick={() => onSelectCell(row, col)}
+            style={cellStyle}
+            className={cn(
+              zClass,
+              "px-1.5 py-0.5 cursor-cell leading-tight",
+              st?.wrapText
+                ? "whitespace-pre-wrap break-words"
+                : "whitespace-nowrap overflow-hidden text-ellipsis",
+              isSelected && "outline-2 -outline-offset-2 outline-emerald-600 z-20",
+              !isSelected && isActiveMatch && "bg-amber-200/80 outline-1 -outline-offset-1 outline-amber-600",
+              !isSelected && !isActiveMatch && isSearchHit && "bg-amber-100/70",
+              isFrozenRowEdge && "border-b-2! border-b-emerald-500/60!",
+              isFrozenColEdge && "border-e-2! border-e-emerald-500/60!",
+            )}
+            title={
+              cell?.formula
+                ? `=${cell.formula} → ${cell.formattedValue}`
+                : cell?.formattedValue || undefined
+            }
+          >
+            {cell?.valueType === "formula" && (
+              <span
+                aria-hidden
+                className="pointer-events-none absolute top-0 right-0 border-t-[5px] border-s-[5px] border-t-emerald-500 border-s-transparent"
+              />
+            )}
+            {cell?.valueType === "error" && (
+              <span
+                aria-hidden
+                className="pointer-events-none absolute top-0 right-0 border-t-[5px] border-s-[5px] border-t-rose-500 border-s-transparent"
+              />
+            )}
+            {safeHref ? (
+              <a
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-0.5 underline hover:opacity-80"
+              >
+                <span>{cell?.formattedValue}</span>
+                <ExternalLink className="size-2.5 shrink-0 opacity-70" />
+              </a>
+            ) : (
+              cell?.formattedValue ?? ""
+            )}
+          </td>
+        );
+      })}
+    </tr>
+  );
+});
+
+export interface RealXlsxViewerProps {
+  view: RealXlsxView;
+  onRequestSheetWindow?: (
+    sheetIndex: number,
+    rowStart: number,
+    rowEnd: number,
+  ) => Promise<void> | void;
+  loadingSheetWindow?: boolean;
+}
+
+export function RealXlsxViewer({
+  view,
+  onRequestSheetWindow,
+  loadingSheetWindow = false,
+}: RealXlsxViewerProps) {
   const sheets = view.sheets;
   const [activeSheetIdx, setActiveSheetIdx] = React.useState<number>(() => {
     if (sheets.length === 0) return 0;
@@ -87,9 +306,16 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
   const [gridlinesOverride, setGridlinesOverride] = React.useState<boolean | null>(null);
   const [zoom, setZoom] = React.useState<number>(1);
   const [searchQuery, setSearchQuery] = React.useState<string>("");
+  const deferredSearchQuery = React.useDeferredValue(searchQuery);
   const [searchCursor, setSearchCursor] = React.useState<number>(0);
+  const [scrollState, setScrollState] = React.useState<{ top: number; height: number }>({
+    top: 0,
+    height: 0,
+  });
 
   const gridContainerRef = React.useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = React.useRef<number | null>(null);
+  const requestedWindowsRef = React.useRef<Set<string>>(new Set());
 
   React.useEffect(() => {
     setActiveSheetIdx((cur) => {
@@ -103,31 +329,33 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
   const showGridLines =
     gridlinesOverride !== null ? gridlinesOverride : (activeSheet?.showGridLines ?? true);
 
+  // Sheet structure & cell indexing (only recomputed when activeSheet changes, NOT on zoom!)
   const {
     cellMap,
     mergeAnchorMap,
     mergeCoveredSet,
     hiddenRowsSet,
     displayCols,
+    colIndices,
     visibleRows,
-    frozenLeftPx,
-    frozenTopPx,
-    colWidthScaled,
-    rowHeightScaled,
+    frozenRowsList,
+    nonFrozenRows,
+    nonFrozenRowIdxByNum,
   } = React.useMemo(() => {
-    const empty = {
-      cellMap: new Map<string, XlsxCellView>(),
-      mergeAnchorMap: new Map<string, XlsxMergeRange>(),
-      mergeCoveredSet: new Set<string>(),
-      hiddenRowsSet: new Set<number>(),
-      displayCols: 0,
-      visibleRows: [] as number[],
-      frozenLeftPx: {} as Record<number, number>,
-      frozenTopPx: {} as Record<number, number>,
-      colWidthScaled: {} as Record<number, number>,
-      rowHeightScaled: {} as Record<number, number>,
-    };
-    if (!activeSheet) return empty;
+    if (!activeSheet) {
+      return {
+        cellMap: new Map<string, XlsxCellView>(),
+        mergeAnchorMap: new Map<string, XlsxMergeRange>(),
+        mergeCoveredSet: new Set<string>(),
+        hiddenRowsSet: new Set<number>(),
+        displayCols: 0,
+        colIndices: [] as number[],
+        visibleRows: [] as number[],
+        frozenRowsList: [] as number[],
+        nonFrozenRows: [] as number[],
+        nonFrozenRowIdxByNum: new Map<number, number>(),
+      };
+    }
 
     const cMap = new Map<string, XlsxCellView>();
     for (const c of activeSheet.cells) {
@@ -148,16 +376,63 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
 
     const hRows = new Set<number>(activeSheet.hiddenRows ?? []);
     const cols = Math.max(activeSheet.colCount, MIN_DISPLAY_COLS);
+    const colArr = Array.from({ length: cols }, (_, i) => i + 1);
     const totalRows = Math.max(activeSheet.rowCount, MIN_DISPLAY_ROWS);
     const vRows: number[] = [];
+    const fRows: number[] = [];
+    const nfRows: number[] = [];
+    const nfIdxMap = new Map<number, number>();
     for (let r = 1; r <= totalRows; r++) {
-      if (!hRows.has(r)) vRows.push(r);
+      if (hRows.has(r)) continue;
+      vRows.push(r);
+      if (r <= activeSheet.frozenRows) {
+        fRows.push(r);
+      } else {
+        nfIdxMap.set(r, nfRows.length);
+        nfRows.push(r);
+      }
+    }
+
+    return {
+      cellMap: cMap,
+      mergeAnchorMap: mAnchors,
+      mergeCoveredSet: mCovered,
+      hiddenRowsSet: hRows,
+      displayCols: cols,
+      colIndices: colArr,
+      visibleRows: vRows,
+      frozenRowsList: fRows,
+      nonFrozenRows: nfRows,
+      nonFrozenRowIdxByNum: nfIdxMap,
+    };
+  }, [activeSheet]);
+
+  // Zoom-dependent geometry & prefix-sum offsets for O(log N) virtualization
+  const {
+    frozenLeftPx,
+    frozenTopPx,
+    frozenBodyHeightPx,
+    colWidthScaled,
+    rowHeightScaled,
+    nonFrozenOffsets,
+    totalNonFrozenHeightPx,
+  } = React.useMemo(() => {
+    if (!activeSheet) {
+      return {
+        frozenLeftPx: {} as Record<number, number>,
+        frozenTopPx: {} as Record<number, number>,
+        frozenBodyHeightPx: 0,
+        colWidthScaled: {} as Record<number, number>,
+        rowHeightScaled: {} as Record<number, number>,
+        nonFrozenOffsets: new Float64Array(1),
+        totalNonFrozenHeightPx: 0,
+      };
     }
 
     const cw: Record<number, number> = {};
     const fLeft: Record<number, number> = {};
     let accLeft = ROW_NUM_COL_WIDTH_PX;
-    for (let c = 1; c <= cols; c++) {
+    for (let c = 1; c <= displayCols; c++) {
       const base = activeSheet.colWidthsPx?.[c] ?? DEFAULT_COL_WIDTH_PX;
       const w = Math.max(44, Math.round(base * zoom));
       cw[c] = w;
@@ -170,32 +445,165 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
     const rh: Record<number, number> = {};
     const fTop: Record<number, number> = {};
     let accTop = HEADER_HEIGHT_PX;
-    for (const r of vRows) {
+    for (const r of frozenRowsList) {
       const base = activeSheet.rowHeightsPx?.[r] ?? DEFAULT_ROW_HEIGHT_PX;
       const h = Math.max(20, Math.round(base * zoom));
       rh[r] = h;
-      if (r <= activeSheet.frozenRows) {
-        fTop[r] = accTop;
-        accTop += h;
+      fTop[r] = accTop;
+      accTop += h;
+    }
+
+    const offsets = new Float64Array(nonFrozenRows.length + 1);
+    let accY = 0;
+    for (let i = 0; i < nonFrozenRows.length; i++) {
+      const r = nonFrozenRows[i];
+      const base = activeSheet.rowHeightsPx?.[r] ?? DEFAULT_ROW_HEIGHT_PX;
+      const h = Math.max(20, Math.round(base * zoom));
+      rh[r] = h;
+      offsets[i] = accY;
+      accY += h;
+    }
+    offsets[nonFrozenRows.length] = accY;
+
+    return {
+      frozenLeftPx: fLeft,
+      frozenTopPx: fTop,
+      frozenBodyHeightPx: accTop - HEADER_HEIGHT_PX,
+      colWidthScaled: cw,
+      rowHeightScaled: rh,
+      nonFrozenOffsets: offsets,
+      totalNonFrozenHeightPx: accY,
+    };
+  }, [activeSheet, displayCols, frozenRowsList, nonFrozenRows, zoom]);
+
+  // Measure viewport height on mount/resize
+  React.useEffect(() => {
+    const el = gridContainerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      setScrollState((prev) =>
+        prev.height === el.clientHeight && prev.top === el.scrollTop
+          ? prev
+          : { top: el.scrollTop, height: el.clientHeight },
+      );
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const obs = new ResizeObserver(syncSize);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [activeSheet?.index]);
+
+  const handleGridScroll = React.useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const nextTop = el.scrollTop;
+    const nextHeight = el.clientHeight;
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+    }
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      setScrollState((prev) =>
+        prev.top === nextTop && prev.height === nextHeight
+          ? prev
+          : { top: nextTop, height: nextHeight },
+      );
+    });
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, []);
+
+  // Compute virtualized slice of non-frozen rows
+  const { renderedNonFrozenRows, topSpacerPx, bottomSpacerPx, visibleRangeEndRow } = React.useMemo(() => {
+    const total = nonFrozenRows.length;
+    if (total === 0) {
+      return { renderedNonFrozenRows: [] as number[], topSpacerPx: 0, bottomSpacerPx: 0, visibleRangeEndRow: 0 };
+    }
+    if (total <= VIRTUAL_ROW_THRESHOLD) {
+      return {
+        renderedNonFrozenRows: nonFrozenRows,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+        visibleRangeEndRow: nonFrozenRows[total - 1],
+      };
+    }
+    if (scrollState.height <= 0) {
+      const fallbackEnd = Math.min(total - 1, JSDOM_FALLBACK_VISIBLE_ROWS - 1);
+      return {
+        renderedNonFrozenRows: nonFrozenRows.slice(0, fallbackEnd + 1),
+        topSpacerPx: 0,
+        bottomSpacerPx: Math.max(0, totalNonFrozenHeightPx - nonFrozenOffsets[fallbackEnd + 1]),
+        visibleRangeEndRow: nonFrozenRows[fallbackEnd],
+      };
+    }
+
+    const relTop = Math.max(0, scrollState.top - frozenBodyHeightPx);
+    const relBottom = Math.max(relTop, relTop + scrollState.height);
+    let startIdx = Math.max(0, findRowIndexAtOffset(nonFrozenOffsets, relTop) - VIRTUAL_ROW_OVERSCAN);
+    const endIdx = Math.min(total - 1, findRowIndexAtOffset(nonFrozenOffsets, relBottom) + VIRTUAL_ROW_OVERSCAN);
+
+    // Pull startIdx back if a vertical merge starts above startIdx and spans into the visible window
+    if (activeSheet && activeSheet.merges.length > 0) {
+      const firstVisRow = nonFrozenRows[startIdx];
+      for (const m of activeSheet.merges) {
+        if (m.startRow < firstVisRow && m.endRow >= firstVisRow) {
+          const anchorIdx = nonFrozenRowIdxByNum.get(m.startRow);
+          if (anchorIdx !== undefined && anchorIdx < startIdx) {
+            startIdx = anchorIdx;
+          }
+        }
       }
     }
 
     return {
-      cellMap: cMap,
-      mergeAnchorMap: mAnchors,
-      mergeCoveredSet: mCovered,
-      hiddenRowsSet: hRows,
-      displayCols: cols,
-      visibleRows: vRows,
-      frozenLeftPx: fLeft,
-      frozenTopPx: fTop,
-      colWidthScaled: cw,
-      rowHeightScaled: rh,
+      renderedNonFrozenRows: nonFrozenRows.slice(startIdx, endIdx + 1),
+      topSpacerPx: nonFrozenOffsets[startIdx],
+      bottomSpacerPx: Math.max(0, totalNonFrozenHeightPx - nonFrozenOffsets[endIdx + 1]),
+      visibleRangeEndRow: nonFrozenRows[endIdx],
     };
-  }, [activeSheet, zoom]);
+  }, [
+    nonFrozenRows,
+    scrollState.top,
+    scrollState.height,
+    frozenBodyHeightPx,
+    nonFrozenOffsets,
+    totalNonFrozenHeightPx,
+    activeSheet,
+    nonFrozenRowIdxByNum,
+  ]);
+
+  // Fetch deferred sheet or next row window on demand when scrolling near unloaded rows
+  React.useEffect(() => {
+    if (!activeSheet || !onRequestSheetWindow) return;
+    const win = activeSheet.window;
+    if (!win) return;
+
+    if (win.deferred) {
+      const reqKey = `${activeSheet.index}:1:${SHEET_WINDOW_CHUNK}`;
+      if (!requestedWindowsRef.current.has(reqKey)) {
+        requestedWindowsRef.current.add(reqKey);
+        void onRequestSheetWindow(activeSheet.index, 1, SHEET_WINDOW_CHUNK);
+      }
+      return;
+    }
+
+    if (win.hasMore && visibleRangeEndRow >= win.rowEnd - 80) {
+      const nextStart = win.rowEnd + 1;
+      const nextEnd = Math.min(activeSheet.rowCount, nextStart + SHEET_WINDOW_CHUNK - 1);
+      const reqKey = `${activeSheet.index}:${nextStart}:${nextEnd}`;
+      if (nextStart <= nextEnd && !requestedWindowsRef.current.has(reqKey)) {
+        requestedWindowsRef.current.add(reqKey);
+        void onRequestSheetWindow(activeSheet.index, nextStart, nextEnd);
+      }
+    }
+  }, [activeSheet, visibleRangeEndRow, onRequestSheetWindow]);
 
   const searchMatches = React.useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     if (!q || !activeSheet) return [] as XlsxCellView[];
     return activeSheet.cells.filter((cell) => {
       if (hiddenRowsSet.has(cell.row)) return false;
@@ -205,29 +613,56 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
         (cell.formula ? cell.formula.toLowerCase().includes(q) : false)
       );
     });
-  }, [searchQuery, activeSheet, hiddenRowsSet]);
+  }, [deferredSearchQuery, activeSheet, hiddenRowsSet]);
 
-  const searchMatchSet = React.useMemo(() => {
-    const set = new Set<string>();
+  const searchHitsByRow = React.useMemo(() => {
+    const map = new Map<number, Set<number>>();
     for (const m of searchMatches) {
-      set.add(`${m.row}:${m.col}`);
+      let cols = map.get(m.row);
+      if (!cols) {
+        cols = new Set<number>();
+        map.set(m.row, cols);
+      }
+      cols.add(m.col);
     }
-    return set;
+    return map;
   }, [searchMatches]);
 
   React.useEffect(() => {
     setSearchCursor(0);
-  }, [searchQuery, activeSheetIdx]);
+  }, [deferredSearchQuery, activeSheetIdx]);
+
+  const handleSelectCell = React.useCallback((row: number, col: number) => {
+    setSelectedPos({ row, col });
+    gridContainerRef.current?.focus({ preventScroll: true });
+  }, []);
 
   const jumpToCell = React.useCallback(
     (row: number, col: number) => {
       setSelectedPos({ row, col });
-      if (typeof document !== "undefined" && activeSheet) {
-        const el = document.getElementById(cellDomId(activeSheet.index, row, col));
-        el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      const container = gridContainerRef.current;
+      if (container && activeSheet) {
+        const nfIdx = nonFrozenRowIdxByNum.get(row);
+        if (nfIdx !== undefined && nonFrozenRows.length > VIRTUAL_ROW_THRESHOLD) {
+          const targetTop = frozenBodyHeightPx + nonFrozenOffsets[nfIdx];
+          const viewTop = container.scrollTop;
+          const viewBottom = viewTop + container.clientHeight;
+          const rH = rowHeightScaled[row] ?? DEFAULT_ROW_HEIGHT_PX;
+          if (targetTop < viewTop + frozenBodyHeightPx) {
+            container.scrollTop = Math.max(0, targetTop - frozenBodyHeightPx);
+          } else if (targetTop + rH > viewBottom) {
+            container.scrollTop = Math.max(0, targetTop + rH - container.clientHeight);
+          }
+        }
+        requestAnimationFrame(() => {
+          if (typeof document !== "undefined") {
+            const el = document.getElementById(cellDomId(activeSheet.index, row, col));
+            el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+          }
+        });
       }
     },
-    [activeSheet],
+    [activeSheet, nonFrozenRowIdxByNum, nonFrozenRows.length, frozenBodyHeightPx, nonFrozenOffsets, rowHeightScaled],
   );
 
   const handleStepMatch = React.useCallback(
@@ -299,7 +734,6 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
   const selectedCell = cellMap.get(`${selectedPos.row}:${selectedPos.col}`);
   const selectedRef = selectedCell?.ref ?? `${colIndexToLetters(selectedPos.col)}${selectedPos.row}`;
   const formulaBarValue = formatFormulaInput(selectedCell);
-  const colIndices = Array.from({ length: displayCols }, (_, i) => i + 1);
   const activeMatchCell =
     searchMatches.length > 0 ? searchMatches[searchCursor % searchMatches.length] : undefined;
 
@@ -436,6 +870,7 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
         role="grid"
         aria-label={`Spreadsheet ${activeSheet.name}`}
         onKeyDown={handleGridKeyDown}
+        onScroll={handleGridScroll}
         className="flex-1 min-h-0 overflow-auto bg-white text-slate-900 select-text relative focus:outline-none"
       >
         <table
@@ -480,157 +915,62 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
             </tr>
           </thead>
           <tbody>
-            {visibleRows.map((row) => {
-              const isFrozenRow = row <= activeSheet.frozenRows;
-              const isFrozenRowEdge = activeSheet.frozenRows > 0 && row === activeSheet.frozenRows;
-              const isSelectedRow = row === selectedPos.row;
-              const rHeight = rowHeightScaled[row];
-
-              return (
-                <tr key={row} style={{ height: `${rHeight}px` }}>
-                  <th
-                    style={isFrozenRow ? { top: `${frozenTopPx[row]}px` } : undefined}
-                    className={cn(
-                      "sticky left-0 border-b border-e border-slate-300 text-[11px] font-mono font-medium text-center select-none px-1",
-                      isFrozenRow ? "z-30" : "z-20",
-                      isSelectedRow
-                        ? "bg-emerald-500/15 text-emerald-800 border-e-emerald-500"
-                        : "bg-slate-100 text-slate-500",
-                      isFrozenRowEdge && "border-b-2 border-b-emerald-500/60",
-                    )}
-                  >
-                    {row}
-                  </th>
-                  {colIndices.map((col) => {
-                    if (mergeCoveredSet.has(`${row}:${col}`)) {
-                      return null;
-                    }
-                    const cell = cellMap.get(`${row}:${col}`);
-                    const merge = mergeAnchorMap.get(`${row}:${col}`);
-                    const isFrozenCol = col <= activeSheet.frozenCols;
-                    const isFrozenColEdge =
-                      activeSheet.frozenCols > 0 && col === activeSheet.frozenCols;
-                    const isSelected = selectedPos.row === row && selectedPos.col === col;
-                    const isActiveMatch =
-                      activeMatchCell?.row === row && activeMatchCell?.col === col;
-                    const isSearchHit = searchMatchSet.has(`${row}:${col}`);
-
-                    const st = cell?.style;
-                    const defaultAlign: React.CSSProperties["textAlign"] =
-                      cell?.valueType === "number" || cell?.valueType === "date"
-                        ? "right"
-                        : cell?.valueType === "boolean" || cell?.valueType === "error"
-                          ? "center"
-                          : "left";
-                    const textAlign = st?.horizontalAlign ?? defaultAlign;
-                    const decorations: string[] = [];
-                    if (st?.underline) decorations.push("underline");
-                    if (st?.strike) decorations.push("line-through");
-
-                    const safeHref = sanitizeHref(cell?.hyperlink);
-                    const gridBorder = showGridLines ? "1px solid #E2E8F0" : undefined;
-
-                    const stickyPosStyle: React.CSSProperties = {};
-                    if (isFrozenRow) stickyPosStyle.top = `${frozenTopPx[row]}px`;
-                    if (isFrozenCol) stickyPosStyle.left = `${frozenLeftPx[col]}px`;
-
-                    const effectiveBg = st?.fillColor;
-                    const cellColor = (() => {
-                      if (cell?.valueType === "error") return "#DC2626";
-                      if (safeHref) return "#2563EB";
-                      const fg = st?.color;
-                      if (fg && isLightColorHex(fg) && (!effectiveBg || isLightColorHex(effectiveBg))) {
-                        return "#0F172A";
-                      }
-                      return fg || "#0F172A";
-                    })();
-
-                    const cellStyle: React.CSSProperties = {
-                      ...stickyPosStyle,
-                      backgroundColor: effectiveBg || (isFrozenRow || isFrozenCol ? "#FFFFFF" : undefined),
-                      color: cellColor,
-                      fontWeight: st?.bold ? 700 : undefined,
-                      fontStyle: st?.italic ? "italic" : undefined,
-                      textDecoration: decorations.length > 0 ? decorations.join(" ") : undefined,
-                      fontFamily: st?.fontFamily || undefined,
-                      fontSize: st?.fontSizePt ? `${Math.round(st.fontSizePt * (96 / 72) * zoom)}px` : undefined,
-                      textAlign,
-                      verticalAlign: st?.verticalAlign ?? "middle",
-                      borderTop: st?.borders?.top ?? gridBorder,
-                      borderRight: st?.borders?.right ?? gridBorder,
-                      borderBottom: st?.borders?.bottom ?? gridBorder,
-                      borderLeft: st?.borders?.left ?? gridBorder,
-                    };
-
-                    const zClass =
-                      isFrozenRow && isFrozenCol
-                        ? "sticky z-25"
-                        : isFrozenRow || isFrozenCol
-                          ? "sticky z-10"
-                          : "relative";
-
-                    return (
-                      <td
-                        key={col}
-                        id={cellDomId(activeSheet.index, row, col)}
-                        data-cell-ref={cell?.ref ?? `${colIndexToLetters(col)}${row}`}
-                        colSpan={merge ? merge.endCol - merge.startCol + 1 : undefined}
-                        rowSpan={merge ? merge.endRow - merge.startRow + 1 : undefined}
-                        onClick={() => {
-                          setSelectedPos({ row, col });
-                          gridContainerRef.current?.focus({ preventScroll: true });
-                        }}
-                        style={cellStyle}
-                        className={cn(
-                          zClass,
-                          "px-1.5 py-0.5 cursor-cell leading-tight",
-                          st?.wrapText
-                            ? "whitespace-pre-wrap break-words"
-                            : "whitespace-nowrap overflow-hidden text-ellipsis",
-                          isSelected && "outline-2 -outline-offset-2 outline-emerald-600 z-20",
-                          !isSelected && isActiveMatch && "bg-amber-200/80 outline-1 -outline-offset-1 outline-amber-600",
-                          !isSelected && !isActiveMatch && isSearchHit && "bg-amber-100/70",
-                          isFrozenRowEdge && "border-b-2! border-b-emerald-500/60!",
-                          isFrozenColEdge && "border-e-2! border-e-emerald-500/60!",
-                        )}
-                        title={
-                          cell?.formula
-                            ? `=${cell.formula} → ${cell.formattedValue}`
-                            : cell?.formattedValue || undefined
-                        }
-                      >
-                        {cell?.valueType === "formula" && (
-                          <span
-                            aria-hidden
-                            className="pointer-events-none absolute top-0 right-0 border-t-[5px] border-s-[5px] border-t-emerald-500 border-s-transparent"
-                          />
-                        )}
-                        {cell?.valueType === "error" && (
-                          <span
-                            aria-hidden
-                            className="pointer-events-none absolute top-0 right-0 border-t-[5px] border-s-[5px] border-t-rose-500 border-s-transparent"
-                          />
-                        )}
-                        {safeHref ? (
-                          <a
-                            href={safeHref}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-0.5 underline hover:opacity-80"
-                          >
-                            <span>{cell?.formattedValue}</span>
-                            <ExternalLink className="size-2.5 shrink-0 opacity-70" />
-                          </a>
-                        ) : (
-                          cell?.formattedValue ?? ""
-                        )}
-                      </td>
-                    );
-                  })}
-                </tr>
-              );
-            })}
+            {frozenRowsList.map((row) => (
+              <XlsxSheetRow
+                key={row}
+                row={row}
+                sheetIndex={activeSheet.index}
+                rHeight={rowHeightScaled[row]}
+                isFrozenRow={true}
+                isFrozenRowEdge={activeSheet.frozenRows > 0 && row === activeSheet.frozenRows}
+                frozenTop={frozenTopPx[row]}
+                frozenCols={activeSheet.frozenCols}
+                frozenLeftPx={frozenLeftPx}
+                colIndices={colIndices}
+                cellMap={cellMap}
+                mergeAnchorMap={mergeAnchorMap}
+                mergeCoveredSet={mergeCoveredSet}
+                selectedCol={selectedPos.row === row ? selectedPos.col : null}
+                activeMatchCol={activeMatchCell?.row === row ? activeMatchCell.col : null}
+                searchHitCols={searchHitsByRow.get(row)}
+                showGridLines={showGridLines}
+                zoom={zoom}
+                onSelectCell={handleSelectCell}
+              />
+            ))}
+            {topSpacerPx > 0 && (
+              <tr aria-hidden="true" style={{ height: `${topSpacerPx}px` }}>
+                <td colSpan={colIndices.length + 1} className="p-0 border-0" />
+              </tr>
+            )}
+            {renderedNonFrozenRows.map((row) => (
+              <XlsxSheetRow
+                key={row}
+                row={row}
+                sheetIndex={activeSheet.index}
+                rHeight={rowHeightScaled[row]}
+                isFrozenRow={false}
+                isFrozenRowEdge={false}
+                frozenTop={undefined}
+                frozenCols={activeSheet.frozenCols}
+                frozenLeftPx={frozenLeftPx}
+                colIndices={colIndices}
+                cellMap={cellMap}
+                mergeAnchorMap={mergeAnchorMap}
+                mergeCoveredSet={mergeCoveredSet}
+                selectedCol={selectedPos.row === row ? selectedPos.col : null}
+                activeMatchCol={activeMatchCell?.row === row ? activeMatchCell.col : null}
+                searchHitCols={searchHitsByRow.get(row)}
+                showGridLines={showGridLines}
+                zoom={zoom}
+                onSelectCell={handleSelectCell}
+              />
+            ))}
+            {bottomSpacerPx > 0 && (
+              <tr aria-hidden="true" style={{ height: `${bottomSpacerPx}px` }}>
+                <td colSpan={colIndices.length + 1} className="p-0 border-0" />
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -672,6 +1012,9 @@ export function RealXlsxViewer({ view }: { view: RealXlsxView }) {
         </div>
 
         <div className="flex items-center gap-2 text-[11px] font-mono text-muted-foreground shrink-0">
+          {loadingSheetWindow && (
+            <span className="text-[10px] text-emerald-600 dark:text-emerald-400">Loading rows…</span>
+          )}
           {activeSheet.autoFilterRef && (
             <Badge variant="outline" className="text-[9px] font-mono h-5 px-1.5">
               Filter {activeSheet.autoFilterRef}

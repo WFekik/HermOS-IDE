@@ -1,13 +1,17 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import path from "path";
 import fs from "fs/promises";
-import { existsSync } from "fs";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { resolveWorkspace, ensureDefaultWorkspace, safePath } from "@/lib/workspace";
-import { parseOfficeRealView, extractOfficeText } from "@/lib/office/ooxml-viewer";
+import {
+  parseOfficeRealView,
+  extractPlainTextFromRealView,
+  sliceXlsxViewWindow,
+  extractXlsxSheetWindow,
+} from "@/lib/office/ooxml-viewer";
 import { inferOfficeDocType, type OfficeDocType } from "@/lib/office/types";
-import { apiError, unauthorized, ok, withErrorHandler } from "@/app/api/_lib/helpers";
+import { apiError, unauthorized, withErrorHandler } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
 
@@ -15,6 +19,7 @@ const OFFICE_EXTS = new Set([".pptx", ".docx", ".xlsx", ".xlsm", ".csv", ".tsv",
 const MAX_OFFICE_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_LIST_SCAN_FILES = 500;
 const MAX_LIST_RESULTS = 200;
+const STAT_BATCH_SIZE = 16;
 
 async function findOfficeFiles(
   dir: string,
@@ -22,15 +27,15 @@ async function findOfficeFiles(
   currentDepth = 0,
   state: { count: number } = { count: 0 },
 ): Promise<string[]> {
-  if (currentDepth > maxDepth || !existsSync(dir)) return [];
-  if (state.count >= MAX_LIST_SCAN_FILES) return [];
+  if (currentDepth > maxDepth || state.count >= MAX_LIST_SCAN_FILES) return [];
   const results: string[] = [];
+  const subdirs: string[] = [];
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (state.count >= MAX_LIST_SCAN_FILES) break;
       if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === ".git") continue;
-      // Skip symlinked dirs to avoid cycles / escapes outside the workspace.
+      // Skip symlinked entries to avoid cycles / escapes outside the workspace.
       try {
         if (entry.isSymbolicLink()) continue;
       } catch {
@@ -38,8 +43,7 @@ async function findOfficeFiles(
       }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        const sub = await findOfficeFiles(full, maxDepth, currentDepth + 1, state);
-        results.push(...sub);
+        subdirs.push(full);
       } else if (entry.isFile()) {
         state.count++;
         const ext = path.extname(entry.name).toLowerCase();
@@ -48,10 +52,48 @@ async function findOfficeFiles(
         }
       }
     }
+    if (subdirs.length > 0 && currentDepth < maxDepth && state.count < MAX_LIST_SCAN_FILES) {
+      const subResults = await Promise.all(
+        subdirs.map((sub) => findOfficeFiles(sub, maxDepth, currentDepth + 1, state)),
+      );
+      for (const sub of subResults) {
+        for (const file of sub) results.push(file);
+      }
+    }
   } catch {
     /* ignore read errors */
   }
   return results;
+}
+
+function jsonWithEtag(
+  body: unknown,
+  etag: string,
+  req: NextRequest,
+): Response {
+  const ifNoneMatch = req.headers.get("if-none-match");
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    return new NextResponse(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        "Cache-Control": "private, max-age=0, must-revalidate",
+      },
+    });
+  }
+  return NextResponse.json(body, {
+    status: 200,
+    headers: {
+      ETag: etag,
+      "Cache-Control": "private, max-age=0, must-revalidate",
+    },
+  });
+}
+
+function parseOptionalInt(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : undefined;
 }
 
 export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> => {
@@ -87,72 +129,134 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
       updatedAt: number;
     }> = [];
 
-    for (const file of absFiles) {
-      try {
-        const stat = await fs.stat(file);
-        const rel = path.relative(rootDir, file).replace(/\\/g, "/");
-        const type = inferOfficeDocType(file);
-
-        docs.push({
-          path: rel,
-          relPath: rel,
-          name: path.basename(file),
-          type,
-          size: stat.size,
-          updatedAt: Math.round(stat.mtimeMs),
-        });
-      } catch {
-        /* skip unreadable file */
+    for (let i = 0; i < absFiles.length; i += STAT_BATCH_SIZE) {
+      const batch = absFiles.slice(i, i + STAT_BATCH_SIZE);
+      const batchStats = await Promise.all(
+        batch.map(async (file) => {
+          try {
+            const stat = await fs.stat(file);
+            if (!stat.isFile()) return null;
+            const rel = path.relative(rootDir, file).replace(/\\/g, "/");
+            return {
+              path: rel,
+              relPath: rel,
+              name: path.basename(file),
+              type: inferOfficeDocType(file),
+              size: stat.size,
+              updatedAt: Math.round(stat.mtimeMs),
+            };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const item of batchStats) {
+        if (item) docs.push(item);
       }
     }
 
     // Sort by most recently updated first, cap results so polling stays O(1).
     docs.sort((a, b) => b.updatedAt - a.updatedAt);
-    return ok({ ok: true, documents: docs.slice(0, MAX_LIST_RESULTS) });
+    const limitedDocs = docs.slice(0, MAX_LIST_RESULTS);
+    const sig = limitedDocs.map((d) => `${d.path}:${d.size}:${d.updatedAt}`).join("|");
+    let hash = 2166136261;
+    for (let i = 0; i < sig.length; i++) {
+      hash ^= sig.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const listEtag = `W/"list-${limitedDocs.length}-${(hash >>> 0).toString(36)}"`;
+    return jsonWithEtag({ ok: true, documents: limitedDocs }, listEtag, req);
   }
 
-  // 2. Fetch specific document real OOXML/PDF view
+  // 2. Fetch specific document real OOXML/PDF view (or sheet window slice)
   if (!docPath) {
     return apiError("Missing document path parameter.", 400);
   }
 
   const abs = safePath(user.id, ws.name, docPath, ws.rootDir);
-  if (!abs || !existsSync(abs)) {
+  if (!abs) {
     return apiError("Document not found.", 404);
   }
 
-  const stat = await fs.stat(abs);
-  if (!stat.isFile()) {
+  const stat = await Promise.resolve(fs.stat(abs)).catch(() => null);
+  if (!stat || !stat.isFile()) {
     return apiError("Document not found.", 404);
   }
   if (stat.size > MAX_OFFICE_FILE_BYTES) {
     return apiError("Office file exceeds maximum preview size.", 413);
   }
+
+  const updatedAt = Math.round(stat.mtimeMs);
+  const sheetIndexParam = parseOptionalInt(searchParams.get("sheetIndex"));
+  const rowStartParam = parseOptionalInt(searchParams.get("rowStart"));
+  const rowEndParam = parseOptionalInt(searchParams.get("rowEnd"));
+  const windowSizeParam = parseOptionalInt(searchParams.get("windowSize"));
+  const windowedParam = searchParams.get("windowed") === "1";
+  const includeTextParam = searchParams.get("includeText") === "1";
+
+  if (action === "sheet-window") {
+    const sheetIdx = Math.max(0, sheetIndexParam ?? 0);
+    const rowStart = Math.max(1, rowStartParam ?? 1);
+    const rowEnd = Math.max(rowStart, rowEndParam ?? rowStart + 399);
+    const winEtag = `W/"win-${stat.size.toString(36)}-${updatedAt.toString(36)}-${sheetIdx}-${rowStart}-${rowEnd}"`;
+    if (req.headers.get("if-none-match") === winEtag) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: { ETag: winEtag, "Cache-Control": "private, max-age=0, must-revalidate" },
+      });
+    }
+
+    const realView = await parseOfficeRealView(abs);
+    if (realView.kind !== "xlsx") {
+      return apiError("Sheet windowing is only supported for spreadsheets.", 400);
+    }
+    const slice = extractXlsxSheetWindow(realView, sheetIdx, rowStart, rowEnd);
+    return jsonWithEtag({ ok: true, ...slice }, winEtag, req);
+  }
+
+  const docEtag = `W/"doc-${stat.size.toString(36)}-${updatedAt.toString(36)}-${windowedParam ? "w1" : "w0"}-${sheetIndexParam ?? ""}-${rowStartParam ?? ""}-${rowEndParam ?? ""}-${includeTextParam ? "t1" : "t0"}"`;
+  if (req.headers.get("if-none-match") === docEtag) {
+    return new NextResponse(null, {
+      status: 304,
+      headers: { ETag: docEtag, "Cache-Control": "private, max-age=0, must-revalidate" },
+    });
+  }
+
   const type = inferOfficeDocType(abs);
   const rel = path.relative(rootDir, abs).replace(/\\/g, "/");
 
-  const realView = await parseOfficeRealView(abs);
+  const parsedView = await parseOfficeRealView(abs);
+  const realView =
+    windowedParam && parsedView.kind === "xlsx"
+      ? sliceXlsxViewWindow(parsedView, {
+          sheetIndex: sheetIndexParam,
+          rowStart: rowStartParam,
+          rowEnd: rowEndParam,
+          windowSize: windowSizeParam,
+        })
+      : parsedView;
 
   let fallbackText: string | undefined;
-  if (realView.kind === "pdf" && realView.extractedText) {
+  if (realView.kind === "pdf" || realView.kind === "error") {
     fallbackText = realView.extractedText;
-  } else if (realView.kind === "error" && realView.extractedText) {
-    fallbackText = realView.extractedText;
-  } else {
-    const extracted = await extractOfficeText(abs);
-    fallbackText = extracted.text;
+  } else if (includeTextParam) {
+    fallbackText = extractPlainTextFromRealView(parsedView);
   }
 
-  return ok({
-    ok: true,
-    document: {
-      path: rel,
-      name: path.basename(abs),
-      type,
-      size: stat.size,
-      updatedAt: Math.round(stat.mtimeMs),
-      fallbackText,
-      realView,
+  return jsonWithEtag(
+    {
+      ok: true,
+      document: {
+        path: rel,
+        name: path.basename(abs),
+        type,
+        size: stat.size,
+        updatedAt,
+        ...(fallbackText !== undefined ? { fallbackText } : {}),
+        realView,
+      },
     },
-  });
+    docEtag,
+    req,
+  );
 });

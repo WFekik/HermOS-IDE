@@ -127,4 +127,37 @@ describe("/api/office/file", () => {
     const res = await GET(req);
     expect(res.status).toBe(404);
   });
+
+  it("supports ETag 304 conditional requests and HTTP Range 206 partial content for PDFs", async () => {
+    const firstRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=report.pdf"),
+    );
+    expect(firstRes.status).toBe(200);
+    const etag = firstRes.headers.get("etag");
+    expect(etag).toBeTruthy();
+    expect(firstRes.headers.get("accept-ranges")).toBe("bytes");
+
+    const notModRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=report.pdf", {
+        headers: { "if-none-match": etag! },
+      }),
+    );
+    expect(notModRes.status).toBe(304);
+
+    const rangeRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=report.pdf", {
+        headers: { range: "bytes=0-3" },
+      }),
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("content-range")).toMatch(/^bytes 0-3\/\d+$/);
+    expect(Buffer.from(await rangeRes.arrayBuffer()).toString("utf8")).toBe("%PDF");
+
+    const badRangeRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=report.pdf", {
+        headers: { range: "bytes=99999-100000" },
+      }),
+    );
+    expect(badRangeRes.status).toBe(416);
+  });
 });

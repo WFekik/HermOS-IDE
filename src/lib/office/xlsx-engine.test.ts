@@ -10,6 +10,8 @@ import {
   evaluateSheetFormulas,
   formatExcelValue,
   editXlsxWorkbook,
+  sliceXlsxViewWindow,
+  extractXlsxSheetWindow,
   type XlsxSheetView,
 } from "./xlsx-engine";
 
@@ -392,5 +394,39 @@ describe("xlsx-engine", () => {
         { type: "sort_range", sheet: "Measurements", range: "A5:C7", byColumn: "A" },
       ]),
     ).rejects.toThrow(/intersects merged cells/i);
+  });
+
+  it("caps huge CSV parsing early and slices large workbooks into bounded row windows", () => {
+    const lines = ["id,name,amount"];
+    for (let i = 1; i <= 12000; i++) {
+      lines.push(`${i},Item ${i},${i * 1.5}`);
+    }
+    const bigCsv = Buffer.from(lines.join("\n"), "utf8");
+    const t0 = performance.now();
+    const parsed = parseDelimitedSpreadsheet(bigCsv);
+    const elapsedMs = performance.now() - t0;
+
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.sheets[0].rowCount).toBe(5000);
+    expect(elapsedMs).toBeLessThan(1500);
+
+    const windowed = sliceXlsxViewWindow(parsed, {
+      sheetIndex: 0,
+      rowStart: 1,
+      rowEnd: 200,
+    });
+    expect(windowed.sheets[0].window).toMatchObject({
+      rowStart: 1,
+      rowEnd: 200,
+      totalRows: 5000,
+      hasMore: true,
+    });
+    expect(windowed.sheets[0].cells.every((c) => c.row <= 200)).toBe(true);
+
+    const nextSlice = extractXlsxSheetWindow(parsed, 0, 201, 400);
+    expect(nextSlice.rowStart).toBe(201);
+    expect(nextSlice.rowEnd).toBe(400);
+    expect(nextSlice.hasMore).toBe(true);
+    expect(nextSlice.cells.every((c) => c.row >= 201 && c.row <= 400)).toBe(true);
   });
 });

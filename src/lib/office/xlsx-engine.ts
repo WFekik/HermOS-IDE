@@ -20,6 +20,7 @@ import {
   inferRasterDimensionsPx,
   loadSafeMediaDataUri,
   normalizeHex6,
+  notifyOfficeFileMutated,
   numAttr,
   parseBoolProp,
   parseCoreProps,
@@ -106,6 +107,14 @@ export interface XlsxImageView {
   dataUri?: string;
 }
 
+export interface XlsxSheetWindow {
+  rowStart: number;
+  rowEnd: number;
+  totalRows: number;
+  hasMore: boolean;
+  deferred?: boolean;
+}
+
 export interface XlsxSheetView {
   name: string;
   index: number;
@@ -125,6 +134,7 @@ export interface XlsxSheetView {
   hiddenRows: number[];
   merges: XlsxMergeRange[];
   cells: XlsxCellView[];
+  window?: XlsxSheetWindow;
   charts?: XlsxChartView[];
   images?: XlsxImageView[];
 }
@@ -455,9 +465,25 @@ export function resolveNumFmtAlias(numFmt: string | undefined): string | undefin
 // Cell Reference & Range Helpers
 // ---------------------------------------------------------------------------
 
+const COL_LETTERS_CACHE_LIMIT = 1024;
+const COL_LETTERS_CACHE: string[] = [""];
+for (let c = 1; c <= COL_LETTERS_CACHE_LIMIT; c++) {
+  let n = c;
+  let res = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    res = String.fromCharCode(65 + rem) + res;
+    n = Math.floor((n - 1) / 26);
+  }
+  COL_LETTERS_CACHE.push(res);
+}
+
 export function colIndexToLetters(col: number): string {
-  let n = Math.floor(col);
-  if (n < 1) n = 1;
+  const idx = Math.floor(col);
+  if (idx >= 1 && idx <= COL_LETTERS_CACHE_LIMIT) {
+    return COL_LETTERS_CACHE[idx];
+  }
+  let n = Math.max(1, idx);
   let res = "";
   while (n > 0) {
     const rem = (n - 1) % 26;
@@ -483,17 +509,56 @@ export function parseCellRef(ref: string): {
   absCol: boolean;
   absRow: boolean;
 } | null {
-  const m = /^\s*(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})\s*$/.exec(ref);
-  if (!m) return null;
-  const col = colLettersToIndex(m[2]);
-  const row = Number.parseInt(m[4], 10);
-  if (col < 1 || row < 1) return null;
-  return {
-    row,
-    col,
-    absCol: m[1] === "$",
-    absRow: m[3] === "$",
-  };
+  const len = ref.length;
+  let i = 0;
+  while (i < len && ref.charCodeAt(i) <= 32) i++;
+  let end = len;
+  while (end > i && ref.charCodeAt(end - 1) <= 32) end--;
+  if (i >= end) return null;
+
+  let absCol = false;
+  if (ref.charCodeAt(i) === 36) {
+    absCol = true;
+    i++;
+  }
+  let col = 0;
+  let letterCount = 0;
+  while (i < end && letterCount < 3) {
+    const code = ref.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      col = col * 26 + (code - 64);
+      letterCount++;
+      i++;
+    } else if (code >= 97 && code <= 122) {
+      col = col * 26 + (code - 96);
+      letterCount++;
+      i++;
+    } else {
+      break;
+    }
+  }
+  if (letterCount === 0 || col < 1) return null;
+
+  let absRow = false;
+  if (i < end && ref.charCodeAt(i) === 36) {
+    absRow = true;
+    i++;
+  }
+  let row = 0;
+  let digitCount = 0;
+  while (i < end && digitCount < 7) {
+    const code = ref.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      row = row * 10 + (code - 48);
+      digitCount++;
+      i++;
+    } else {
+      return null;
+    }
+  }
+  if (i !== end || digitCount === 0 || row < 1) return null;
+
+  return { row, col, absCol, absRow };
 }
 
 export function formatCellRef(row: number, col: number): string {
@@ -548,17 +613,27 @@ function stripFmtLiteralsAndCodes(numFmt: string): string {
     .replace(/\\./g, "");
 }
 
+const DATE_FMT_CACHE = new Map<string, boolean>();
+
 export function isDateNumFmt(numFmt: string | undefined): boolean {
   if (!numFmt) return false;
+  const cached = DATE_FMT_CACHE.get(numFmt);
+  if (cached !== undefined) return cached;
   const firstSection = numFmt.split(";")[0] ?? numFmt;
   const stripped = stripFmtLiteralsAndCodes(firstSection);
-  if (stripped.toLowerCase() === "general") return false;
-  if (/[#0?%]/.test(stripped) && !/[yd]/i.test(stripped) && !/mm/i.test(stripped) && !/:/.test(stripped)) {
-    return false;
+  let isDate = false;
+  if (stripped.toLowerCase() !== "general") {
+    if (/[#0?%]/.test(stripped) && !/[yd]/i.test(stripped) && !/mm/i.test(stripped) && !/:/.test(stripped)) {
+      isDate = false;
+    } else {
+      isDate = /(?:y{2,4}|d{1,4}|h{1,2}|s{1,2}|mm(?:[-/.\s]|$)|(?:^|[-/.\s])m{1,5}(?:[-/.\s]|$))/i.test(
+        stripped,
+      );
+    }
   }
-  return /(?:y{2,4}|d{1,4}|h{1,2}|s{1,2}|mm(?:[-/.\s]|$)|(?:^|[-/.\s])m{1,5}(?:[-/.\s]|$))/i.test(
-    stripped,
-  );
+  if (DATE_FMT_CACHE.size >= 512) DATE_FMT_CACHE.clear();
+  DATE_FMT_CACHE.set(numFmt, isDate);
+  return isDate;
 }
 
 export function excelSerialToDate(serial: number): Date {
@@ -671,6 +746,83 @@ function addGroupingCommas(intStr: string): string {
   return intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
+interface ParsedSectionFmt {
+  activeFmt: string;
+  isDate: boolean;
+  isSci: boolean;
+  sciDecimals: number;
+  isPercent: boolean;
+  maxDecimals: number;
+  minDecimals: number;
+  hasComma: boolean;
+  currencyPrefix: string;
+  unitSuffix: string;
+  wrapsParens: boolean;
+  hasExplicitMinus: boolean;
+}
+
+const SECTION_FMT_CACHE = new Map<string, ParsedSectionFmt>();
+
+function getParsedSectionFmt(activeFmt: string, useAbsForNeg: boolean): ParsedSectionFmt {
+  const key = `${useAbsForNeg ? "1" : "0"}:${activeFmt}`;
+  const cached = SECTION_FMT_CACHE.get(key);
+  if (cached) return cached;
+
+  const isDate = isDateNumFmt(activeFmt);
+  let isSci = false;
+  let sciDecimals = 2;
+  let isPercent = false;
+  let maxDecimals = 0;
+  let minDecimals = 0;
+  let hasComma = false;
+  let currencyPrefix = "";
+  let unitSuffix = "";
+  let wrapsParens = false;
+  let hasExplicitMinus = false;
+
+  if (!isDate) {
+    const clean = stripFmtLiteralsAndCodes(activeFmt);
+    if (/E\+/i.test(activeFmt)) {
+      isSci = true;
+      const dotMatch = /\.([0#]+)/.exec(clean);
+      sciDecimals = dotMatch ? dotMatch[1].length : 2;
+    } else {
+      isPercent = clean.includes("%");
+      const decMatch = /\.([0#]+)/.exec(clean);
+      const decPattern = decMatch ? decMatch[1] : "";
+      maxDecimals = decPattern.length;
+      for (let i = 0; i < decPattern.length; i++) {
+        if (decPattern[i] === "0") minDecimals++;
+      }
+      hasComma = clean.includes(",");
+      const currencyMatch = /([$€£¥])/.exec(activeFmt);
+      currencyPrefix = currencyMatch ? currencyMatch[1] : "";
+      const suffixMatch = /[0#]\s*"([^"]+)"\s*$/.exec(activeFmt);
+      unitSuffix = suffixMatch ? suffixMatch[1] : "";
+      wrapsParens = useAbsForNeg && activeFmt.includes("(");
+      hasExplicitMinus = useAbsForNeg && activeFmt.includes("-");
+    }
+  }
+
+  const parsed: ParsedSectionFmt = {
+    activeFmt,
+    isDate,
+    isSci,
+    sciDecimals,
+    isPercent,
+    maxDecimals,
+    minDecimals,
+    hasComma,
+    currencyPrefix,
+    unitSuffix,
+    wrapsParens,
+    hasExplicitMinus,
+  };
+  if (SECTION_FMT_CACHE.size >= 512) SECTION_FMT_CACHE.clear();
+  SECTION_FMT_CACHE.set(key, parsed);
+  return parsed;
+}
+
 export function formatExcelValue(
   val: string | number | boolean | null | undefined,
   numFmt?: string,
@@ -681,72 +833,57 @@ export function formatExcelValue(
   if (!Number.isFinite(val)) return String(val);
 
   const fmt = resolveNumFmtAlias(numFmt);
-  if (!fmt || fmt.toLowerCase() === "general" || fmt === "@") {
+  if (!fmt || fmt === "General" || fmt === "general" || fmt === "@") {
     return Number.isInteger(val) ? String(val) : String(Number(val.toPrecision(12)));
   }
 
   // Pick section based on sign if multiple `;` sections exist
-  const sections = fmt.split(";");
-  let activeFmt = sections[0] ?? fmt;
+  let activeFmt = fmt;
   let useAbsForNeg = false;
-  if (val < 0 && sections.length >= 2 && sections[1]) {
-    activeFmt = sections[1];
-    useAbsForNeg = true;
-  } else if (val === 0 && sections.length >= 3 && sections[2]) {
-    activeFmt = sections[2];
+  if (fmt.includes(";")) {
+    const sections = fmt.split(";");
+    activeFmt = sections[0] ?? fmt;
+    if (val < 0 && sections.length >= 2 && sections[1]) {
+      activeFmt = sections[1];
+      useAbsForNeg = true;
+    } else if (val === 0 && sections.length >= 3 && sections[2]) {
+      activeFmt = sections[2];
+    }
   }
 
-  if (isDateNumFmt(activeFmt)) {
+  const spec = getParsedSectionFmt(activeFmt, useAbsForNeg);
+  if (spec.isDate) {
     return formatExcelDate(val, activeFmt);
   }
 
-  // Scientific notation
-  if (/E\+/i.test(activeFmt)) {
-    const clean = stripFmtLiteralsAndCodes(activeFmt);
-    const dotMatch = /\.([0#]+)/.exec(clean);
-    const decimals = dotMatch ? dotMatch[1].length : 2;
-    return val.toExponential(decimals).replace(/e\+?(-?\d+)$/i, (_, exp) => {
+  if (spec.isSci) {
+    return val.toExponential(spec.sciDecimals).replace(/e\+?(-?\d+)$/i, (_, exp) => {
       const n = Number(exp);
       return `E${n >= 0 ? "+" : "-"}${String(Math.abs(n)).padStart(2, "0")}`;
     });
   }
 
-  const clean = stripFmtLiteralsAndCodes(activeFmt);
-  const isPercent = clean.includes("%");
-  const scaled = (useAbsForNeg ? Math.abs(val) : val) * (isPercent ? 100 : 1);
-
-  const decMatch = /\.([0#]+)/.exec(clean);
-  const decPattern = decMatch ? decMatch[1] : "";
-  const maxDecimals = decPattern.length;
-  const minDecimals = (decPattern.match(/0/g) ?? []).length;
-  const hasComma = clean.includes(",");
-
-  const fixed = Math.abs(scaled).toFixed(maxDecimals);
-  const [intPart, rawFrac] = fixed.split(".");
-  let fracPart = rawFrac;
-  if (fracPart !== undefined && maxDecimals > minDecimals) {
-    let trimmed = fracPart;
-    while (trimmed.length > minDecimals && trimmed.endsWith("0")) {
-      trimmed = trimmed.slice(0, -1);
+  const scaled = (useAbsForNeg ? Math.abs(val) : val) * (spec.isPercent ? 100 : 1);
+  const fixed = Math.abs(scaled).toFixed(spec.maxDecimals);
+  const dotIdx = fixed.indexOf(".");
+  const intPart = dotIdx >= 0 ? fixed.slice(0, dotIdx) : fixed;
+  let fracPart = dotIdx >= 0 ? fixed.slice(dotIdx + 1) : undefined;
+  if (fracPart !== undefined && spec.maxDecimals > spec.minDecimals) {
+    let end = fracPart.length;
+    while (end > spec.minDecimals && fracPart.charCodeAt(end - 1) === 48) {
+      end--;
     }
-    fracPart = trimmed;
+    fracPart = end === fracPart.length ? fracPart : fracPart.slice(0, end);
   }
-  const formattedInt = hasComma ? addGroupingCommas(intPart) : intPart;
+  const formattedInt = spec.hasComma ? addGroupingCommas(intPart) : intPart;
   const numStr = fracPart && fracPart.length > 0 ? `${formattedInt}.${fracPart}` : formattedInt;
 
-  // Detect currency symbol (e.g., $, €, £, ¥) and trailing quoted unit suffix
-  const currencyMatch = /([$€£¥])/.exec(activeFmt);
-  const currencyPrefix = currencyMatch ? currencyMatch[1] : "";
-  const suffixMatch = /[0#]\s*"([^"]+)"\s*$/.exec(activeFmt);
-  const unitSuffix = suffixMatch ? suffixMatch[1] : "";
-  const wrapsParens = useAbsForNeg && /\(/.test(activeFmt);
-  const pctSuffix = isPercent ? "%" : unitSuffix;
-
-  if (val < 0 && wrapsParens) {
-    return `(${currencyPrefix}${numStr}${pctSuffix})`;
+  const pctSuffix = spec.isPercent ? "%" : spec.unitSuffix;
+  if (val < 0 && spec.wrapsParens) {
+    return `(${spec.currencyPrefix}${numStr}${pctSuffix})`;
   }
-  const sign = val < 0 && !useAbsForNeg ? "-" : val < 0 && useAbsForNeg && activeFmt.includes("-") ? "-" : "";
-  return `${sign}${currencyPrefix}${numStr}${pctSuffix}`;
+  const sign = val < 0 && (!useAbsForNeg || spec.hasExplicitMinus) ? "-" : "";
+  return `${sign}${spec.currencyPrefix}${numStr}${pctSuffix}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +952,7 @@ function parseExcelBorderSide(
 interface ParsedStylesTable {
   cellStyles: XlsxCellStyle[];
   isDateStyle: boolean[];
+  hasStyle: boolean[];
 }
 
 function parseSpreadsheetStyles(
@@ -822,9 +960,9 @@ function parseSpreadsheetStyles(
   themeColors: Record<string, string>,
 ): ParsedStylesTable {
   const xml = readZipEntryText(zip, "xl/styles.xml");
-  if (!xml) return { cellStyles: [], isDateStyle: [] };
+  if (!xml) return { cellStyles: [], isDateStyle: [], hasStyle: [] };
   const doc = parseXml(xml);
-  if (!doc) return { cellStyles: [], isDateStyle: [] };
+  if (!doc) return { cellStyles: [], isDateStyle: [], hasStyle: [] };
 
   const numFmtsMap = new Map<number, string>();
   const numFmtsNode = firstChild(doc, "numFmts");
@@ -886,6 +1024,7 @@ function parseSpreadsheetStyles(
 
   const cellStyles: XlsxCellStyle[] = [];
   const isDateStyle: boolean[] = [];
+  const hasStyle: boolean[] = [];
 
   for (const xf of childElements(firstChild(doc, "cellXfs"), "xf")) {
     const fontId = numAttr(xf, "fontId") ?? 0;
@@ -924,9 +1063,10 @@ function parseSpreadsheetStyles(
     };
     cellStyles.push(style);
     isDateStyle.push(isDateNumFmt(numFmt));
+    hasStyle.push(Object.keys(style).length > 0);
   }
 
-  return { cellStyles, isDateStyle };
+  return { cellStyles, isDateStyle, hasStyle };
 }
 
 function parseSharedStrings(zip: AdmZip): string[] {
@@ -2281,7 +2421,7 @@ export function parseXlsxBuffer(
     : { ...DEFAULT_THEME_COLORS };
 
   const sharedStrings = parseSharedStrings(zip);
-  const { cellStyles, isDateStyle } = parseSpreadsheetStyles(zip, themeColors);
+  const { cellStyles, isDateStyle, hasStyle } = parseSpreadsheetStyles(zip, themeColors);
   const mediaState: MediaLoaderState = { cache: new Map(), count: 0 };
 
   const wbView = firstChild(firstChild(wbDoc, "bookViews"), "workbookView");
@@ -2432,6 +2572,7 @@ export function parseXlsxBuffer(
 
         const sAttr = numAttr(cEl, "s");
         const style = sAttr !== undefined ? cellStyles[sAttr] : undefined;
+        const styleNonEmpty = sAttr !== undefined ? Boolean(hasStyle[sAttr]) : false;
         const isDateFmtCell = sAttr !== undefined ? Boolean(isDateStyle[sAttr]) : false;
 
         const tAttr = attrVal(cEl, "t") || "";
@@ -2521,7 +2662,7 @@ export function parseXlsxBuffer(
             ...(formula ? { formula } : {}),
             ...(evaluatedValue !== undefined ? { evaluatedValue } : {}),
             formattedValue,
-            ...(style && Object.keys(style).length > 0 ? { style } : {}),
+            ...(styleNonEmpty ? { style } : {}),
             ...(hyperlink ? { hyperlink } : {}),
           });
         }
@@ -2673,53 +2814,81 @@ function detectDelimiter(text: string): "," | "\t" | ";" {
   return ",";
 }
 
-export function parseCsvRows(text: string, delimiter: string): string[][] {
+export function parseCsvRows(text: string, delimiter: string, maxRows?: number): string[][] {
   const rows: string[][] = [];
   let currentRow: string[] = [];
   let field = "";
   let inQuotes = false;
   let i = 0;
+  const len = text.length;
+  const delimCode = delimiter.charCodeAt(0);
 
-  while (i < text.length) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"' && text[i + 1] === '"') {
-        field += '"';
-        i += 2;
-      } else if (ch === '"') {
-        inQuotes = false;
-        i++;
-      } else {
-        field += ch;
-        i++;
-      }
-    } else {
-      if (ch === '"' && field.length === 0) {
-        inQuotes = true;
-        i++;
-      } else if (ch === delimiter) {
-        currentRow.push(field);
-        field = "";
-        i++;
-      } else if (ch === "\r" && text[i + 1] === "\n") {
-        currentRow.push(field);
-        rows.push(currentRow);
-        currentRow = [];
-        field = "";
-        i += 2;
-      } else if (ch === "\n" || ch === "\r") {
-        currentRow.push(field);
-        rows.push(currentRow);
-        currentRow = [];
-        field = "";
-        i++;
-      } else {
-        field += ch;
-        i++;
-      }
+  while (i < len) {
+    if (maxRows !== undefined && rows.length >= maxRows) {
+      return rows;
     }
+
+    if (inQuotes) {
+      const qIdx = text.indexOf('"', i);
+      if (qIdx < 0) {
+        field += text.slice(i);
+        i = len;
+        break;
+      }
+      if (qIdx > i) {
+        field += text.slice(i, qIdx);
+      }
+      if (text.charCodeAt(qIdx + 1) === 34) {
+        field += '"';
+        i = qIdx + 2;
+      } else {
+        inQuotes = false;
+        i = qIdx + 1;
+      }
+      continue;
+    }
+
+    const code = text.charCodeAt(i);
+    if (code === 34 && field.length === 0) {
+      inQuotes = true;
+      i++;
+      continue;
+    }
+    if (code === delimCode) {
+      currentRow.push(field);
+      field = "";
+      i++;
+      continue;
+    }
+    if (code === 13) {
+      currentRow.push(field);
+      rows.push(currentRow);
+      currentRow = [];
+      field = "";
+      i += text.charCodeAt(i + 1) === 10 ? 2 : 1;
+      continue;
+    }
+    if (code === 10) {
+      currentRow.push(field);
+      rows.push(currentRow);
+      currentRow = [];
+      field = "";
+      i++;
+      continue;
+    }
+
+    // Scan contiguous unquoted run up to delimiter or newline
+    const runStart = i;
+    i++;
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c === delimCode || c === 10 || c === 13) break;
+      i++;
+    }
+    field += text.slice(runStart, i);
   }
-  if (field.length > 0 || currentRow.length > 0) {
+
+  if ((maxRows === undefined || rows.length < maxRows) && (field.length > 0 || currentRow.length > 0)) {
     currentRow.push(field);
     rows.push(currentRow);
   }
@@ -2763,10 +2932,10 @@ export function parseDelimitedSpreadsheet(
   let text = buf.toString("utf8");
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   const delimiter = delimiterHint ?? detectDelimiter(text);
-  const parsedRows = parseCsvRows(text, delimiter);
+  const parsedRows = parseCsvRows(text, delimiter, MAX_ROWS_PER_SHEET + 1);
 
   let truncated = parsedRows.length > MAX_ROWS_PER_SHEET;
-  const limitedRows = parsedRows.slice(0, MAX_ROWS_PER_SHEET);
+  const limitedRows = truncated ? parsedRows.slice(0, MAX_ROWS_PER_SHEET) : parsedRows;
   const cells: XlsxCellView[] = [];
   let maxCol = 0;
 
@@ -2807,16 +2976,7 @@ export function parseDelimitedSpreadsheet(
   };
 }
 
-export async function extractSpreadsheetText(
-  absPath: string,
-): Promise<{ type: "xlsx" | "csv"; text: string }> {
-  const ext = path.extname(absPath).toLowerCase();
-  const buf = await fs.readFile(absPath);
-  const isDelimited = ext === ".csv" || ext === ".tsv";
-  const view = isDelimited
-    ? parseDelimitedSpreadsheet(buf, ext === ".tsv" ? "\t" : undefined)
-    : parseXlsxBuffer(buf, ext === ".xlsm" ? ".xlsm" : ".xlsx");
-
+export function formatSpreadsheetTextFromView(view: RealXlsxView): string {
   const blocks: string[] = [];
   for (const sheet of view.sheets) {
     const cellMap = new Map<string, XlsxCellView>();
@@ -2844,7 +3004,129 @@ export async function extractSpreadsheetText(
   if (out.length > 50_000) {
     out = out.slice(0, 50_000) + "\n…[content truncated]";
   }
-  return { type: isDelimited ? "csv" : "xlsx", text: out };
+  return out;
+}
+
+export async function extractSpreadsheetText(
+  absPath: string,
+): Promise<{ type: "xlsx" | "csv"; text: string }> {
+  const ext = path.extname(absPath).toLowerCase();
+  const buf = await fs.readFile(absPath);
+  const isDelimited = ext === ".csv" || ext === ".tsv";
+  const view = isDelimited
+    ? parseDelimitedSpreadsheet(buf, ext === ".tsv" ? "\t" : undefined)
+    : parseXlsxBuffer(buf, ext === ".xlsm" ? ".xlsm" : ".xlsx");
+
+  return {
+    type: isDelimited ? "csv" : "xlsx",
+    text: formatSpreadsheetTextFromView(view),
+  };
+}
+
+export interface XlsxWindowOptions {
+  sheetIndex?: number;
+  rowStart?: number;
+  rowEnd?: number;
+  windowSize?: number;
+  thresholdCells?: number;
+  thresholdRows?: number;
+}
+
+/**
+ * Slices a parsed workbook view into a bounded active-sheet row window when the
+ * workbook exceeds size thresholds, keeping small spreadsheets unwindowed.
+ */
+export function sliceXlsxViewWindow(
+  view: RealXlsxView,
+  options: XlsxWindowOptions = {},
+): RealXlsxView {
+  const thresholdCells = options.thresholdCells ?? 1500;
+  const thresholdRows = options.thresholdRows ?? 400;
+  let totalCells = 0;
+  let maxRows = 0;
+  for (const s of view.sheets) {
+    totalCells += s.cells.length;
+    if (s.rowCount > maxRows) maxRows = s.rowCount;
+  }
+  if (totalCells <= thresholdCells && maxRows <= thresholdRows && options.sheetIndex === undefined) {
+    return view;
+  }
+
+  const windowSize = Math.max(50, Math.min(2000, options.windowSize ?? 400));
+  const targetIdx =
+    options.sheetIndex !== undefined
+      ? Math.max(0, Math.min(options.sheetIndex, Math.max(0, view.sheets.length - 1)))
+      : view.activeSheetIndex;
+  const rowStart = Math.max(1, options.rowStart ?? 1);
+  const rowEnd = Math.max(rowStart, options.rowEnd ?? rowStart + windowSize - 1);
+
+  return {
+    ...view,
+    sheets: view.sheets.map((sheet, idx) => {
+      if (idx !== targetIdx) {
+        return {
+          ...sheet,
+          cells: [],
+          window: {
+            rowStart: 0,
+            rowEnd: 0,
+            totalRows: sheet.rowCount,
+            hasMore: sheet.rowCount > 0,
+            deferred: true,
+          },
+        };
+      }
+      const clampedEnd = Math.min(Math.max(rowEnd, sheet.frozenRows), Math.max(sheet.rowCount, rowEnd));
+      const windowedCells = sheet.cells.filter(
+        (c) => c.row <= sheet.frozenRows || (c.row >= rowStart && c.row <= clampedEnd),
+      );
+      return {
+        ...sheet,
+        cells: windowedCells,
+        window: {
+          rowStart,
+          rowEnd: Math.min(clampedEnd, sheet.rowCount),
+          totalRows: sheet.rowCount,
+          hasMore: clampedEnd < sheet.rowCount,
+          deferred: false,
+        },
+      };
+    }),
+  };
+}
+
+export function extractXlsxSheetWindow(
+  view: RealXlsxView,
+  sheetIndex: number,
+  rowStart: number,
+  rowEnd: number,
+): {
+  sheetIndex: number;
+  rowStart: number;
+  rowEnd: number;
+  totalRows: number;
+  hasMore: boolean;
+  cells: XlsxCellView[];
+} {
+  const sheet =
+    view.sheets.find((s) => s.index === sheetIndex) ??
+    view.sheets[Math.max(0, Math.min(sheetIndex, view.sheets.length - 1))];
+  if (!sheet) {
+    return { sheetIndex, rowStart: 1, rowEnd: 0, totalRows: 0, hasMore: false, cells: [] };
+  }
+  const safeStart = Math.max(1, rowStart);
+  const safeEnd = Math.max(safeStart, rowEnd);
+  const cells = sheet.cells.filter(
+    (c) => c.row <= sheet.frozenRows || (c.row >= safeStart && c.row <= safeEnd),
+  );
+  return {
+    sheetIndex: sheet.index,
+    rowStart: safeStart,
+    rowEnd: Math.min(safeEnd, sheet.rowCount),
+    totalRows: sheet.rowCount,
+    hasMore: safeEnd < sheet.rowCount,
+    cells,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -4742,6 +5024,7 @@ export async function editXlsxWorkbook(
     const delim = ext === ".tsv" ? "\t" : ",";
     const textOut = serializeCsvText(sheets[0], delim);
     await fs.writeFile(absPath, textOut, "utf8");
+    notifyOfficeFileMutated(absPath);
   } else {
     const zip = existingZip ?? new AdmZip();
     const isMacro = ext === ".xlsm";
@@ -5104,6 +5387,7 @@ export async function editXlsxWorkbook(
     zip.addFile("xl/workbook.xml", Buffer.from(wbXml, "utf8"));
 
     await fs.writeFile(absPath, zip.toBuffer());
+    notifyOfficeFileMutated(absPath);
   }
 
   const finalView = toViewSheets(sheets);

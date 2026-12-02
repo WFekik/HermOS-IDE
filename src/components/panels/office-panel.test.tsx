@@ -2,7 +2,7 @@
 import * as React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, cleanup, waitFor, fireEvent, act } from "@testing-library/react";
-import { OfficePanel } from "./office-panel";
+import { OfficePanel, clearOfficePanelCache } from "./office-panel";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet } from "@/lib/api-client";
 
@@ -38,6 +38,7 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     watchHandlers.clear();
+    clearOfficePanelCache();
     useAppStore.setState({
       activeOfficePath: null,
       officeRefreshNonce: 0,
@@ -774,5 +775,105 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
     expect(screen.getByText("BadLink").tagName).toBe("SPAN");
     expect(screen.getByRole("link", { name: "GoodLink" }).getAttribute("href")).toBe("https://example.com");
     expect(screen.queryByAltText("bad-img")).toBeNull();
+  });
+
+  it("caches loaded documents across tab switches and virtualizes large spreadsheets", async () => {
+    const bigCells = Array.from({ length: 1500 }, (_, i) => ({
+      row: i + 1,
+      col: 1,
+      ref: `A${i + 1}`,
+      raw: `BigRow-${i + 1}`,
+      valueType: "string" as const,
+      formattedValue: `BigRow-${i + 1}`,
+    }));
+    let bigSheetFetchCount = 0;
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.includes("action=list")) return { ok: true, documents: [] };
+      if (url.includes("big.xlsx")) {
+        bigSheetFetchCount++;
+        return {
+          ok: true,
+          document: {
+            path: "big.xlsx",
+            name: "big.xlsx",
+            type: "spreadsheet",
+            size: 10240,
+            updatedAt: 1_700_000_000_000,
+            realView: {
+              kind: "xlsx",
+              format: "xlsx",
+              title: "Large Sheet",
+              activeSheetIndex: 0,
+              sheets: [
+                {
+                  name: "Data",
+                  index: 0,
+                  state: "visible",
+                  rowCount: 1500,
+                  colCount: 2,
+                  formulaCount: 0,
+                  showGridLines: true,
+                  frozenRows: 0,
+                  frozenCols: 0,
+                  colWidthsPx: {},
+                  rowHeightsPx: {},
+                  hiddenRows: [],
+                  merges: [],
+                  cells: bigCells,
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        document: {
+          path: "small.docx",
+          name: "small.docx",
+          type: "document",
+          size: 1024,
+          updatedAt: 1_700_000_000_000,
+          realView: {
+            kind: "docx",
+            title: "Small Doc",
+            pageSetup: {
+              widthPt: 595,
+              heightPt: 842,
+              marginTopPt: 72,
+              marginRightPt: 72,
+              marginBottomPt: 72,
+              marginLeftPt: 72,
+            },
+            blocks: [{ kind: "paragraph", runs: [{ kind: "text", text: "Small Doc Body" }] }],
+            mediaCount: 0,
+          },
+        },
+      };
+    });
+
+    useAppStore.setState({ activeOfficePath: "big.xlsx" });
+    const { rerender } = render(<OfficePanel />);
+    await screen.findByText("BigRow-1");
+    expect(bigSheetFetchCount).toBe(1);
+
+    // Virtualized grid bounds mounted DOM rows instead of mounting all 1,500 rows at once
+    const renderedRows = document.querySelectorAll("tbody tr");
+    expect(renderedRows.length).toBeLessThan(200);
+
+    // Switch to another doc and back -> served from client LRU cache without re-fetching
+    act(() => {
+      useAppStore.setState({ activeOfficePath: "small.docx" });
+    });
+    rerender(<OfficePanel />);
+    await screen.findByText("Small Doc Body");
+
+    act(() => {
+      useAppStore.setState({ activeOfficePath: "big.xlsx" });
+    });
+    rerender(<OfficePanel />);
+    await screen.findByText("BigRow-1");
+    expect(bigSheetFetchCount).toBe(1);
   });
 });

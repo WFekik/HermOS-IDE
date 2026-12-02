@@ -9,6 +9,7 @@ import {
   MAX_MEDIA_COUNT,
   MAX_XML_ENTRY_BYTES,
   MediaLoaderState,
+  MtimeLruCache,
   RelEntry,
   XmlElementSpan,
   XmlNode,
@@ -26,6 +27,7 @@ import {
   inferRasterDimensionsPx,
   loadSafeMediaDataUri,
   normalizeHex6,
+  notifyOfficeFileMutated,
   numAttr,
   parseBoolProp,
   parseCoreProps,
@@ -36,6 +38,7 @@ import {
   readBoundedImageFile,
   readZipEntryText,
   readZipEntryTextStrict,
+  registerOfficeCacheInvalidator,
   resolveDrawingColor,
   resolveZipTarget,
   sanitizeExternalHref,
@@ -58,13 +61,18 @@ import {
   XlsxImageView,
   XlsxMergeRange,
   XlsxSheetView,
+  XlsxSheetWindow,
+  XlsxWindowOptions,
   editXlsxWorkbook,
   evaluateSheetFormulas,
   extractSpreadsheetText,
+  extractXlsxSheetWindow,
   formatExcelValue,
+  formatSpreadsheetTextFromView,
   parseDelimitedSpreadsheet,
   parseRangeRef,
   parseXlsxBuffer,
+  sliceXlsxViewWindow,
 } from "./xlsx-engine";
 import {
   LibreOfficeConvertOptions,
@@ -77,6 +85,8 @@ export type {
   EditOfficeFileOptions,
   RealXlsxView,
   XlsxSheetView,
+  XlsxSheetWindow,
+  XlsxWindowOptions,
   XlsxCellView,
   XlsxCellStyle,
   XlsxMergeRange,
@@ -96,6 +106,9 @@ export {
   parseXlsxBuffer,
   parseDelimitedSpreadsheet,
   extractSpreadsheetText,
+  extractXlsxSheetWindow,
+  formatSpreadsheetTextFromView,
+  sliceXlsxViewWindow,
   evaluateSheetFormulas,
   formatExcelValue,
   stripOrphanedRels,
@@ -1945,6 +1958,32 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
   const slidePaths = orderedSlidePaths.slice(0, MAX_PPTX_SLIDES);
   const slides: RealPptxSlide[] = [];
 
+  // Memoize shared presentation parts (rels, theme, master, layouts, backgrounds) across slides
+  const relsCache = new Map<string, Map<string, RelEntry>>();
+  const getCachedRels = (relsPath: string): Map<string, RelEntry> => {
+    let hit = relsCache.get(relsPath);
+    if (!hit) {
+      hit = parseRelationships(zip, relsPath);
+      relsCache.set(relsPath, hit);
+    }
+    return hit;
+  };
+  const themeCache = new Map<string, Record<string, string>>();
+  const getCachedTheme = (tPath: string): Record<string, string> => {
+    let hit = themeCache.get(tPath);
+    if (!hit) {
+      hit = parseThemeColors(zip, tPath).colors;
+      themeCache.set(tPath, hit);
+    }
+    return hit;
+  };
+  const masterTxStylesCache = new Map<string, MasterTextStyles>();
+  const placeholdersCache = new Map<string, Map<string, PlaceholderDefaults>>();
+  const partBgCache = new Map<string, { backgroundColor?: string; backgroundGradientCss?: string; backgroundImageDataUri?: string }>();
+
+  const hasBg = (info: { backgroundColor?: string; backgroundGradientCss?: string; backgroundImageDataUri?: string }) =>
+    Boolean(info.backgroundColor || info.backgroundGradientCss || info.backgroundImageDataUri);
+
   for (let i = 0; i < slidePaths.length; i++) {
     const slidePath = slidePaths[i];
     const slideXml = readZipEntryText(zip, slidePath);
@@ -1952,7 +1991,7 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
     const slideDoc = parseXml(slideXml);
     if (!slideDoc) continue;
 
-    const rels = parseRelationships(zip, getPartRelsPath(slidePath));
+    const rels = getCachedRels(getPartRelsPath(slidePath));
 
     let layoutPath: string | null = null;
     let notesPath: string | null = null;
@@ -1968,7 +2007,7 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
     let masterPath: string | null = null;
     let layoutRels = new Map<string, RelEntry>();
     if (layoutPath) {
-      layoutRels = parseRelationships(zip, getPartRelsPath(layoutPath));
+      layoutRels = getCachedRels(getPartRelsPath(layoutPath));
       for (const rel of layoutRels.values()) {
         if (!rel.external && rel.type.endsWith("/slideMaster")) {
           masterPath = resolveZipTarget(layoutPath, rel.target);
@@ -1987,21 +2026,45 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
     let slideThemeColors = themeColors;
 
     if (masterPath) {
-      const masterRels = parseRelationships(zip, getPartRelsPath(masterPath));
+      const masterRels = getCachedRels(getPartRelsPath(masterPath));
       for (const rel of masterRels.values()) {
         if (!rel.external && rel.type.endsWith("/theme")) {
           const mTheme = resolveZipTarget(masterPath, rel.target);
           if (mTheme) {
-            slideThemeColors = parseThemeColors(zip, mTheme).colors;
+            slideThemeColors = getCachedTheme(mTheme);
           }
           break;
         }
       }
-      masterTxStyles = parseMasterTextStyles(zip, masterPath, slideThemeColors);
-      parsePlaceholderMapInto(zip, masterPath, slideThemeColors, placeholders, false);
+      const mStyleKey = `${masterPath}:${themePath}`;
+      let cachedTx = masterTxStylesCache.get(mStyleKey);
+      if (!cachedTx) {
+        cachedTx = parseMasterTextStyles(zip, masterPath, slideThemeColors);
+        masterTxStylesCache.set(mStyleKey, cachedTx);
+      }
+      masterTxStyles = cachedTx;
+
+      const mPhKey = `master:${masterPath}`;
+      let masterPh = placeholdersCache.get(mPhKey);
+      if (!masterPh) {
+        masterPh = new Map<string, PlaceholderDefaults>();
+        parsePlaceholderMapInto(zip, masterPath, slideThemeColors, masterPh, false);
+        placeholdersCache.set(mPhKey, masterPh);
+      }
+      for (const [k, v] of masterPh) placeholders.set(k, v);
     }
     if (layoutPath) {
-      parsePlaceholderMapInto(zip, layoutPath, slideThemeColors, placeholders, true);
+      const lPhKey = `layout:${layoutPath}`;
+      let layoutPh = placeholdersCache.get(lPhKey);
+      if (!layoutPh) {
+        layoutPh = new Map<string, PlaceholderDefaults>();
+        parsePlaceholderMapInto(zip, layoutPath, slideThemeColors, layoutPh, true);
+        placeholdersCache.set(lPhKey, layoutPh);
+      }
+      for (const [k, v] of layoutPh) {
+        const existing = placeholders.get(k);
+        placeholders.set(k, existing ? { ...existing, ...v } : v);
+      }
     }
 
     // Background cascade: slide -> slideLayout -> slideMaster
@@ -2013,35 +2076,29 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
       slideThemeColors,
       mediaState,
     );
-    const hasBg = (info: typeof bgInfo) =>
-      Boolean(info.backgroundColor || info.backgroundGradientCss || info.backgroundImageDataUri);
 
     if (!hasBg(bgInfo) && layoutPath) {
-      const layoutXml = readZipEntryText(zip, layoutPath);
-      if (layoutXml) {
-        bgInfo = parseSlideBackground(
-          zip,
-          parseXml(layoutXml),
-          layoutPath,
-          layoutRels,
-          slideThemeColors,
-          mediaState,
-        );
+      let cachedLBg = partBgCache.get(layoutPath);
+      if (!cachedLBg) {
+        const layoutXml = readZipEntryText(zip, layoutPath);
+        cachedLBg = layoutXml
+          ? parseSlideBackground(zip, parseXml(layoutXml), layoutPath, layoutRels, slideThemeColors, mediaState)
+          : {};
+        partBgCache.set(layoutPath, cachedLBg);
       }
+      bgInfo = cachedLBg;
     }
     if (!hasBg(bgInfo) && masterPath) {
-      const masterXml = readZipEntryText(zip, masterPath);
-      if (masterXml) {
-        const masterRels = parseRelationships(zip, getPartRelsPath(masterPath));
-        bgInfo = parseSlideBackground(
-          zip,
-          parseXml(masterXml),
-          masterPath,
-          masterRels,
-          slideThemeColors,
-          mediaState,
-        );
+      let cachedMBg = partBgCache.get(masterPath);
+      if (!cachedMBg) {
+        const masterXml = readZipEntryText(zip, masterPath);
+        const masterRels = getCachedRels(getPartRelsPath(masterPath));
+        cachedMBg = masterXml
+          ? parseSlideBackground(zip, parseXml(masterXml), masterPath, masterRels, slideThemeColors, mediaState)
+          : {};
+        partBgCache.set(masterPath, cachedMBg);
       }
+      bgInfo = cachedMBg;
     }
 
     const spTree = firstChild(firstChild(slideDoc, "cSld"), "spTree");
@@ -2195,11 +2252,19 @@ function extractTextFromContentStream(
   return blocks.join(" ").replace(/\s+/g, " ").trim();
 }
 
+const MAX_PDF_SCAN_BYTES = 16 * 1024 * 1024;
+const MAX_PDF_TEXT_ACCUM_CHARS = 100_000;
+
 async function extractPdfPagesFromBuffer(
   buf: Buffer,
+  preDecodedLatin?: string,
 ): Promise<{ pages: Array<{ pageNumber: number; text: string }>; extractedText: string }> {
   const { inflateRawSync, inflateSync } = await import("node:zlib");
-  const latin = buf.toString("latin1");
+  const latin =
+    preDecodedLatin ??
+    (buf.length <= MAX_PDF_SCAN_BYTES
+      ? buf.toString("latin1")
+      : buf.subarray(0, MAX_PDF_SCAN_BYTES).toString("latin1"));
 
   // Index PDF objects by object id so /Page -> /Contents N 0 R maps accurately per page
   const objBodies = new Map<number, string>();
@@ -2211,10 +2276,14 @@ async function extractPdfPagesFromBuffer(
 
   const pages: Array<{ pageNumber: number; text: string }> = [];
   let pageCounter = 0;
+  let totalChars = 0;
 
   for (const body of objBodies.values()) {
     if (!/\/Type\s*\/Page\b(?!s)/.test(body)) continue;
     pageCounter++;
+    if (totalChars >= MAX_PDF_TEXT_ACCUM_CHARS) {
+      continue;
+    }
     const contentRefs: number[] = [];
     const arrMatch = /\/Contents\s*\[([^\]]+)\]/.exec(body);
     if (arrMatch) {
@@ -2233,7 +2302,11 @@ async function extractPdfPagesFromBuffer(
       const sm = /stream\r?\n([\s\S]*?)endstream/.exec(streamObj);
       if (!sm) continue;
       const txt = extractTextFromContentStream(sm[1], inflateSync, inflateRawSync);
-      if (txt) pageParts.push(txt);
+      if (txt) {
+        pageParts.push(txt);
+        totalChars += txt.length;
+      }
+      if (totalChars >= MAX_PDF_TEXT_ACCUM_CHARS) break;
     }
     pages.push({ pageNumber: pageCounter, text: pageParts.join(" ").trim() });
   }
@@ -2250,22 +2323,122 @@ async function extractPdfPagesFromBuffer(
   // Fallback for PDFs without explicit /Page -> /Contents object references
   const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
   const fallbackBlocks: string[] = [];
+  let fallbackChars = 0;
   let sm: RegExpExecArray | null;
   while ((sm = streamRe.exec(latin)) !== null) {
     const t = extractTextFromContentStream(sm[1], inflateSync, inflateRawSync);
-    if (t) fallbackBlocks.push(t);
+    if (t) {
+      fallbackBlocks.push(t);
+      fallbackChars += t.length;
+      if (fallbackChars >= MAX_PDF_TEXT_ACCUM_CHARS) break;
+    }
   }
   const combined = fallbackBlocks.join(" ").replace(/\s+/g, " ").trim();
   return { pages, extractedText: capExtractedText(combined) };
 }
 
-export async function inspectPdfFile(absPath: string): Promise<RealPdfView> {
-  const stat = await fs.stat(absPath);
+// ---------------------------------------------------------------------------
+// Mtime/Size-Keyed In-Memory LRU Caches for Parsed Views & Extracted Text
+// ---------------------------------------------------------------------------
+
+type ExtractedOfficeTextResult = {
+  path: string;
+  type: "docx" | "pptx" | "xlsx" | "csv" | "pdf" | "unknown";
+  text: string;
+};
+
+const realViewCache = new MtimeLruCache<OfficeRealView>(24, 64 * 1024 * 1024);
+const extractedTextCache = new MtimeLruCache<ExtractedOfficeTextResult>(32, 16 * 1024 * 1024);
+
+registerOfficeCacheInvalidator((absPath?: string) => {
+  if (absPath) {
+    realViewCache.delete(absPath);
+    extractedTextCache.delete(absPath);
+  } else {
+    realViewCache.clear();
+    extractedTextCache.clear();
+  }
+});
+
+export function invalidateOfficeCache(absPath?: string): void {
+  notifyOfficeFileMutated(absPath);
+}
+
+function estimateOfficeViewBytes(view: OfficeRealView, fallbackSize: number): number {
+  if (view.kind === "xlsx") {
+    let cellCount = 0;
+    for (const s of view.sheets) cellCount += s.cells.length;
+    return Math.max(1024, cellCount * 220);
+  }
+  return Math.max(1024, fallbackSize * 2);
+}
+
+/**
+ * Derives a compact plain-text representation directly from an already-parsed
+ * OfficeRealView without re-reading disk or re-parsing ZIP/XML archives.
+ */
+export function extractPlainTextFromRealView(view: OfficeRealView): string | undefined {
+  if (view.kind === "pdf" || view.kind === "error") {
+    return view.extractedText;
+  }
+  if (view.kind === "xlsx") {
+    return formatSpreadsheetTextFromView(view);
+  }
+  if (view.kind === "docx") {
+    const parts: string[] = [];
+    for (const block of view.blocks) {
+      if (block.kind === "paragraph") {
+        const line = runsToPlainText(block.runs);
+        if (line) parts.push(line);
+      } else if (block.kind === "table") {
+        for (const row of block.rows) {
+          const rowTxt = row.cells
+            .map((c) => c.blocks.map((p) => runsToPlainText(p.runs)).join(" "))
+            .join("\t");
+          if (rowTxt.trim()) parts.push(rowTxt);
+        }
+      }
+    }
+    return capExtractedText(parts.join("\n"));
+  }
+  if (view.kind === "pptx") {
+    const parts: string[] = [];
+    for (const slide of view.slides) {
+      const slideTexts: string[] = [];
+      for (const el of slide.elements) {
+        if (el.kind === "shape") {
+          for (const p of el.paragraphs) {
+            const t = runsToPlainText(p.runs);
+            if (t) slideTexts.push(t);
+          }
+        } else if (el.kind === "table") {
+          for (const row of el.rows) {
+            const rt = row.map((c) => c.paragraphs.map((p) => runsToPlainText(p.runs)).join(" ")).join(" ");
+            if (rt.trim()) slideTexts.push(rt);
+          }
+        }
+      }
+      if (slideTexts.length > 0) {
+        parts.push(`--- Slide ${slide.index} ---\n${slideTexts.join(" ")}`);
+      }
+    }
+    return capExtractedText(parts.join("\n\n"));
+  }
+  return undefined;
+}
+
+export async function inspectPdfFile(absPath: string, preStat?: { size: number }): Promise<RealPdfView> {
+  const stat = preStat ?? (await fs.stat(absPath));
   const buf = await fs.readFile(absPath);
-  const sample = buf.subarray(0, Math.min(buf.length, 512 * 1024)).toString("latin1");
-  const fullLatin = buf.length <= 8 * 1024 * 1024 ? buf.toString("latin1") : sample;
+  const fullLatin =
+    buf.length <= MAX_PDF_SCAN_BYTES
+      ? buf.toString("latin1")
+      : buf.subarray(0, Math.min(buf.length, 512 * 1024)).toString("latin1");
   const pageMatches = fullLatin.match(/\/Type\s*\/Page\b(?!s)/g);
-  const { pages, extractedText } = await extractPdfPagesFromBuffer(buf);
+  const { pages, extractedText } = await extractPdfPagesFromBuffer(
+    buf,
+    buf.length <= MAX_PDF_SCAN_BYTES ? fullLatin : undefined,
+  );
 
   const pageCountHint =
     pages.length > 0
@@ -2297,20 +2470,30 @@ export async function parseOfficeRealView(absPath: string): Promise<OfficeRealVi
       : "docx";
 
   try {
+    const stat = await fs.stat(absPath);
+    const cached = realViewCache.get(absPath, stat.mtimeMs, stat.size);
+    if (cached) {
+      return cached;
+    }
+
+    let view: OfficeRealView;
     if (fileType === "pdf") {
-      return await inspectPdfFile(absPath);
+      view = await inspectPdfFile(absPath, stat);
+    } else {
+      const buf = await fs.readFile(absPath);
+      if (ext === ".csv" || ext === ".tsv") {
+        view = parseDelimitedSpreadsheet(buf, ext === ".tsv" ? "\t" : undefined);
+      } else if (ext === ".xlsx" || ext === ".xlsm") {
+        view = parseXlsxBuffer(buf, ext);
+      } else if (fileType === "docx") {
+        view = parseDocxBuffer(buf);
+      } else {
+        view = parsePptxBuffer(buf);
+      }
     }
-    const buf = await fs.readFile(absPath);
-    if (ext === ".csv" || ext === ".tsv") {
-      return parseDelimitedSpreadsheet(buf, ext === ".tsv" ? "\t" : undefined);
-    }
-    if (ext === ".xlsx" || ext === ".xlsm") {
-      return parseXlsxBuffer(buf, ext);
-    }
-    if (fileType === "docx") {
-      return parseDocxBuffer(buf);
-    }
-    return parsePptxBuffer(buf);
+
+    realViewCache.set(absPath, stat.mtimeMs, stat.size, view, estimateOfficeViewBytes(view, stat.size));
+    return view;
   } catch (err) {
     let extractedText: string | undefined;
     try {
@@ -2355,18 +2538,42 @@ function resolvePresentationSlides(zip: AdmZip): Array<{ slidePath: string }> {
 
 export async function extractOfficeText(
   absPath: string,
-): Promise<{
-  path: string;
-  type: "docx" | "pptx" | "xlsx" | "csv" | "pdf" | "unknown";
-  text: string;
-}> {
+): Promise<ExtractedOfficeTextResult> {
   const ext = path.extname(absPath).toLowerCase();
   try {
+    const stat = await fs.stat(absPath);
+    const cachedText = extractedTextCache.get(absPath, stat.mtimeMs, stat.size);
+    if (cachedText) {
+      return { ...cachedText, path: absPath };
+    }
+
+    const cachedView = realViewCache.get(absPath, stat.mtimeMs, stat.size);
+    if (cachedView) {
+      if (cachedView.kind === "xlsx") {
+        const res: ExtractedOfficeTextResult = {
+          path: absPath,
+          type: ext === ".csv" || ext === ".tsv" ? "csv" : "xlsx",
+          text: formatSpreadsheetTextFromView(cachedView),
+        };
+        extractedTextCache.set(absPath, stat.mtimeMs, stat.size, res, res.text.length * 2);
+        return res;
+      }
+      if (cachedView.kind === "pdf" && cachedView.extractedText !== undefined) {
+        const res: ExtractedOfficeTextResult = {
+          path: absPath,
+          type: "pdf",
+          text: cachedView.extractedText,
+        };
+        extractedTextCache.set(absPath, stat.mtimeMs, stat.size, res, res.text.length * 2);
+        return res;
+      }
+    }
+
+    let result: ExtractedOfficeTextResult | null = null;
     if (ext === ".xlsx" || ext === ".xlsm" || ext === ".csv" || ext === ".tsv") {
       const res = await extractSpreadsheetText(absPath);
-      return { path: absPath, type: res.type, text: res.text };
-    }
-    if (ext === ".docx") {
+      result = { path: absPath, type: res.type, text: res.text };
+    } else if (ext === ".docx") {
       const zip = new AdmZip(await fs.readFile(absPath));
       const xml = readZipEntryText(zip, "word/document.xml");
       if (xml) {
@@ -2377,10 +2584,9 @@ export async function extractOfficeText(
           if (m[0] === "</w:p>") out.push("\n");
           else if (m[1] !== undefined) out.push(decodeXmlEntities(m[1]));
         }
-        return { path: absPath, type: "docx", text: capExtractedText(out.join("").trim()) };
+        result = { path: absPath, type: "docx", text: capExtractedText(out.join("").trim()) };
       }
-    }
-    if (ext === ".pptx") {
+    } else if (ext === ".pptx") {
       const zip = new AdmZip(await fs.readFile(absPath));
       const slideTargets = resolvePresentationSlides(zip);
       const fallbackEntries =
@@ -2407,12 +2613,16 @@ export async function extractOfficeText(
           parts.push(`--- Slide ${s.num} ---\n${runs.join(" ")}`);
         }
       }
-      return { path: absPath, type: "pptx", text: capExtractedText(parts.join("\n\n")) };
-    }
-    if (ext === ".pdf") {
+      result = { path: absPath, type: "pptx", text: capExtractedText(parts.join("\n\n")) };
+    } else if (ext === ".pdf") {
       const buf = await fs.readFile(absPath);
       const { extractedText } = await extractPdfPagesFromBuffer(buf);
-      return { path: absPath, type: "pdf", text: extractedText };
+      result = { path: absPath, type: "pdf", text: extractedText };
+    }
+
+    if (result) {
+      extractedTextCache.set(absPath, stat.mtimeMs, stat.size, result, result.text.length * 2);
+      return result;
     }
   } catch {
     /* fall through */
@@ -2457,6 +2667,7 @@ export async function cloneOfficeTemplate(
 
   if (!OOXML_ARCHIVE_EXT_RE.test(sourceAbsPath) && !OOXML_ARCHIVE_EXT_RE.test(targetAbsPath)) {
     await fs.writeFile(targetAbsPath, buf);
+    notifyOfficeFileMutated(targetAbsPath);
     return {
       ok: true,
       sourcePath: sourceAbsPath,
@@ -2475,6 +2686,7 @@ export async function cloneOfficeTemplate(
 
   const outBuf = zip.toBuffer();
   await fs.writeFile(targetAbsPath, outBuf);
+  notifyOfficeFileMutated(targetAbsPath);
   return {
     ok: true,
     sourcePath: sourceAbsPath,
@@ -4484,8 +4696,15 @@ export async function editDocxDocument(
   zip.updateFile("word/document.xml", Buffer.from(xml, "utf8"));
   const outBuf = zip.toBuffer();
   await fs.writeFile(absPath, outBuf);
+  notifyOfficeFileMutated(absPath);
 
   const verified = parseDocxBuffer(outBuf);
+  try {
+    const st = await fs.stat(absPath);
+    realViewCache.set(absPath, st.mtimeMs, st.size, verified, estimateOfficeViewBytes(verified, st.size));
+  } catch {
+    /* ignore cache priming error */
+  }
   const paragraphCount = verified.blocks.filter((b) => b.kind === "paragraph").length;
   const tableCount = verified.blocks.filter((b) => b.kind === "table").length;
   const actionPrefix = createdNew ? "Created .docx" : "Updated .docx";
@@ -5587,7 +5806,14 @@ export async function editPptxDeck(
 
   const outBuf = zip.toBuffer();
   await fs.writeFile(absPath, outBuf);
+  notifyOfficeFileMutated(absPath);
   const verified = parsePptxBuffer(outBuf);
+  try {
+    const st = await fs.stat(absPath);
+    realViewCache.set(absPath, st.mtimeMs, st.size, verified, estimateOfficeViewBytes(verified, st.size));
+  } catch {
+    /* ignore cache priming error */
+  }
   const actionPrefix = createdNew ? "Created .pptx" : "Updated .pptx";
 
   return {

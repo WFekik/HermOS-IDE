@@ -47,6 +47,9 @@ import type {
   RealPptxView,
   RealPptxSlide,
   RealInlineSegment,
+  RealXlsxView,
+  XlsxCellView,
+  XlsxSheetWindow,
   DocxBlock,
   DocxPageSetup,
   DocxParagraphBlock,
@@ -64,6 +67,40 @@ import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
 
 const OFFICE_EXT_RE = /\.(docx|pptx|xlsx|xlsm|csv|tsv|pdf)$/i;
+const OFFICE_CLIENT_CACHE_MAX = 12;
+
+interface CachedOfficeDocument {
+  realView: OfficeRealView | null;
+  fallbackText?: string;
+  updatedAt?: number;
+  nonce: number;
+}
+
+const officeClientViewCache = new Map<string, CachedOfficeDocument>();
+
+export function clearOfficePanelCache(): void {
+  officeClientViewCache.clear();
+}
+
+function getCachedOfficeDoc(key: string): CachedOfficeDocument | undefined {
+  const hit = officeClientViewCache.get(key);
+  if (!hit) return undefined;
+  officeClientViewCache.delete(key);
+  officeClientViewCache.set(key, hit);
+  return hit;
+}
+
+function setCachedOfficeDoc(key: string, entry: CachedOfficeDocument): void {
+  if (officeClientViewCache.has(key)) {
+    officeClientViewCache.delete(key);
+  }
+  while (officeClientViewCache.size >= OFFICE_CLIENT_CACHE_MAX) {
+    const oldest = officeClientViewCache.keys().next().value;
+    if (oldest === undefined) break;
+    officeClientViewCache.delete(oldest);
+  }
+  officeClientViewCache.set(key, entry);
+}
 
 function inferOfficeBadge(docPath: string, realView: OfficeRealView | null): string {
   if (realView?.kind === "xlsx") return realView.format.toUpperCase();
@@ -166,6 +203,8 @@ function RealInlineRuns({
               key={idx}
               src={seg.image.dataUri}
               alt={seg.image.alt || "Embedded image"}
+              loading="lazy"
+              decoding="async"
               style={{
                 width: seg.image.widthPx ? `${seg.image.widthPx}px` : undefined,
                 maxWidth: "100%",
@@ -226,7 +265,7 @@ function RealInlineRuns({
   );
 }
 
-function RealDocxParagraph({
+const RealDocxParagraph = React.memo(function RealDocxParagraph({
   block,
   inheritedColor,
 }: {
@@ -305,7 +344,7 @@ function RealDocxParagraph({
       />
     </div>
   );
-}
+});
 
 function estimateParagraphHeightPt(block: DocxParagraphBlock, printableWidthPt: number): number {
   const fontSizePt = block.isTitle
@@ -401,16 +440,18 @@ function splitDocxPages(blocks: DocxBlock[], pageSetup: DocxPageSetup): DocxBloc
   return pages.filter((p, idx) => p.length > 0 || idx === 0);
 }
 
-function DocxPageFrame({
+const DocxPageFrame = React.memo(function DocxPageFrame({
   pageWidthPx,
   pageMinHeightPx,
   zoom,
+  useContentVisibility,
   style,
   children,
 }: {
   pageWidthPx: number;
   pageMinHeightPx: number;
   zoom: number;
+  useContentVisibility?: boolean;
   style: React.CSSProperties;
   children: React.ReactNode;
 }) {
@@ -443,6 +484,12 @@ function DocxPageFrame({
         width: `${scaledW}px`,
         maxWidth: "100%",
         height: `${scaledH}px`,
+        ...(useContentVisibility
+          ? {
+              contentVisibility: "auto",
+              containIntrinsicSize: `${scaledW}px ${scaledH}px`,
+            }
+          : {}),
       }}
     >
       <div
@@ -461,7 +508,9 @@ function DocxPageFrame({
       </div>
     </div>
   );
-}
+});
+
+const DOCX_VIRTUAL_PAGE_THRESHOLD = 10;
 
 function RealDocxViewer({
   view,
@@ -477,26 +526,79 @@ function RealDocxViewer({
   const ptToPx = 96 / 72;
   const pageWidthPx = Math.round(view.pageSetup.widthPt * ptToPx);
   const pageMinHeightPx = Math.round(view.pageSetup.heightPt * ptToPx);
+  const pagePaddingStyle = React.useMemo(
+    () => ({
+      paddingTop: `${Math.round(view.pageSetup.marginTopPt * ptToPx)}px`,
+      paddingRight: `${Math.round(view.pageSetup.marginRightPt * ptToPx)}px`,
+      paddingBottom: `${Math.round(view.pageSetup.marginBottomPt * ptToPx)}px`,
+      paddingLeft: `${Math.round(view.pageSetup.marginLeftPt * ptToPx)}px`,
+    }),
+    [view.pageSetup, ptToPx],
+  );
+
+  const scrollRef = React.useRef<HTMLDivElement | null>(null);
+  const [visRange, setVisRange] = React.useState<{ start: number; end: number }>({
+    start: 0,
+    end: 12,
+  });
+
+  const shouldVirtualize = pages.length > DOCX_VIRTUAL_PAGE_THRESHOLD;
+
+  React.useEffect(() => {
+    if (!shouldVirtualize) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const estStepPx = Math.max(200, Math.round(pageMinHeightPx * zoom) + 24);
+    const updateRange = () => {
+      if (el.clientHeight <= 0) return;
+      const first = Math.max(0, Math.floor(el.scrollTop / estStepPx) - 2);
+      const last = Math.min(
+        pages.length - 1,
+        Math.ceil((el.scrollTop + el.clientHeight) / estStepPx) + 2,
+      );
+      setVisRange((prev) => (prev.start === first && prev.end === last ? prev : { start: first, end: last }));
+    };
+    updateRange();
+    el.addEventListener("scroll", updateRange, { passive: true });
+    return () => el.removeEventListener("scroll", updateRange);
+  }, [shouldVirtualize, pages.length, pageMinHeightPx, zoom]);
+
+  const scaledW = Math.round(pageWidthPx * zoom);
+  const scaledMinH = Math.round(pageMinHeightPx * zoom);
 
   return (
-    <div className="flex-1 min-h-0 overflow-auto bg-muted/40 p-4 md:p-8 flex flex-col items-center gap-6 select-text">
+    <div
+      ref={scrollRef}
+      className="flex-1 min-h-0 overflow-auto bg-muted/40 p-4 md:p-8 flex flex-col items-center gap-6 select-text"
+    >
       {view.truncated && (
         <div className="text-xs px-3 py-1.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-300">
           Document preview truncated at block limit to keep the viewer responsive.
         </div>
       )}
-      {pages.map((blocks, pageIdx) => (
+      {pages.map((blocks, pageIdx) => {
+        if (shouldVirtualize && (pageIdx < visRange.start || pageIdx > visRange.end)) {
+          return (
+            <div
+              key={pageIdx}
+              aria-hidden="true"
+              className="shrink-0 rounded-sm bg-white/40 border border-slate-200/40"
+              style={{
+                width: `${scaledW}px`,
+                maxWidth: "100%",
+                height: `${scaledMinH}px`,
+              }}
+            />
+          );
+        }
+        return (
         <DocxPageFrame
           key={pageIdx}
           pageWidthPx={pageWidthPx}
           pageMinHeightPx={pageMinHeightPx}
           zoom={zoom}
-          style={{
-            paddingTop: `${Math.round(view.pageSetup.marginTopPt * ptToPx)}px`,
-            paddingRight: `${Math.round(view.pageSetup.marginRightPt * ptToPx)}px`,
-            paddingBottom: `${Math.round(view.pageSetup.marginBottomPt * ptToPx)}px`,
-            paddingLeft: `${Math.round(view.pageSetup.marginLeftPt * ptToPx)}px`,
-          }}
+          useContentVisibility={pages.length > 4}
+          style={pagePaddingStyle}
         >
           {view.headerText && (
             <div className="text-[11px] text-slate-400 border-b border-slate-200 pb-2 mb-4 truncate">
@@ -592,7 +694,8 @@ function RealDocxViewer({
             </div>
           )}
         </DocxPageFrame>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -655,7 +758,7 @@ function polarSlicePath(
   return `M ${cx} ${cy} L ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2} Z`;
 }
 
-function RealPptxChart({
+const RealPptxChart = React.memo(function RealPptxChart({
   element,
   style,
 }: {
@@ -845,7 +948,7 @@ function RealPptxChart({
       )}
     </div>
   );
-}
+});
 
 const SVG_GEOMETRIES = new Set([
   "line",
@@ -937,7 +1040,7 @@ function RealPptxSvgShape({
   );
 }
 
-function RealPptxSlideStage({
+const RealPptxSlideStage = React.memo(function RealPptxSlideStage({
   slide,
   slideWidthPx,
   slideHeightPx,
@@ -997,6 +1100,8 @@ function RealPptxSlideStage({
                 key={idx}
                 src={el.dataUri}
                 alt={el.alt || "Slide image"}
+                loading="lazy"
+                decoding="async"
                 style={{
                   ...posStyle,
                   opacity: el.opacity,
@@ -1113,7 +1218,9 @@ function RealPptxSlideStage({
       </div>
     </div>
   );
-}
+});
+
+const PPTX_FILMSTRIP_VIRTUAL_THRESHOLD = 18;
 
 function RealPptxViewer({
   view,
@@ -1127,6 +1234,7 @@ function RealPptxViewer({
   showNotes: boolean;
 }) {
   const stageRef = React.useRef<HTMLDivElement | null>(null);
+  const filmstripRef = React.useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = React.useState<{ width: number; height: number }>({
     width: 760,
     height: 460,
@@ -1157,6 +1265,32 @@ function RealPptxViewer({
     1.25,
   );
   const thumbScale = 148 / view.slideWidthPx;
+  const thumbHeightPx = Math.max(40, Math.round(view.slideHeightPx * thumbScale));
+  const thumbSlotPx = thumbHeightPx + 34;
+
+  const shouldVirtualizeStrip = view.slides.length > PPTX_FILMSTRIP_VIRTUAL_THRESHOLD;
+  const [stripRange, setStripRange] = React.useState<{ start: number; end: number }>({
+    start: 0,
+    end: 18,
+  });
+
+  React.useEffect(() => {
+    if (!shouldVirtualizeStrip) return;
+    const el = filmstripRef.current;
+    if (!el) return;
+    const updateRange = () => {
+      if (el.clientHeight <= 0) return;
+      const first = Math.max(0, Math.floor(el.scrollTop / thumbSlotPx) - 4);
+      const last = Math.min(
+        view.slides.length - 1,
+        Math.ceil((el.scrollTop + el.clientHeight) / thumbSlotPx) + 4,
+      );
+      setStripRange((prev) => (prev.start === first && prev.end === last ? prev : { start: first, end: last }));
+    };
+    updateRange();
+    el.addEventListener("scroll", updateRange, { passive: true });
+    return () => el.removeEventListener("scroll", updateRange);
+  }, [shouldVirtualizeStrip, view.slides.length, thumbSlotPx]);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -1171,9 +1305,13 @@ function RealPptxViewer({
               {view.slides.length > 0 ? `${safeIdx + 1}/${view.slides.length}` : "0/0"}
             </span>
           </div>
-          <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+          <div ref={filmstripRef} className="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
             {view.slides.map((s, idx) => {
               const isActive = idx === safeIdx;
+              const isThumbVisible =
+                !shouldVirtualizeStrip ||
+                isActive ||
+                (idx >= stripRange.start && idx <= stripRange.end);
               return (
                 <button
                   key={s.index}
@@ -1195,12 +1333,21 @@ function RealPptxViewer({
                     )}
                   </div>
                   <div className="pointer-events-none flex justify-center">
-                    <RealPptxSlideStage
-                      slide={s}
-                      slideWidthPx={view.slideWidthPx}
-                      slideHeightPx={view.slideHeightPx}
-                      scale={thumbScale}
-                    />
+                    {isThumbVisible ? (
+                      <RealPptxSlideStage
+                        slide={s}
+                        slideWidthPx={view.slideWidthPx}
+                        slideHeightPx={view.slideHeightPx}
+                        scale={thumbScale}
+                      />
+                    ) : (
+                      <div
+                        style={{ width: "148px", height: `${thumbHeightPx}px` }}
+                        className="bg-white/60 border border-border/40 rounded-sm flex items-center justify-center text-[10px] font-mono text-muted-foreground"
+                      >
+                        {idx + 1}
+                      </div>
+                    )}
                   </div>
                 </button>
               );
@@ -1299,10 +1446,16 @@ export function OfficePanel() {
   const [currentSlideIndex, setCurrentSlideIndex] = React.useState(0);
   const [isSlideshow, setIsSlideshow] = React.useState(false);
   const [watchNonce, setWatchNonce] = React.useState(0);
+  const [loadingSheetWindow, setLoadingSheetWindow] = React.useState(false);
+  const [docVersions, setDocVersions] = React.useState<Record<string, number>>({});
 
   const fetchSeqRef = React.useRef(0);
   const viewSeqRef = React.useRef(0);
   const loadedRealKeyRef = React.useRef<string | null>(null);
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   const fetchDocuments = React.useCallback(
     async (overrideWsId?: string) => {
@@ -1366,6 +1519,17 @@ export function OfficePanel() {
       const changedPath = payload?.path?.replace(/\\/g, "/");
       if (changedPath && !OFFICE_EXT_RE.test(changedPath)) return;
 
+      const wsPrefix = `${activeWorkspace?.id ?? ""}:`;
+      if (changedPath) {
+        const docKey = `${wsPrefix}${changedPath}`;
+        officeClientViewCache.delete(docKey);
+        setDocVersions((prev) => ({ ...prev, [docKey]: (prev[docKey] ?? 0) + 1 }));
+      } else {
+        for (const k of Array.from(officeClientViewCache.keys())) {
+          if (k.startsWith(wsPrefix)) officeClientViewCache.delete(k);
+        }
+      }
+
       const curActive = useAppStore.getState().activeOfficePath?.replace(/\\/g, "/");
       if (!changedPath || changedPath === curActive) {
         shouldRefreshActive = true;
@@ -1386,14 +1550,18 @@ export function OfficePanel() {
       unsubscribe();
       if (debounceTimer) clearTimeout(debounceTimer);
     };
-  }, [fetchDocuments]);
+  }, [fetchDocuments, activeWorkspace?.id]);
 
   // Refresh document list whenever agent triggers an office refresh
   React.useEffect(() => {
     if (officeRefreshNonce > 0) {
+      const wsPrefix = `${activeWorkspace?.id ?? ""}:`;
+      for (const k of Array.from(officeClientViewCache.keys())) {
+        if (k.startsWith(wsPrefix)) officeClientViewCache.delete(k);
+      }
       void fetchDocuments();
     }
-  }, [officeRefreshNonce, fetchDocuments]);
+  }, [officeRefreshNonce, fetchDocuments, activeWorkspace?.id]);
 
   const combinedNonce = officeRefreshNonce + watchNonce;
 
@@ -1408,16 +1576,27 @@ export function OfficePanel() {
       return;
     }
 
-    const key = `${activeWorkspace?.id ?? ""}:${activeOfficePath}:${combinedNonce}`;
+    const cacheKey = `${activeWorkspace?.id ?? ""}:${activeOfficePath}`;
+    const key = `${cacheKey}:${combinedNonce}`;
     if (loadedRealKeyRef.current === key) return;
 
     const isPathChange =
       !loadedRealKeyRef.current ||
-      !loadedRealKeyRef.current.startsWith(`${activeWorkspace?.id ?? ""}:${activeOfficePath}:`);
+      !loadedRealKeyRef.current.startsWith(`${cacheKey}:`);
     if (isPathChange) {
       setCurrentSlideIndex(0);
       setDocxZoom(1);
       setShowPdfExtractedText(false);
+    }
+
+    // Serve immediately from client LRU cache when switching back to an unmodified document
+    const cached = getCachedOfficeDoc(cacheKey);
+    if (cached && cached.nonce === combinedNonce) {
+      loadedRealKeyRef.current = key;
+      setRealView(cached.realView);
+      setFallbackText(cached.fallbackText);
+      setLoadingRealView(false);
+      return;
     }
 
     let cancelled = false;
@@ -1432,19 +1611,27 @@ export function OfficePanel() {
         const res = await apiGet<{
           ok: boolean;
           document?: {
+            updatedAt?: number;
             fallbackText?: string;
             realView?: OfficeRealView;
           };
-        }>(`/api/office/document?path=${encodeURIComponent(activeOfficePath)}${wsQuery}`);
+        }>(`/api/office/document?path=${encodeURIComponent(activeOfficePath)}&windowed=1${wsQuery}`);
         if (cancelled || seq !== viewSeqRef.current) return;
         if (res?.ok && res.document) {
           loadedRealKeyRef.current = key;
-          setRealView(res.document.realView ?? null);
+          const nextView = res.document.realView ?? null;
+          setRealView(nextView);
           setFallbackText(res.document.fallbackText);
+          setCachedOfficeDoc(cacheKey, {
+            realView: nextView,
+            fallbackText: res.document.fallbackText,
+            updatedAt: res.document.updatedAt,
+            nonce: combinedNonce,
+          });
         }
       } catch {
         if (!cancelled && seq === viewSeqRef.current && isPathChange) {
-          toast.error(t("office_manifest_failed"));
+          toast.error(tRef.current("office_manifest_failed"));
         }
       } finally {
         if (!cancelled && seq === viewSeqRef.current) {
@@ -1456,7 +1643,65 @@ export function OfficePanel() {
     return () => {
       cancelled = true;
     };
-  }, [activeOfficePath, activeWorkspace?.id, combinedNonce, t]);
+  }, [activeOfficePath, activeWorkspace?.id, combinedNonce]);
+
+  const handleRequestSheetWindow = React.useCallback(
+    async (sheetIndex: number, rowStart: number, rowEnd: number) => {
+      if (!activeOfficePath) return;
+      const wsQuery = activeWorkspace?.id
+        ? `&workspaceId=${encodeURIComponent(activeWorkspace.id)}`
+        : "";
+      const cacheKey = `${activeWorkspace?.id ?? ""}:${activeOfficePath}`;
+      setLoadingSheetWindow(true);
+      try {
+        const res = await apiGet<{
+          ok: boolean;
+          sheetIndex: number;
+          rowStart: number;
+          rowEnd: number;
+          totalRows: number;
+          hasMore: boolean;
+          cells: XlsxCellView[];
+        }>(
+          `/api/office/document?path=${encodeURIComponent(activeOfficePath)}&action=sheet-window&sheetIndex=${sheetIndex}&rowStart=${rowStart}&rowEnd=${rowEnd}${wsQuery}`,
+        );
+        if (!res?.ok || !Array.isArray(res.cells)) return;
+        setRealView((prev) => {
+          if (!prev || prev.kind !== "xlsx") return prev;
+          const nextSheets = prev.sheets.map((s) => {
+            if (s.index !== res.sheetIndex) return s;
+            const mergedMap = new Map<string, XlsxCellView>();
+            for (const c of s.cells) mergedMap.set(`${c.row}:${c.col}`, c);
+            for (const c of res.cells) mergedMap.set(`${c.row}:${c.col}`, c);
+            const prevWin = s.window;
+            const nextWindow: XlsxSheetWindow = {
+              rowStart: prevWin && !prevWin.deferred ? Math.min(prevWin.rowStart, res.rowStart) : res.rowStart,
+              rowEnd: prevWin && !prevWin.deferred ? Math.max(prevWin.rowEnd, res.rowEnd) : res.rowEnd,
+              totalRows: res.totalRows,
+              hasMore: res.hasMore,
+              deferred: false,
+            };
+            return {
+              ...s,
+              cells: Array.from(mergedMap.values()),
+              window: nextWindow,
+            };
+          });
+          const nextView: RealXlsxView = { ...prev, sheets: nextSheets };
+          const existing = getCachedOfficeDoc(cacheKey);
+          if (existing) {
+            setCachedOfficeDoc(cacheKey, { ...existing, realView: nextView });
+          }
+          return nextView;
+        });
+      } catch {
+        /* ignore transient sheet slice error */
+      } finally {
+        setLoadingSheetWindow(false);
+      }
+    },
+    [activeOfficePath, activeWorkspace?.id],
+  );
 
   const realSlidesLength = realView?.kind === "pptx" ? realView.slides.length : 0;
 
@@ -1552,16 +1797,24 @@ export function OfficePanel() {
         ]
       : undefined;
 
+  const activeDocMeta = activeOfficePath
+    ? documents.find((d) => d.path === activeOfficePath || d.relPath === activeOfficePath)
+    : undefined;
+  const activeDocBust = activeOfficePath
+    ? (docVersions[`${activeWorkspace?.id ?? ""}:${activeOfficePath}`] ?? 0) +
+      (activeDocMeta?.updatedAt ?? 0)
+    : 0;
+
   const inlineFileUrl = activeOfficePath
     ? buildOfficeFileUrl(activeOfficePath, activeWorkspace?.id, {
         disposition: "inline",
-        cacheBust: combinedNonce,
+        cacheBust: activeDocBust || undefined,
       })
     : "";
   const downloadFileUrl = activeOfficePath
     ? buildOfficeFileUrl(activeOfficePath, activeWorkspace?.id, {
         download: true,
-        cacheBust: combinedNonce,
+        cacheBust: activeDocBust || undefined,
       })
     : "";
 
@@ -1831,7 +2084,14 @@ export function OfficePanel() {
               <Button
                 variant="ghost"
                 size="icon"
-                onClick={() => setWatchNonce((n) => n + 1)}
+                onClick={() => {
+                  if (activeOfficePath) {
+                    const cacheKey = `${activeWorkspace?.id ?? ""}:${activeOfficePath}`;
+                    officeClientViewCache.delete(cacheKey);
+                    setDocVersions((prev) => ({ ...prev, [cacheKey]: (prev[cacheKey] ?? 0) + 1 }));
+                  }
+                  setWatchNonce((n) => n + 1);
+                }}
                 className="h-7 w-7 text-muted-foreground hover:text-foreground"
                 title="Reload Document"
               >
@@ -1962,7 +2222,12 @@ export function OfficePanel() {
             showNotes={showPptxNotes}
           />
         ) : realView?.kind === "xlsx" ? (
-          <RealXlsxViewer key={activeOfficePath} view={realView} />
+          <RealXlsxViewer
+            key={activeOfficePath}
+            view={realView}
+            onRequestSheetWindow={handleRequestSheetWindow}
+            loadingSheetWindow={loadingSheetWindow}
+          />
         ) : realView?.kind === "error" ? (
           <div className="flex-1 overflow-y-auto p-6 flex flex-col items-center justify-center gap-4">
             <div className="max-w-lg w-full rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 space-y-2">
