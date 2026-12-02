@@ -14,6 +14,7 @@ const browserGlobal = globalThis as typeof globalThis & {
   __hermosBrowserSessions?: Map<string, BrowserSession>;
   __hermosBrowserStateSeq?: number;
   __hermosBrowserViewports?: Map<string, { width: number; height: number }>;
+  __hermosBrowserDprs?: Map<string, number>;
   __hermosBrowserLastCursor?: Map<string, { x: number; y: number }>;
   __hermosBrowserCursorIdleTimers?: Map<string, ReturnType<typeof setTimeout>>;
   __hermosBrowserDownloads?: Map<string, BrowserDownloadItem[]>;
@@ -102,6 +103,18 @@ const viewportBySession: Map<string, { width: number; height: number }> =
     browserGlobal.__hermosBrowserViewports = map;
     return map;
   })();
+
+const dprBySession: Map<string, number> =
+  browserGlobal.__hermosBrowserDprs ??
+  (() => {
+    const map = new Map<string, number>();
+    browserGlobal.__hermosBrowserDprs = map;
+    return map;
+  })();
+
+export function getSessionLaunchDpr(sessionKey = "default"): number {
+  return dprBySession.get(getCleanSessionKey(sessionKey)) ?? 2;
+}
 
 const lastCursorBySession: Map<string, { x: number; y: number }> =
   browserGlobal.__hermosBrowserLastCursor ??
@@ -482,6 +495,7 @@ function clearSessionCursorState(key: string): void {
   const coords = getFallbackCursorCoords(key);
   clearCursorIdleTimer(key);
   viewportBySession.delete(key);
+  dprBySession.delete(key);
   lastCursorBySession.delete(key);
   if (hadCursor) {
     emitBrowserCursor(key, { action: "idle", x: coords.x, y: coords.y });
@@ -925,7 +939,7 @@ function getBrowserProfileDir(sessionKey: string): string {
   return path.join(APP_DATA_DIR, "browser-profiles", safeUserId(sessionKey));
 }
 
-function getSafeBrowserEnv(sessionKey: string): NodeJS.ProcessEnv {
+function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.ProcessEnv {
   const noProxyParts = (process.env.NO_PROXY || process.env.no_proxy || "")
     .split(",")
     .map((s) => s.trim())
@@ -941,6 +955,16 @@ function getSafeBrowserEnv(sessionKey: string): NodeJS.ProcessEnv {
     .filter(Boolean);
   if (!rawLaunchArgs.some((a) => a.includes("AutomationControlled"))) {
     rawLaunchArgs.push("--disable-blink-features=AutomationControlled");
+  }
+  if (
+    sessionKey !== "runtime" &&
+    !rawLaunchArgs.some((a) => a.startsWith("--force-device-scale-factor"))
+  ) {
+    const dpr =
+      typeof launchDpr === "number" && Number.isFinite(launchDpr)
+        ? Math.max(1, Math.min(3, Number(launchDpr.toFixed(2))))
+        : 2;
+    rawLaunchArgs.push(`--force-device-scale-factor=${dpr}`);
   }
   return {
     ...process.env,
@@ -1068,7 +1092,9 @@ async function runCli(
   opts?: { timeoutMs?: number },
 ): Promise<RunResult> {
   const effectiveTimeoutMs = opts?.timeoutMs ?? TIMEOUT_MS;
-  const safeKey = toCliSessionName(sessionKey);
+  const cleanKey = getCleanSessionKey(sessionKey);
+  const safeKey = toCliSessionName(cleanKey);
+  const launchDpr = dprBySession.get(cleanKey) ?? 2;
   const { cmd, prefixArgs } = findAgentBrowserCommand();
   let profileArgs: string[] = [];
   try {
@@ -1100,7 +1126,7 @@ async function runCli(
         stdio: ["ignore", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
-        env: getSafeBrowserEnv(safeKey),
+        env: getSafeBrowserEnv(safeKey, launchDpr),
       });
     } catch (e) {
       const msg =
@@ -1414,10 +1440,15 @@ export async function browserOpen(
   const blocked = await checkUrlHost(url);
   if (blocked) return err(blocked);
   const requestedTrust = classifyBrowserTrust(url).tier;
+  const vp = normalizeViewport(opts?.viewport);
+  if (!dprBySession.has(key)) {
+    dprBySession.set(key, vp.dpr);
+  }
 
   const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : [])];
   const launchRes = await runCli(launchArgs, key);
   if (!launchRes.ok) {
+    dprBySession.delete(key);
     const rt = getBrowserRuntimeStatus();
     if (!rt.ready) {
       return err(
@@ -1427,7 +1458,6 @@ export async function browserOpen(
     return err(launchRes.error || `Failed to launch browser for ${url}.`);
   }
   await installNetworkGuards(key, requestedTrust === "public");
-  const vp = normalizeViewport(opts?.viewport);
   viewportBySession.set(key, { width: vp.width, height: vp.height });
   try {
     await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);

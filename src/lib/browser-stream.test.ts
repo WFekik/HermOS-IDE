@@ -4,6 +4,7 @@ import {
   sendBrowserInput,
   closeBrowserStream,
   normalizeKeyboardInput,
+  encodeWsTextFrame,
   type BrowserStreamEvent,
 } from "./browser-stream";
 
@@ -28,6 +29,7 @@ class FakeWebSocket {
   static OPEN = 1;
   static CLOSED = 3;
   static instances: FakeWebSocket[] = [];
+  static onSend: ((ws: FakeWebSocket, data: string) => void) | null = null;
   readyState = 0;
   sent: string[] = [];
   private listeners = new Map<string, Set<(ev: any) => void>>();
@@ -51,6 +53,7 @@ class FakeWebSocket {
   }
   send(data: string) {
     this.sent.push(data);
+    FakeWebSocket.onSend?.(this, data);
   }
   close() {
     this.readyState = FakeWebSocket.CLOSED;
@@ -61,6 +64,7 @@ class FakeWebSocket {
 describe("browser-stream", () => {
   beforeEach(() => {
     FakeWebSocket.instances = [];
+    FakeWebSocket.onSend = null;
     vi.stubGlobal("WebSocket", FakeWebSocket);
     runBrowserCliMock.mockReset();
     getBrowserSessionMock.mockReset();
@@ -294,6 +298,149 @@ describe("browser-stream", () => {
       nativeVirtualKeyCode: 8,
     });
     expect(lastKbd).not.toHaveProperty("text");
+  });
+
+  it("streams lossless PNG frames via direct CDP Page.startScreencast and dispatches Backspace over Input.dispatchKeyEvent", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-cdp",
+      url: "https://www.google.com",
+      title: "Google",
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) => {
+      if (args[0] === "get" && args[1] === "cdp-url") {
+        return {
+          ok: true,
+          stdout: "ws://127.0.0.1:59876/devtools/browser/test-id",
+          stderr: "",
+        };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    });
+
+    const fetchStub = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          id: "page-1",
+          type: "page",
+          url: "https://www.google.com",
+          webSocketDebuggerUrl: "ws://127.0.0.1:59876/devtools/page/page-1",
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    // Simulate CDP server ACKs for lifecycle commands while keeping Input.dispatchKeyEvent manual below.
+    FakeWebSocket.onSend = (ws, raw) => {
+      const parsed = JSON.parse(raw) as { id?: number; method?: string };
+      if (
+        typeof parsed.id === "number" &&
+        parsed.method !== "Input.dispatchKeyEvent" &&
+        parsed.method !== "Page.screencastFrameAck"
+      ) {
+        queueMicrotask(() => {
+          ws.emit("message", { data: JSON.stringify({ id: parsed.id, result: {} }) });
+        });
+      }
+    };
+
+    const events: BrowserStreamEvent[] = [];
+    const unsub = subscribeBrowserStream("user_stream", (evt) => events.push(evt));
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const cdpWs = FakeWebSocket.instances[0];
+    expect(cdpWs.url).toBe("ws://127.0.0.1:59876/devtools/page/page-1");
+
+    // Respond to Page.enable, Runtime.enable, Page.stopScreencast, Page.startScreencast
+    await vi.waitFor(() =>
+      expect(cdpWs.sent.some((raw) => raw.includes('"Page.startScreencast"'))).toBe(true),
+    );
+    const startCall = cdpWs.sent
+      .map((s) => JSON.parse(s) as { id: number; method: string; params?: Record<string, unknown> })
+      .find((m) => m.method === "Page.startScreencast");
+    expect(startCall?.params).toEqual({
+      format: "png",
+      maxWidth: 3840,
+      maxHeight: 2160,
+      everyNthFrame: 1,
+    });
+
+    // Emit CDP screencastFrame -> should ack CDP and broadcast lossless PNG frame
+    cdpWs.emit("message", {
+      data: JSON.stringify({
+        method: "Page.screencastFrame",
+        params: {
+          data: "iVBORw0KGgoAAAANSUhEUg==",
+          sessionId: 42,
+          metadata: { deviceWidth: 1000, deviceHeight: 700, pageScaleFactor: 1 },
+        },
+      }),
+    });
+
+    expect(
+      cdpWs.sent.some(
+        (s) => s.includes('"Page.screencastFrameAck"') && s.includes('"sessionId":42'),
+      ),
+    ).toBe(true);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "frame",
+        data: "iVBORw0KGgoAAAANSUhEUg==",
+        metadata: expect.objectContaining({ deviceWidth: 1000, deviceHeight: 700 }),
+      }),
+    );
+
+    // Dispatch Backspace through sendBrowserInput -> resolves CDP call once CDP responds
+    const inputPromise = sendBrowserInput("user_stream", {
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      modifiers: 0,
+    });
+    await vi.waitFor(() =>
+      expect(cdpWs.sent.some((s) => s.includes('"Input.dispatchKeyEvent"'))).toBe(true),
+    );
+    const kbdCall = cdpWs.sent
+      .map((s) => JSON.parse(s) as { id: number; method: string; params?: Record<string, unknown> })
+      .find((m) => m.method === "Input.dispatchKeyEvent");
+    expect(kbdCall?.params).toMatchObject({
+      type: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      windowsVirtualKeyCode: 8,
+      nativeVirtualKeyCode: 8,
+    });
+    expect(kbdCall?.params).not.toHaveProperty("text");
+
+    cdpWs.emit("message", { data: JSON.stringify({ id: kbdCall!.id, result: {} }) });
+    expect(await inputPromise).toEqual({ ok: true });
+
+    unsub();
+  });
+
+  it("encodes RFC 6455 text frames accurately across 7-bit, 16-bit, and 64-bit payload lengths", () => {
+    const small = encodeWsTextFrame("hello");
+    expect(small[0]).toBe(0x81);
+    expect(small[1]).toBe(5);
+    expect(small.subarray(2).toString("utf8")).toBe("hello");
+
+    const mediumPayload = "a".repeat(300);
+    const medium = encodeWsTextFrame(mediumPayload);
+    expect(medium[0]).toBe(0x81);
+    expect(medium[1]).toBe(126);
+    expect(medium.readUInt16BE(2)).toBe(300);
+    expect(medium.subarray(4).toString("utf8")).toBe(mediumPayload);
+
+    const largePayload = "b".repeat(70_000);
+    const large = encodeWsTextFrame(largePayload);
+    expect(large[0]).toBe(0x81);
+    expect(large[1]).toBe(127);
+    expect(Number(large.readBigUInt64BE(2))).toBe(70_000);
+    expect(large.subarray(10).length).toBe(70_000);
   });
 });
 

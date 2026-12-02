@@ -653,7 +653,23 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
 
     const spawnEnv = spawnMock.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv | undefined;
     expect(spawnEnv?.AGENT_BROWSER_ARGS).toContain("--disable-blink-features=AutomationControlled");
+    expect(spawnEnv?.AGENT_BROWSER_ARGS).toContain("--force-device-scale-factor=2");
     expect(spawnEnv?.AGENT_BROWSER_STREAM_QUALITY).toBe("100");
+
+    // Explicit DPR passed to browserOpen locks --force-device-scale-factor for that session
+    await browserOpen("https://hidpi.example", "user_A:sa:hidpi", {
+      viewport: { width: 1000, height: 700, deviceScaleFactor: 1.5 },
+    });
+    const hidpiEnv = spawnMock.mock.calls.find(
+      (c: unknown[]) =>
+        Array.isArray(c[1]) &&
+        c[1].includes("https://hidpi.example") &&
+        (c[2] as { env?: NodeJS.ProcessEnv })?.env?.AGENT_BROWSER_ARGS?.includes(
+          "--force-device-scale-factor=1.5",
+        ),
+    );
+    expect(hidpiEnv).toBeDefined();
+    await browserClose("user_A:sa:hidpi");
 
     const userASessions = listBrowserSessions("user_A");
     expect(userASessions.map((s) => s.sessionKey).sort()).toEqual(["user_A", "user_A:sa:sub-1"]);
