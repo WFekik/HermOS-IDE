@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { motion } from "framer-motion";
-import { HelpCircle, Send, Check, Clock, Sparkles, ChevronRight, ChevronLeft } from "lucide-react";
+import { HelpCircle, Send, Check, Clock, Sparkles, ChevronRight, ChevronLeft, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
@@ -112,16 +112,25 @@ export const QuestionPromptCard = React.memo(function QuestionPromptCard({
 }: QuestionPromptProps) {
   const { t, language } = useTranslation();
   const questions: QuestionItemState[] = React.useMemo(() => {
+    const sanitizeItem = (item: QuestionItemState): QuestionItemState => {
+      const cleanedOpts = item.options
+        ?.map((o) => (typeof o === "string" ? o.trim() : ""))
+        .filter((o) => o.length > 0);
+      return {
+        ...item,
+        options: cleanedOpts && cleanedOpts.length > 0 ? cleanedOpts : undefined,
+      };
+    };
     if (prompt.questions && prompt.questions.length > 0) {
-      return prompt.questions;
+      return prompt.questions.map(sanitizeItem);
     }
     if (prompt.question) {
       return [
-        {
+        sanitizeItem({
           question: prompt.question,
           options: prompt.options,
           isMultiSelect: prompt.isMultiSelect,
-        },
+        }),
       ];
     }
     return [{ question: t("question_fallback_placeholder") }];
@@ -140,12 +149,17 @@ export const QuestionPromptCard = React.memo(function QuestionPromptCard({
   const cardRef = React.useRef<HTMLDivElement | null>(null);
   const mountedRef = React.useRef(true);
   const submittingRef = React.useRef(false);
+  const submitResetTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const resolveRef = React.useRef(onResolve);
 
   React.useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (submitResetTimerRef.current !== null) {
+        clearTimeout(submitResetTimerRef.current);
+        submitResetTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -157,6 +171,10 @@ export const QuestionPromptCard = React.memo(function QuestionPromptCard({
   React.useEffect(() => {
     if (activePromptIdRef.current !== prompt.id) {
       activePromptIdRef.current = prompt.id;
+      if (submitResetTimerRef.current !== null) {
+        clearTimeout(submitResetTimerRef.current);
+        submitResetTimerRef.current = null;
+      }
       const initial: Record<number, QuestionAnswerState> = {};
       questions.forEach((_, idx) => {
         initial[idx] = { selected: [], text: "" };
@@ -272,8 +290,13 @@ export const QuestionPromptCard = React.memo(function QuestionPromptCard({
 
   const handleSubmit = React.useCallback(async () => {
     if (submittingRef.current || !allAnswered) return;
+    const submittedPromptId = prompt.id;
     submittingRef.current = true;
     setSubmitting(true);
+    if (submitResetTimerRef.current !== null) {
+      clearTimeout(submitResetTimerRef.current);
+      submitResetTimerRef.current = null;
+    }
 
     const structuredAnswers = questions.map((q, idx) => {
       const ans = answersState[idx] ?? { selected: [], text: "" };
@@ -292,17 +315,28 @@ export const QuestionPromptCard = React.memo(function QuestionPromptCard({
         selectedOptions: firstAns.selected.length > 0 ? firstAns.selected : undefined,
         text: firstAns.text.trim().length > 0 ? firstAns.text.trim() : undefined,
       });
-      if (mountedRef.current && result === false) {
+      if (activePromptIdRef.current !== submittedPromptId) return;
+      if (result === false) {
         submittingRef.current = false;
         setSubmitting(false);
+      } else {
+        // Safety fallback: if the card stays mounted after resolution (e.g. React.Activity
+        // hide/reveal or stale store state), never leave Submit permanently locked.
+        submitResetTimerRef.current = setTimeout(() => {
+          submitResetTimerRef.current = null;
+          if (activePromptIdRef.current === submittedPromptId) {
+            submittingRef.current = false;
+            setSubmitting(false);
+          }
+        }, 400);
       }
     } catch {
-      if (mountedRef.current) {
+      if (activePromptIdRef.current === submittedPromptId) {
         submittingRef.current = false;
         setSubmitting(false);
       }
     }
-  }, [allAnswered, answersState, questions]);
+  }, [allAnswered, answersState, prompt.id, questions]);
 
   const handleKeyDown = React.useCallback(
     (e: React.KeyboardEvent) => {
@@ -586,10 +620,11 @@ export const QuestionPromptCard = React.memo(function QuestionPromptCard({
                 size="sm"
                 onClick={() => void handleSubmit()}
                 disabled={!allAnswered || submitting}
+                aria-busy={submitting}
                 className="h-8 gap-1.5 bg-brand text-brand-foreground hover:bg-brand/90"
                 aria-label={t("submit_answer")}
               >
-                <Send className="size-3" />
+                {submitting ? <Loader2 className="size-3 animate-spin" /> : <Send className="size-3" />}
                 {t("submit_answer")}
               </Button>
             )}

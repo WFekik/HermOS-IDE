@@ -139,7 +139,7 @@ export function IdeShell() {
   );
   const pendingQuestionPrompt = useAppStore((s) =>
     s.activeConversationId
-      ? s.questionPromptsByConversation[s.activeConversationId] ?? s.questionPrompt
+      ? s.questionPromptsByConversation[s.activeConversationId] ?? null
       : s.questionPrompt,
   );
 
@@ -1118,7 +1118,7 @@ function ChatPeekDrawer({
   );
   const questionPrompt = useAppStore((s) =>
     s.activeConversationId
-      ? s.questionPromptsByConversation[s.activeConversationId] ?? s.questionPrompt
+      ? s.questionPromptsByConversation[s.activeConversationId] ?? null
       : s.questionPrompt,
   );
 
@@ -1305,6 +1305,7 @@ function ChatPeekDrawer({
               className="border-t p-2 shrink-0 min-h-0 max-h-[70%] overflow-y-auto"
             >
               <QuestionPromptCard
+                key={questionPrompt.id}
                 prompt={questionPrompt}
                 onResolve={(answer) => resolveQuestionPrompt(questionPrompt.id, answer)}
               />

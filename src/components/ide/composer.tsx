@@ -175,6 +175,12 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
     activeConversationId ? s.questionPromptsByConversation[activeConversationId] ?? null : s.questionPrompt,
   );
   const resolveQuestionPrompt = useAppStore((s) => s.resolveQuestionPrompt);
+  const activeQuestionId = questionPrompt?.id;
+  const handleResolveQuestion = React.useCallback(
+    (answer: Parameters<typeof resolveQuestionPrompt>[1]) =>
+      activeQuestionId ? resolveQuestionPrompt(activeQuestionId, answer) : false,
+    [activeQuestionId, resolveQuestionPrompt],
+  );
 
   // Draft buffering: keystrokes stay local (no zustand set per keystroke),
   // store remains the source of truth for external writers (suggestion cards,
@@ -854,8 +860,9 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
             />
           ) : questionPrompt && (!questionPrompt.conversationId || questionPrompt.conversationId === activeConversationId) ? (
             <QuestionPromptCard
+              key={questionPrompt.id}
               prompt={questionPrompt}
-              onResolve={(answer) => resolveQuestionPrompt(questionPrompt.id, answer)}
+              onResolve={handleResolveQuestion}
             />
           ) : (
             <React.Fragment>

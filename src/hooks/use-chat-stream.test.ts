@@ -715,6 +715,49 @@ describe("useChatStream — M3 Adversarial Tests", () => {
         maxInputTokens: 28672,
       });
     });
+
+    it("clears only the finished or errored conversation's questionPrompt without wiping other conversations", async () => {
+      const hook = getHookInstance();
+      const otherConvId = "conv-other-456";
+      useAppStore.setState({
+        activeConversationId: otherConvId,
+        questionPrompt: {
+          id: "q-other",
+          toolCallId: "tc-other",
+          conversationId: otherConvId,
+          questions: [{ question: "Other question?" }],
+          createdAt: Date.now(),
+        },
+        questionPromptsByConversation: {
+          [convId]: {
+            id: "q-self",
+            toolCallId: "tc-self",
+            conversationId: convId,
+            questions: [{ question: "Self question?" }],
+            createdAt: Date.now(),
+          },
+          [otherConvId]: {
+            id: "q-other",
+            toolCallId: "tc-other",
+            conversationId: otherConvId,
+            questions: [{ question: "Other question?" }],
+            createdAt: Date.now(),
+          },
+        },
+      });
+
+      const chunks = [
+        'data: {"type":"start","messageId":"msg-done-q"}\n\n',
+        'data: {"type":"done","messageId":"msg-done-q","final":true}\n\n',
+      ];
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(createMockStreamResponse(chunks));
+      await hook.stream({ conversationId: convId } as any, "finish conv1");
+
+      const afterDone = useAppStore.getState();
+      expect(afterDone.questionPromptsByConversation[convId]).toBeUndefined();
+      expect(afterDone.questionPromptsByConversation[otherConvId]?.id).toBe("q-other");
+      expect(afterDone.questionPrompt?.id).toBe("q-other");
+    });
   });
 });
 

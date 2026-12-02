@@ -807,9 +807,9 @@ function useChatStreamActionsInternal(
           store.setPreTurnCheckpoint(evt.preTurnCheckpointId ?? null);
           // A run can only finish after its pending question resolved
           // (answered, timed out, or cancelled) — drop any stale card.
-          const curQ = useAppStore.getState().questionPrompt;
-          if (curQ && curQ.conversationId === convId) {
-            useAppStore.getState().setQuestionPrompt(null);
+          const qState = useAppStore.getState();
+          if (qState.questionPromptsByConversation[convId] || qState.questionPrompt?.conversationId === convId) {
+            qState.setQuestionPrompt(null, convId);
           }
           // Reconcile the transcript now that streaming finished: pulls in
           // queue-injected subagent report rows delivered at iteration
@@ -992,9 +992,9 @@ function useChatStreamActionsInternal(
         store.setRateLimitRetry(null);
         clearBrowserActivityForConversation(convId);
         // Fatal error paths cancel pending questions server-side — drop the card.
-        const curQ = useAppStore.getState().questionPrompt;
-        if (curQ && curQ.conversationId === convId) {
-          useAppStore.getState().setQuestionPrompt(null);
+        const qState = useAppStore.getState();
+        if (qState.questionPromptsByConversation[convId] || qState.questionPrompt?.conversationId === convId) {
+          qState.setQuestionPrompt(null, convId);
         }
         const id = messageIdFallback.id;
         if (id) store.appendAssistantError(id, evt.message, convId);

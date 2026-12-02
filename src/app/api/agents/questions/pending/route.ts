@@ -22,9 +22,9 @@ export const dynamic = "force-dynamic";
 const PENDING_RATE = { capacity: 60, refillPerSec: 60 / 60 };
 
 const stringOrArray = z.union([
-  z.string().trim().min(1).max(1000).transform((s) => [s]),
+  z.string().trim().min(1).max(5000).transform((s) => [s]),
   z
-    .array(z.string().trim().max(1000))
+    .array(z.string().trim().max(5000))
     .max(50)
     .transform((arr) => arr.map((s) => s.trim()).filter((s) => s.length > 0)),
 ]);
@@ -35,7 +35,7 @@ const answerItemObjectSchema = z
     question: z.string().trim().max(5000).optional(),
     selectedOptions: stringOrArray.optional(),
     selected: stringOrArray.optional(),
-    value: z.string().trim().max(1000).optional(),
+    value: z.string().trim().max(5000).optional(),
     answer: z.string().trim().max(10_000).optional(),
     text: z.string().trim().max(10_000).optional(),
   })
@@ -73,8 +73,8 @@ const answerSchema = z.object({
   answers: z.array(answerItemSchema).max(20).optional(),
   selectedOptions: stringOrArray.optional(),
   selected: stringOrArray.optional(),
-  selectedOption: z.string().trim().max(1000).optional(),
-  value: z.string().trim().max(1000).optional(),
+  selectedOption: z.string().trim().max(5000).optional(),
+  value: z.string().trim().max(5000).optional(),
   answer: z.string().trim().max(10_000).optional(),
   text: z.string().trim().max(10_000).optional(),
 });

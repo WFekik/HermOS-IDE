@@ -1780,8 +1780,8 @@ function loadContextConfig(): ContextConfig {
 const ensureRealConversationInFlight = new Map<string, Promise<string | null>>();
 /** Approval ids with a resolution POST in flight — blocks double-click duplicate submits. */
 const permissionResolutionsInFlight = new Set<string>();
-/** Question ids with a resolution POST in flight — blocks duplicate submits and stale recovery overwrites. */
-const questionResolutionsInFlight = new Set<string>();
+/** Question ids with a resolution POST in flight — coalesces concurrent submits and blocks stale recovery overwrites. */
+const questionResolutionsInFlight = new Map<string, Promise<boolean>>();
 const questionMutationGenByConv = new Map<string, number>();
 
 function bumpQuestionMutationGen(convId?: string | null): void {
@@ -3214,6 +3214,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         messages: [],
         isStreaming: false,
         streamingMessageId: null,
+        permissionPrompt: null,
+        questionPrompt: null,
         composerDraft: draft,
         artifactsList: [],
         activeArtifactPath: null,
@@ -5967,7 +5969,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resolveQuestionPrompt: async (id, answer) => {
-    if (questionResolutionsInFlight.has(id)) return false;
+    const inFlight = questionResolutionsInFlight.get(id);
+    if (inFlight) return inFlight;
+
     const snapshot = get();
     const byConvEntry = Object.entries(snapshot.questionPromptsByConversation).find(([, p]) => p.id === id);
     const current =
@@ -5984,37 +5988,49 @@ export const useAppStore = create<AppState>((set, get) => ({
         for (const k of Object.keys(nextByConv)) {
           if (nextByConv[k]?.id === id) delete nextByConv[k];
         }
+        const clearActive =
+          s.questionPrompt?.id === id ||
+          Boolean(convId && s.activeConversationId === convId && s.questionPrompt?.conversationId === convId);
         return {
           questionPromptsByConversation: nextByConv,
-          questionPrompt: s.questionPrompt?.id === id ? null : s.questionPrompt,
+          questionPrompt: clearActive ? null : s.questionPrompt,
         };
       });
       if (typeof toast?.dismiss === "function") toast.dismiss(`quest-${id}`);
     };
 
-    questionResolutionsInFlight.add(id);
-    try {
-      await apiPost("/api/agents/questions/pending", { id, ...answer });
-      clearResolvedPrompt();
-      return true;
-    } catch (e) {
-      // Entry already resolved server-side (timeout/stop) — settle locally.
-      if (e instanceof ApiRequestError && e.status === 404) {
+    const run: Promise<boolean> = (async () => {
+      try {
+        await apiPost("/api/agents/questions/pending", { id, ...answer });
         clearResolvedPrompt();
         return true;
+      } catch (e) {
+        // Entry already resolved server-side (timeout/stop) — settle locally.
+        if (e instanceof ApiRequestError && e.status === 404) {
+          clearResolvedPrompt();
+          return true;
+        }
+        // Transient failure — keep the card so the answer is not lost.
+        toast.error(
+          tOr(
+            "question_submit_failed",
+            "Failed to submit your answer. Please try again.",
+            get().language,
+          ),
+        );
+        return false;
       }
-      // Transient failure — keep the card so the answer is not lost.
-      toast.error(
-        tOr(
-          "question_submit_failed",
-          "Failed to submit your answer. Please try again.",
-          get().language,
-        ),
-      );
-      return false;
-    } finally {
-      questionResolutionsInFlight.delete(id);
-    }
+    })();
+
+    questionResolutionsInFlight.set(id, run);
+    void run
+      .finally(() => {
+        if (questionResolutionsInFlight.get(id) === run) {
+          questionResolutionsInFlight.delete(id);
+        }
+      })
+      .catch(() => {});
+    return run;
   },
 
   recoverQuestionPrompt: async (conversationId: string) => {

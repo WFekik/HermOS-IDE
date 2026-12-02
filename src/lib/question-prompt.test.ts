@@ -144,6 +144,45 @@ describe("Question Prompt Registry & Lifecycle (Multi & Single Question)", () =>
     expect(answer.cancelled).toBe(true);
     expect(peekPendingQuestion(id)).toBeNull();
   });
+
+  it("shares registry state via globalThis across separate module evaluations", async () => {
+    const { id, promise } = createPendingQuestion({
+      userId: "user_chunk",
+      conversationId: "conv_chunk",
+      toolCallId: "tc_chunk",
+      questions: [{ question: "Cross-chunk question?" }],
+    });
+
+    vi.resetModules();
+    const freshMod = await import("@/lib/question-prompt");
+    expect(freshMod.peekPendingQuestion(id)?.id).toBe(id);
+    expect(freshMod.getPendingQuestionsForUser("user_chunk").map((q) => q.id)).toContain(id);
+
+    const resolved = freshMod.resolvePendingQuestion(id, "user_chunk", {
+      answers: [{ questionIndex: 0, text: "Resolved across chunks" }],
+      text: "Resolved across chunks",
+    });
+    expect(resolved).toBe(true);
+    const answer = await promise;
+    expect(answer.text).toBe("Resolved across chunks");
+    expect(peekPendingQuestion(id)).toBeNull();
+  });
+
+  it("purges custom-TTL expired entries before peeking, listing, or resolving", () => {
+    const { id } = createPendingQuestion({
+      userId: "user_ttl",
+      conversationId: "conv_ttl",
+      toolCallId: "tc_ttl",
+      questions: [{ question: "Short TTL?" }],
+      ttlMs: 1500,
+    });
+
+    // Advance clock past custom ttlMs directly (even without running timer callbacks)
+    vi.setSystemTime(Date.now() + 1501);
+    expect(peekPendingQuestion(id)).toBeNull();
+    expect(getPendingQuestionsForUser("user_ttl")).toEqual([]);
+    expect(resolvePendingQuestion(id, "user_ttl", { text: "Too late" })).toBe(false);
+  });
 });
 
 describe("ask_question Zod Schema Validation (Multi-Question & Single)", () => {
@@ -305,6 +344,32 @@ describe("ask_question Zod Schema Validation (Multi-Question & Single)", () => {
       expect(res.status).toBe(400);
       const json = await res.json();
       expect(json.error).toMatch(/answers\[\]/);
+    });
+
+    it("accepts long selectable options (>1000 chars, <=5000 chars) cleanly", async () => {
+      const route = await import("@/app/api/agents/questions/pending/route");
+      const longOption = "opt-".padEnd(1500, "x");
+      const { id, promise } = createPendingQuestion({
+        userId: "desktop-user",
+        conversationId: "conv_multi_1",
+        toolCallId: "tc_long_opt",
+        questions: [{ question: "Choose long option?", options: [longOption, "Short"] }],
+      });
+
+      const req = new Request("http://localhost/api/agents/questions/pending", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id,
+          answers: [{ questionIndex: 0, question: "Choose long option?", selectedOptions: [longOption] }],
+          selectedOptions: [longOption],
+        }),
+      });
+
+      const res = await route.POST(req as any);
+      expect(res.status).toBe(200);
+      const resolved = await promise;
+      expect(resolved.selectedOptions).toEqual([longOption]);
     });
   });
 });

@@ -34,6 +34,7 @@ export interface PendingQuestion {
   toolCallId: string;
   questions: QuestionPromptItem[];
   createdAt: number;
+  expiresAt: number;
   resolve: (answer: QuestionAnswerPayload) => void;
   timeout: NodeJS.Timeout;
 }
@@ -58,9 +59,24 @@ export interface CreatePendingQuestionInput {
 /** Default TTL before auto-resolving: 5 minutes (300,000ms). */
 export const DEFAULT_QUESTION_TTL_MS = 300_000;
 
-const pendingById = new Map<string, PendingQuestion>();
-const pendingByUser = new Map<string, Set<string>>();
-const pendingByConversation = new Map<string, Set<string>>();
+// Share registry across Next.js route chunks and HMR reloads via globalThis.
+const g = globalThis as typeof globalThis & {
+  __hermosPendingQuestions?: {
+    byId: Map<string, PendingQuestion>;
+    byUser: Map<string, Set<string>>;
+    byConversation: Map<string, Set<string>>;
+  };
+};
+const store =
+  g.__hermosPendingQuestions ??
+  (g.__hermosPendingQuestions = {
+    byId: new Map<string, PendingQuestion>(),
+    byUser: new Map<string, Set<string>>(),
+    byConversation: new Map<string, Set<string>>(),
+  });
+const pendingById = store.byId;
+const pendingByUser = store.byUser;
+const pendingByConversation = store.byConversation;
 
 function newId(): string {
   return `q_${randomBytes(8).toString("hex")}`;
@@ -113,7 +129,7 @@ function expireEntry(entry: PendingQuestion): void {
 
 function purgeExpired(now: number): void {
   for (const entry of pendingById.values()) {
-    if (now - entry.createdAt > DEFAULT_QUESTION_TTL_MS) {
+    if (now > entry.expiresAt) {
       expireEntry(entry);
     }
   }
@@ -151,6 +167,7 @@ export function createPendingQuestion(input: CreatePendingQuestionInput): {
     toolCallId: input.toolCallId,
     questions: input.questions,
     createdAt: now,
+    expiresAt: now + ttl,
     resolve: resolver,
     timeout: timer,
   };
@@ -176,12 +193,14 @@ export function createPendingQuestion(input: CreatePendingQuestionInput): {
 
 /** Peek a pending question by id. */
 export function peekPendingQuestion(id: string): PendingQuestionDTO | null {
+  purgeExpired(Date.now());
   const entry = pendingById.get(id);
   return entry ? toDTO(entry) : null;
 }
 
 /** List all active pending questions for a user in O(k) time. */
 export function getPendingQuestionsForUser(userId: string): PendingQuestionDTO[] {
+  purgeExpired(Date.now());
   const userSet = pendingByUser.get(userId);
   if (!userSet || userSet.size === 0) return [];
 
@@ -205,6 +224,7 @@ export function resolvePendingQuestion(
     text?: string;
   },
 ): boolean {
+  purgeExpired(Date.now());
   const entry = pendingById.get(id);
   if (!entry) return false;
   if (entry.userId !== userId) return false;

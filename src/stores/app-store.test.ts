@@ -614,6 +614,58 @@ describe("useAppStore Unit Test Suite", () => {
       expect(useAppStore.getState().questionPrompt?.id).toBe("q-c1");
     });
 
+    it("coalesces concurrent resolveQuestionPrompt calls and clears legacy questionPrompt when selecting a pending conversation", async () => {
+      useAppStore.setState({
+        activeConversationId: "conv-1",
+        pendingConversations: [
+          {
+            id: "pending-new",
+            title: "New conversation",
+            provider: "openai",
+            model: "gpt-4o",
+            mode: "agent",
+            pinned: false,
+            workspaceId: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+      });
+      useAppStore.getState().setQuestionPrompt({
+        id: "q-coal",
+        toolCallId: "call-coal",
+        conversationId: "conv-1",
+        questions: [{ question: "Proceed?", options: ["Yes", "No"] }],
+        createdAt: Date.now(),
+      });
+
+      // Selecting a pending conversation clears legacy questionPrompt without dropping conv-1's prompt
+      await useAppStore.getState().selectConversation("pending-new");
+      expect(useAppStore.getState().questionPrompt).toBeNull();
+      expect(useAppStore.getState().questionPromptsByConversation["conv-1"]?.id).toBe("q-coal");
+
+      // Switch back and test concurrent resolution coalescing
+      await useAppStore.getState().selectConversation("conv-1");
+      let resolvePost!: (val: { ok: boolean }) => void;
+      mockApiPost.mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePost = res;
+          }),
+      );
+
+      const p1 = useAppStore.getState().resolveQuestionPrompt("q-coal", { selectedOptions: ["Yes"] });
+      const p2 = useAppStore.getState().resolveQuestionPrompt("q-coal", { selectedOptions: ["Yes"] });
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+      resolvePost({ ok: true });
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1).toBe(true);
+      expect(r2).toBe(true);
+      expect(useAppStore.getState().questionPrompt).toBeNull();
+      expect(useAppStore.getState().questionPromptsByConversation["conv-1"]).toBeUndefined();
+    });
+
     it("manages checkpoints and subagents lifecycle", async () => {
       // Checkpoints refresh
       mockApiGet.mockResolvedValueOnce({

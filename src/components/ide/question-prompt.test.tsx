@@ -246,4 +246,103 @@ describe("QuestionPromptCard", () => {
       }),
     );
   });
+
+  it("never permanently locks Submit when hidden/revealed by Activity or if card remains mounted after resolve", async () => {
+    vi.useFakeTimers();
+    useAppStore.setState({ language: "en" });
+    let rejectFirst!: (err: Error) => void;
+    const onResolve = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>((_, reject) => {
+            rejectFirst = reject;
+          }),
+      )
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true);
+
+    const ActivityComp = (React as unknown as {
+      Activity?: React.ComponentType<{ mode: "visible" | "hidden"; children: React.ReactNode }>;
+    }).Activity;
+
+    if (ActivityComp) {
+      const { rerender } = render(
+        <ActivityComp mode="visible">
+          <QuestionPromptCard prompt={makePrompt()} onResolve={onResolve} />
+        </ActivityComp>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /PostgreSQL/ }));
+      const submitBtn = screen.getByRole("button", { name: "Submit Answer" }) as HTMLButtonElement;
+      fireEvent.click(submitBtn);
+      expect(submitBtn.disabled).toBe(true);
+
+      // Hide via React.Activity while submit promise is still pending, then reject & reveal
+      rerender(
+        <ActivityComp mode="hidden">
+          <QuestionPromptCard prompt={makePrompt()} onResolve={onResolve} />
+        </ActivityComp>,
+      );
+      await act(async () => {
+        rejectFirst(new Error("Offline"));
+      });
+      rerender(
+        <ActivityComp mode="visible">
+          <QuestionPromptCard prompt={makePrompt()} onResolve={onResolve} />
+        </ActivityComp>,
+      );
+
+      const revealedBtn = screen.getByRole("button", { name: "Submit Answer" }) as HTMLButtonElement;
+      expect(revealedBtn.disabled).toBe(false);
+
+      // Even if onResolve returns true without unmounting the card, fallback timer unlocks Submit
+      fireEvent.click(revealedBtn);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(onResolve).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        vi.advanceTimersByTime(450);
+      });
+      expect(revealedBtn.disabled).toBe(false);
+
+      fireEvent.click(revealedBtn);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(onResolve).toHaveBeenCalledTimes(3);
+    } else {
+      render(<QuestionPromptCard prompt={makePrompt()} onResolve={onResolve} />);
+      fireEvent.click(screen.getByRole("button", { name: /PostgreSQL/ }));
+      const submitBtn = screen.getByRole("button", { name: "Submit Answer" }) as HTMLButtonElement;
+      fireEvent.click(submitBtn);
+      await act(async () => {
+        rejectFirst(new Error("Offline"));
+      });
+      expect(submitBtn.disabled).toBe(false);
+    }
+  });
+
+  it("ignores whitespace-only options so Submit stays disabled until a valid answer is provided", () => {
+    useAppStore.setState({ language: "en" });
+    const onResolve = vi.fn().mockResolvedValue(true);
+
+    render(
+      <QuestionPromptCard
+        prompt={makePrompt({
+          questions: [{ question: "Provide details", options: ["   ", ""] }],
+        })}
+        onResolve={onResolve}
+      />,
+    );
+
+    const submitBtn = screen.getByRole("button", { name: "Submit Answer" }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /^1$/ })).toBeNull();
+
+    const textarea = screen.getByRole("textbox");
+    fireEvent.change(textarea, { target: { value: "Custom input" } });
+    expect(submitBtn.disabled).toBe(false);
+  });
 });
