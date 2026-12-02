@@ -55,10 +55,24 @@ import { BrowserDownloadsPopover } from "@/components/browser/downloads-popover"
 import {
   buildKeyboardInputPayload,
   getKeyboardModifiers,
+  isBrowserFocusAddressBarShortcut,
   isComposingKeyEvent,
   isGlobalIdeShortcut,
+  isPasteShortcut,
   type KeyboardEventLike,
 } from "@/components/browser/keyboard";
+import {
+  computeFittedViewportDimensions,
+  getNormalizedDevicePixelRatio,
+  isCanvasOneToOne,
+  isLoopbackClientHost,
+  isLoopbackWsUrl,
+  normalizeWheelDelta,
+  projectClientPointToDevice,
+  sanitizeRemoteCursor,
+  snapViewportForDpr,
+  type StreamFrameDims,
+} from "@/components/browser/viewport";
 import {
   browserKeys,
   openBrowser,
@@ -161,28 +175,7 @@ export function projectCursorToViewport(
   };
 }
 
-/**
- * Fits a remote browser frame into the outer panel while preserving its exact aspect ratio
- * and avoiding fractional scaling when the container is large enough for a 1:1 pixel match.
- */
-export function computeFittedViewportDimensions(
-  frameDims: { deviceWidth: number; deviceHeight: number },
-  outerSize: { width: number; height: number } | null,
-): { width: number; height: number } {
-  const dw = Math.max(1, frameDims.deviceWidth);
-  const dh = Math.max(1, frameDims.deviceHeight);
-  if (!outerSize || outerSize.width <= 0 || outerSize.height <= 0) {
-    return { width: dw, height: dh };
-  }
-  if (outerSize.width >= dw && outerSize.height >= dh) {
-    return { width: dw, height: dh };
-  }
-  const scale = Math.min(outerSize.width / dw, outerSize.height / dh);
-  return {
-    width: Math.max(1, Math.floor(dw * scale)),
-    height: Math.max(1, Math.floor(dh * scale)),
-  };
-}
+export { computeFittedViewportDimensions };
 
 export function BrowserPanel({ sessionKey, initialUrl }: BrowserPanelProps) {
   return <BrowserPanelInner sessionKey={sessionKey} initialUrl={initialUrl} />;
@@ -194,11 +187,6 @@ const QUICK_LINKS = [
   "github.com",
   "developer.mozilla.org",
 ];
-
-interface StreamFrameDims {
-  deviceWidth: number;
-  deviceHeight: number;
-}
 
 function canUseBitmapCanvas(): boolean {
   return typeof window !== "undefined" && typeof createImageBitmap === "function";
@@ -219,16 +207,12 @@ function base64ToBlob(b64: string, mime: string): Blob {
   return new Blob([bytes], { type: mime });
 }
 
-function isLoopbackClientHost(): boolean {
-  if (typeof window === "undefined" || typeof WebSocket === "undefined") return false;
-  const host = window.location.hostname.toLowerCase();
-  return (
-    host === "127.0.0.1" ||
-    host === "localhost" ||
-    host === "::1" ||
-    host === "[::1]" ||
-    host === "tauri.localhost"
-  );
+function openStreamEventSource(url: string): EventSource {
+  try {
+    return new EventSource(url, { withCredentials: true });
+  } catch {
+    return new EventSource(url);
+  }
 }
 
 function matchesSessionScope(
@@ -311,11 +295,14 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   // Live stream frame state (dimensions only trigger React render when changed; frames paint via rAF)
   const [frameDims, setFrameDims] = React.useState<StreamFrameDims | null>(null);
   const [outerSize, setOuterSize] = React.useState<{ width: number; height: number } | null>(null);
+  const outerSizeRef = React.useRef<{ width: number; height: number } | null>(null);
   const lastQualityUpgradeAtRef = React.useRef<number>(0);
   const upgradeAttemptsRef = React.useRef<number>(0);
   const [streamConnected, setStreamConnected] = React.useState(false);
   const [streamError, setStreamError] = React.useState<string | null>(null);
+  const [streamRetryNonce, setStreamRetryNonce] = React.useState(0);
   const [actionError, setActionError] = React.useState<string | null>(null);
+  const [remoteCursor, setRemoteCursor] = React.useState<string>("default");
 
   const reportError = React.useCallback((e: unknown) => {
     const msg = toErrorMessage(e);
@@ -355,6 +342,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const paintedTicketRef = React.useRef(0);
   const isComposingRef = React.useRef(false);
   const handledKeyEventsRef = React.useRef(new WeakSet<Event>());
+  const handledPasteEventsRef = React.useRef(new WeakSet<Event>());
+  const suppressedPasteKeyRef = React.useRef(false);
+  const pasteFallbackPendingRef = React.useRef(false);
+  const pasteFallbackTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightHttpInputRef = React.useRef<Promise<void> | null>(null);
   const frameSrcRef = React.useRef<string>("");
   const pendingFrameSrcRef = React.useRef<string | null>(null);
@@ -363,8 +354,29 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const measuredViewportRef = React.useRef<BrowserViewportConfig | null>(null);
   const appliedViewportRef = React.useRef<string>("");
   const lastMouseMoveAtRef = React.useRef(0);
-  const pendingMoveRef = React.useRef<{ x: number; y: number; modifiers: number } | null>(null);
+  const pendingMoveRef = React.useRef<{
+    x: number;
+    y: number;
+    modifiers: number;
+    buttons: number;
+    button: "left" | "middle" | "right" | "none";
+  } | null>(null);
   const moveRafRef = React.useRef<number | null>(null);
+  const activeMouseButtonRef = React.useRef<number | null>(null);
+  const windowDragCleanupRef = React.useRef<(() => void) | null>(null);
+  const pendingWheelRef = React.useRef<{
+    x: number;
+    y: number;
+    deltaX: number;
+    deltaY: number;
+    modifiers: number;
+  } | null>(null);
+  const wheelRafRef = React.useRef<number | null>(null);
+  const lastWheelSentAtRef = React.useRef(0);
+  const sessionIdRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    sessionIdRef.current = session?.id ?? null;
+  }, [session?.id]);
   const liveIdRef = React.useRef<string | null>(null);
   const liveSeqRef = React.useRef(0);
   const liveAppliedAtRef = React.useRef(0);
@@ -434,11 +446,27 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       cancelAnimationFrame(moveRafRef.current);
       moveRafRef.current = null;
     }
+    if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(wheelRafRef.current);
+      wheelRafRef.current = null;
+    }
+    if (pasteFallbackTimerRef.current !== null) {
+      clearTimeout(pasteFallbackTimerRef.current);
+      pasteFallbackTimerRef.current = null;
+    }
+    windowDragCleanupRef.current?.();
+    windowDragCleanupRef.current = null;
+    activeMouseButtonRef.current = null;
+    pendingMoveRef.current = null;
+    pendingWheelRef.current = null;
+    suppressedPasteKeyRef.current = false;
+    pasteFallbackPendingRef.current = false;
     setSession(null);
     setFrameDims(null);
     setStreamConnected(false);
     setStreamError(null);
     setActionError(null);
+    setRemoteCursor("default");
     setConsoleFeed([]);
     setSelectedRef(null);
     setBusyRef(null);
@@ -463,10 +491,29 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     if (canvas.height !== pending.bitmap.height) {
       canvas.height = pending.bitmap.height;
     }
+    const dpr = getNormalizedDevicePixelRatio();
+    const rect = canvas.getBoundingClientRect();
+    const cssBox =
+      rect.width > 0 && rect.height > 0
+        ? { width: rect.width, height: rect.height }
+        : computeFittedViewportDimensions(
+            frameDimsRef.current ?? {
+              deviceWidth: pending.deviceWidth,
+              deviceHeight: pending.deviceHeight,
+              pixelWidth: pending.bitmap.width,
+              pixelHeight: pending.bitmap.height,
+            },
+            outerSizeRef.current,
+            dpr,
+          );
+    const oneToOne = isCanvasOneToOne(pending.bitmap, cssBox, dpr);
+    canvas.style.imageRendering = oneToOne ? "pixelated" : "auto";
     const ctx = canvas.getContext("2d", { alpha: false });
     if (ctx) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
+      ctx.imageSmoothingEnabled = !oneToOne;
+      if (!oneToOne) {
+        ctx.imageSmoothingQuality = "high";
+      }
       ctx.drawImage(pending.bitmap, 0, 0);
     }
     const resolvedTicket = pending.ticket ?? fallbackTicket;
@@ -495,7 +542,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       frameSrcRef.current = nextSrc;
       const curDims = frameDimsRef.current;
       if (!curDims || curDims.deviceWidth !== deviceWidth || curDims.deviceHeight !== deviceHeight) {
-        const nextDims = { deviceWidth, deviceHeight };
+        const nextDims: StreamFrameDims = {
+          deviceWidth,
+          deviceHeight,
+          ...(curDims?.pixelWidth ? { pixelWidth: curDims.pixelWidth } : {}),
+          ...(curDims?.pixelHeight ? { pixelHeight: curDims.pixelHeight } : {}),
+        };
         frameDimsRef.current = nextDims;
         setFrameDims(nextDims);
       }
@@ -507,6 +559,23 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
               bitmap.close();
               return;
+            }
+            const latestDims = frameDimsRef.current;
+            if (
+              !latestDims ||
+              latestDims.deviceWidth !== deviceWidth ||
+              latestDims.deviceHeight !== deviceHeight ||
+              latestDims.pixelWidth !== bitmap.width ||
+              latestDims.pixelHeight !== bitmap.height
+            ) {
+              const nextDims: StreamFrameDims = {
+                deviceWidth,
+                deviceHeight,
+                pixelWidth: bitmap.width,
+                pixelHeight: bitmap.height,
+              };
+              frameDimsRef.current = nextDims;
+              setFrameDims(nextDims);
             }
             if (pendingBitmapRef.current) {
               try {
@@ -577,6 +646,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(moveRafRef.current);
       }
+      if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(wheelRafRef.current);
+      }
+      if (pasteFallbackTimerRef.current !== null) {
+        clearTimeout(pasteFallbackTimerRef.current);
+      }
+      windowDragCleanupRef.current?.();
     };
   }, [clearFrameBuffers]);
 
@@ -795,6 +871,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       setFrameDims(null);
       setStreamConnected(false);
       setStreamError(null);
+      setRemoteCursor("default");
       return;
     }
 
@@ -802,6 +879,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     let es: EventSource | null = null;
     let ws: WebSocket | null = null;
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let wsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let wsRetryCount = 0;
     let receivedFrame = false;
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
 
@@ -820,17 +899,21 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         .catch(() => {});
     };
 
+    fallbackTimer = setTimeout(triggerFallbackFrame, 2000);
+
     const handleStreamPayload = (raw: string) => {
       try {
         const msg = JSON.parse(raw) as {
           type?: string;
           seq?: number;
           data?: string;
-          metadata?: { deviceWidth?: number; deviceHeight?: number };
+          metadata?: { deviceWidth?: number; deviceHeight?: number; deviceScaleFactor?: number };
           url?: string;
           streaming?: boolean;
           message?: string;
           entry?: unknown;
+          cursor?: unknown;
+          text?: string;
         };
         if (msg.type === "frame" && msg.data) {
           if (msg.data.startsWith("/9j/")) {
@@ -844,7 +927,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
               const infoUrl = normalizedSessionKey
                 ? `/api/browser/stream?mode=info&upgrade=1&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
                 : "/api/browser/stream?mode=info&upgrade=1";
-              void fetch(infoUrl).catch(() => {});
+              void fetch(infoUrl, { credentials: "include", cache: "no-store" }).catch(() => {});
             }
           } else {
             upgradeAttemptsRef.current = 0;
@@ -861,6 +944,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           const nextUrl = msg.url;
           setSession((cur) => (cur ? { ...cur, url: nextUrl } : cur));
           if (!urlInputFocusedRef.current) setUrlInput(nextUrl);
+        } else if (msg.type === "cursor_style") {
+          setRemoteCursor(sanitizeRemoteCursor(msg.cursor));
+        } else if (
+          (msg.type === "clipboard_copy" || msg.type === "clipboard") &&
+          typeof msg.text === "string" &&
+          msg.text.length > 0
+        ) {
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(msg.text).catch(() => {});
+          }
+        } else if (msg.type === "dialog") {
+          appendConsoleEntry("stream", msg);
         } else if (msg.type === "console" && msg.entry !== undefined) {
           appendConsoleEntry("stream", msg.entry);
         } else if (msg.type === "error" && msg.message) {
@@ -872,13 +967,24 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
     };
 
+    const closeEventSource = () => {
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          /* ignore */
+        }
+        es = null;
+      }
+    };
+
     const startEventSource = () => {
       if (cancelled || es) return;
       const streamUrl = normalizedSessionKey
         ? `/api/browser/stream?sessionKey=${encodeURIComponent(normalizedSessionKey)}`
         : "/api/browser/stream";
       try {
-        es = new EventSource(streamUrl);
+        es = openStreamEventSource(streamUrl);
         es.onopen = () => {
           setStreamConnected(true);
           setStreamError(null);
@@ -888,11 +994,22 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           setStreamConnected(false);
           triggerFallbackFrame();
         };
-        fallbackTimer = setTimeout(triggerFallbackFrame, 1800);
       } catch {
         setStreamConnected(false);
         triggerFallbackFrame();
       }
+    };
+
+    const scheduleWsReconnect = () => {
+      if (cancelled || wsRetryTimer || wsRetryCount >= 3 || !isLoopbackClientHost()) return;
+      const delay = 3000 * 2 ** wsRetryCount;
+      wsRetryCount += 1;
+      wsRetryTimer = setTimeout(() => {
+        wsRetryTimer = null;
+        if (!cancelled && (!streamWsRef.current || streamWsRef.current.readyState !== WebSocket.OPEN)) {
+          void startDirectWebSocket();
+        }
+      }, delay);
     };
 
     const startDirectWebSocket = async () => {
@@ -904,11 +1021,22 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         const infoUrl = normalizedSessionKey
           ? `/api/browser/stream?mode=info&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
           : "/api/browser/stream?mode=info";
-        const res = await fetch(infoUrl, { signal: ac?.signal });
+        const res = await fetch(infoUrl, {
+          signal: ac?.signal,
+          credentials: "include",
+          cache: "no-store",
+        });
         if (cancelled) return;
-        const payload = res.ok ? ((await res.json()) as { wsUrl?: string }) : null;
+        if (!res.ok) {
+          startEventSource();
+          if (res.status >= 500 || res.status === 404) {
+            scheduleWsReconnect();
+          }
+          return;
+        }
+        const payload = (await res.json()) as { wsUrl?: string };
         const wsUrl = typeof payload?.wsUrl === "string" ? payload.wsUrl : null;
-        if (!wsUrl || !wsUrl.startsWith("ws://127.0.0.1:")) {
+        if (!isLoopbackWsUrl(wsUrl)) {
           startEventSource();
           return;
         }
@@ -918,8 +1046,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         ws = socket;
         const connectTimeout = setTimeout(() => {
           if (!wsOpened && !cancelled) {
-            try { socket.close(); } catch {}
+            try {
+              socket.close();
+            } catch {
+              /* ignore */
+            }
             startEventSource();
+            scheduleWsReconnect();
           }
         }, 2500);
         socket.onopen = () => {
@@ -929,6 +1062,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             return;
           }
           wsOpened = true;
+          wsRetryCount = 0;
+          closeEventSource();
           streamWsRef.current = socket;
           setStreamConnected(true);
           setStreamError(null);
@@ -939,7 +1074,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         socket.onerror = () => {
           clearTimeout(connectTimeout);
           if (streamWsRef.current === socket) streamWsRef.current = null;
-          if (!cancelled) startEventSource();
+          if (!cancelled) {
+            startEventSource();
+            scheduleWsReconnect();
+          }
         };
         socket.onclose = () => {
           clearTimeout(connectTimeout);
@@ -947,10 +1085,14 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           if (!cancelled) {
             setStreamConnected(false);
             startEventSource();
+            scheduleWsReconnect();
           }
         };
       } catch {
-        if (!cancelled) startEventSource();
+        if (!cancelled) {
+          startEventSource();
+          scheduleWsReconnect();
+        }
       }
     };
 
@@ -960,13 +1102,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       cancelled = true;
       ac?.abort();
       if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (wsRetryTimer) clearTimeout(wsRetryTimer);
       if (ws) {
         if (streamWsRef.current === ws) streamWsRef.current = null;
-        try { ws.close(); } catch {}
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
       }
-      es?.close();
+      closeEventSource();
     };
-  }, [session?.id, normalizedSessionKey, scheduleFramePaint, appendConsoleEntry, clearFrameBuffers]);
+  }, [session?.id, normalizedSessionKey, streamRetryNonce, scheduleFramePaint, appendConsoleEntry, clearFrameBuffers]);
 
   // Dynamic HiDPI viewport resize sync matching actual panel dimensions & DPR 1:1
   React.useEffect(() => {
@@ -980,25 +1127,27 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       const outerW = Math.floor(outerRect.width);
       const outerH = Math.floor(outerRect.height);
       setOuterSize((prev) => {
-        if (outerW <= 0 || outerH <= 0) return prev === null ? prev : null;
-        if (prev && prev.width === outerW && prev.height === outerH) return prev;
-        return { width: outerW, height: outerH };
+        const next =
+          outerW <= 0 || outerH <= 0
+            ? null
+            : prev && prev.width === outerW && prev.height === outerH
+              ? prev
+              : { width: outerW, height: outerH };
+        outerSizeRef.current = next;
+        return next;
       });
       if (outerRect.width < 50 || outerRect.height < 50) return;
-      const width = Math.max(240, Math.min(1920, Math.floor(outerRect.width)));
-      const height = Math.max(200, Math.min(1440, Math.floor(outerRect.height)));
-      const deviceScaleFactor =
-        typeof window !== "undefined"
-          ? Math.min(3, Math.max(1, Number((window.devicePixelRatio || 1).toFixed(2))))
-          : 1;
-      measuredViewportRef.current = { width, height, deviceScaleFactor };
+      const dpr = getNormalizedDevicePixelRatio();
+      const snapped = snapViewportForDpr(outerRect.width, outerRect.height, dpr);
+      const { width, height, deviceScaleFactor = 1 } = snapped;
+      measuredViewportRef.current = snapped;
       if (!session?.id) return;
       const nextKey = `${width}x${height}x${deviceScaleFactor}`;
       if (appliedViewportRef.current === nextKey) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         appliedViewportRef.current = nextKey;
-        void setBrowserViewport({ width, height, deviceScaleFactor }, normalizedSessionKey).catch(() => {
+        void setBrowserViewport(snapped, normalizedSessionKey).catch(() => {
           if (appliedViewportRef.current === nextKey) {
             appliedViewportRef.current = "";
           }
@@ -1089,37 +1238,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     const h = frame?.deviceHeight || 720;
     const target = canvasRef.current ?? imgRef.current ?? viewportRef.current;
     if (!target) return { x: 0, y: 0 };
-    const rect = target.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    const targetAspect = w / h;
-    const boxAspect = rect.width / rect.height;
-    let renderW = rect.width;
-    let renderH = rect.height;
-    let offsetX = 0;
-    let offsetY = 0;
-    if (boxAspect > targetAspect) {
-      renderW = rect.height * targetAspect;
-      offsetX = (rect.width - renderW) / 2;
-    } else if (boxAspect < targetAspect) {
-      renderH = rect.width / targetAspect;
-      offsetY = (rect.height - renderH) / 2;
-    }
-    const relX = (clientX - (rect.left + offsetX)) / renderW;
-    const relY = (clientY - (rect.top + offsetY)) / renderH;
-    return {
-      x: Math.max(0, Math.min(w, Math.round(relX * w))),
-      y: Math.max(0, Math.min(h, Math.round(relY * h))),
-    };
+    return projectClientPointToDevice(
+      clientX,
+      clientY,
+      target.getBoundingClientRect(),
+      { deviceWidth: w, deviceHeight: h },
+    );
   }, []);
 
   const dispatchLiveInput = React.useCallback(
     (payload: Parameters<typeof sendBrowserInput>[0]) => {
       const ws = streamWsRef.current;
-      if (
-        payload.type !== "insert_text" &&
-        ws &&
-        ws.readyState === WebSocket.OPEN
-      ) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         try {
           ws.send(JSON.stringify(payload));
           return;
@@ -1155,22 +1285,84 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   React.useEffect(() => {
     const el = viewportRef.current;
     if (!el || !session || !hasLiveFrame) return;
+    const flushWheel = () => {
+      wheelRafRef.current = null;
+      const next = pendingWheelRef.current;
+      pendingWheelRef.current = null;
+      if (!next) return;
+      lastWheelSentAtRef.current = performance.now();
+      dispatchLiveInput({
+        type: "input_mouse",
+        eventType: "mouseWheel",
+        x: next.x,
+        y: next.y,
+        deltaX: next.deltaX,
+        deltaY: next.deltaY,
+        modifiers: next.modifiers,
+      });
+    };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
       const { x, y } = projectCoords(e.clientX, e.clientY);
-      dispatchLiveInput({
-        type: "input_mouse",
-        eventType: "mouseWheel",
+      const pageH = frameDimsRef.current?.deviceHeight || 800;
+      const norm = normalizeWheelDelta(e.deltaX, e.deltaY, e.deltaMode, pageH);
+      const modifiers = getKeyboardModifiers(e);
+      const now = performance.now();
+      const hasPendingRaf = wheelRafRef.current !== null;
+      const isBurst = hasPendingRaf || now - lastWheelSentAtRef.current < 16;
+      if (!isBurst && typeof requestAnimationFrame !== "function") {
+        lastWheelSentAtRef.current = now;
+        dispatchLiveInput({
+          type: "input_mouse",
+          eventType: "mouseWheel",
+          x,
+          y,
+          deltaX: norm.deltaX,
+          deltaY: norm.deltaY,
+          modifiers,
+        });
+        return;
+      }
+      if (!hasPendingRaf && now - lastWheelSentAtRef.current >= 16) {
+        // Leading-edge immediate dispatch for instant wheel responsiveness.
+        lastWheelSentAtRef.current = now;
+        dispatchLiveInput({
+          type: "input_mouse",
+          eventType: "mouseWheel",
+          x,
+          y,
+          deltaX: norm.deltaX,
+          deltaY: norm.deltaY,
+          modifiers,
+        });
+        return;
+      }
+      const prev = pendingWheelRef.current;
+      pendingWheelRef.current = {
         x,
         y,
-        deltaX: Number(e.deltaX.toFixed(2)),
-        deltaY: Number(e.deltaY.toFixed(2)),
-        modifiers: getKeyboardModifiers(e),
-      });
+        deltaX: Number(((prev?.deltaX ?? 0) + norm.deltaX).toFixed(2)),
+        deltaY: Number(((prev?.deltaY ?? 0) + norm.deltaY).toFixed(2)),
+        modifiers,
+      };
+      if (wheelRafRef.current === null) {
+        if (typeof requestAnimationFrame === "function") {
+          wheelRafRef.current = requestAnimationFrame(flushWheel);
+        } else {
+          flushWheel();
+        }
+      }
     };
     el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(wheelRafRef.current);
+        wheelRafRef.current = null;
+      }
+      pendingWheelRef.current = null;
+    };
   }, [session, hasLiveFrame, projectCoords, dispatchLiveInput]);
 
   // Mutations
@@ -1220,14 +1412,24 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     triggerOpenBrowser(targetUrl);
   }, [initialUrl, session, sessionQuery.isLoading, triggerOpenBrowser]);
 
+  const focusViewportSoon = React.useCallback(() => {
+    if (frameDimsRef.current && viewportRef.current) {
+      shouldAutoFocusViewportRef.current = false;
+      viewportRef.current.focus({ preventScroll: true });
+      return;
+    }
+    shouldAutoFocusViewportRef.current = true;
+  }, []);
+
   const onNavSuccess = React.useCallback(
     (data: { snapshot: string }) => {
       setConsoleFeed([]);
       lastConsoleEntryRef.current = null;
       queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: data.snapshot });
       void queryClient.invalidateQueries({ queryKey: sessionKeySet.session });
+      focusViewportSoon();
     },
-    [queryClient, sessionKeySet],
+    [queryClient, sessionKeySet, focusViewportSoon],
   );
 
   const backMut = useMutation({
@@ -1341,58 +1543,131 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       toast.error(t("browser_enter_url_error"));
       return;
     }
-    shouldAutoFocusViewportRef.current = true;
     urlInputElRef.current?.blur();
+    focusViewportSoon();
     setUrlInput(url);
     void openMut.mutate(url);
   };
 
   const handleQuickLink = (host: string) => {
     const normalized = normalizeBrowserUrl(host);
-    shouldAutoFocusViewportRef.current = true;
+    focusViewportSoon();
     setUrlInput(normalized);
     void openMut.mutate(normalized);
   };
 
-  const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session) return;
-    const { x, y } = projectCoords(e.clientX, e.clientY);
-    pendingMoveRef.current = { x, y, modifiers: getKeyboardModifiers(e) };
-    if (moveRafRef.current !== null) return;
-    const flushMove = () => {
+  const flushPendingMouseMove = React.useCallback(() => {
+    if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(moveRafRef.current);
       moveRafRef.current = null;
-      const now = performance.now();
-      const hasDirectWs = streamWsRef.current?.readyState === WebSocket.OPEN;
-      if (!hasDirectWs && now - lastMouseMoveAtRef.current < 24) return;
-      const next = pendingMoveRef.current;
-      pendingMoveRef.current = null;
-      if (!next) return;
-      lastMouseMoveAtRef.current = now;
-      dispatchLiveInput({
-        type: "input_mouse",
-        eventType: "mouseMoved",
-        x: next.x,
-        y: next.y,
-        modifiers: next.modifiers,
-      });
-    };
-    if (typeof requestAnimationFrame === "function") {
-      moveRafRef.current = requestAnimationFrame(flushMove);
-    } else {
-      flushMove();
     }
+    const next = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (!next) return;
+    lastMouseMoveAtRef.current = performance.now();
+    dispatchLiveInput({
+      type: "input_mouse",
+      eventType: "mouseMoved",
+      x: next.x,
+      y: next.y,
+      button: next.button,
+      buttons: next.buttons,
+      modifiers: next.modifiers,
+    });
+  }, [dispatchLiveInput]);
+
+  const queueMouseMove = React.useCallback(
+    (clientX: number, clientY: number, buttons: number, modifiers: number) => {
+      if (!sessionIdRef.current) return;
+      const { x, y } = projectCoords(clientX, clientY);
+      const button: "left" | "middle" | "right" | "none" =
+        buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none";
+      pendingMoveRef.current = { x, y, modifiers, buttons, button };
+      if (moveRafRef.current !== null) return;
+      const flushMove = () => {
+        moveRafRef.current = null;
+        const now = performance.now();
+        const hasDirectWs = streamWsRef.current?.readyState === WebSocket.OPEN;
+        if (!hasDirectWs && now - lastMouseMoveAtRef.current < 24) {
+          if (pendingMoveRef.current && typeof requestAnimationFrame === "function") {
+            moveRafRef.current = requestAnimationFrame(flushMove);
+          }
+          return;
+        }
+        const next = pendingMoveRef.current;
+        pendingMoveRef.current = null;
+        if (!next) return;
+        lastMouseMoveAtRef.current = now;
+        dispatchLiveInput({
+          type: "input_mouse",
+          eventType: "mouseMoved",
+          x: next.x,
+          y: next.y,
+          button: next.button,
+          buttons: next.buttons,
+          modifiers: next.modifiers,
+        });
+      };
+      if (typeof requestAnimationFrame === "function") {
+        moveRafRef.current = requestAnimationFrame(flushMove);
+      } else {
+        flushMove();
+      }
+    },
+    [projectCoords, dispatchLiveInput],
+  );
+
+  const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!session || activeMouseButtonRef.current !== null) return;
+    queueMouseMove(e.clientX, e.clientY, e.buttons ?? 0, getKeyboardModifiers(e));
   };
 
   const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!session) return;
     viewportRef.current?.focus({ preventScroll: true });
+    e.preventDefault();
+    flushPendingMouseMove();
     const { x, y } = projectCoords(e.clientX, e.clientY);
+    const button = mapMouseButton(e.button);
+    const buttons = e.buttons ?? (e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0);
+    activeMouseButtonRef.current = e.button;
+    windowDragCleanupRef.current?.();
+    if (typeof window !== "undefined") {
+      const onWinMove = (ev: MouseEvent) => {
+        queueMouseMove(ev.clientX, ev.clientY, ev.buttons || buttons, getKeyboardModifiers(ev));
+      };
+      const onWinUp = (ev: MouseEvent) => {
+        if (activeMouseButtonRef.current === null) return;
+        windowDragCleanupRef.current?.();
+        windowDragCleanupRef.current = null;
+        activeMouseButtonRef.current = null;
+        flushPendingMouseMove();
+        const upCoords = projectCoords(ev.clientX, ev.clientY);
+        dispatchLiveInput({
+          type: "input_mouse",
+          eventType: "mouseReleased",
+          x: upCoords.x,
+          y: upCoords.y,
+          button: mapMouseButton(ev.button),
+          buttons: ev.buttons ?? 0,
+          clickCount: ev.detail || 1,
+          modifiers: getKeyboardModifiers(ev),
+        });
+      };
+      window.addEventListener("mousemove", onWinMove, true);
+      window.addEventListener("mouseup", onWinUp, true);
+      windowDragCleanupRef.current = () => {
+        window.removeEventListener("mousemove", onWinMove, true);
+        window.removeEventListener("mouseup", onWinUp, true);
+      };
+    }
     dispatchLiveInput({
       type: "input_mouse",
       eventType: "mousePressed",
       x,
       y,
-      button: mapMouseButton(e.button),
+      button,
+      buttons,
       clickCount: e.detail || 1,
       modifiers: getKeyboardModifiers(e),
     });
@@ -1400,6 +1675,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
 
   const handleViewportMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!session) return;
+    if (activeMouseButtonRef.current === null) return;
+    windowDragCleanupRef.current?.();
+    windowDragCleanupRef.current = null;
+    activeMouseButtonRef.current = null;
+    flushPendingMouseMove();
     const { x, y } = projectCoords(e.clientX, e.clientY);
     dispatchLiveInput({
       type: "input_mouse",
@@ -1407,10 +1687,28 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       x,
       y,
       button: mapMouseButton(e.button),
+      buttons: e.buttons ?? 0,
       clickCount: e.detail || 1,
       modifiers: getKeyboardModifiers(e),
     });
   };
+
+  const dispatchPasteText = React.useCallback(
+    (text: string, rawEvent?: Event) => {
+      if (!sessionIdRef.current || !text) return;
+      if (rawEvent) {
+        if (handledPasteEventsRef.current.has(rawEvent)) return;
+        handledPasteEventsRef.current.add(rawEvent);
+      }
+      if (pasteFallbackTimerRef.current !== null) {
+        clearTimeout(pasteFallbackTimerRef.current);
+        pasteFallbackTimerRef.current = null;
+      }
+      pasteFallbackPendingRef.current = false;
+      dispatchLiveInput({ type: "insert_text", text });
+    },
+    [dispatchLiveInput],
+  );
 
   const forwardViewportKey = React.useCallback(
     (
@@ -1422,7 +1720,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       eventType: "keyDown" | "keyUp",
       rawEvent?: Event,
     ) => {
-      if (!session) return;
+      if (!sessionIdRef.current) return;
       const nativeEvt = rawEvent ?? e.nativeEvent;
       if (nativeEvt && handledKeyEventsRef.current.has(nativeEvt)) {
         return;
@@ -1430,17 +1728,56 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       if (isComposingRef.current || isComposingKeyEvent(e)) {
         return;
       }
+      if (eventType === "keyDown" && isBrowserFocusAddressBarShortcut(e)) {
+        if (nativeEvt) handledKeyEventsRef.current.add(nativeEvt);
+        e.preventDefault();
+        e.stopPropagation();
+        urlInputElRef.current?.focus();
+        urlInputElRef.current?.select();
+        return;
+      }
       if (isGlobalIdeShortcut(e)) {
         return;
       }
-      // Allow paste event to handle Cmd/Ctrl+V cleanly via insert_text
-      if (
-        eventType === "keyDown" &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey &&
-        e.key.toLowerCase() === "v"
-      ) {
+      // Allow paste event to handle Cmd/Ctrl+V (and Shift+Insert) cleanly via insert_text,
+      // falling back to navigator.clipboard.readText() if the host WebView suppresses paste on <div>.
+      if (eventType === "keyDown" && isPasteShortcut(e)) {
+        suppressedPasteKeyRef.current = true;
+        pasteFallbackPendingRef.current = true;
+        if (nativeEvt) handledKeyEventsRef.current.add(nativeEvt);
+        if (pasteFallbackTimerRef.current !== null) {
+          clearTimeout(pasteFallbackTimerRef.current);
+        }
+        if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+          pasteFallbackTimerRef.current = setTimeout(() => {
+            pasteFallbackTimerRef.current = null;
+            if (!pasteFallbackPendingRef.current || !sessionIdRef.current) return;
+            pasteFallbackPendingRef.current = false;
+            void navigator.clipboard
+              .readText()
+              .then((text) => {
+                if (text && sessionIdRef.current) {
+                  dispatchLiveInput({ type: "insert_text", text });
+                }
+              })
+              .catch(() => {});
+          }, 30);
+        }
         return;
+      }
+      if (
+        eventType === "keyUp" &&
+        suppressedPasteKeyRef.current &&
+        (e.key.toLowerCase() === "v" || e.key === "Insert")
+      ) {
+        suppressedPasteKeyRef.current = false;
+        if (nativeEvt) handledKeyEventsRef.current.add(nativeEvt);
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (eventType === "keyDown") {
+        suppressedPasteKeyRef.current = false;
       }
       if (nativeEvt) {
         handledKeyEventsRef.current.add(nativeEvt);
@@ -1449,24 +1786,34 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       e.stopPropagation();
       dispatchLiveInput(buildKeyboardInputPayload(e, eventType));
     },
-    [session, dispatchLiveInput],
+    [dispatchLiveInput],
   );
 
   // Capture-phase listener when the live viewport holds focus so Backspace,
-  // Delete, Tab, Escape, and Arrow keys never leak to host IDE/WebView bindings.
+  // Delete, Tab, Escape, Arrow keys, and Paste never leak to host IDE/WebView bindings.
   React.useEffect(() => {
-    if (!session || !hasLiveFrame || typeof window === "undefined") return;
+    if (!session?.id || !hasLiveFrame || typeof window === "undefined") return;
     const onCaptureKey = (e: KeyboardEvent) => {
       if (document.activeElement !== viewportRef.current) return;
       forwardViewportKey(e, e.type === "keydown" ? "keyDown" : "keyUp", e);
     };
+    const onCapturePaste = (e: ClipboardEvent) => {
+      if (document.activeElement !== viewportRef.current) return;
+      const text = e.clipboardData?.getData("text");
+      if (!text) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchPasteText(text, e);
+    };
     window.addEventListener("keydown", onCaptureKey, true);
     window.addEventListener("keyup", onCaptureKey, true);
+    window.addEventListener("paste", onCapturePaste, true);
     return () => {
       window.removeEventListener("keydown", onCaptureKey, true);
       window.removeEventListener("keyup", onCaptureKey, true);
+      window.removeEventListener("paste", onCapturePaste, true);
     };
-  }, [session, hasLiveFrame, forwardViewportKey]);
+  }, [session?.id, hasLiveFrame, forwardViewportKey, dispatchPasteText]);
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     forwardViewportKey(e, "keyDown", e.nativeEvent);
@@ -1492,7 +1839,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     if (!text) return;
     e.preventDefault();
     e.stopPropagation();
-    dispatchLiveInput({ type: "insert_text", text });
+    dispatchPasteText(text, e.nativeEvent);
   };
 
   const snapshot = (snapshotQuery.data?.snapshot as string | undefined) ?? "";
@@ -1739,29 +2086,48 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       )}
 
       {/* Main Live Interactive Viewport (edge-to-edge full bleed) */}
-      <div
-        ref={viewportOuterRef}
-        className="relative min-h-0 flex-1 flex flex-col overflow-hidden bg-muted/15"
-      >
-        {!session ? (
-          openMut.isPending ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="size-6 animate-spin text-brand" />
-              <span>Launching live browser session…</span>
-            </div>
-          ) : (
-            <EmptyState
-              onQuickLink={handleQuickLink}
-              runtime={runtimeStatus}
-              provisioning={provisionRuntimeMut.isPending}
-              onProvision={() => void provisionRuntimeMut.mutate()}
-            />
-          )
-        ) : (
-          <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-0">
-            {frameDims ? (() => {
-              const fittedViewport = computeFittedViewportDimensions(frameDims, outerSize);
-              return (
+      <div className="relative min-h-0 flex-1 flex flex-col overflow-hidden bg-muted/15">
+        <div
+          ref={viewportOuterRef}
+          className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden overscroll-contain p-0"
+        >
+          {!session ? (
+            openMut.isPending ? (
+              <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-6 animate-spin text-brand" />
+                <span>Launching live browser session…</span>
+              </div>
+            ) : (
+              <div className="flex h-full w-full flex-col items-center justify-center">
+                {sessionQuery.isError && (
+                  <div
+                    role="alert"
+                    className="mb-3 flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-600 dark:text-amber-400"
+                  >
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>{toErrorMessage(sessionQuery.error)}</span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[10px]"
+                      onClick={() => void sessionQuery.refetch()}
+                    >
+                      {t("retry")}
+                    </Button>
+                  </div>
+                )}
+                <EmptyState
+                  onQuickLink={handleQuickLink}
+                  runtime={runtimeStatus}
+                  provisioning={provisionRuntimeMut.isPending}
+                  onProvision={() => void provisionRuntimeMut.mutate()}
+                />
+              </div>
+            )
+          ) : frameDims ? (() => {
+            const dpr = getNormalizedDevicePixelRatio();
+            const fittedViewport = computeFittedViewportDimensions(frameDims, outerSize, dpr);
+            return (
               <div
                 ref={viewportRef}
                 tabIndex={0}
@@ -1778,16 +2144,20 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 onBlur={() => {
                   setViewportFocused(false);
                   isComposingRef.current = false;
+                  windowDragCleanupRef.current?.();
+                  windowDragCleanupRef.current = null;
+                  activeMouseButtonRef.current = null;
                 }}
                 style={{
                   width: `${fittedViewport.width}px`,
                   height: `${fittedViewport.height}px`,
                   maxWidth: "100%",
                   maxHeight: "100%",
-                  aspectRatio: `${frameDims.deviceWidth} / ${frameDims.deviceHeight}`,
+                  cursor: remoteCursor,
+                  ...(outerSize ? {} : { aspectRatio: `${frameDims.deviceWidth} / ${frameDims.deviceHeight}` }),
                 }}
                 className={cn(
-                  "relative overflow-hidden bg-white select-none cursor-default focus:outline-none transition-shadow duration-150",
+                  "relative overflow-hidden overscroll-contain bg-white select-none focus:outline-none transition-shadow duration-150",
                   viewportFocused && "ring-1 ring-inset ring-brand/30",
                 )}
                 aria-label={`Live browser viewport for ${session.url}`}
@@ -1816,31 +2186,61 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   renderedDims={fittedViewport}
                 />
                 {!streamConnected && (
-                  <div className="absolute bottom-2 end-2 flex items-center gap-1 rounded-full bg-background/85 px-2 py-0.5 text-[10px] text-muted-foreground border backdrop-blur-xs">
-                    <Loader2 className="size-2.5 animate-spin" />
-                    <span>Syncing live stream…</span>
+                  <div
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onMouseUp={(e) => e.stopPropagation()}
+                    className="absolute bottom-2 end-2 flex items-center gap-1.5 rounded-full bg-background/90 px-2.5 py-0.5 text-[10px] text-muted-foreground border backdrop-blur-xs"
+                  >
+                    {streamError ? (
+                      <>
+                        <AlertTriangle className="size-2.5 text-amber-500" />
+                        <span className="max-w-[180px] truncate">{streamError}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStreamError(null);
+                            setStreamRetryNonce((n) => n + 1);
+                          }}
+                          className="font-medium text-foreground underline-offset-2 hover:underline"
+                        >
+                          {t("retry")}
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <Loader2 className="size-2.5 animate-spin" />
+                        <span>Syncing live stream…</span>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
-              );
-            })() : streamError ? (
-              <div className="flex flex-col items-center justify-center gap-2 p-6 text-center">
-                <AlertTriangle className="size-5 text-amber-500" />
-                <p className="max-w-sm text-xs text-amber-600 dark:text-amber-400">
-                  {streamError}
-                </p>
-                <Button size="sm" variant="outline" onClick={() => void reloadMut.mutate()}>
-                  {t("retry")}
-                </Button>
-              </div>
-            ) : (
-              <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground">
-                <Loader2 className="size-5 animate-spin text-brand" />
-                <span>Connecting live preview…</span>
-              </div>
-            )}
-          </div>
-        )}
+            );
+          })() : streamError ? (
+            <div className="flex flex-col items-center justify-center gap-2 p-6 text-center">
+              <AlertTriangle className="size-5 text-amber-500" />
+              <p className="max-w-sm text-xs text-amber-600 dark:text-amber-400">
+                {streamError}
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setStreamError(null);
+                  setStreamRetryNonce((n) => n + 1);
+                  void reloadMut.mutate();
+                }}
+              >
+                {t("retry")}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground">
+              <Loader2 className="size-5 animate-spin text-brand" />
+              <span>Connecting live preview…</span>
+            </div>
+          )}
+        </div>
 
         {/* Collapsible Developer Inspector Drawer (Elements + Console) */}
         {session && inspectorOpen && (

@@ -14,10 +14,19 @@ import {
 import { openBrowser, sendBrowserInput } from "@/components/browser/types";
 import {
   buildKeyboardInputPayload,
+  isBrowserFocusAddressBarShortcut,
   isComposingKeyEvent,
   isGlobalIdeShortcut,
+  isPasteShortcut,
   resolveVirtualKeyCode,
 } from "@/components/browser/keyboard";
+import {
+  isCanvasOneToOne,
+  normalizeWheelDelta,
+  projectClientPointToDevice,
+  sanitizeRemoteCursor,
+  snapViewportForDpr,
+} from "@/components/browser/viewport";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet, apiPost } from "@/lib/api-client";
 
@@ -973,7 +982,10 @@ describe("BrowserPanel Unified Live Preview", () => {
     expect(ctxMock.imageSmoothingEnabled).toBe(true);
     expect(ctxMock.imageSmoothingQuality).toBe("high");
     expect(ws.sent).toContain(JSON.stringify({ type: "ack", seq: 12 }));
-    expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/browser/stream?mode=info&upgrade=1");
+    expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+      "/api/browser/stream?mode=info&upgrade=1",
+      expect.objectContaining({ credentials: "include", cache: "no-store" }),
+    );
   });
 
   it("displays real OS Downloads directory, live SSE download toast, and quick actions (open / open folder / copy path / copy to workspace)", async () => {
@@ -1532,6 +1544,221 @@ describe("browser keyboard helpers", () => {
     expect(resolveVirtualKeyCode("Escape", "Escape")).toBe(27);
     expect(isGlobalIdeShortcut({ key: "k", ctrlKey: true })).toBe(true);
     expect(isGlobalIdeShortcut({ key: "a", ctrlKey: true })).toBe(false);
+    expect(isBrowserFocusAddressBarShortcut({ key: "l", ctrlKey: true })).toBe(true);
+    expect(isBrowserFocusAddressBarShortcut({ key: "l", ctrlKey: true, shiftKey: true })).toBe(false);
+    expect(isPasteShortcut({ key: "v", ctrlKey: true })).toBe(true);
+    expect(isPasteShortcut({ key: "Insert", shiftKey: true })).toBe(true);
     expect(isComposingKeyEvent({ key: "Process", code: "KeyA", isComposing: false })).toBe(true);
+  });
+});
+
+describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("snaps CSS viewport sizes for fractional DPRs so physical pixels are exact integers", () => {
+    expect(snapViewportForDpr(901.7, 603.4, 1.25)).toEqual({
+      width: 900,
+      height: 600,
+      deviceScaleFactor: 1.25,
+    });
+    expect(snapViewportForDpr(901, 601, 1.5)).toEqual({
+      width: 900,
+      height: 600,
+      deviceScaleFactor: 1.5,
+    });
+    expect(snapViewportForDpr(901, 601, 2)).toEqual({
+      width: 901,
+      height: 601,
+      deviceScaleFactor: 2,
+    });
+    expect(
+      computeFittedViewportDimensions(
+        { deviceWidth: 641, deviceHeight: 481, pixelWidth: 801, pixelHeight: 601 },
+        { width: 900, height: 700 },
+        1.25,
+      ),
+    ).toEqual({ width: 640.8, height: 480.8 });
+    expect(isCanvasOneToOne({ width: 801, height: 601 }, { width: 640.8, height: 480.8 }, 1.25)).toBe(true);
+    expect(isCanvasOneToOne({ width: 1600, height: 1000 }, { width: 800, height: 500 }, 1)).toBe(false);
+  });
+
+  it("normalizes wheel deltaMode across pixel/line/page and sanitizes remote cursor styles", () => {
+    expect(normalizeWheelDelta(0, 120, 0, 800)).toEqual({ deltaX: 0, deltaY: 120 });
+    expect(normalizeWheelDelta(0, 3, 1, 800)).toEqual({ deltaX: 0, deltaY: 99 });
+    expect(normalizeWheelDelta(0, 1, 2, 800)).toEqual({ deltaX: 0, deltaY: 680 });
+    expect(sanitizeRemoteCursor("pointer")).toBe("pointer");
+    expect(sanitizeRemoteCursor("TEXT")).toBe("text");
+    expect(sanitizeRemoteCursor("url(evil.png), auto")).toBe("default");
+    expect(
+      projectClientPointToDevice(
+        500,
+        250,
+        { left: 100, top: 50, width: 800, height: 400 },
+        { deviceWidth: 1280, deviceHeight: 800 },
+      ),
+    ).toEqual({ x: 640, y: 400 });
+  });
+
+  it("disables canvas smoothing at 1:1 DPR, tracks drags outside viewport, and supports Ctrl+L / Ctrl+V / cursor_style / clipboard", async () => {
+    const origDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { value: 1.5, configurable: true });
+
+    const drawImage = vi.fn();
+    const ctxMock = {
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high" as ImageSmoothingQuality,
+      drawImage,
+      clearRect: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctxMock as any);
+    const mockBitmap = { width: 1200, height: 900, close: vi.fn() };
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(mockBitmap));
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static instances: MockWebSocket[] = [];
+      readyState = 0;
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        MockWebSocket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = MockWebSocket.OPEN;
+          this.onopen?.();
+        });
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: string) => {
+        if (input.includes("mode=info")) {
+          return new Response(
+            JSON.stringify({ port: 49335, wsUrl: "ws://127.0.0.1:49335/?pacing=ack&maxFps=0" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      }),
+    );
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-polish",
+            url: "https://example.com",
+            title: "Example",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <BrowserPanel />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const ws = MockWebSocket.instances[0];
+
+    act(() => {
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "frame",
+          seq: 1,
+          data: "iVBORw0KGgo=",
+          metadata: { deviceWidth: 800, deviceHeight: 600 },
+        }),
+      });
+    });
+
+    const viewport = await screen.findByLabelText("Live browser viewport for https://example.com");
+    const canvas = viewport.querySelector("canvas") as HTMLCanvasElement;
+    await waitFor(() => expect(drawImage).toHaveBeenCalledWith(mockBitmap, 0, 0));
+
+    // 1:1 DPR (800*1.5=1200, 600*1.5=900) disables smoothing and sets pixelated CSS rendering
+    expect(ctxMock.imageSmoothingEnabled).toBe(false);
+    expect(canvas.style.imageRendering).toBe("pixelated");
+
+    // cursor_style + clipboard_copy telemetry
+    act(() => {
+      ws.onmessage?.({ data: JSON.stringify({ type: "cursor_style", cursor: "pointer" }) });
+      ws.onmessage?.({ data: JSON.stringify({ type: "clipboard_copy", text: "copied snippet" }) });
+    });
+    expect(viewport.style.cursor).toBe("pointer");
+    expect(writeText).toHaveBeenCalledWith("copied snippet");
+
+    // Drag starting inside viewport and releasing on window still dispatches mouseMoved + mouseReleased
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 800,
+      height: 600,
+      right: 800,
+      bottom: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.mouseDown(viewport, { button: 0, buttons: 1, clientX: 100, clientY: 100 });
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 900, clientY: 700, buttons: 1, bubbles: true }));
+      window.dispatchEvent(new MouseEvent("mouseup", { button: 0, buttons: 0, clientX: 900, clientY: 700, bubbles: true }));
+    });
+    expect(ws.sent.some((m) => m.includes('"mouseMoved"') && m.includes('"buttons":1'))).toBe(true);
+    expect(ws.sent.some((m) => m.includes('"mouseReleased"') && m.includes('"x":800'))).toBe(true);
+
+    // Ctrl+V paste sends insert_text once over open WS and suppresses keyUp for v
+    fireEvent.keyDown(viewport, { key: "v", code: "KeyV", ctrlKey: true });
+    fireEvent.paste(viewport, { clipboardData: { getData: () => "pasted text" } });
+    fireEvent.keyUp(viewport, { key: "v", code: "KeyV", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(ws.sent).toContain(JSON.stringify({ type: "insert_text", text: "pasted text" }));
+    });
+    expect(ws.sent.some((m) => m.includes('"keyUp"') && m.includes('"KeyV"'))).toBe(false);
+
+    // Ctrl+L focuses address bar input instead of forwarding to page
+    const urlInput = screen.getByLabelText("browser_url") as HTMLInputElement;
+    viewport.focus();
+    fireEvent.keyDown(viewport, { key: "l", code: "KeyL", ctrlKey: true });
+    expect(document.activeElement).toBe(urlInput);
+    expect(ws.sent.some((m) => m.includes('"KeyL"'))).toBe(false);
+
+    Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
   });
 });

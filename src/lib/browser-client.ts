@@ -17,7 +17,7 @@ const RECONNECT_MAX_MS = 30_000;
 interface BrowserEventsState {
   source: EventSource | null;
   listeners: Set<BrowserEventHandler>;
-  statusListeners: Set<BrowserConnectionStatusHandler>;
+  statusListeners: Map<BrowserConnectionStatusHandler, number>;
   handlerCounts: Map<BrowserEventHandler, number>;
   refCount: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -28,7 +28,7 @@ interface BrowserEventsState {
 const state: BrowserEventsState = {
   source: null,
   listeners: new Set(),
-  statusListeners: new Set(),
+  statusListeners: new Map(),
   handlerCounts: new Map(),
   refCount: 0,
   reconnectTimer: null,
@@ -37,7 +37,7 @@ const state: BrowserEventsState = {
 };
 
 function notifyStatus(connected: boolean) {
-  for (const cb of [...state.statusListeners]) {
+  for (const cb of [...state.statusListeners.keys()]) {
     try {
       cb(connected);
     } catch {
@@ -77,6 +77,14 @@ function scheduleReconnect() {
   }, delay);
 }
 
+function openEventSource(url: string): EventSource {
+  try {
+    return new EventSource(url, { withCredentials: true });
+  } catch {
+    return new EventSource(url);
+  }
+}
+
 function connect() {
   if (typeof window === "undefined" || typeof EventSource === "undefined") {
     return;
@@ -84,7 +92,7 @@ function connect() {
   closeSource();
   let source: EventSource;
   try {
-    source = new EventSource(EVENTS_URL);
+    source = openEventSource(EVENTS_URL);
   } catch {
     notifyStatus(false);
     scheduleReconnect();
@@ -136,7 +144,9 @@ export function subscribeBrowserEvents(
   state.refCount += 1;
   state.handlerCounts.set(onEvent, (state.handlerCounts.get(onEvent) ?? 0) + 1);
   state.listeners.add(onEvent);
-  if (onStatus) state.statusListeners.add(onStatus);
+  if (onStatus) {
+    state.statusListeners.set(onStatus, (state.statusListeners.get(onStatus) ?? 0) + 1);
+  }
 
   if (!state.source && !state.reconnectTimer) {
     connect();
@@ -144,21 +154,34 @@ export function subscribeBrowserEvents(
     onStatus?.(true);
   }
 
+  let unsubscribed = false;
   return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
     const refs = state.handlerCounts.get(onEvent);
-    if (!refs) return;
-    if (refs === 1) {
-      state.handlerCounts.delete(onEvent);
-      state.listeners.delete(onEvent);
-      if (onStatus) state.statusListeners.delete(onStatus);
-    } else {
-      state.handlerCounts.set(onEvent, refs - 1);
+    if (refs) {
+      if (refs === 1) {
+        state.handlerCounts.delete(onEvent);
+        state.listeners.delete(onEvent);
+      } else {
+        state.handlerCounts.set(onEvent, refs - 1);
+      }
     }
-    state.refCount -= 1;
-    if (state.refCount <= 0) {
+    if (onStatus) {
+      const sRefs = state.statusListeners.get(onStatus);
+      if (sRefs) {
+        if (sRefs === 1) {
+          state.statusListeners.delete(onStatus);
+        } else {
+          state.statusListeners.set(onStatus, sRefs - 1);
+        }
+      }
+    }
+    state.refCount = Math.max(0, state.refCount - 1);
+    if (state.refCount === 0) {
       clearTimers();
       closeSource();
-      state.refCount = 0;
+      state.backoffMs = RECONNECT_BASE_MS;
     }
   };
 }

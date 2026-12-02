@@ -26,18 +26,25 @@ const SPECIAL_KEY_CODES: Record<string, number> = {
   Pause: 19,
   CapsLock: 20,
   Escape: 27,
+  Esc: 27,
   " ": 32,
+  Space: 32,
   Spacebar: 32,
   PageUp: 33,
   PageDown: 34,
   End: 35,
   Home: 36,
   ArrowLeft: 37,
+  Left: 37,
   ArrowUp: 38,
+  Up: 38,
   ArrowRight: 39,
+  Right: 39,
   ArrowDown: 40,
+  Down: 40,
   Insert: 45,
   Delete: 46,
+  Del: 46,
   Meta: 91,
   OS: 91,
   ContextMenu: 93,
@@ -132,6 +139,29 @@ export function isGlobalIdeShortcut(e: {
   return false;
 }
 
+export function isBrowserFocusAddressBarShortcut(e: {
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  key: string;
+}): boolean {
+  return Boolean((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "l");
+}
+
+export function isPasteShortcut(e: {
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  key: string;
+}): boolean {
+  const lower = e.key.toLowerCase();
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && lower === "v") return true;
+  if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Insert") return true;
+  return false;
+}
+
 export function isComposingKeyEvent(e: KeyboardEventLike): boolean {
   const native = e.nativeEvent;
   if (e.isComposing || native?.isComposing) return true;
@@ -188,17 +218,17 @@ export function buildKeyboardInputPayload(
 
   let text: string | undefined;
   if (eventType === "keyDown") {
+    const isAltGraph =
+      e.getModifierState?.("AltGraph") ||
+      (Boolean(e.ctrlKey) && Boolean(e.altKey) && !e.metaKey);
+    const isShortcut = (Boolean(e.ctrlKey) || Boolean(e.metaKey) || Boolean(e.altKey)) && !isAltGraph;
     const specialText = SPECIAL_KEY_TEXT[e.key];
     if (specialText !== undefined) {
-      text = specialText;
-    } else if (e.key.length === 1) {
-      const isAltGraph =
-        e.getModifierState?.("AltGraph") ||
-        (Boolean(e.ctrlKey) && Boolean(e.altKey) && !e.metaKey);
-      const isShortcut = (Boolean(e.ctrlKey) || Boolean(e.metaKey) || Boolean(e.altKey)) && !isAltGraph;
       if (!isShortcut) {
-        text = e.key;
+        text = specialText;
       }
+    } else if (e.key.length === 1 && !isShortcut) {
+      text = e.key;
     }
   }
 

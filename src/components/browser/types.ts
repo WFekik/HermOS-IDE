@@ -410,6 +410,7 @@ export async function sendBrowserInput(
   const res = await fetch("/api/browser/input", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    cache: "no-store",
     credentials: "include",
     body: JSON.stringify(withSessionBody(payload as Record<string, unknown>, sessionKey)),
   });
