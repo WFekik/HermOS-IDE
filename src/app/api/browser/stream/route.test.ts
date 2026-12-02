@@ -72,7 +72,7 @@ describe("GET /api/browser/stream", () => {
     expect(unsub).toHaveBeenCalledTimes(1);
   });
 
-  it("returns direct loopback WebSocket info when mode=info for an active session", async () => {
+  it("returns direct loopback WebSocket info when mode=info for an active session and supports upgrade=1", async () => {
     mocks.getBrowserSession.mockReturnValue({ id: "s1" });
     mocks.ensureStreamPort.mockResolvedValue(49155);
 
@@ -82,8 +82,15 @@ describe("GET /api/browser/stream", () => {
     expect(body).toEqual({
       port: 49155,
       wsUrl: "ws://127.0.0.1:49155/?pacing=ack&maxFps=0",
+      format: "png",
     });
     expect(mocks.ensureStreamPort).toHaveBeenCalledWith("u1:tab-1");
+
+    const upgradeRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/browser/stream?mode=info&upgrade=1&sessionKey=tab-1"),
+    );
+    expect(upgradeRes.status).toBe(200);
+    expect(mocks.ensureStreamPort).toHaveBeenCalledWith("u1:tab-1", { forceConfig: true });
   });
 
   it("returns 404 when mode=info is requested without an active session", async () => {

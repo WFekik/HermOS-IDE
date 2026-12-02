@@ -11,7 +11,10 @@ import {
 import {
   browserDownload,
   copyDownloadToWorkspace,
+  getBrowserDownloadDir,
   listBrowserDownloads,
+  openBrowserDownload,
+  revealBrowserDownload,
 } from "@/lib/browser";
 import { getActiveWorkspace } from "@/lib/workspace";
 import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
@@ -32,6 +35,18 @@ const postSchema = z.discriminatedUnion("action", [
     fileName: z.string().trim().min(1).max(180),
     destPath: z.string().trim().min(1).max(300).optional(),
   }),
+  z.object({
+    action: z.literal("open"),
+    fileName: z.string().trim().min(1).max(180),
+  }),
+  z.object({
+    action: z.literal("reveal"),
+    fileName: z.string().trim().min(1).max(180).optional(),
+  }),
+  z.object({
+    action: z.literal("open_folder"),
+    fileName: z.string().trim().min(1).max(180).optional(),
+  }),
 ]);
 
 export const GET = withErrorHandler(async (req: NextRequest) => {
@@ -45,8 +60,9 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   if (limited) return limited;
 
   const sessionKey = resolveRequestBrowserKey(req, user.id);
+  const downloadsDir = getBrowserDownloadDir(sessionKey);
   const downloads = await listBrowserDownloads(sessionKey);
-  return ok({ downloads });
+  return ok({ downloadsDir, downloads });
 });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
@@ -76,7 +92,35 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
         "snapshot" in r && r.snapshot ? { snapshot: r.snapshot } : undefined,
       );
     }
-    return ok({ ok: true, fileName: r.fileName, sizeBytes: r.sizeBytes });
+    return ok({
+      ok: true,
+      fileName: r.fileName,
+      filePath: r.filePath,
+      downloadsDir: r.downloadsDir,
+      sizeBytes: r.sizeBytes,
+    });
+  }
+
+  if (parsed.data.action === "open") {
+    const opened = await openBrowserDownload(sessionKey, parsed.data.fileName);
+    if (!opened.ok) {
+      const status = /not found/i.test(opened.error) ? 404 : 400;
+      return apiError(opened.error, status);
+    }
+    return ok({ ok: true, fileName: opened.fileName, filePath: opened.filePath });
+  }
+
+  if (parsed.data.action === "reveal" || parsed.data.action === "open_folder") {
+    const revealed = await revealBrowserDownload(sessionKey, parsed.data.fileName);
+    if (!revealed.ok) {
+      const status = /not found/i.test(revealed.error) ? 404 : 400;
+      return apiError(revealed.error, status);
+    }
+    return ok({
+      ok: true,
+      filePath: revealed.filePath,
+      downloadsDir: revealed.downloadsDir,
+    });
   }
 
   const ws = await getActiveWorkspace(user.id);

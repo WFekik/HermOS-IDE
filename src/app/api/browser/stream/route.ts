@@ -3,7 +3,11 @@ import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { withErrorHandler, ok, apiError, unauthorized } from "@/app/api/_lib/helpers";
 import { getBrowserSession } from "@/lib/browser";
-import { ensureStreamPort, subscribeBrowserStream, type BrowserStreamEvent } from "@/lib/browser-stream";
+import {
+  ensureStreamPort,
+  subscribeBrowserStream,
+  type BrowserStreamEvent,
+} from "@/lib/browser-stream";
 import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
 
 export const dynamic = "force-dynamic";
@@ -29,10 +33,18 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
       return apiError("No active browser session.", 404);
     }
     try {
-      const port = await ensureStreamPort(sessionKey);
+      const upgrade = req.nextUrl.searchParams.get("upgrade") === "1";
+      const port = upgrade
+        ? await ensureStreamPort(sessionKey, { forceConfig: true })
+        : await ensureStreamPort(sessionKey);
+      const format =
+        (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() === "jpeg"
+          ? "jpeg"
+          : "png";
       return ok({
         port,
         wsUrl: `ws://127.0.0.1:${port}/?pacing=ack&maxFps=0`,
+        format,
       });
     } catch (e) {
       return apiError(e instanceof Error ? e.message : "Failed to enable browser live stream.", 422);

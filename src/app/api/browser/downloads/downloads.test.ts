@@ -13,6 +13,9 @@ const resolveMock = vi.hoisted(() => vi.fn());
 const listMock = vi.hoisted(() => vi.fn());
 const downloadMock = vi.hoisted(() => vi.fn());
 const copyMock = vi.hoisted(() => vi.fn());
+const openMock = vi.hoisted(() => vi.fn());
+const revealMock = vi.hoisted(() => vi.fn());
+const getDirMock = vi.hoisted(() => vi.fn().mockReturnValue("/tmp/Downloads"));
 
 vi.mock("@/lib/browser", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/browser")>();
@@ -22,6 +25,9 @@ vi.mock("@/lib/browser", async (importOriginal) => {
     listBrowserDownloads: listMock,
     browserDownload: downloadMock,
     copyDownloadToWorkspace: copyMock,
+    openBrowserDownload: openMock,
+    revealBrowserDownload: revealMock,
+    getBrowserDownloadDir: getDirMock,
   };
 });
 
@@ -40,12 +46,22 @@ describe("/api/browser/downloads", () => {
     vi.clearAllMocks();
   });
 
-  it("lists downloads for authenticated user", async () => {
-    listMock.mockResolvedValue([{ fileName: "report.pdf", sizeBytes: 42, modifiedAt: 1000 }]);
+  it("lists downloads and downloadsDir for authenticated user", async () => {
+    listMock.mockResolvedValue([
+      {
+        fileName: "report.pdf",
+        filePath: "/tmp/Downloads/report.pdf",
+        downloadsDir: "/tmp/Downloads",
+        sizeBytes: 42,
+        modifiedAt: 1000,
+        state: "completed",
+      },
+    ]);
     const req = new NextRequest("http://127.0.0.1:3000/api/browser/downloads");
     const res = await listDownloads(req);
     expect(res.status).toBe(200);
     const json = await res.json();
+    expect(json.downloadsDir).toBe("/tmp/Downloads");
     expect(json.downloads).toHaveLength(1);
     expect(json.downloads[0].fileName).toBe("report.pdf");
   });
@@ -77,15 +93,24 @@ describe("/api/browser/downloads", () => {
     }
   });
 
-  it("triggers browserDownload and copy_to_workspace actions", async () => {
-    downloadMock.mockResolvedValue({ ok: true, fileName: "a.zip", path: "/tmp/a.zip", sizeBytes: 10 });
+  it("triggers browserDownload, open, reveal, open_folder, and copy_to_workspace actions", async () => {
+    downloadMock.mockResolvedValue({
+      ok: true,
+      fileName: "a.zip",
+      path: "/tmp/Downloads/a.zip",
+      filePath: "/tmp/Downloads/a.zip",
+      downloadsDir: "/tmp/Downloads",
+      sizeBytes: 10,
+    });
     const req1 = new NextRequest("http://127.0.0.1:3000/api/browser/downloads", {
       method: "POST",
       body: JSON.stringify({ action: "download", target: "@e4" }),
     });
     const res1 = await postDownload(req1);
     expect(res1.status).toBe(200);
-    expect((await res1.json()).fileName).toBe("a.zip");
+    const json1 = await res1.json();
+    expect(json1.fileName).toBe("a.zip");
+    expect(json1.downloadsDir).toBe("/tmp/Downloads");
 
     copyMock.mockResolvedValue({ ok: true, destPath: "downloads/a.zip" });
     const req2 = new NextRequest("http://127.0.0.1:3000/api/browser/downloads", {
@@ -95,6 +120,57 @@ describe("/api/browser/downloads", () => {
     const res2 = await postDownload(req2);
     expect(res2.status).toBe(200);
     expect((await res2.json()).destPath).toBe("downloads/a.zip");
+
+    openMock.mockResolvedValueOnce({
+      ok: true,
+      fileName: "a.zip",
+      filePath: "/tmp/Downloads/a.zip",
+    });
+    const resOpen = await postDownload(
+      new NextRequest("http://127.0.0.1:3000/api/browser/downloads", {
+        method: "POST",
+        body: JSON.stringify({ action: "open", fileName: "a.zip" }),
+      }),
+    );
+    expect(resOpen.status).toBe(200);
+    expect((await resOpen.json()).filePath).toBe("/tmp/Downloads/a.zip");
+
+    revealMock.mockResolvedValueOnce({
+      ok: true,
+      filePath: "/tmp/Downloads/a.zip",
+      downloadsDir: "/tmp/Downloads",
+    });
+    const resReveal = await postDownload(
+      new NextRequest("http://127.0.0.1:3000/api/browser/downloads", {
+        method: "POST",
+        body: JSON.stringify({ action: "reveal", fileName: "a.zip" }),
+      }),
+    );
+    expect(resReveal.status).toBe(200);
+    expect((await resReveal.json()).downloadsDir).toBe("/tmp/Downloads");
+
+    revealMock.mockResolvedValueOnce({
+      ok: true,
+      filePath: "/tmp/Downloads",
+      downloadsDir: "/tmp/Downloads",
+    });
+    const resFolder = await postDownload(
+      new NextRequest("http://127.0.0.1:3000/api/browser/downloads", {
+        method: "POST",
+        body: JSON.stringify({ action: "open_folder" }),
+      }),
+    );
+    expect(resFolder.status).toBe(200);
+    expect(revealMock).toHaveBeenLastCalledWith("dl-user", undefined);
+
+    openMock.mockResolvedValueOnce({ ok: false, error: "Downloaded file not found." });
+    const resMissing = await postDownload(
+      new NextRequest("http://127.0.0.1:3000/api/browser/downloads", {
+        method: "POST",
+        body: JSON.stringify({ action: "open", fileName: "missing.zip" }),
+      }),
+    );
+    expect(resMissing.status).toBe(404);
   });
 
   it("returns HTTP 422 instead of 200 when browserDownload fails", async () => {

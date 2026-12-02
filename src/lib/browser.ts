@@ -1,6 +1,6 @@
 import { ChildProcess, execFile, spawn } from "child_process";
-import { accessSync, chmodSync, constants, existsSync, readdirSync } from "fs";
-import { mkdir, readFile, unlink, readdir, stat, lstat, realpath, copyFile } from "fs/promises";
+import { accessSync, chmodSync, constants, existsSync, readdirSync, readFileSync, watch, type FSWatcher } from "fs";
+import { mkdir, readFile, writeFile, unlink, readdir, stat, lstat, realpath, copyFile } from "fs/promises";
 import path from "path";
 import os from "os";
 import { randomUUID } from "crypto";
@@ -16,6 +16,12 @@ const browserGlobal = globalThis as typeof globalThis & {
   __hermosBrowserViewports?: Map<string, { width: number; height: number }>;
   __hermosBrowserLastCursor?: Map<string, { x: number; y: number }>;
   __hermosBrowserCursorIdleTimers?: Map<string, ReturnType<typeof setTimeout>>;
+  __hermosBrowserDownloads?: Map<string, BrowserDownloadItem[]>;
+  __hermosBrowserDownloadsLoaded?: boolean;
+  __hermosBrowserDownloadWatcher?: FSWatcher | null;
+  __hermosBrowserDownloadBaseline?: Set<string>;
+  __hermosBrowserDownloadTimers?: Map<string, ReturnType<typeof setTimeout>>;
+  __hermosBrowserDownloadEmitted?: Map<string, number>;
 };
 
 // Shared across Next.js route chunks via globalThis so SSE/stream/input routes see one live state.
@@ -40,10 +46,16 @@ export interface BrowserActivityEvent {
   parentConversationId?: string;
 }
 
+export type BrowserDownloadState = "completed" | "in_progress" | "failed";
+
 export interface BrowserDownloadItem {
   fileName: string;
+  filePath: string;
+  downloadsDir: string;
   sizeBytes: number;
   modifiedAt: number;
+  url?: string;
+  state?: BrowserDownloadState;
 }
 
 export interface BrowserScrollMetrics {
@@ -183,6 +195,7 @@ export function emitBrowserActivity(
 export function emitBrowserDownload(sessionKey: string, file: BrowserDownloadItem): void {
   browserEvents.emit("download", {
     sessionKey: getCleanSessionKey(sessionKey),
+    downloadsDir: file.downloadsDir,
     file,
   });
 }
@@ -398,6 +411,7 @@ const KEY_ALLOWLIST = new Set([
   "Backspace",
   "Delete",
   "Space",
+  "Insert",
   "ArrowUp",
   "ArrowDown",
   "ArrowLeft",
@@ -406,9 +420,21 @@ const KEY_ALLOWLIST = new Set([
   "End",
   "PageUp",
   "PageDown",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
 ]);
 const CHORD_KEY_RE =
-  /^(?:(?:Control|Ctrl|Shift|Alt|Meta)\+){1,3}(?:[a-zA-Z0-9]|Enter|Tab|Escape|Backspace|Delete|Space|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown)$/;
+  /^(?:(?:Control|Ctrl|Shift|Alt|Meta)\+){1,3}(?:[a-zA-Z0-9]|Enter|Tab|Escape|Backspace|Delete|Space|Insert|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown|F[1-9]|F1[0-2])$/;
 
 export interface BrowserSession {
   id: string;
@@ -484,10 +510,16 @@ function pruneStaleSessions(): void {
   for (const [key, s] of sessions) {
     if (now - s.createdAt > SESSION_TTL_MS) evict(key);
   }
+  stopDownloadsWatcherIfIdle();
 }
 
 export function getCleanSessionKey(sessionKey = "default"): string {
   return sessionKey.trim() || "default";
+}
+
+/** Map a scoped session key to the safe filename/CLI session token used by agent-browser. */
+export function toCliSessionName(sessionKey = "default"): string {
+  return getCleanSessionKey(sessionKey).replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
 /**
@@ -523,8 +555,80 @@ export function listBrowserSessions(userId: string): Array<BrowserSession & { se
   return list;
 }
 
-export function getBrowserDownloadDir(sessionKey = "default"): string {
-  return path.join(APP_DATA_DIR, "browser-downloads", safeUserId(getCleanSessionKey(sessionKey)));
+export interface ResolveOsDownloadsDeps {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  exists?: (p: string) => boolean;
+  readFileSync?: (p: string, enc: BufferEncoding) => string;
+}
+
+/**
+ * Resolve the user's real OS Downloads folder (respecting `HERMOS_DOWNLOADS_DIR`,
+ * hermetic test tmp isolation, Linux `XDG_DOWNLOAD_DIR` / `user-dirs.dirs`,
+ * Windows `USERPROFILE/Downloads` + OneDrive fallback, and macOS `~/Downloads`).
+ */
+export function getOsDownloadsDir(deps?: ResolveOsDownloadsDeps): string {
+  const env = deps?.env ?? process.env;
+  const plat = deps?.platform ?? process.platform;
+  const home = deps?.homeDir ?? os.homedir();
+  const exists =
+    deps?.exists ??
+    ((p: string) => {
+      try {
+        return existsSync(/*turbopackIgnore: true*/ p);
+      } catch {
+        return false;
+      }
+    });
+  const readSync =
+    deps?.readFileSync ??
+    ((p: string, enc: BufferEncoding) => readFileSync(/*turbopackIgnore: true*/ p, enc));
+
+  const explicit = env.HERMOS_DOWNLOADS_DIR?.trim();
+  if (explicit) return path.resolve(explicit);
+
+  if (!deps && env.NODE_ENV === "test" && env.HERMOS_TEST_TMP_DIR?.trim()) {
+    return path.join(path.resolve(env.HERMOS_TEST_TMP_DIR.trim()), "Downloads");
+  }
+
+  if (plat === "win32") {
+    const userProfile = env.USERPROFILE?.trim() || home;
+    const primary = path.join(userProfile, "Downloads");
+    if (exists(primary)) return primary;
+    const oneDrive = env.OneDrive?.trim() || env.OneDriveConsumer?.trim();
+    if (oneDrive) {
+      const odDownloads = path.join(oneDrive, "Downloads");
+      if (exists(odDownloads)) return odDownloads;
+    }
+    return primary;
+  }
+
+  if (plat === "linux") {
+    const xdgEnv = env.XDG_DOWNLOAD_DIR?.trim();
+    if (xdgEnv && path.isAbsolute(xdgEnv)) return xdgEnv;
+    const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
+    const userDirsFile = path.join(configHome, "user-dirs.dirs");
+    if (exists(userDirsFile)) {
+      try {
+        const raw = readSync(userDirsFile, "utf8");
+        const m = /^\s*XDG_DOWNLOAD_DIR\s*=\s*"?([^"\r\n]+)"?/m.exec(raw);
+        if (m?.[1]) {
+          const expanded = m[1].replace(/^\$HOME(?=\/|$)/, home).trim();
+          if (expanded && path.isAbsolute(expanded)) return expanded;
+        }
+      } catch {
+        /* ignore malformed user-dirs.dirs */
+      }
+    }
+    return path.join(home, "Downloads");
+  }
+
+  return path.join(home, "Downloads");
+}
+
+export function getBrowserDownloadDir(_sessionKey = "default"): string {
+  return getOsDownloadsDir();
 }
 
 export function getManagedBrowserDir(): string {
@@ -964,7 +1068,7 @@ async function runCli(
   opts?: { timeoutMs?: number },
 ): Promise<RunResult> {
   const effectiveTimeoutMs = opts?.timeoutMs ?? TIMEOUT_MS;
-  const safeKey = getCleanSessionKey(sessionKey).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeKey = toCliSessionName(sessionKey);
   const { cmd, prefixArgs } = findAgentBrowserCommand();
   let profileArgs: string[] = [];
   try {
@@ -1264,8 +1368,8 @@ export interface BrowserViewport {
 }
 
 function normalizeViewport(vp?: BrowserViewport): { width: number; height: number; dpr: number } {
-  const width = Math.max(320, Math.min(1920, Math.round(vp?.width ?? 1280)));
-  const height = Math.max(240, Math.min(1440, Math.round(vp?.height ?? 800)));
+  const width = Math.max(240, Math.min(1920, Math.round(vp?.width ?? 1280)));
+  const height = Math.max(200, Math.min(1440, Math.round(vp?.height ?? 800)));
   const rawDpr = typeof vp?.deviceScaleFactor === "number" && Number.isFinite(vp.deviceScaleFactor)
     ? vp.deviceScaleFactor
     : 2;
@@ -1286,6 +1390,10 @@ export async function browserSetViewport(
   const r = await runCli(["set", "viewport", String(width), String(height), String(dpr)], key);
   if (!r.ok) return err(r.error || "Failed to update viewport size.");
   viewportBySession.set(key, { width, height });
+  browserEvents.emit("viewport", {
+    sessionKey: key,
+    viewport: { width, height, deviceScaleFactor: dpr },
+  });
   return { ok: true };
 }
 
@@ -1363,6 +1471,7 @@ export async function browserOpen(
   ]);
   session.title = title;
 
+  void startDownloadsWatcher();
   emitSessionChange(key, session);
 
   return {
@@ -1591,7 +1700,11 @@ export async function browserType(
     // Fallback for contenteditable / custom editors that reject standard fill().
     const focusRes = await runCli(["click", target.selector], key);
     if (focusRes.ok) {
-      r = await runCli(["keyboard", "inserttext", text], key);
+      if (!opts?.append) {
+        await runCli(["press", "Control+a"], key);
+        await runCli(["press", "Backspace"], key);
+      }
+      r = text.length > 0 ? await runCli(["keyboard", "inserttext", text], key) : { ok: true, stdout: "", stderr: "" };
     }
     if (!r.ok) {
       scheduleCursorIdle(key);
@@ -1617,7 +1730,7 @@ export async function browserPress(
 > {
   const sKey = getCleanSessionKey(sessionKey);
   if (typeof key !== "string") return err("Invalid key.");
-  const k = key.trim();
+  const k = key === " " ? "Space" : key.trim();
   const isPrintable = /^[a-zA-Z0-9]$/.test(k);
   if (!isPrintable && !KEY_ALLOWLIST.has(k) && !CHORD_KEY_RE.test(k)) {
     return err(
@@ -1628,7 +1741,8 @@ export async function browserPress(
   }
   if (!sessions.has(sKey)) return err("No active browser session.");
   touchSession(sKey);
-  const r = await runCli(["press", k], sKey);
+  const cliKey = k.replace(/\bCtrl\+/g, "Control+");
+  const r = await runCli(["press", cliKey], sKey);
   if (!r.ok) return err(r.error || `Failed to press ${k}.`);
   const point = getFallbackCursorCoords(sKey);
   emitBrowserCursor(sKey, { action: "press", x: point.x, y: point.y, label: k });
@@ -1948,29 +2062,306 @@ export async function browserErrors(
   return { ok: true, output: r.stdout.trim() };
 }
 
-function sanitizeDownloadFilename(raw: string): string {
-  const base = path.basename(raw.trim()).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
-  if (!base || base === "." || base === "..") {
+const DOWNLOAD_TEMP_SUFFIX_RE = /\.(?:crdownload|part|tmp|opdownload|download)$/i;
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const MAX_TRACKED_DOWNLOADS_PER_USER = 100;
+
+const trackedDownloadsByUser: Map<string, BrowserDownloadItem[]> =
+  browserGlobal.__hermosBrowserDownloads ??
+  (() => {
+    const map = new Map<string, BrowserDownloadItem[]>();
+    browserGlobal.__hermosBrowserDownloads = map;
+    return map;
+  })();
+
+const downloadWatchTimers: Map<string, ReturnType<typeof setTimeout>> =
+  browserGlobal.__hermosBrowserDownloadTimers ??
+  (() => {
+    const map = new Map<string, ReturnType<typeof setTimeout>>();
+    browserGlobal.__hermosBrowserDownloadTimers = map;
+    return map;
+  })();
+
+const emittedDownloadMtimes: Map<string, number> =
+  browserGlobal.__hermosBrowserDownloadEmitted ??
+  (() => {
+    const map = new Map<string, number>();
+    browserGlobal.__hermosBrowserDownloadEmitted = map;
+    return map;
+  })();
+
+function getDownloadMetaPath(): string {
+  return path.join(APP_DATA_DIR, "browser-downloads-meta.json");
+}
+
+function getDownloadUserBucket(sessionKey = "default"): string {
+  const clean = getCleanSessionKey(sessionKey);
+  const root = clean.split(":")[0] || "default";
+  return safeUserId(root);
+}
+
+async function ensureDownloadsMetadataLoaded(): Promise<void> {
+  if (browserGlobal.__hermosBrowserDownloadsLoaded) return;
+  browserGlobal.__hermosBrowserDownloadsLoaded = true;
+  try {
+    const raw = await readFile(getDownloadMetaPath(), "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return;
+    for (const [bucket, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      const cleanItems: BrowserDownloadItem[] = [];
+      for (const entry of list) {
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        if (
+          typeof rec.fileName === "string" &&
+          typeof rec.filePath === "string" &&
+          typeof rec.downloadsDir === "string" &&
+          typeof rec.sizeBytes === "number" &&
+          typeof rec.modifiedAt === "number"
+        ) {
+          cleanItems.push({
+            fileName: rec.fileName,
+            filePath: rec.filePath,
+            downloadsDir: rec.downloadsDir,
+            sizeBytes: rec.sizeBytes,
+            modifiedAt: rec.modifiedAt,
+            ...(typeof rec.url === "string" ? { url: rec.url } : {}),
+            ...(rec.state === "completed" || rec.state === "in_progress" || rec.state === "failed"
+              ? { state: rec.state }
+              : {}),
+          });
+        }
+      }
+      if (cleanItems.length > 0) {
+        trackedDownloadsByUser.set(bucket, cleanItems.slice(0, MAX_TRACKED_DOWNLOADS_PER_USER));
+      }
+    }
+  } catch {
+    /* metadata file may not exist yet */
+  }
+}
+
+async function persistDownloadsMetadata(): Promise<void> {
+  try {
+    const metaPath = getDownloadMetaPath();
+    await mkdir(path.dirname(metaPath), { recursive: true });
+    const obj: Record<string, BrowserDownloadItem[]> = {};
+    for (const [bucket, items] of trackedDownloadsByUser.entries()) {
+      if (items.length > 0) obj[bucket] = items.slice(0, MAX_TRACKED_DOWNLOADS_PER_USER);
+    }
+    await writeFile(metaPath, JSON.stringify(obj, null, 2), "utf8");
+  } catch {
+    /* best-effort metadata persistence */
+  }
+}
+
+function recordTrackedDownload(sessionKey: string, item: BrowserDownloadItem): void {
+  const bucket = getDownloadUserBucket(sessionKey);
+  const existing = trackedDownloadsByUser.get(bucket) ?? [];
+  const filtered = existing.filter(
+    (x) => !(x.fileName === item.fileName && path.resolve(x.downloadsDir) === path.resolve(item.downloadsDir)),
+  );
+  const next = [item, ...filtered].slice(0, MAX_TRACKED_DOWNLOADS_PER_USER);
+  trackedDownloadsByUser.set(bucket, next);
+  emittedDownloadMtimes.set(path.resolve(item.filePath), item.modifiedAt);
+  void persistDownloadsMetadata();
+}
+
+export function sanitizeDownloadFilename(raw: string): string {
+  const cleaned = path
+    .basename(raw.trim())
+    .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, "_")
+    .replace(/^[\s.]+|[\s.]+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") {
     return `download-${Date.now()}.bin`;
   }
-  return base.slice(0, 180);
+  const ext = path.extname(cleaned);
+  let stem = ext ? cleaned.slice(0, cleaned.length - ext.length) : cleaned;
+  if (!stem) stem = "download";
+  if (WINDOWS_RESERVED_NAME_RE.test(stem)) {
+    stem = `_${stem}`;
+  }
+  const maxStemLen = Math.max(1, 180 - ext.length);
+  return `${stem.slice(0, maxStemLen)}${ext}`.slice(0, 180);
 }
 
 /**
- * Resolve a download filename strictly inside the user's download directory.
- * Rejects traversal, path separators, and symlinks.
+ * Resolve a collision-free file destination inside `downloadDir` by appending
+ * ` (1)`, ` (2)`, ... when a file of the same name already exists.
+ */
+async function resolveUniqueDownloadDestination(
+  downloadDir: string,
+  desiredFileName: string,
+): Promise<{ fileName: string; filePath: string } | null> {
+  const resolvedDir = path.resolve(downloadDir);
+  const cleanName = sanitizeDownloadFilename(desiredFileName);
+  const ext = path.extname(cleanName);
+  const stem = ext ? cleanName.slice(0, cleanName.length - ext.length) : cleanName;
+
+  for (let attempt = 0; attempt <= 999; attempt++) {
+    const candidateName =
+      attempt === 0 ? cleanName : `${stem.slice(0, Math.max(1, 170 - ext.length))} (${attempt})${ext}`;
+    const candidatePath = path.resolve(resolvedDir, candidateName);
+    const rel = path.relative(resolvedDir, candidatePath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return null;
+    }
+    try {
+      await lstat(candidatePath);
+      continue;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { fileName: candidateName, filePath: candidatePath };
+      }
+      return null;
+    }
+  }
+
+  const fallbackName = `${stem.slice(0, Math.max(1, 160 - ext.length))}-${randomUUID().slice(0, 8)}${ext}`;
+  const fallbackPath = path.resolve(resolvedDir, fallbackName);
+  const rel = path.relative(resolvedDir, fallbackPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return { fileName: fallbackName, filePath: fallbackPath };
+}
+
+function findMostRecentActiveSessionForTimestamp(mtimeMs: number): { key: string; url: string } | null {
+  let best: { key: string; url: string; createdAt: number } | null = null;
+  for (const [key, sess] of sessions.entries()) {
+    if (sess.createdAt <= mtimeMs + 2000 && (!best || sess.createdAt > best.createdAt)) {
+      best = { key, url: sess.url, createdAt: sess.createdAt };
+    }
+  }
+  if (!best) {
+    const first = sessions.entries().next();
+    if (!first.done) {
+      return { key: first.value[0], url: first.value[1].url };
+    }
+    return null;
+  }
+  return { key: best.key, url: best.url };
+}
+
+async function handleObservedDownloadFile(fileName: string): Promise<void> {
+  if (
+    !fileName ||
+    fileName.startsWith(".") ||
+    DOWNLOAD_TEMP_SUFFIX_RE.test(fileName) ||
+    fileName.includes("/") ||
+    fileName.includes("\\") ||
+    fileName.includes("\0")
+  ) {
+    return;
+  }
+  const dir = getOsDownloadsDir();
+  const fullPath = path.resolve(dir, fileName);
+  const rel = path.relative(path.resolve(dir), fullPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+  try {
+    const st = await lstat(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return;
+    const prevEmitted = emittedDownloadMtimes.get(fullPath);
+    if (prevEmitted !== undefined && Math.abs(prevEmitted - st.mtimeMs) < 50) return;
+
+    const baseline = browserGlobal.__hermosBrowserDownloadBaseline;
+    const active = findMostRecentActiveSessionForTimestamp(st.mtimeMs);
+    if (!active) return;
+    if (baseline?.has(fileName) && st.mtimeMs < (sessions.get(active.key)?.createdAt ?? 0)) {
+      return;
+    }
+
+    const item: BrowserDownloadItem = {
+      fileName,
+      filePath: fullPath,
+      downloadsDir: dir,
+      sizeBytes: st.size,
+      modifiedAt: st.mtimeMs,
+      ...(active.url ? { url: active.url } : {}),
+      state: "completed",
+    };
+    recordTrackedDownload(active.key, item);
+    emitBrowserDownload(active.key, item);
+  } catch {
+    /* file removed or still locked */
+  }
+}
+
+async function startDownloadsWatcher(): Promise<void> {
+  if (browserGlobal.__hermosBrowserDownloadWatcher || sessions.size === 0) return;
+  const dir = getOsDownloadsDir();
+  try {
+    await mkdir(dir, { recursive: true });
+    const existing = await readdir(dir).catch(() => [] as string[]);
+    browserGlobal.__hermosBrowserDownloadBaseline = new Set(existing);
+    const watcher = watch(dir, { persistent: false }, (_eventType, rawName) => {
+      const name = typeof rawName === "string" ? rawName : rawName ? String(rawName) : "";
+      if (!name || name.startsWith(".") || DOWNLOAD_TEMP_SUFFIX_RE.test(name)) return;
+      const prevTimer = downloadWatchTimers.get(name);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        downloadWatchTimers.delete(name);
+        void handleObservedDownloadFile(name);
+      }, 250);
+      if (typeof timer.unref === "function") timer.unref();
+      downloadWatchTimers.set(name, timer);
+    });
+    watcher.on("error", () => {
+      stopDownloadsWatcher();
+    });
+    if (typeof (watcher as { unref?: () => void }).unref === "function") {
+      (watcher as { unref: () => void }).unref();
+    }
+    browserGlobal.__hermosBrowserDownloadWatcher = watcher;
+  } catch {
+    /* best-effort downloads watch */
+  }
+}
+
+function stopDownloadsWatcher(): void {
+  const watcher = browserGlobal.__hermosBrowserDownloadWatcher;
+  if (watcher) {
+    try {
+      watcher.close();
+    } catch {
+      /* ignore */
+    }
+    browserGlobal.__hermosBrowserDownloadWatcher = null;
+  }
+  for (const timer of downloadWatchTimers.values()) {
+    clearTimeout(timer);
+  }
+  downloadWatchTimers.clear();
+}
+
+function stopDownloadsWatcherIfIdle(): void {
+  if (sessions.size === 0) {
+    stopDownloadsWatcher();
+  }
+}
+
+/**
+ * Resolve a download filename strictly inside the user's OS Downloads directory.
+ * Rejects traversal, path separators, control characters, and symlinks.
  */
 export async function resolveBrowserDownloadPath(
   sessionKey: string,
   fileName: string,
-): Promise<{ ok: true; filePath: string; fileName: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; filePath: string; fileName: string; downloadsDir: string } | { ok: false; error: string }> {
   if (typeof fileName !== "string" || !fileName.trim()) {
     return err("Missing download filename.");
   }
-  if (fileName.includes("/") || fileName.includes("\\") || fileName.includes("..") || fileName.includes("\0")) {
+  if (
+    fileName === "." ||
+    fileName === ".." ||
+    fileName.includes("/") ||
+    fileName.includes("\\") ||
+    fileName.includes("..") ||
+    /[\0\r\n"]/.test(fileName)
+  ) {
     return err("Invalid download filename.");
   }
-  const dir = path.resolve(getBrowserDownloadDir(sessionKey));
+  const downloadsDir = getBrowserDownloadDir(sessionKey);
+  const dir = path.resolve(downloadsDir);
   const resolved = path.resolve(dir, fileName);
   const rel = path.relative(dir, resolved);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
@@ -1981,50 +2372,134 @@ export async function resolveBrowserDownloadPath(
     if (st.isSymbolicLink() || !st.isFile()) {
       return err("Download entry is not a regular file.");
     }
+    const [realDir, realFile] = await Promise.all([
+      realpath(dir).catch(() => null),
+      realpath(resolved).catch(() => null),
+    ]);
+    if (realDir && realFile && !isPathInside(realFile, realDir)) {
+      return err("Download path escapes downloads directory via symlink.");
+    }
   } catch {
     return err("Downloaded file not found.");
   }
-  return { ok: true, filePath: resolved, fileName };
+  return { ok: true, filePath: resolved, fileName, downloadsDir };
 }
 
-/** List downloaded files in the user's isolated browser-downloads directory. */
+/**
+ * List HermOS-downloaded files inside the user's real OS Downloads directory,
+ * reconciling metadata against disk and picking up newly completed session downloads.
+ */
 export async function listBrowserDownloads(sessionKey = "default"): Promise<BrowserDownloadItem[]> {
-  const dir = getBrowserDownloadDir(sessionKey);
-  try {
-    const names = await readdir(dir);
-    const items: BrowserDownloadItem[] = [];
-    for (const name of names) {
-      const full = path.join(dir, name);
-      try {
-        const st = await lstat(full);
-        if (st.isFile() && !st.isSymbolicLink()) {
-          items.push({ fileName: name, sizeBytes: st.size, modifiedAt: st.mtimeMs });
-        }
-      } catch {
-        /* skip unreadable entry */
+  await ensureDownloadsMetadataLoaded();
+  const cleanKey = getCleanSessionKey(sessionKey);
+  const bucket = getDownloadUserBucket(cleanKey);
+  const dir = getBrowserDownloadDir(cleanKey);
+  const tracked = trackedDownloadsByUser.get(bucket) ?? [];
+
+  // Pick up any newly completed downloads created during an active session
+  const userPrefix = `${cleanKey.split(":")[0] || "default"}:`;
+  let earliestSessionStart: number | null = null;
+  let activeSessionUrl: string | undefined;
+  for (const [k, s] of sessions.entries()) {
+    if (k === cleanKey || k === (cleanKey.split(":")[0] || "default") || k.startsWith(userPrefix)) {
+      if (earliestSessionStart === null || s.createdAt < earliestSessionStart) {
+        earliestSessionStart = s.createdAt;
+        activeSessionUrl = s.url;
       }
     }
-    items.sort((a, b) => b.modifiedAt - a.modifiedAt);
-    return items;
-  } catch {
-    return [];
   }
+
+  const trackedByName = new Map<string, BrowserDownloadItem>();
+  for (const item of tracked) {
+    trackedByName.set(item.fileName, item);
+  }
+
+  if (earliestSessionStart !== null) {
+    const baseline = browserGlobal.__hermosBrowserDownloadBaseline;
+    try {
+      const entries = await readdir(dir);
+      for (const name of entries) {
+        if (
+          name.startsWith(".") ||
+          DOWNLOAD_TEMP_SUFFIX_RE.test(name) ||
+          trackedByName.has(name) ||
+          baseline?.has(name)
+        ) {
+          continue;
+        }
+        const resolved = await resolveBrowserDownloadPath(cleanKey, name);
+        if (!resolved.ok) continue;
+        try {
+          const st = await lstat(resolved.filePath);
+          if (st.mtimeMs >= earliestSessionStart - 1000) {
+            const observed: BrowserDownloadItem = {
+              fileName: name,
+              filePath: resolved.filePath,
+              downloadsDir: dir,
+              sizeBytes: st.size,
+              modifiedAt: st.mtimeMs,
+              ...(activeSessionUrl ? { url: activeSessionUrl } : {}),
+              state: "completed",
+            };
+            trackedByName.set(name, observed);
+            recordTrackedDownload(cleanKey, observed);
+          }
+        } catch {
+          /* skip unreadable entry */
+        }
+      }
+    } catch {
+      /* Downloads dir may not exist yet */
+    }
+  }
+
+  const verified: BrowserDownloadItem[] = [];
+  for (const item of trackedByName.values()) {
+    const resolved = await resolveBrowserDownloadPath(cleanKey, item.fileName);
+    if (!resolved.ok) {
+      if (item.state === "in_progress" && Date.now() - item.modifiedAt < 60_000) {
+        verified.push(item);
+      }
+      continue;
+    }
+    try {
+      const st = await lstat(resolved.filePath);
+      verified.push({
+        ...item,
+        filePath: resolved.filePath,
+        downloadsDir: dir,
+        sizeBytes: st.size,
+        modifiedAt: st.mtimeMs,
+        state: item.state ?? "completed",
+      });
+    } catch {
+      /* skip */
+    }
+  }
+
+  verified.sort((a, b) => b.modifiedAt - a.modifiedAt);
+  if (verified.length !== tracked.length) {
+    trackedDownloadsByUser.set(bucket, verified.slice(0, MAX_TRACKED_DOWNLOADS_PER_USER));
+    void persistDownloadsMetadata();
+  }
+  return verified;
 }
 
-/** Trigger a file download by clicking an element (`@eN` ref or CSS selector). */
+/** Trigger a file download by clicking an element (`@eN` ref or CSS selector) into OS Downloads. */
 export async function browserDownload(
   refOrSelector: string,
   fileName?: string,
   sessionKey = "default",
 ): Promise<
-  | { ok: true; fileName: string; path: string; sizeBytes: number }
+  | { ok: true; fileName: string; path: string; filePath: string; downloadsDir: string; sizeBytes: number }
   | { ok: false; error: string; snapshot?: string }
 > {
   const key = getCleanSessionKey(sessionKey);
   pruneStaleSessions();
   const target = parseTargetSelector(refOrSelector);
   if (!target.ok) return err(target.error);
-  if (!sessions.has(key)) return err("No active browser session.");
+  const sess = sessions.get(key);
+  if (!sess) return err("No active browser session.");
   touchSession(key);
 
   const downloadDir = getBrowserDownloadDir(key);
@@ -2039,7 +2514,7 @@ export async function browserDownload(
       const hrefRes = await runCli(["get", "attr", target.selector, "href"], key);
       if (hrefRes.ok && hrefRes.stdout.trim()) {
         try {
-          const parsed = new URL(hrefRes.stdout.trim(), sessions.get(key)?.url);
+          const parsed = new URL(hrefRes.stdout.trim(), sess.url);
           const seg = parsed.pathname.split("/").filter(Boolean).pop();
           if (seg) derivedName = sanitizeDownloadFilename(decodeURIComponent(seg));
         } catch {
@@ -2052,13 +2527,12 @@ export async function browserDownload(
     derivedName = `download-${Date.now()}.bin`;
   }
 
-  const outPath = path.resolve(downloadDir, derivedName);
-  const rel = path.relative(path.resolve(downloadDir), outPath);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+  const dest = await resolveUniqueDownloadDestination(downloadDir, derivedName);
+  if (!dest) {
     return err("Invalid download destination.");
   }
 
-  const r = await runCli(["download", target.selector, outPath], key);
+  const r = await runCli(["download", target.selector, dest.filePath], key);
   if (!r.ok) {
     if (target.isRef && isUnknownRefError(r.error || "")) {
       const snapshot = await freshSnapshotAfterStaleRef(key);
@@ -2070,15 +2544,142 @@ export async function browserDownload(
   let sizeBytes = 0;
   let modifiedAt = Date.now();
   try {
-    const st = await stat(outPath);
+    const st = await stat(dest.filePath);
     sizeBytes = st.size;
     modifiedAt = st.mtimeMs;
   } catch {
     return err("Download command finished, but the file was not written to disk.");
   }
 
-  emitBrowserDownload(key, { fileName: derivedName, sizeBytes, modifiedAt });
-  return { ok: true, fileName: derivedName, path: outPath, sizeBytes };
+  const item: BrowserDownloadItem = {
+    fileName: dest.fileName,
+    filePath: dest.filePath,
+    downloadsDir: downloadDir,
+    sizeBytes,
+    modifiedAt,
+    url: sess.url,
+    state: "completed",
+  };
+  recordTrackedDownload(key, item);
+  emitBrowserDownload(key, item);
+  return {
+    ok: true,
+    fileName: dest.fileName,
+    path: dest.filePath,
+    filePath: dest.filePath,
+    downloadsDir: downloadDir,
+    sizeBytes,
+  };
+}
+
+export interface DownloadOsActionDeps {
+  platform?: NodeJS.Platform;
+  spawnFn?: typeof spawn;
+}
+
+function buildOsOpenOrRevealCommand(
+  targetPath: string,
+  mode: "open" | "reveal",
+  isDir: boolean,
+  platform: NodeJS.Platform,
+): { cmd: string; args: string[]; windowsVerbatimArguments?: boolean } | null {
+  if (!targetPath || /[\0\r\n"]/.test(targetPath)) return null;
+  if (platform === "win32") {
+    const winPath = targetPath.replace(/\//g, "\\");
+    if (mode === "reveal" && !isDir) {
+      return {
+        cmd: "explorer.exe",
+        args: [`/select,"${winPath}"`],
+        windowsVerbatimArguments: true,
+      };
+    }
+    return { cmd: "explorer.exe", args: [winPath] };
+  }
+  if (platform === "darwin") {
+    return {
+      cmd: "open",
+      args: mode === "reveal" && !isDir ? ["-R", targetPath] : [targetPath],
+    };
+  }
+  if (platform === "linux") {
+    const linuxTarget = mode === "reveal" && !isDir ? path.dirname(targetPath) : targetPath;
+    return { cmd: "xdg-open", args: [linuxTarget] };
+  }
+  return null;
+}
+
+function spawnDetachedOsHelper(
+  spec: { cmd: string; args: string[]; windowsVerbatimArguments?: boolean },
+  spawnFn: typeof spawn,
+): { ok: true } | { ok: false; error: string } {
+  try {
+    const child = spawnFn(spec.cmd, spec.args, {
+      detached: true,
+      stdio: "ignore",
+      shell: false,
+      windowsHide: true,
+      ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+    if (child && typeof child.on === "function") {
+      child.on("error", () => {});
+    }
+    if (child && typeof child.unref === "function") {
+      child.unref();
+    }
+    return { ok: true };
+  } catch (e) {
+    return err(e instanceof Error ? e.message : "Failed to launch OS handler.");
+  }
+}
+
+/** Open a downloaded file in the user's OS default application (strictly confined to OS Downloads). */
+export async function openBrowserDownload(
+  sessionKey: string,
+  fileName: string,
+  deps?: DownloadOsActionDeps,
+): Promise<{ ok: true; fileName: string; filePath: string } | { ok: false; error: string }> {
+  const resolved = await resolveBrowserDownloadPath(sessionKey, fileName);
+  if (!resolved.ok) return resolved;
+  const plat = deps?.platform ?? process.platform;
+  const spec = buildOsOpenOrRevealCommand(resolved.filePath, "open", false, plat);
+  if (!spec) return err(`Opening downloaded files is unsupported on platform ${plat}.`);
+  const launched = spawnDetachedOsHelper(spec, deps?.spawnFn ?? spawn);
+  if (!launched.ok) return launched;
+  return { ok: true, fileName: resolved.fileName, filePath: resolved.filePath };
+}
+
+/** Reveal a downloaded file (or the OS Downloads folder when `fileName` is omitted) in the native file manager. */
+export async function revealBrowserDownload(
+  sessionKey: string,
+  fileName?: string,
+  deps?: DownloadOsActionDeps,
+): Promise<{ ok: true; filePath: string; downloadsDir: string } | { ok: false; error: string }> {
+  const plat = deps?.platform ?? process.platform;
+  if (fileName && fileName.trim()) {
+    const resolved = await resolveBrowserDownloadPath(sessionKey, fileName.trim());
+    if (!resolved.ok) return resolved;
+    const spec = buildOsOpenOrRevealCommand(resolved.filePath, "reveal", false, plat);
+    if (!spec) return err(`Revealing files is unsupported on platform ${plat}.`);
+    const launched = spawnDetachedOsHelper(spec, deps?.spawnFn ?? spawn);
+    if (!launched.ok) return launched;
+    return { ok: true, filePath: resolved.filePath, downloadsDir: resolved.downloadsDir };
+  }
+
+  const downloadsDir = getBrowserDownloadDir(sessionKey);
+  try {
+    await mkdir(downloadsDir, { recursive: true });
+    const st = await lstat(downloadsDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return err("Downloads directory is not a valid directory.");
+    }
+  } catch (e) {
+    return err(e instanceof Error ? e.message : "Downloads directory unavailable.");
+  }
+  const spec = buildOsOpenOrRevealCommand(downloadsDir, "reveal", true, plat);
+  if (!spec) return err(`Opening Downloads folder is unsupported on platform ${plat}.`);
+  const launched = spawnDetachedOsHelper(spec, deps?.spawnFn ?? spawn);
+  if (!launched.ok) return launched;
+  return { ok: true, filePath: downloadsDir, downloadsDir };
 }
 
 function isPathInside(target: string, base: string): boolean {
@@ -2207,6 +2808,7 @@ export async function browserClose(
   if (!sessions.has(key)) return err("No active browser session.");
   await runCli(["close"], key);
   sessions.delete(key);
+  stopDownloadsWatcherIfIdle();
   clearSessionCursorState(key);
   emitSessionChange(key, null);
   return { ok: true };

@@ -23,7 +23,7 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   let onChange: ((payload?: { sessionKey?: string; session?: BrowserSession | null }) => void) | null = null;
   let onActivity: ((payload?: BrowserActivityEvent) => void) | null = null;
   let onCursor: ((payload?: BrowserCursorEvent) => void) | null = null;
-  let onDownload: ((payload?: { sessionKey?: string; file?: BrowserDownloadItem }) => void) | null = null;
+  let onDownload: ((payload?: { sessionKey?: string; downloadsDir?: string; file?: BrowserDownloadItem }) => void) | null = null;
   let onConsole: ((payload?: { sessionKey?: string; entry?: unknown }) => void) | null = null;
 
   const belongsToUser = (sessionKey?: string) => {
@@ -121,7 +121,14 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
 
       onDownload = (payload) => {
         if (!payload || !belongsToUser(payload.sessionKey) || !payload.file) return;
-        enqueueJson({ type: "download", sessionKey: payload.sessionKey, file: payload.file });
+        enqueueJson({
+          type: "download",
+          sessionKey: payload.sessionKey,
+          ...(payload.downloadsDir || payload.file.downloadsDir
+            ? { downloadsDir: payload.downloadsDir ?? payload.file.downloadsDir }
+            : {}),
+          file: payload.file,
+        });
       };
 
       onConsole = (payload) => {

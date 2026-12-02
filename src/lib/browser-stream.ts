@@ -57,6 +57,9 @@ export type BrowserInputPayload =
       windowsVirtualKeyCode?: number;
       nativeVirtualKeyCode?: number;
       modifiers?: number;
+      autoRepeat?: boolean;
+      isKeypad?: boolean;
+      location?: number;
     }
   | {
       type: "input_touch";
@@ -101,6 +104,24 @@ if (!g.__hermosBrowserStreamChangeHook) {
       closeBrowserStream(payload.sessionKey);
     }
   });
+  browserEvents.on(
+    "viewport",
+    (payload?: { sessionKey?: string; viewport?: { width: number; height: number; deviceScaleFactor?: number } }) => {
+      if (!payload?.sessionKey) return;
+      const key = getCleanSessionKey(payload.sessionKey);
+      const entry = streams.get(key);
+      if (entry && payload.viewport) {
+        broadcast(entry, {
+          type: "status",
+          streaming: Boolean(entry.ws && entry.ws.readyState === WebSocket.OPEN),
+          viewport: { width: payload.viewport.width, height: payload.viewport.height },
+        });
+      }
+      if (entry && isPngStreamPreferred()) {
+        void configureHighQualityScreencast(key, { force: true });
+      }
+    },
+  );
 }
 
 function getOrCreateEntry(key: string): StreamEntry {
@@ -152,7 +173,8 @@ const DAEMON_IPC_TIMEOUT_MS = 1500;
 const DAEMON_IPC_MAX_BYTES = 64 * 1024;
 
 interface ScreencastConfigEntry {
-  at: number;
+  lastAttemptAt: number;
+  lastSuccessAt: number;
   inFlight?: Promise<boolean>;
 }
 
@@ -168,7 +190,11 @@ export function getBrowserSocketDir(): string {
 }
 
 function isSafeSocketKey(key: string): boolean {
-  return Boolean(key) && key !== "." && key !== ".." && !/[\\/]/.test(key);
+  return Boolean(key) && key !== "." && key !== ".." && !key.includes("..") && !/[\\/\0]/.test(key);
+}
+
+function resolveCliSocketKey(sessionKey: string): string {
+  return getCleanSessionKey(sessionKey).replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
 interface DaemonCommandResponse {
@@ -187,9 +213,10 @@ async function sendDaemonCommand(
   command: Record<string, unknown>,
 ): Promise<DaemonCommandResponse | null> {
   if (!isSafeSocketKey(sessionKey)) return null;
+  const cliKey = resolveCliSocketKey(sessionKey);
   const socketDir = getBrowserSocketDir();
-  const sockPath = path.join(socketDir, `${sessionKey}.sock`);
-  const portPath = path.join(socketDir, `${sessionKey}.port`);
+  const sockPath = path.join(socketDir, `${cliKey}.sock`);
+  const portPath = path.join(socketDir, `${cliKey}.port`);
 
   let target: { path: string } | { host: string; port: number } | null = null;
   if (process.platform !== "win32" && fs.existsSync(sockPath)) {
@@ -260,16 +287,19 @@ function isPngStreamPreferred(): boolean {
   return (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() !== "jpeg";
 }
 
+export function getDesiredStreamFormat(): "png" | "jpeg" {
+  return (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() === "jpeg"
+    ? "jpeg"
+    : "png";
+}
+
 function getDesiredStreamConfig(): {
   format: "png" | "jpeg";
   maxWidth: number;
   maxHeight: number;
   quality?: number;
 } {
-  const format =
-    (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() === "jpeg"
-      ? "jpeg"
-      : "png";
+  const format = getDesiredStreamFormat();
   const maxWidth = Math.max(
     320,
     Math.min(3840, Math.round(Number(process.env.AGENT_BROWSER_STREAM_MAX_WIDTH) || 3840)),
@@ -297,9 +327,15 @@ export async function configureHighQualityScreencast(
   options?: { force?: boolean },
 ): Promise<boolean> {
   if (!isSafeSocketKey(sessionKey)) return false;
-  const existing = screencastConfigState.get(sessionKey);
+  const cliKey = resolveCliSocketKey(sessionKey);
+  const existing = screencastConfigState.get(cliKey);
   if (existing?.inFlight) return existing.inFlight;
-  if (!options?.force && existing && Date.now() - existing.at < SCREENCAST_CONFIG_COOLDOWN_MS) {
+  if (
+    !options?.force &&
+    existing &&
+    existing.lastSuccessAt > 0 &&
+    Date.now() - existing.lastSuccessAt < SCREENCAST_CONFIG_COOLDOWN_MS
+  ) {
     return false;
   }
 
@@ -322,21 +358,34 @@ export async function configureHighQualityScreencast(
       res = await sendDaemonCommand(sessionKey, startCmd);
     }
 
-    screencastConfigState.set(sessionKey, { at: Date.now() });
-    return Boolean(res?.success);
+    const ok = Boolean(res?.success);
+    const now = Date.now();
+    screencastConfigState.set(cliKey, {
+      lastAttemptAt: now,
+      lastSuccessAt: ok ? now : existing?.lastSuccessAt ?? 0,
+    });
+    return ok;
   })();
 
-  screencastConfigState.set(sessionKey, { at: existing?.at ?? 0, inFlight: run });
+  screencastConfigState.set(cliKey, {
+    lastAttemptAt: Date.now(),
+    lastSuccessAt: existing?.lastSuccessAt ?? 0,
+    inFlight: run,
+  });
   return run;
 }
 
-export async function ensureStreamPort(sessionKey: string): Promise<number> {
+export async function ensureStreamPort(
+  sessionKey: string,
+  options?: { forceConfig?: boolean },
+): Promise<number> {
   const key = getCleanSessionKey(sessionKey);
+  const force = Boolean(options?.forceConfig);
   const statusRes = await runBrowserCli(["stream", "status", "--json"], key);
   if (statusRes.ok) {
     const info = parseStreamPort(statusRes.stdout);
     if (info.enabled !== false && info.port) {
-      await configureHighQualityScreencast(key).catch(() => false);
+      await configureHighQualityScreencast(key, { force }).catch(() => false);
       return info.port;
     }
   }
@@ -345,7 +394,7 @@ export async function ensureStreamPort(sessionKey: string): Promise<number> {
   if (enableRes.ok) {
     const info = parseStreamPort(enableRes.stdout);
     if (info.port) {
-      await configureHighQualityScreencast(key).catch(() => false);
+      await configureHighQualityScreencast(key, { force }).catch(() => false);
       return info.port;
     }
   }
@@ -354,7 +403,7 @@ export async function ensureStreamPort(sessionKey: string): Promise<number> {
   if (recheck.ok) {
     const info = parseStreamPort(recheck.stdout);
     if (info.port) {
-      await configureHighQualityScreencast(key).catch(() => false);
+      await configureHighQualityScreencast(key, { force }).catch(() => false);
       return info.port;
     }
   }
@@ -425,7 +474,7 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
 
       ws.addEventListener("open", () => {
         if (isPngStreamPreferred()) {
-          void configureHighQualityScreencast(entry.key);
+          void configureHighQualityScreencast(entry.key, { force: true });
         }
         clearTimeout(openTimeout);
         entry.ws = ws;
@@ -474,7 +523,7 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
           broadcast(entry, { type: "console", entry: msg });
         } else if (type === "tabs" && Array.isArray(msg.tabs)) {
           if (isPngStreamPreferred()) {
-            void configureHighQualityScreencast(entry.key);
+            void configureHighQualityScreencast(entry.key, { force: true });
           }
           broadcast(entry, { type: "tabs", tabs: msg.tabs });
         } else if (type === "status") {
@@ -572,6 +621,175 @@ export function subscribeBrowserStream(
   };
 }
 
+const SPECIAL_KEY_VK_MAP: Record<string, number> = {
+  Backspace: 8,
+  Tab: 9,
+  Clear: 12,
+  Enter: 13,
+  Shift: 16,
+  Control: 17,
+  Alt: 18,
+  Pause: 19,
+  CapsLock: 20,
+  Escape: 27,
+  Esc: 27,
+  Space: 32,
+  " ": 32,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  Left: 37,
+  ArrowUp: 38,
+  Up: 38,
+  ArrowRight: 39,
+  Right: 39,
+  ArrowDown: 40,
+  Down: 40,
+  Insert: 45,
+  Delete: 46,
+  Del: 46,
+  Meta: 91,
+  OS: 91,
+  ContextMenu: 93,
+  F1: 112,
+  F2: 113,
+  F3: 114,
+  F4: 115,
+  F5: 116,
+  F6: 117,
+  F7: 118,
+  F8: 119,
+  F9: 120,
+  F10: 121,
+  F11: 122,
+  F12: 123,
+};
+
+const CODE_VK_MAP: Record<string, number> = {
+  Backspace: 8,
+  Tab: 9,
+  Enter: 13,
+  NumpadEnter: 13,
+  ShiftLeft: 16,
+  ShiftRight: 16,
+  ControlLeft: 17,
+  ControlRight: 17,
+  AltLeft: 18,
+  AltRight: 18,
+  CapsLock: 20,
+  Escape: 27,
+  Space: 32,
+  PageUp: 33,
+  PageDown: 34,
+  End: 35,
+  Home: 36,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  Insert: 45,
+  Delete: 46,
+  MetaLeft: 91,
+  MetaRight: 92,
+  ContextMenu: 93,
+  NumpadMultiply: 106,
+  NumpadAdd: 107,
+  NumpadSubtract: 109,
+  NumpadDecimal: 110,
+  NumpadDivide: 111,
+  Semicolon: 186,
+  Equal: 187,
+  Comma: 188,
+  Minus: 189,
+  Period: 190,
+  Slash: 191,
+  Backquote: 192,
+  BracketLeft: 219,
+  Backslash: 220,
+  BracketRight: 221,
+  Quote: 222,
+};
+
+const NON_PRINTABLE_EDIT_KEYS = new Set(["Backspace", "Delete", "Del"]);
+
+function resolveVirtualKeyCode(key?: string, code?: string): number | undefined {
+  if (key && key in SPECIAL_KEY_VK_MAP) return SPECIAL_KEY_VK_MAP[key];
+  if (code && code in CODE_VK_MAP) return CODE_VK_MAP[code];
+  if (code) {
+    if (/^Key([A-Z])$/.test(code)) return code.charCodeAt(3);
+    if (/^Digit([0-9])$/.test(code)) return code.charCodeAt(5);
+    if (/^Numpad([0-9])$/.test(code)) return 96 + Number(code.slice(6));
+    const fMatch = /^F(\d{1,2})$/.exec(code);
+    if (fMatch) {
+      const n = Number(fMatch[1]);
+      if (n >= 1 && n <= 12) return 111 + n;
+    }
+  }
+  if (key && key.length === 1) {
+    const upper = key.toUpperCase();
+    const cc = upper.charCodeAt(0);
+    if ((cc >= 65 && cc <= 90) || (cc >= 48 && cc <= 57)) {
+      return cc;
+    }
+    return key.charCodeAt(0);
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes CDP `Input.dispatchKeyEvent` payloads so editing keys (Backspace, Delete,
+ * arrows, Enter, chords) always carry valid `windowsVirtualKeyCode`/`nativeVirtualKeyCode`
+ * and never attach stray printable text on non-printable or keyUp events.
+ */
+export function normalizeKeyboardInput(
+  payload: Extract<BrowserInputPayload, { type: "input_keyboard" }>,
+): Extract<BrowserInputPayload, { type: "input_keyboard" }> {
+  const vk =
+    typeof payload.windowsVirtualKeyCode === "number" && payload.windowsVirtualKeyCode > 0
+      ? payload.windowsVirtualKeyCode
+      : resolveVirtualKeyCode(payload.key, payload.code);
+  const nvk =
+    typeof payload.nativeVirtualKeyCode === "number" && payload.nativeVirtualKeyCode > 0
+      ? payload.nativeVirtualKeyCode
+      : vk;
+  const modifiers = payload.modifiers ?? 0;
+  const hasNonShiftModifier = (modifiers & 7) !== 0; // Alt(1) | Ctrl(2) | Meta(4)
+  const isEditingKey = Boolean(payload.key && NON_PRINTABLE_EDIT_KEYS.has(payload.key));
+
+  const out: Extract<BrowserInputPayload, { type: "input_keyboard" }> = {
+    ...payload,
+    ...(vk !== undefined ? { windowsVirtualKeyCode: vk } : {}),
+    ...(nvk !== undefined ? { nativeVirtualKeyCode: nvk } : {}),
+  };
+
+  if (payload.eventType === "keyUp" || isEditingKey || hasNonShiftModifier) {
+    delete out.text;
+    delete out.unmodifiedText;
+    return out;
+  }
+
+  if (payload.eventType === "keyDown" || payload.eventType === "rawKeyDown") {
+    if (out.text === undefined) {
+      if (payload.key === "Enter" || payload.code === "NumpadEnter") {
+        out.text = "\r";
+        out.unmodifiedText = out.unmodifiedText ?? "\r";
+      } else if (payload.key === "Space") {
+        out.text = " ";
+        out.unmodifiedText = out.unmodifiedText ?? " ";
+      } else if (payload.key && payload.key.length === 1) {
+        out.text = payload.key;
+        out.unmodifiedText = out.unmodifiedText ?? payload.key;
+      }
+    } else if (out.unmodifiedText === undefined) {
+      out.unmodifiedText = out.text;
+    }
+  }
+
+  return out;
+}
+
 /** Forward mouse, wheel, keyboard, touch, or text-insert input directly to the live session. */
 export async function sendBrowserInput(
   sessionKey: string,
@@ -588,6 +806,9 @@ export async function sendBrowserInput(
     return { ok: true };
   }
 
+  const outboundPayload =
+    payload.type === "input_keyboard" ? normalizeKeyboardInput(payload) : payload;
+
   const entry = getOrCreateEntry(key);
   try {
     await connectEntry(entry);
@@ -603,7 +824,7 @@ export async function sendBrowserInput(
   }
 
   try {
-    entry.ws.send(JSON.stringify(payload));
+    entry.ws.send(JSON.stringify(outboundPayload));
     return { ok: true };
   } catch (e) {
     return {

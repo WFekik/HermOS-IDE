@@ -40,6 +40,9 @@ const keyboardSchema = z.object({
   windowsVirtualKeyCode: z.number().int().min(0).max(65535).optional(),
   nativeVirtualKeyCode: z.number().int().min(0).max(65535).optional(),
   modifiers: z.number().int().min(0).max(64).optional(),
+  autoRepeat: z.boolean().optional(),
+  isKeypad: z.boolean().optional(),
+  location: z.number().int().min(0).max(3).optional(),
 });
 
 const touchSchema = z.object({

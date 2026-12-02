@@ -25,8 +25,8 @@ const openSchema = z.object({
   ignoreHttpsErrors: z.boolean().optional(),
   viewport: z
     .object({
-      width: z.number().int().min(320).max(1920),
-      height: z.number().int().min(240).max(1440),
+      width: z.number().int().min(240).max(1920),
+      height: z.number().int().min(200).max(1440),
       deviceScaleFactor: z.number().min(1).max(3).optional(),
     })
     .optional(),

@@ -28,6 +28,12 @@ import {
   resolveScopedBrowserKey,
   listBrowserSessions,
   browserSetViewport,
+  getOsDownloadsDir,
+  getBrowserDownloadDir,
+  sanitizeDownloadFilename,
+  listBrowserDownloads,
+  openBrowserDownload,
+  revealBrowserDownload,
 } from "./browser";
 import path from "path";
 import os from "os";
@@ -203,8 +209,7 @@ describe("Browser Session Registry", () => {
     const firstCallArgs = spawnMock.mock.calls[0];
     expect(firstCallArgs[0]).toBe(cmdInfo.cmd);
     const opts = firstCallArgs[2] as { env?: Record<string, string> };
-    expect(opts.env?.AGENT_BROWSER_DOWNLOAD_PATH).toContain("browser-downloads");
-    expect(opts.env?.AGENT_BROWSER_DOWNLOAD_PATH).toContain("user_portable");
+    expect(opts.env?.AGENT_BROWSER_DOWNLOAD_PATH).toBe(getBrowserDownloadDir("user_portable"));
     expect(opts.env?.AGENT_BROWSER_STREAM_FORMAT).toBe("png");
     expect(opts.env?.AGENT_BROWSER_STREAM_QUALITY).toBe("100");
     expect(opts.env?.AGENT_BROWSER_STREAM_MAX_WIDTH).toBe("3840");
@@ -664,7 +669,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
         Array.isArray(c[1]) &&
         c[1].includes("viewport") &&
         c[1].includes("1920") &&
-        c[1].includes("240") &&
+        c[1].includes("200") &&
         c[1].includes("3"),
     );
     expect(vpCall).toBeDefined();
@@ -946,5 +951,216 @@ describe("Browser Realtime Cursor Telemetry", () => {
     } finally {
       browserEvents.off("cursor", onCursor);
     }
+  });
+});
+
+describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch", () => {
+  beforeEach(async () => {
+    execFileMock.mockReset();
+    spawnMock.mockReset();
+    mockCheckUrlHost.mockReset();
+    mockCheckUrlHost.mockResolvedValue(null);
+    mockCliSuccess();
+    await browserClose("user_dl_os");
+    await browserClose("user_press_fix");
+  });
+
+  it("resolves OS Downloads directory cleanly across Windows, macOS, and Linux", () => {
+    expect(
+      getOsDownloadsDir({
+        platform: "win32",
+        homeDir: "C:\\Users\\Alice",
+        env: { USERPROFILE: "C:\\Users\\Alice" },
+        exists: (p) => p === "C:\\Users\\Alice\\Downloads",
+      }),
+    ).toBe("C:\\Users\\Alice\\Downloads");
+
+    expect(
+      getOsDownloadsDir({
+        platform: "win32",
+        homeDir: "C:\\Users\\Alice",
+        env: { USERPROFILE: "C:\\Users\\Alice", OneDrive: "C:\\Users\\Alice\\OneDrive" },
+        exists: (p) => p === "C:\\Users\\Alice\\OneDrive\\Downloads",
+      }),
+    ).toBe("C:\\Users\\Alice\\OneDrive\\Downloads");
+
+    expect(
+      getOsDownloadsDir({
+        platform: "darwin",
+        homeDir: "/Users/alice",
+        env: {},
+      }),
+    ).toBe(path.join("/Users/alice", "Downloads"));
+
+    expect(
+      getOsDownloadsDir({
+        platform: "linux",
+        homeDir: "/home/alice",
+        env: {},
+        exists: (p) => p === path.join("/home/alice", ".config", "user-dirs.dirs"),
+        readFileSync: () => 'XDG_DOWNLOAD_DIR="$HOME/CustomDownloads"\n',
+      }),
+    ).toBe("/home/alice/CustomDownloads");
+  });
+
+  it("sanitizes filenames safely, handles collisions without overwriting, and tracks metadata + open/reveal", async () => {
+    expect(sanitizeDownloadFilename("../../evil:name?.pdf")).toBe("evil_name_.pdf");
+    expect(sanitizeDownloadFilename("CON.txt")).toBe("_CON.txt");
+    expect(sanitizeDownloadFilename("   ..   ")).toMatch(/^download-\d+\.bin$/);
+
+    const prevDlEnv = process.env.HERMOS_DOWNLOADS_DIR;
+    const isolatedDlDir = await mkdtemp(path.join(os.tmpdir(), "hermos-dl-os-"));
+    process.env.HERMOS_DOWNLOADS_DIR = isolatedDlDir;
+
+    await browserOpen("https://example.com/files", "user_dl_os");
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const dlIdx = (args ?? []).indexOf("download");
+      if (dlIdx >= 0) {
+        const outPath = args[dlIdx + 2];
+        const child = new EventEmitter() as EventEmitter & {
+          stdout: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+          stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+          kill: ReturnType<typeof vi.fn>;
+          killed: boolean;
+          exitCode: number | null;
+        };
+        const stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+        const stderr = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+        child.stdout = stdout;
+        child.stderr = stderr;
+        child.kill = vi.fn();
+        child.killed = false;
+        child.exitCode = null;
+        void writeFile(outPath, "file-payload-" + path.basename(outPath)).then(() => {
+          stdout.emit("data", "saved");
+          child.exitCode = 0;
+          child.emit("exit", 0, null);
+          child.emit("close", 0, null);
+        });
+        return child;
+      }
+      return makeMockChild(() => ({ code: 0, stdout: "" }));
+    });
+
+    const dlEvents: Array<{ sessionKey: string; downloadsDir?: string; file: { fileName: string } }> = [];
+    const onDl = (ev: { sessionKey: string; downloadsDir?: string; file: { fileName: string } }) =>
+      dlEvents.push(ev);
+    browserEvents.on("download", onDl);
+
+    const createdPaths: string[] = [];
+    try {
+      const first = await browserDownload("@e1", "summary.txt", "user_dl_os");
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+      createdPaths.push(first.filePath);
+      expect(first.fileName).toBe("summary.txt");
+      expect(first.downloadsDir).toBe(getBrowserDownloadDir("user_dl_os"));
+
+      // Second download of same filename collides safely into "summary (1).txt"
+      const second = await browserDownload("@e1", "summary.txt", "user_dl_os");
+      expect(second.ok).toBe(true);
+      if (!second.ok) return;
+      createdPaths.push(second.filePath);
+      expect(second.fileName).toBe("summary (1).txt");
+
+      const listed = await listBrowserDownloads("user_dl_os");
+      expect(listed.map((d) => d.fileName)).toEqual(
+        expect.arrayContaining(["summary.txt", "summary (1).txt"]),
+      );
+      expect(listed.find((d) => d.fileName === "summary.txt")).toMatchObject({
+        downloadsDir: getBrowserDownloadDir("user_dl_os"),
+        url: "https://example.com/final",
+        state: "completed",
+      });
+      expect(dlEvents.some((e) => e.file.fileName === "summary (1).txt" && e.downloadsDir)).toBe(true);
+
+      const spawnCalls: Array<{ cmd: string; args: string[]; opts: Record<string, unknown> }> = [];
+      const fakeSpawn = ((cmd: string, args: string[], opts: Record<string, unknown>) => {
+        spawnCalls.push({ cmd, args, opts });
+        return { on: vi.fn(), unref: vi.fn() };
+      }) as unknown as typeof import("child_process").spawn;
+
+      const openRes = await openBrowserDownload("user_dl_os", "summary.txt", {
+        platform: "win32",
+        spawnFn: fakeSpawn,
+      });
+      expect(openRes.ok).toBe(true);
+      expect(spawnCalls[0]).toMatchObject({
+        cmd: "explorer.exe",
+        args: [first.filePath],
+        opts: expect.objectContaining({ shell: false, detached: true }),
+      });
+
+      const revealFileRes = await revealBrowserDownload("user_dl_os", "summary.txt", {
+        platform: "win32",
+        spawnFn: fakeSpawn,
+      });
+      expect(revealFileRes.ok).toBe(true);
+      expect(spawnCalls[1]).toMatchObject({
+        cmd: "explorer.exe",
+        args: [`/select,"${first.filePath.replace(/\//g, "\\")}"`],
+        opts: expect.objectContaining({ shell: false, windowsVerbatimArguments: true }),
+      });
+
+      const revealDirRes = await revealBrowserDownload("user_dl_os", undefined, {
+        platform: "darwin",
+        spawnFn: fakeSpawn,
+      });
+      expect(revealDirRes.ok).toBe(true);
+      expect(spawnCalls[2]).toMatchObject({
+        cmd: "open",
+        args: [getBrowserDownloadDir("user_dl_os")],
+      });
+
+      expect((await openBrowserDownload("user_dl_os", "../secret.txt", { spawnFn: fakeSpawn })).ok).toBe(false);
+      expect((await revealBrowserDownload("user_dl_os", "../secret.txt", { spawnFn: fakeSpawn })).ok).toBe(false);
+    } finally {
+      browserEvents.off("download", onDl);
+      for (const p of createdPaths) {
+        await rm(p, { force: true }).catch(() => {});
+      }
+      await browserClose("user_dl_os");
+      if (prevDlEnv === undefined) delete process.env.HERMOS_DOWNLOADS_DIR;
+      else process.env.HERMOS_DOWNLOADS_DIR = prevDlEnv;
+      await rm(isolatedDlDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("normalizes Ctrl+ chords, spacebar, and clears contenteditable before inserttext on fallback", async () => {
+    await browserOpen("https://www.google.com", "user_press_fix");
+    spawnMock.mockClear();
+
+    expect((await browserPress("Backspace", "user_press_fix")).ok).toBe(true);
+    expect((await browserPress("Delete", "user_press_fix")).ok).toBe(true);
+    expect((await browserPress(" ", "user_press_fix")).ok).toBe(true);
+    expect((await browserPress("Ctrl+a", "user_press_fix")).ok).toBe(true);
+    expect((await browserPress("F5", "user_press_fix")).ok).toBe(true);
+
+    const pressCalls = spawnMock.mock.calls
+      .filter((c: unknown[]) => Array.isArray(c[1]) && c[1].includes("press"))
+      .map((c: unknown[]) => c[1] as string[]);
+    expect(pressCalls.some((a) => a.includes("Space"))).toBe(true);
+    expect(pressCalls.some((a) => a.includes("Control+a"))).toBe(true);
+    expect(pressCalls.some((a) => a.includes("F5"))).toBe(true);
+
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        if (joined.includes("fill")) return { code: 1, stderr: "Not an input" };
+        if (joined.includes("get title")) return { code: 0, stdout: "Google" };
+        if (joined.includes("get url")) return { code: 0, stdout: "https://www.google.com/" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- textbox "Search"' };
+        return { code: 0, stdout: "" };
+      }),
+    );
+    spawnMock.mockClear();
+    const typed = await browserType("textarea[name='q']", "new query", "user_press_fix");
+    expect(typed.ok).toBe(true);
+    const cmds = spawnMock.mock.calls.map((c: unknown[]) => (c[1] as string[]).join(" "));
+    expect(cmds.some((s) => s.includes("press Control+a"))).toBe(true);
+    expect(cmds.some((s) => s.includes("press Backspace"))).toBe(true);
+    expect(cmds.some((s) => s.includes("keyboard inserttext new query"))).toBe(true);
+
+    await browserClose("user_press_fix");
   });
 });

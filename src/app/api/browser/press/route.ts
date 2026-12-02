@@ -18,7 +18,11 @@ export const dynamic = "force-dynamic";
 const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
 const pressSchema = z.object({
-  key: z.string().trim().min(1).max(80),
+  key: z
+    .string()
+    .min(1)
+    .max(80)
+    .refine((v) => v === " " || v.trim().length > 0, { message: "Key must not be empty." }),
 });
 
 export const POST = withErrorHandler(async (req: NextRequest) => {

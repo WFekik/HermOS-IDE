@@ -3,6 +3,7 @@ import {
   subscribeBrowserStream,
   sendBrowserInput,
   closeBrowserStream,
+  normalizeKeyboardInput,
   type BrowserStreamEvent,
 } from "./browser-stream";
 
@@ -206,6 +207,94 @@ describe("browser-stream", () => {
     expect(FakeWebSocket.instances).toHaveLength(beforeCount);
     unsubCancel();
   });
+
+  it("populates windowsVirtualKeyCode/nativeVirtualKeyCode for Backspace, Delete, arrows, and chords without stray text", async () => {
+    const bsDown = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      modifiers: 0,
+    });
+    expect(bsDown.windowsVirtualKeyCode).toBe(8);
+    expect(bsDown.nativeVirtualKeyCode).toBe(8);
+    expect(bsDown.text).toBeUndefined();
+    expect(bsDown.unmodifiedText).toBeUndefined();
+
+    const delDown = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Delete",
+      code: "Delete",
+      text: "x",
+      modifiers: 0,
+    });
+    expect(delDown.windowsVirtualKeyCode).toBe(46);
+    expect(delDown.nativeVirtualKeyCode).toBe(46);
+    expect(delDown.text).toBeUndefined();
+
+    const enterDown = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Enter",
+      code: "Enter",
+      modifiers: 0,
+    });
+    expect(enterDown.windowsVirtualKeyCode).toBe(13);
+    expect(enterDown.text).toBe("\r");
+
+    const ctrlA = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "a",
+      code: "KeyA",
+      text: "a",
+      modifiers: 2,
+    });
+    expect(ctrlA.windowsVirtualKeyCode).toBe(65);
+    expect(ctrlA.text).toBeUndefined();
+
+    const arrowLeft = normalizeKeyboardInput({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "ArrowLeft",
+      code: "ArrowLeft",
+      modifiers: 0,
+    });
+    expect(arrowLeft.windowsVirtualKeyCode).toBe(37);
+
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-kbd",
+      url: "https://www.google.com",
+      title: "Google",
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    });
+    runBrowserCliMock.mockResolvedValue({
+      ok: true,
+      stdout: JSON.stringify({ enabled: true, port: 49160 }),
+      stderr: "",
+    });
+    const sentRes = await sendBrowserInput("user_stream", {
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Backspace",
+      code: "Backspace",
+      modifiers: 0,
+    });
+    expect(sentRes.ok).toBe(true);
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    const lastKbd = JSON.parse(ws.sent[ws.sent.length - 1]) as Record<string, unknown>;
+    expect(lastKbd).toMatchObject({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "Backspace",
+      windowsVirtualKeyCode: 8,
+      nativeVirtualKeyCode: 8,
+    });
+    expect(lastKbd).not.toHaveProperty("text");
+  });
 });
 
 describe("configureHighQualityScreencast", () => {
@@ -279,6 +368,11 @@ describe("configureHighQualityScreencast", () => {
 
       expect(await configureHighQualityScreencast("../unsafe", { force: true })).toBe(false);
       expect(await configureHighQualityScreencast("missing-session", { force: true })).toBe(false);
+
+      // Scoped session keys containing ':' map to '_' matching agent-browser CLI socket filenames
+      fs.writeFileSync(path.join(tempDir, "u1_sa_1.port"), "54322", "utf8");
+      const scopedOk = await configureHighQualityScreencast("u1:sa:1", { force: true });
+      expect(scopedOk).toBe(true);
     } finally {
       createConnSpy.mockRestore();
       if (prevSocketDir === undefined) delete process.env.AGENT_BROWSER_SOCKET_DIR;

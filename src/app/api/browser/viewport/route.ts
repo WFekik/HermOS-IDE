@@ -17,8 +17,8 @@ export const dynamic = "force-dynamic";
 const VIEWPORT_RATE = { capacity: 60, refillPerSec: 12 };
 
 const viewportSchema = z.object({
-  width: z.number().int().min(320).max(1920),
-  height: z.number().int().min(240).max(1440),
+  width: z.number().int().min(240).max(1920),
+  height: z.number().int().min(200).max(1440),
   deviceScaleFactor: z.number().min(1).max(3).optional(),
 });
 
