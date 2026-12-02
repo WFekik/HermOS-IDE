@@ -57,7 +57,10 @@ export class ContainerSandboxRunner implements ISandboxRunner {
 
       const res = await fetch(url, {
         method: "POST",
-        headers,
+        headers: {
+          ...headers,
+          Accept: "text/event-stream, application/x-ndjson, application/json",
+        },
         body: JSON.stringify({
           userId: req.userId,
           conversationId: req.conversationId,
@@ -82,12 +85,80 @@ export class ContainerSandboxRunner implements ISandboxRunner {
         };
       }
 
-      const data = await res.json();
-      if (data.stdout && onProgress) {
-        onProgress(data.stdout);
+      const contentType = res.headers?.get?.("content-type")?.toLowerCase() ?? "";
+      if (res.body && (contentType.includes("text/event-stream") || contentType.includes("application/x-ndjson"))) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+        let stdout = "";
+        let stderr = "";
+        let exitCode = 0;
+        let error: string | undefined;
+
+        const handleEvent = (rawJson: string) => {
+          if (!rawJson) return;
+          let evt: {
+            type?: string;
+            stream?: "stdout" | "stderr";
+            text?: string;
+            exitCode?: number;
+            error?: string;
+          };
+          try {
+            evt = JSON.parse(rawJson);
+          } catch {
+            return;
+          }
+          if (evt.type === "chunk" && typeof evt.text === "string") {
+            const stream = evt.stream === "stderr" ? "stderr" : "stdout";
+            if (stream === "stderr") stderr += evt.text;
+            else stdout += evt.text;
+            req.onOutput?.(stream, evt.text);
+            onProgress?.(evt.text);
+          } else if (evt.type === "done") {
+            if (typeof evt.exitCode === "number") exitCode = evt.exitCode;
+            if (evt.error) error = evt.error;
+          } else if (evt.type === "error" && evt.error) {
+            error = evt.error;
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith(":")) continue;
+            handleEvent(trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed);
+          }
+        }
+        buf += decoder.decode();
+        if (buf.trim()) {
+          const trimmed = buf.trim();
+          handleEvent(trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed);
+        }
+
+        return {
+          ok: exitCode === 0 && !error,
+          stdout,
+          stderr,
+          exitCode,
+          error,
+          durationMs: Date.now() - startTime,
+        };
       }
-      if (data.stderr && onProgress) {
-        onProgress(data.stderr);
+
+      const data = await res.json();
+      if (data.stdout) {
+        req.onOutput?.("stdout", data.stdout);
+        onProgress?.(data.stdout);
+      }
+      if (data.stderr) {
+        req.onOutput?.("stderr", data.stderr);
+        onProgress?.(data.stderr);
       }
 
       return {

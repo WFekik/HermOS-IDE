@@ -18,38 +18,56 @@ vi.mock("@/hooks/use-translation", () => ({
   }),
 }));
 
+function makeSseResponse(
+  events: Array<Record<string, unknown>>,
+): Response {
+  const encoder = new TextEncoder();
+  const payload = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(payload));
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
 describe("TerminalPanel", () => {
-  const runTerminal = vi.fn();
+  const originalFetch = globalThis.fetch;
+  const fetchMock = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
     window.localStorage.clear();
+    globalThis.fetch = fetchMock;
     vi.mocked(apiGet).mockResolvedValue({
       file: {
         content: JSON.stringify({
-          scripts: { test: "vitest run", build: "next build" },
+          scripts: { test: "vitest run", build: "tsc --noEmit" },
         }),
       },
     });
-    runTerminal.mockResolvedValue({
-      ok: true,
-      stdout: "\x1b[32mPASS\x1b[0m all green\n",
-      stderr: "",
-      exitCode: 0,
-      durationMs: 120,
-      shell: "bash",
-    });
+    fetchMock.mockImplementation(async () =>
+      makeSseResponse([
+        { type: "start", command: "test", startedAt: 1 },
+        { type: "chunk", stream: "stdout", text: "\x1b[32mPASS\x1b[0m all green\n" },
+        { type: "done", ok: true, exitCode: 0, durationMs: 120, command: "test" },
+      ]),
+    );
     useAppStore.setState({
       activeWorkspace: { id: "ws-term", name: "demo", isActive: true, rootDir: "C:/repo" },
-      runTerminal,
     });
   });
 
   afterEach(() => {
+    globalThis.fetch = originalFetch;
     cleanup();
   });
 
-  it("supports multiple terminal tabs, quick script runners, and running commands", async () => {
+  it("supports multiple terminal tabs, quick script runners, and streaming commands with duration footer", async () => {
     render(<TerminalPanel />);
 
     // Quick task pills loaded from package.json
@@ -66,24 +84,76 @@ describe("TerminalPanel", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() => {
-      expect(runTerminal).toHaveBeenCalledWith(
-        expect.objectContaining({ command: "git status" }),
-        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/terminal/run",
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining('"command":"git status"'),
+        }),
       );
     });
     expect(await screen.findByText(/all green/)).toBeDefined();
+    expect(await screen.findByText(/exit 0 · 120ms/)).toBeDefined();
 
     // Run quick task pill
     fireEvent.click(testBtn);
     await waitFor(() => {
-      expect(runTerminal).toHaveBeenCalledWith(
-        expect.objectContaining({ command: "npm run test" }),
-        expect.any(Object),
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/terminal/run",
+        expect.objectContaining({
+          body: expect.stringContaining('"command":"npm run test"'),
+        }),
       );
     });
   });
 
-  it("discovers HTML+CSS+Python tasks from tree and supports custom user tasks", async () => {
+  it("streams chunks live before command exits and overwrites \\r progress lines", async () => {
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    fetchMock.mockImplementationOnce(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ type: "start", command: "progress", startedAt: 1 })}\n\n`),
+          );
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ type: "chunk", stream: "stdout", text: "Progress 10%" })}\n\n`),
+          );
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    render(<TerminalPanel />);
+    const input = screen.getByLabelText("terminal_input_aria");
+    fireEvent.change(input, { target: { value: "python train.py" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // Chunk 1 appears BEFORE the stream closes
+    expect(await screen.findByText("Progress 10%")).toBeDefined();
+
+    // Emit \r overwrite and final done
+    act(() => {
+      streamController?.enqueue(
+        encoder.encode(`data: ${JSON.stringify({ type: "chunk", stream: "stdout", text: "\rProgress 100%\n" })}\n\n`),
+      );
+      streamController?.enqueue(
+        encoder.encode(`data: ${JSON.stringify({ type: "done", ok: true, exitCode: 0, durationMs: 850, command: "python train.py" })}\n\n`),
+      );
+      streamController?.close();
+    });
+
+    expect(await screen.findByText("Progress 100%")).toBeDefined();
+    expect(screen.queryByText("Progress 10%")).toBeNull();
+    expect(await screen.findByText(/exit 0 · 850ms/)).toBeDefined();
+  });
+
+  it("discovers HTML+CSS+Python tasks from tree, handles empty repos without Next.js assumptions, and supports custom user tasks", async () => {
     vi.mocked(apiGet).mockImplementation(async (url: string, opts?: { query?: Record<string, string> }) => {
       if (url === "/api/workspace/tree") {
         return {
@@ -110,9 +180,11 @@ describe("TerminalPanel", () => {
 
     fireEvent.click(pyBtn);
     await waitFor(() => {
-      expect(runTerminal).toHaveBeenCalledWith(
-        expect.objectContaining({ command: "python app.py" }),
-        expect.any(Object),
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/terminal/run",
+        expect.objectContaining({
+          body: expect.stringContaining('"command":"python app.py"'),
+        }),
       );
     });
 
@@ -129,11 +201,29 @@ describe("TerminalPanel", () => {
     const customBtn = await screen.findByRole("button", { name: "check py" });
     fireEvent.click(customBtn);
     await waitFor(() => {
-      expect(runTerminal).toHaveBeenCalledWith(
-        expect.objectContaining({ command: "python -m py_compile app.py" }),
-        expect.any(Object),
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/terminal/run",
+        expect.objectContaining({
+          body: expect.stringContaining('"command":"python -m py_compile app.py"'),
+        }),
       );
     });
+  });
+
+  it("shows graceful empty-task state when workspace has no build/test markers", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/workspace/tree") {
+        return {
+          workspace: { id: "ws-empty", name: "Notes" },
+          tree: [{ name: "README.md", path: "README.md", type: "file" }],
+        };
+      }
+      return { file: { content: "" } };
+    });
+
+    render(<TerminalPanel />);
+    expect(await screen.findByText("No project tasks detected")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Add custom task" })).toBeDefined();
   });
 
   it("preserves target workspace localStorage on switch, aborts in-flight command, executes echo via shell, and assigns unique #N tab names", async () => {
@@ -151,8 +241,8 @@ describe("TerminalPanel", () => {
     );
 
     let capturedSignal: AbortSignal | undefined;
-    runTerminal.mockImplementation(
-      (_req: unknown, opts?: { signal?: AbortSignal }) =>
+    fetchMock.mockImplementation(
+      (_url: unknown, opts?: { signal?: AbortSignal }) =>
         new Promise((_resolve, reject) => {
           capturedSignal = opts?.signal;
           opts?.signal?.addEventListener("abort", () => {
@@ -175,14 +265,16 @@ describe("TerminalPanel", () => {
     const tabTitles = screen.getAllByRole("tab").map((el) => el.getAttribute("aria-label"));
     expect(new Set(tabTitles).size).toBe(2);
 
-    // echo commands execute through runTerminal (so redirection / $VAR works)
+    // echo commands execute through /api/terminal/run
     const input = screen.getByLabelText("terminal_input_aria") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "echo $HOME > out.txt" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => {
-      expect(runTerminal).toHaveBeenCalledWith(
-        expect.objectContaining({ command: "echo $HOME > out.txt" }),
-        expect.any(Object),
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/terminal/run",
+        expect.objectContaining({
+          body: expect.stringContaining('"command":"echo $HOME > out.txt"'),
+        }),
       );
     });
 

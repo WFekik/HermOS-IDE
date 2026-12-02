@@ -124,4 +124,98 @@ describe("workspace-tasks discovery", () => {
     ]);
     expect(loadCustomQuickTasks("ws-2")).toEqual([]);
   });
+
+  it("detects Java/Kotlin (Maven & Gradle), C/C++ (CMake & Meson), .NET, Ruby, PHP, and Deno", async () => {
+    const readFile = vi.fn(async (p: string) => {
+      if (p === "composer.json") return JSON.stringify({ scripts: { lint: "phpstan analyse" } });
+      if (p === "Gemfile") return 'source "https://rubygems.org"\ngem "rspec"\ngem "rubocop"\n';
+      if (p === "deno.json") return JSON.stringify({ tasks: { dev: "deno run --watch main.ts" } });
+      return null;
+    });
+
+    const javaTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["pom.xml", "mvnw", "mvnw.cmd"],
+      readFile,
+      platform: "posix",
+    });
+    expect(javaTasks.map((t) => t.command)).toEqual(["./mvnw test", "./mvnw package -DskipTests"]);
+
+    const gradleWin = await detectWorkspaceQuickTasks({
+      filePaths: ["build.gradle.kts", "gradlew.bat"],
+      readFile,
+      platform: "win32",
+    });
+    expect(gradleWin.map((t) => t.command)).toEqual([".\\gradlew.bat test", ".\\gradlew.bat build"]);
+
+    const cppTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["CMakeLists.txt", "src/main.cpp"],
+      readFile,
+    });
+    expect(cppTasks.map((t) => t.command)).toEqual([
+      "cmake -B build",
+      "cmake --build build",
+      "ctest --test-dir build --output-on-failure",
+    ]);
+
+    const dotnetTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["App.csproj", "Program.cs"],
+      readFile,
+    });
+    expect(dotnetTasks.map((t) => t.command)).toEqual([
+      "dotnet build",
+      "dotnet test",
+      "dotnet run",
+    ]);
+
+    const phpRubyDeno = await detectWorkspaceQuickTasks({
+      filePaths: ["artisan", "composer.json", "Gemfile", "deno.json"],
+      readFile,
+    });
+    const cmds = phpRubyDeno.map((t) => t.command);
+    expect(cmds).toContain("deno task dev");
+    expect(cmds).toContain("bundle exec rspec");
+    expect(cmds).toContain("bundle exec rubocop");
+    expect(cmds).toContain("php artisan serve");
+    expect(cmds).toContain("composer lint");
+  });
+
+  it("supports Python uv workspaces, filters dummy npm test scripts, detects monorepo subdirs, and returns [] for empty repos", async () => {
+    const uvTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["uv.lock", "pyproject.toml", "main.py", "tests/test_app.py"],
+      readFile: async (p) =>
+        p === "pyproject.toml" ? '[project]\ndependencies = ["fastapi", "uvicorn", "ruff"]\n' : null,
+    });
+    expect(uvTasks.map((t) => t.command)).toEqual([
+      "uv run uvicorn main:app --reload",
+      "uv run pytest",
+      "uv run ruff check .",
+    ]);
+
+    const tsTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["package.json", "tsconfig.json"],
+      readFile: async (p) =>
+        p === "package.json"
+          ? JSON.stringify({
+              scripts: { test: 'echo "Error: no test specified" && exit 1', build: "tsc" },
+            })
+          : null,
+    });
+    expect(tsTasks.map((t) => t.command)).toEqual(["npm run build", "npx tsc --noEmit"]);
+
+    const monoTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["backend/Cargo.toml", "frontend/package.json"],
+      readFile: async (p) =>
+        p === "frontend/package.json"
+          ? JSON.stringify({ scripts: { dev: "vite", test: "vitest run" } })
+          : null,
+    });
+    expect(monoTasks.map((t) => t.command)).toContain("cd backend; cargo check");
+    expect(monoTasks.map((t) => t.command)).toContain("cd frontend; npm run dev");
+
+    const emptyTasks = await detectWorkspaceQuickTasks({
+      filePaths: ["README.md", "notes.txt"],
+      readFile: async () => null,
+    });
+    expect(emptyTasks).toEqual([]);
+  });
 });

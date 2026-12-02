@@ -13,10 +13,15 @@ import { requireUser } from "@/lib/session";
 import { noNulBytes } from "@/lib/validation";
 import {
   clearUserRecentBackgroundCommands,
+  ensureDefaultWorkspace,
+  getActiveWorkspace,
   listUserBackgroundCommands,
+  readFileWs,
+  readTree,
   stopAllUserBackgroundCommands,
   stopBackgroundCommandDetailed,
 } from "@/lib/workspace";
+import { detectWorkspaceQuickTasks, flattenWorkspaceFilePaths } from "@/lib/workspace-tasks";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -57,9 +62,38 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   });
   if (limited) return limited;
 
-  const convParam = new URL(req.url).searchParams.get("conversationId")?.trim();
+  const url = new URL(req.url);
+  const convParam = url.searchParams.get("conversationId")?.trim();
   const conversationId = convParam ? convParam.slice(0, 128) : undefined;
-  return ok(listUserBackgroundCommands(user.id, conversationId));
+  const includeTasks = url.searchParams.get("includeTasks") === "1" || url.searchParams.get("includeTasks") === "true";
+
+  const base = listUserBackgroundCommands(user.id, conversationId);
+  if (!includeTasks) {
+    return ok(base);
+  }
+
+  let ws = await getActiveWorkspace(user.id);
+  if (!ws) ws = await ensureDefaultWorkspace(user.id);
+  const tree = await readTree(user.id, ws.name, 4, ws.rootDir).catch(() => []);
+  const filePaths = flattenWorkspaceFilePaths(tree);
+  const quickTasks = await detectWorkspaceQuickTasks({
+    filePaths,
+    platform: process.platform === "win32" ? "win32" : "posix",
+    readFile: async (relPath) => {
+      try {
+        const res = await readFileWs(user.id, ws.name, relPath, 256 * 1024, ws.rootDir);
+        return res.content;
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  return ok({
+    ...base,
+    workspaceId: ws.id,
+    quickTasks,
+  });
 });
 
 /**

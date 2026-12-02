@@ -15,6 +15,7 @@ vi.mock("@/lib/rate-limit", () => ({
 }));
 
 import { GET, POST } from "./route";
+import * as workspace from "@/lib/workspace";
 import {
   clearUserRecentBackgroundCommands,
   SERVER_BOOT_ID,
@@ -116,5 +117,26 @@ describe("/api/workspace/commands route", () => {
 
     await fs.rm(wsRoot, { recursive: true, force: true }).catch(() => {});
     wsRoot = "";
+  });
+
+  it("discovers multi-stack quickTasks when includeTasks=1 without affecting default fast polling", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-cmds-tasks-"));
+    await fs.writeFile(path.join(tmp, "Cargo.toml"), '[package]\nname = "demo"\n', "utf8");
+    const wsSpy = vi.spyOn(workspace, "getActiveWorkspace").mockResolvedValueOnce({
+      id: "ws-rust",
+      name: "rust-demo",
+      rootDir: tmp,
+      isActive: true,
+    });
+
+    const res = await GET(new NextRequest("http://127.0.0.1/api/workspace/commands?includeTasks=1"));
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.workspaceId).toBe("ws-rust");
+    expect(json.quickTasks.map((t: { command: string }) => t.command)).toContain("cargo check");
+    expect(json.quickTasks.map((t: { command: string }) => t.command)).toContain("cargo test");
+
+    wsSpy.mockRestore();
+    await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
   });
 });

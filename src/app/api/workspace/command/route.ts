@@ -2,13 +2,17 @@ import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit, RATE_LIMITS, getClientIp } from "@/lib/rate-limit";
 import { z } from "zod";
-import { getActiveWorkspace, ensureDefaultWorkspace, runCommandWs } from "@/lib/workspace";
-import { parseJson, apiError, unauthorized, ok, audit, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
+import { getActiveWorkspace, ensureDefaultWorkspace } from "@/lib/workspace";
+import { shellSchema } from "@/lib/validation";
+import { runWorkspaceCommandResponse } from "@/lib/terminal-sse";
+import { parseJson, apiError, unauthorized, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 const schema = z.object({
   command: z.string().trim().min(1).max(1000),
+  shell: shellSchema.optional(),
 });
 
 export const POST = withErrorHandler(async (req: NextRequest): Promise<Response> => {
@@ -30,20 +34,15 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   let ws = await getActiveWorkspace(user.id);
   if (!ws) ws = await ensureDefaultWorkspace(user.id);
 
-  const res = await runCommandWs(user.id, ws.name, parsed.data.command);
-  await audit(
-    user.id,
-    "workspace_command",
-    JSON.stringify({ command: parsed.data.command.slice(0, 200), ok: res.ok, exitCode: res.exitCode }),
-    getClientIp(req),
-  );
-  return ok({
-    ok: res.ok,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    exitCode: res.exitCode,
-    blocked: res.blocked,
-    reason: res.reason,
-    cwd: res.cwd,
+  return runWorkspaceCommandResponse({
+    req,
+    userId: user.id,
+    wsName: ws.name,
+    rootDir: ws.rootDir,
+    command: parsed.data.command,
+    shell: parsed.data.shell,
+    includeCwd: true,
+    auditAction: "workspace_command",
+    ip: getClientIp(req),
   });
 });

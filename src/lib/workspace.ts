@@ -402,7 +402,7 @@ export function decodeBuffer(chunk: Buffer): string {
   try {
     const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
     return utf8Decoder.decode(chunk);
-  } catch (e) {
+  } catch {
     if (process.platform === "win32") {
       try {
         const text = new TextDecoder("windows-1252").decode(chunk);
@@ -413,6 +413,32 @@ export function decodeBuffer(chunk: Buffer): string {
     }
     return new TextDecoder("utf-8").decode(chunk);
   }
+}
+
+/**
+ * Stateful per-stream chunk decoder that preserves multi-byte UTF-8 characters
+ * split across pipe read boundaries while keeping Windows CP1252 fallback.
+ */
+function createChunkDecoder(): { decode: (chunk: Buffer) => string; flush: () => string } {
+  let utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+  return {
+    decode(chunk: Buffer): string {
+      try {
+        return utf8Fatal.decode(chunk, { stream: true });
+      } catch {
+        // Reset fatal decoder state after invalid byte sequence
+        utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+        return decodeBuffer(chunk);
+      }
+    },
+    flush(): string {
+      try {
+        return utf8Fatal.decode();
+      } catch {
+        return "";
+      }
+    },
+  };
 }
 
 async function ensureDir(p: string): Promise<void> {
@@ -1607,6 +1633,7 @@ function appendCapped(current: string, chunk: string): string {
 
 export interface ExecResult extends TerminalResponse {
   cwd: string;
+  durationMs?: number;
 }
 
 // Keyed by "userId:conversationId" so the agent can check/stop its own
@@ -1976,6 +2003,7 @@ export function buildEnv(isWin: boolean, cwd: string, tempDir?: string, truncati
         LANG: "en_US.UTF-8",
         LC_ALL: "en_US.UTF-8",
         PYTHONIOENCODING: "utf-8",
+        PYTHONUNBUFFERED: "1",
         NODE_ENV: process.env.NODE_ENV === "production" ? "development" : (process.env.NODE_ENV ?? "development"),
         HERMOS_TEMP_DIR: tempDir ?? "",
         HERMOS_TRUNCATION_DIR: truncationDir ?? "",
@@ -1986,6 +2014,8 @@ export function buildEnv(isWin: boolean, cwd: string, tempDir?: string, truncati
         USER: process.env.USER ?? "hermos",
         LANG: "en_US.UTF-8",
         LC_ALL: "en_US.UTF-8",
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUNBUFFERED: "1",
         TERM: "xterm-256color",
         NODE_ENV: process.env.NODE_ENV === "production" ? "development" : (process.env.NODE_ENV ?? "development"),
         HERMOS_TEMP_DIR: tempDir ?? "",
@@ -3122,12 +3152,15 @@ export async function runCommandWs(
     conversationId?: string;
     /** Called with each stdout/stderr chunk for real-time progress. */
     onProgress?: (chunk: string) => void;
+    /** Stream-separated live chunk callback for real-time terminal streaming. */
+    onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
     rootDir?: string;
     userAllowedOutsideWorkspace?: boolean;
     /** Requested shell (bash|pwsh|cmd|zsh). Honored on a best-effort basis; falls back to OS default. */
     shell?: string;
   },
 ): Promise<ExecResult> {
+  const startTime = Date.now();
   const initialCwd = opts?.rootDir ?? (await resolveRootDir(userId, wsName));
   const tempDir = ensureAgentTempDir(userId);
   const truncDir = truncationUserDir(userId);
@@ -3265,6 +3298,7 @@ export async function runCommandWs(
         env: buildEnv(isWin, cwd, tempDir, truncDir),
         timeoutMs: Number(process.env.CMD_TIMEOUT_MS) || 30 * 60 * 1000,
         signal: opts?.signal,
+        onOutput: opts?.onOutput,
       },
       opts?.onProgress,
     );
@@ -3277,6 +3311,7 @@ export async function runCommandWs(
       exitCode: containerResult.exitCode,
       command: rawCommand,
       cwd,
+      durationMs: containerResult.durationMs,
     };
   }
 
@@ -3300,7 +3335,7 @@ export async function runCommandWs(
       if (abortSettleTimer) clearTimeout(abortSettleTimer);
       if (opts?.conversationId) unregisterCommand(userId, opts.conversationId);
       if (opts?.signal && cleanupAbort) opts.signal.removeEventListener("abort", cleanupAbort);
-      resolve(result);
+      resolve({ ...result, durationMs: Date.now() - startTime });
     };
 
     const cleanupAbort = opts?.signal
@@ -3337,7 +3372,7 @@ export async function runCommandWs(
       if (opts.signal.aborted) {
         return resolve({
           ok: false, blocked: false, reason: "Aborted before start.",
-          stdout: "", stderr: "", exitCode: 124, command: rawCommand, cwd,
+          stdout: "", stderr: "", exitCode: 124, command: rawCommand, cwd, durationMs: 0,
         });
       }
       opts.signal.addEventListener("abort", cleanupAbort, { once: true });
@@ -3356,6 +3391,7 @@ export async function runCommandWs(
         exitCode: 127,
         command: rawCommand,
         cwd,
+        durationMs: Date.now() - startTime,
       });
       return;
     }
@@ -3380,44 +3416,50 @@ export async function runCommandWs(
     }, timeoutMs);
     killTimer.unref?.();
 
-    // Track in the runningCommands registry for check/stop support.
+    const decoders = {
+      stdout: createChunkDecoder(),
+      stderr: createChunkDecoder(),
+    };
+
+    const emitDecoded = (kind: "stdout" | "stderr", text: string) => {
+      if (!text) return;
+      const cur = kind === "stdout" ? stdout : stderr;
+      const remaining = MAX_COMMAND_OUTPUT - cur.length;
+      if (kind === "stdout") {
+        stdout = appendCapped(stdout, text);
+      } else {
+        stderr = appendCapped(stderr, text);
+      }
+      if (opts?.conversationId) {
+        const entry = runningCommands.get(commandKey(userId, opts.conversationId));
+        if (entry) {
+          if (kind === "stdout") entry.stdout = appendCapped(entry.stdout, text);
+          else entry.stderr = appendCapped(entry.stderr, text);
+        }
+      }
+      if (remaining > 0) {
+        const chunkToEmit = text.length <= remaining ? text : text.slice(0, remaining);
+        opts?.onOutput?.(kind, chunkToEmit);
+        opts?.onProgress?.(chunkToEmit);
+      }
+    };
+
     if (opts?.conversationId) {
       registerCommand(userId, opts.conversationId, child, rawCommand);
-      // Update stdout/stderr incrementally so getRunningCommand returns current state.
       child.stdout?.removeAllListeners("data");
       child.stderr?.removeAllListeners("data");
-      child.stdout?.on("data", (d: Buffer) => {
-        const text = decodeBuffer(d);
-        const wasCapped = stdout.length >= MAX_COMMAND_OUTPUT;
-        stdout = appendCapped(stdout, text);
-        const entry = runningCommands.get(commandKey(userId, opts.conversationId!));
-        if (entry) entry.stdout = appendCapped(entry.stdout, text);
-        if (!wasCapped) opts?.onProgress?.(text);
-      });
-      child.stderr?.on("data", (d: Buffer) => {
-        const text = decodeBuffer(d);
-        const wasCapped = stderr.length >= MAX_COMMAND_OUTPUT;
-        stderr = appendCapped(stderr, text);
-        const entry = runningCommands.get(commandKey(userId, opts.conversationId!));
-        if (entry) entry.stderr = appendCapped(entry.stderr, text);
-        if (!wasCapped) opts?.onProgress?.(text);
-      });
-    } else {
-      child.stdout?.on("data", (d: Buffer) => {
-        const text = decodeBuffer(d);
-        const wasCapped = stdout.length >= MAX_COMMAND_OUTPUT;
-        stdout = appendCapped(stdout, text);
-        if (!wasCapped) opts?.onProgress?.(text);
-      });
-      child.stderr?.on("data", (d: Buffer) => {
-        const text = decodeBuffer(d);
-        const wasCapped = stderr.length >= MAX_COMMAND_OUTPUT;
-        stderr = appendCapped(stderr, text);
-        if (!wasCapped) opts?.onProgress?.(text);
-      });
     }
 
+    child.stdout?.on("data", (d: Buffer) => emitDecoded("stdout", decoders.stdout.decode(d)));
+    child.stderr?.on("data", (d: Buffer) => emitDecoded("stderr", decoders.stderr.decode(d)));
+
+    const flushStreams = () => {
+      emitDecoded("stdout", decoders.stdout.flush());
+      emitDecoded("stderr", decoders.stderr.flush());
+    };
+
     child.on("error", (err) => {
+      flushStreams();
       finish({
         ok: false,
         blocked: false,
@@ -3430,6 +3472,7 @@ export async function runCommandWs(
       });
     });
     child.on("close", (code) => {
+      flushStreams();
       if (aborted) {
         finish({
           ok: false,

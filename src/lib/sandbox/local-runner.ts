@@ -1,47 +1,58 @@
-import { spawn, execSync } from "child_process";
-import { ISandboxRunner, SandboxExecutionRequest, SandboxExecutionResult } from "./types";
+import { spawn } from "child_process";
+import {
+  ISandboxRunner,
+  OutputStreamKind,
+  SandboxExecutionRequest,
+  SandboxExecutionResult,
+} from "./types";
+
+const MAX_OUTPUT = 10 * 1024 * 1024;
+const ABORT_SETTLE_GRACE_MS = 300;
 
 /**
  * Robust cross-platform process termination helper.
- * Uses taskkill on Windows to terminate subprocess trees, and SIGKILL on POSIX.
+ * Uses async `taskkill` on Windows to terminate subprocess trees without blocking
+ * the event loop, and SIGKILL on POSIX.
  * PID-reuse-safe: verifies the Node handle is still alive (killed/exitCode) before
- * issuing `taskkill /PID`. Between exit and this call the OS may have recycled the
- * numeric PID to an unrelated process; bare taskkill would then kill the wrong
- * process. Prefer handle-based `child.kill()` as primary; taskkill is fallback to
- * reap child process trees only when the handle indicates the original child is
- * still alive.
+ * issuing `taskkill /PID`.
  */
 function killProcess(pid?: number, child?: ReturnType<typeof spawn>): void {
-  // If we have a handle and it already reports dead, the PID may have been
-  // recycled — never issue taskkill in that state.
   if (child && (child.killed || child.exitCode !== null)) return;
-  if (!pid) {
+  const fallbackKill = () => {
     try {
-      child?.kill("SIGKILL");
-    } catch {
-      /* ignore */
-    }
-    return;
-  }
-  try {
-    if (process.platform === "win32") {
-      try {
-        execSync(`taskkill /F /T /PID ${pid}`, { stdio: "ignore" });
-      } catch {
-        try {
-          child?.kill();
-        } catch {}
-      }
-    } else {
-      try {
+      if (!child || (!child.killed && child.exitCode === null)) {
         child?.kill("SIGKILL");
+      }
+    } catch {
+      try {
+        child?.kill();
       } catch {
         /* ignore */
       }
     }
-  } catch {
-    /* process already exited or killed */
+  };
+  if (!pid) {
+    fallbackKill();
+    return;
   }
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", fallbackKill);
+      killer.on("close", (code) => {
+        if (code !== 0) fallbackKill();
+      });
+      killer.unref?.();
+      return;
+    } catch {
+      fallbackKill();
+      return;
+    }
+  }
+  fallbackKill();
 }
 
 /**
@@ -80,50 +91,94 @@ export class LocalSandboxRunner implements ISandboxRunner {
       let timedOut = false;
       let aborted = false;
       let truncated = false;
-      const MAX_OUTPUT = 10 * 1024 * 1024;
-      const appendCapped = (cur: string, chunk: string): string => {
-        if (cur.length >= MAX_OUTPUT) {
+      let settled = false;
+      let abortSettleTimer: NodeJS.Timeout | null = null;
+
+      const emitChunk = (stream: OutputStreamKind, text: string) => {
+        if (!text) return;
+        const cur = stream === "stdout" ? stdout : stderr;
+        const remaining = MAX_OUTPUT - cur.length;
+        if (remaining <= 0) {
           truncated = true;
-          return cur;
+          return;
         }
-        const next = cur + chunk;
-        if (next.length <= MAX_OUTPUT) return next;
-        truncated = true;
-        return next.slice(0, MAX_OUTPUT);
+        const bounded = text.length <= remaining ? text : text.slice(0, remaining);
+        if (text.length > remaining) truncated = true;
+        if (stream === "stdout") stdout += bounded;
+        else stderr += bounded;
+        req.onOutput?.(stream, bounded);
+        onProgress?.(bounded);
       };
 
       let child: ReturnType<typeof spawn>;
       try {
-        const spawnEnv = { ...(req.env || process.env) };
+        const spawnEnv: Record<string, string | undefined> = { ...(req.env || process.env) };
         if (!req.env?.NODE_ENV && spawnEnv.NODE_ENV === "production") {
           spawnEnv.NODE_ENV = "development";
         }
+        // Hint runtimes (especially Python) to flush stdout/stderr immediately when piped.
+        if (!spawnEnv.PYTHONUNBUFFERED) spawnEnv.PYTHONUNBUFFERED = "1";
+        if (!spawnEnv.PYTHONIOENCODING) spawnEnv.PYTHONIOENCODING = "utf-8";
+
         child = isWin
-          ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", req.command], {
-              cwd: req.cwd,
-              env: spawnEnv,
-              windowsHide: true,
-            })
+          ? spawn(
+              "powershell.exe",
+              ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", req.command],
+              {
+                cwd: req.cwd,
+                env: spawnEnv as NodeJS.ProcessEnv,
+                windowsHide: true,
+              },
+            )
           : spawn(req.command, [], {
               cwd: req.cwd,
-              env: spawnEnv,
+              env: spawnEnv as NodeJS.ProcessEnv,
               shell: "/bin/sh",
               windowsHide: true,
             });
-      } catch (err: any) {
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
         return resolve({
           ok: false,
           stdout: "",
-          stderr: `Failed to start process: ${err?.message ?? String(err)}`,
+          stderr: `Failed to start process: ${message}`,
           exitCode: 1,
-          error: err?.message ?? String(err),
+          error: message,
           durationMs: Date.now() - startTime,
         });
       }
 
+      const finish = (result: SandboxExecutionResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (abortSettleTimer) clearTimeout(abortSettleTimer);
+        if (req.signal) {
+          req.signal.removeEventListener("abort", abortHandler);
+        }
+        resolve(result);
+      };
+
       const abortHandler = () => {
         aborted = true;
         killProcess(child.pid, child);
+        abortSettleTimer = setTimeout(() => {
+          try {
+            child.stdout?.destroy();
+          } catch {}
+          try {
+            child.stderr?.destroy();
+          } catch {}
+          finish({
+            ok: false,
+            stdout,
+            stderr: stderr + "\nCommand aborted",
+            exitCode: 124,
+            error: "Command aborted",
+            durationMs: Date.now() - startTime,
+          });
+        }, ABORT_SETTLE_GRACE_MS);
+        abortSettleTimer.unref?.();
       };
 
       if (req.signal) {
@@ -134,29 +189,33 @@ export class LocalSandboxRunner implements ISandboxRunner {
         timedOut = true;
         killProcess(child.pid, child);
       }, timeoutMs);
+      timer.unref?.();
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        const wasCapped = truncated;
-        stdout = appendCapped(stdout, text);
-        if (!wasCapped) onProgress?.(text);
-      });
+      const decoders: Record<OutputStreamKind, TextDecoder> = {
+        stdout: new TextDecoder("utf-8"),
+        stderr: new TextDecoder("utf-8"),
+      };
 
-      child.stderr?.on("data", (chunk: Buffer) => {
-        const text = chunk.toString("utf8");
-        const wasCapped = truncated;
-        stderr = appendCapped(stderr, text);
-        if (!wasCapped) onProgress?.(text);
-      });
+      const attachStream = (stream: NodeJS.ReadableStream | null | undefined, kind: OutputStreamKind) => {
+        stream?.on("data", (chunk: Buffer) => {
+          const text = decoders[kind].decode(chunk, { stream: true });
+          emitChunk(kind, text);
+        });
+      };
+
+      attachStream(child.stdout, "stdout");
+      attachStream(child.stderr, "stderr");
+
+      const flushDecoders = () => {
+        emitChunk("stdout", decoders.stdout.decode());
+        emitChunk("stderr", decoders.stderr.decode());
+      };
 
       child.on("close", (code) => {
-        clearTimeout(timer);
-        if (req.signal) {
-          req.signal.removeEventListener("abort", abortHandler);
-        }
+        flushDecoders();
 
         if (aborted) {
-          return resolve({
+          finish({
             ok: false,
             stdout,
             stderr: stderr + "\nCommand aborted",
@@ -164,10 +223,11 @@ export class LocalSandboxRunner implements ISandboxRunner {
             error: "Command aborted",
             durationMs: Date.now() - startTime,
           });
+          return;
         }
 
         if (timedOut) {
-          return resolve({
+          finish({
             ok: false,
             stdout,
             stderr: stderr + `\nCommand timed out after ${timeoutMs}ms`,
@@ -175,9 +235,10 @@ export class LocalSandboxRunner implements ISandboxRunner {
             error: `Command timed out after ${timeoutMs}ms`,
             durationMs: Date.now() - startTime,
           });
+          return;
         }
 
-        resolve({
+        finish({
           ok: code === 0,
           stdout: truncated ? stdout + "\n...[output truncated - cap reached]\n" : stdout,
           stderr: truncated ? stderr + "\n...[output truncated - cap reached]\n" : stderr,
@@ -187,12 +248,8 @@ export class LocalSandboxRunner implements ISandboxRunner {
       });
 
       child.on("error", (err) => {
-        clearTimeout(timer);
-        if (req.signal) {
-          req.signal.removeEventListener("abort", abortHandler);
-        }
-
-        resolve({
+        flushDecoders();
+        finish({
           ok: false,
           stdout,
           stderr: stderr + `\nFailed to start process: ${err.message}`,

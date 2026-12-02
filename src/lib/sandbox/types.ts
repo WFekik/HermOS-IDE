@@ -1,3 +1,5 @@
+export type OutputStreamKind = "stdout" | "stderr";
+
 export interface SandboxExecutionRequest {
   userId: string;
   conversationId?: string;
@@ -7,6 +9,7 @@ export interface SandboxExecutionRequest {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   signal?: AbortSignal;
+  onOutput?: (stream: OutputStreamKind, chunk: string) => void;
 }
 
 export interface SandboxExecutionResult {

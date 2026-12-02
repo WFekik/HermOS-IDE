@@ -2,18 +2,17 @@ import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { terminalSchema } from "@/lib/validation";
 import { withRateLimit, RATE_LIMITS, getClientIp } from "@/lib/rate-limit";
-import { getActiveWorkspace, ensureDefaultWorkspace, runCommandWs } from "@/lib/workspace";
+import { getActiveWorkspace, ensureDefaultWorkspace } from "@/lib/workspace";
+import { runWorkspaceCommandResponse } from "@/lib/terminal-sse";
 import {
   withErrorHandler,
   parseJson,
   apiError,
   unauthorized,
-  ok,
-  audit,
 } from "@/app/api/_lib/helpers";
-import type { TerminalResponse } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
   let user;
@@ -43,37 +42,14 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   // userAllowedOutsideWorkspace). Outside-workspace execution is an
   // agent-only path gated by command.outside_workspace + explicit user Allow
   // in executor.ts; the interactive terminal never sets that flag.
-  // The validated `shell` selector is forwarded (honored best-effort in
-  // runCommandWs; falls back to OS default when unavailable).
-  // req.signal aborts when the client disconnects (Stop button aborts the
-  // fetch) — forwarded so the server child is killed instead of leaking.
-  const exec = await runCommandWs(user.id, ws.name, parsed.data.command, {
+  return runWorkspaceCommandResponse({
+    req,
+    userId: user.id,
+    wsName: ws.name,
     rootDir: ws.rootDir,
+    command: parsed.data.command,
     shell: parsed.data.shell,
-    signal: req.signal,
-  });
-  const result: TerminalResponse = {
-    ok: exec.ok,
-    stdout: exec.stdout,
-    stderr: exec.stderr,
-    exitCode: exec.exitCode,
-    command: exec.command,
-    blocked: exec.blocked,
-    reason: exec.reason,
-  };
-
-  await audit(
-    user.id,
-    "terminal_run",
-    JSON.stringify({
-      command: parsed.data.command.slice(0, 200),
-      shell: parsed.data.shell,
-      ok: result.ok,
-      blocked: result.blocked ?? false,
-      exitCode: result.exitCode,
-    }),
+    auditAction: "terminal_run",
     ip,
-  );
-
-  return ok(result);
+  });
 });

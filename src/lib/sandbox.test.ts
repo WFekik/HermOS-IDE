@@ -50,6 +50,24 @@ describe("LocalSandboxRunner", () => {
     expect(chunks.join("")).toContain("stream test");
   });
 
+  it("distinguishes stdout and stderr via onOutput and sets PYTHONUNBUFFERED=1", async () => {
+    const seen: Array<[string, string]> = [];
+    const cmd = 'node -e "console.log(process.env.PYTHONUNBUFFERED); console.error(\'err-stream\')"';
+
+    const res = await runner.executeCommand({
+      userId: "user_123",
+      command: cmd,
+      timeoutMs: 5000,
+      onOutput: (stream, chunk) => seen.push([stream, chunk]),
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.stdout.trim()).toBe("1");
+    expect(res.stderr).toContain("err-stream");
+    expect(seen.some(([s, c]) => s === "stdout" && c.includes("1"))).toBe(true);
+    expect(seen.some(([s, c]) => s === "stderr" && c.includes("err-stream"))).toBe(true);
+  });
+
   it("handles non-zero exit codes", async () => {
     const isWin = process.platform === "win32";
     const command = isWin ? "exit 42" : "exit 42";
