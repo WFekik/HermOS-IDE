@@ -988,6 +988,93 @@ describe("BrowserPanel Unified Live Preview", () => {
     );
   });
 
+  it("caps PNG upgrade requests across interleaved PNG frames", async () => {
+    class Socket {
+      static OPEN = 1;
+      static instances: Socket[] = [];
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        Socket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = Socket.OPEN;
+          this.onopen?.();
+        });
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: string) => {
+        if (input.includes("mode=info")) {
+          return new Response(
+            JSON.stringify({ port: 49500, wsUrl: "ws://127.0.0.1:49500/?pacing=ack" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      }),
+    );
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-upgrades",
+            url: "https://example.com",
+            title: "Example",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    await vi.waitFor(() => expect(Socket.instances).toHaveLength(1));
+    const ws = Socket.instances[0];
+    vi.useFakeTimers();
+    try {
+      const sendFrame = (jpeg: boolean) =>
+        act(() => {
+          ws.onmessage?.({
+            data: JSON.stringify({
+              type: "frame",
+              data: jpeg ? "/9j/ZmFrZWpwZWc=" : "iVBORw0KGgoAAAANSUhEUg==",
+              metadata: { deviceWidth: 800, deviceHeight: 500 },
+            }),
+          });
+        });
+
+      sendFrame(true);
+      act(() => vi.advanceTimersByTime(2600));
+      sendFrame(false);
+      sendFrame(false);
+      act(() => vi.advanceTimersByTime(2600));
+      sendFrame(true);
+      act(() => vi.advanceTimersByTime(2600));
+      sendFrame(true);
+      act(() => vi.advanceTimersByTime(2600));
+      sendFrame(true);
+
+      const upgrades = vi
+        .mocked(fetch)
+        .mock.calls.filter((c) => String(c[0]).includes("mode=info&upgrade=1"));
+      expect(upgrades).toHaveLength(3);
+      await act(async () => {});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("displays real OS Downloads directory, live SSE download toast, and quick actions (open / open folder / copy path / copy to workspace)", async () => {
     const { subscribeBrowserEvents } = await import("@/lib/browser-client");
     let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
@@ -1583,6 +1670,7 @@ describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
       ),
     ).toEqual({ width: 640.8, height: 480.8 });
     expect(isCanvasOneToOne({ width: 801, height: 601 }, { width: 640.8, height: 480.8 }, 1.25)).toBe(true);
+    expect(isCanvasOneToOne({ width: 801, height: 601 }, { width: 640.2, height: 480.4 }, 1.25)).toBe(true);
     expect(isCanvasOneToOne({ width: 1600, height: 1000 }, { width: 800, height: 500 }, 1)).toBe(false);
   });
 

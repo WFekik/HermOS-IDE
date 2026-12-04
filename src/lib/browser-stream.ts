@@ -112,6 +112,8 @@ interface StreamEntry {
   pendingViewportUpdate: { width: number; height: number; deviceScaleFactor?: number } | null;
   settledCaptureTimer: ReturnType<typeof setTimeout> | null;
   settledCaptureInFlight: boolean;
+  lastSettledCaptureAt: number;
+  lastLiveFrameAt: number;
   popupSwitchTimer: ReturnType<typeof setTimeout> | null;
   inputChain: Promise<void>;
   lastCursorStyle: string;
@@ -128,16 +130,19 @@ interface StreamEntry {
   syncTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   backoffMs: number;
+  reconnectFailures: number;
 }
 
 const STREAM_IDLE_CLOSE_MS = 15_000;
 const RECONNECT_BASE_MS = 500;
 const RECONNECT_MAX_MS = 8_000;
+const MAX_RECONNECT_FAILURES = 6;
 const CDP_CALL_TIMEOUT_MS = 4_000;
 const RELAY_MAX_INBOUND_BYTES = 256 * 1024;
 const MAX_STREAM_WIDTH = 5760;
 const MAX_STREAM_HEIGHT = 4320;
 const SETTLED_CAPTURE_DELAY_MS = 95;
+const SETTLED_CAPTURE_MIN_INTERVAL_MS = 300;
 const CURSOR_STYLE_THROTTLE_MS = 60;
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -216,6 +221,8 @@ function getOrCreateEntry(key: string): StreamEntry {
       pendingViewportUpdate: null,
       settledCaptureTimer: null,
       settledCaptureInFlight: false,
+      lastSettledCaptureAt: 0,
+      lastLiveFrameAt: 0,
       popupSwitchTimer: null,
       inputChain: Promise.resolve(),
       lastCursorStyle: "default",
@@ -232,6 +239,7 @@ function getOrCreateEntry(key: string): StreamEntry {
       syncTimer: null,
       reconnectTimer: null,
       backoffMs: RECONNECT_BASE_MS,
+      reconnectFailures: 0,
     };
     streams.set(key, entry);
   }
@@ -638,6 +646,13 @@ function processRelaySocketFrames(entry: StreamEntry, client: RelayWsClient): vo
         continue;
       }
       if (msg.type === "ack") {
+        if (
+          typeof msg.seq === "number" &&
+          client.awaitingAckSeq !== null &&
+          msg.seq !== client.awaitingAckSeq
+        ) {
+          continue;
+        }
         client.awaitingAckSeq = null;
         const nextFrame = client.pendingLatestFrame;
         client.pendingLatestFrame = null;
@@ -815,6 +830,16 @@ function isIgnoredInternalTargetUrl(url?: string): boolean {
   );
 }
 
+function normalizeComparableUrl(raw?: string): string {
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return raw.split("?")[0].replace(/\/+$/, "");
+  }
+}
+
 function parsePngHeaderDimensions(b64: string): { width: number; height: number } | null {
   if (!b64.startsWith("iVBOR")) return null;
   try {
@@ -881,8 +906,13 @@ async function resolveLoopbackCdpTargets(
         item.webSocketDebuggerUrl.startsWith("ws") &&
         !isIgnoredInternalTargetUrl(item.url),
     );
+    const expectedUrl = normalizeComparableUrl(getBrowserSession(sessionKey)?.url);
     const preferred =
-      pages.find((p) => p.url && p.url !== "about:blank") ?? pages[0];
+      (expectedUrl
+        ? pages.find((p) => normalizeComparableUrl(p.url) === expectedUrl)
+        : undefined) ??
+      pages.find((p) => p.url && p.url !== "about:blank") ??
+      pages[0];
     if (!preferred?.webSocketDebuggerUrl) return null;
 
     const targetUrl = new URL(preferred.webSocketDebuggerUrl);
@@ -969,6 +999,7 @@ async function startCdpScreencast(entry: StreamEntry): Promise<void> {
 async function captureAndBroadcastSettledFrame(entry: StreamEntry): Promise<void> {
   if (
     entry.settledCaptureInFlight ||
+    Date.now() - entry.lastLiveFrameAt < 400 ||
     !entry.cdpWs ||
     entry.cdpWs.readyState !== WebSocket.OPEN ||
     (entry.subscribers.size === 0 && entry.relayClients.size === 0)
@@ -1009,13 +1040,19 @@ async function captureAndBroadcastSettledFrame(entry: StreamEntry): Promise<void
 
 function scheduleSettledScreenshot(entry: StreamEntry, delayMs = SETTLED_CAPTURE_DELAY_MS): void {
   if (entry.settledCaptureTimer) clearTimeout(entry.settledCaptureTimer);
-  entry.settledCaptureTimer = setTimeout(() => {
+  const fire = () => {
     entry.settledCaptureTimer = null;
+    const remaining = SETTLED_CAPTURE_MIN_INTERVAL_MS - (Date.now() - entry.lastSettledCaptureAt);
+    if (remaining > 0) {
+      entry.settledCaptureTimer = setTimeout(fire, remaining);
+      entry.settledCaptureTimer.unref?.();
+      return;
+    }
+    entry.lastSettledCaptureAt = Date.now();
     void captureAndBroadcastSettledFrame(entry);
-  }, delayMs);
-  if (typeof entry.settledCaptureTimer.unref === "function") {
-    entry.settledCaptureTimer.unref();
-  }
+  };
+  entry.settledCaptureTimer = setTimeout(fire, delayMs);
+  entry.settledCaptureTimer.unref?.();
 }
 
 async function applyCdpViewportAndRestartScreencast(
@@ -1047,6 +1084,9 @@ async function applyCdpViewportAndRestartScreencast(
     scheduleSettledScreenshot(entry, 50);
   } finally {
     entry.viewportUpdateInFlight = false;
+    if (entry.pendingViewportUpdate) {
+      void applyCdpViewportAndRestartScreencast(entry);
+    }
   }
 }
 
@@ -1120,7 +1160,7 @@ async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload
     return;
   }
   if (payload.type === "input_mouse") {
-    await sendCdpCommand(entry, "Input.dispatchMouseEvent", {
+    const params: Record<string, unknown> = {
       type: payload.eventType,
       x: payload.x,
       y: payload.y,
@@ -1130,10 +1170,20 @@ async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload
       ...(payload.deltaX !== undefined ? { deltaX: payload.deltaX } : {}),
       ...(payload.deltaY !== undefined ? { deltaY: payload.deltaY } : {}),
       ...(payload.modifiers !== undefined ? { modifiers: payload.modifiers } : {}),
-    });
+    };
+    if (
+      payload.eventType === "mouseWheel" ||
+      (payload.eventType === "mouseMoved" && (payload.buttons ?? 0) === 0)
+    ) {
+      // Scroll/pointer bursts must not queue behind CDP round-trips; the live
+      // screencast is the source of truth for the painted frame.
+      sendCdpFireAndForget(entry, "Input.dispatchMouseEvent", params);
+    } else {
+      await sendCdpCommand(entry, "Input.dispatchMouseEvent", params);
+    }
     if (payload.eventType === "mouseMoved" && (payload.buttons ?? 0) === 0) {
       probeAndEmitCursorStyle(entry, payload.x, payload.y);
-    } else if (payload.eventType === "mouseWheel" || payload.eventType === "mouseReleased") {
+    } else if (payload.eventType === "mouseReleased") {
       scheduleSettledScreenshot(entry, 100);
     }
     return;
@@ -1387,11 +1437,13 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
 
     ws.addEventListener("open", () => {
       clearTimeout(openTimeout);
+      closeSocket(entry);
       entry.cdpMode = true;
       entry.cdpWs = ws;
       entry.cdpTargetUrl = pageWsUrl;
       entry.cdpTargetId = targetId ?? extractTargetIdFromWsUrl(pageWsUrl);
       entry.backoffMs = RECONNECT_BASE_MS;
+      entry.reconnectFailures = 0;
       settled = true;
       void (async () => {
         await sendCdpCommand(entry, "Page.enable").catch(() => {});
@@ -1490,14 +1542,15 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
           },
         };
         entry.latestFrame = frameEvt;
+        entry.lastLiveFrameAt = Date.now();
         broadcast(entry, frameEvt);
 
         const expectedPxW = Math.round(vp.width * vp.deviceScaleFactor);
         const expectedPxH = Math.round(vp.height * vp.deviceScaleFactor);
         if (
-          !pngDims ||
-          Math.abs(pngDims.width - expectedPxW) > 1 ||
-          Math.abs(pngDims.height - expectedPxH) > 1
+          pngDims &&
+          (Math.abs(pngDims.width - expectedPxW) > 1 ||
+            Math.abs(pngDims.height - expectedPxH) > 1)
         ) {
           scheduleSettledScreenshot(entry, SETTLED_CAPTURE_DELAY_MS);
         }
@@ -1545,10 +1598,16 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
 
     ws.addEventListener("close", () => {
       clearTimeout(openTimeout);
-      if (entry.cdpWs === ws) {
-        entry.cdpWs = null;
-        entry.cdpTargetUrl = null;
+      if (entry.cdpWs !== ws) {
+        if (!settled) {
+          settled = true;
+          reject(new Error("CDP WebSocket was superseded before opening."));
+        }
+        return;
       }
+      entry.cdpWs = null;
+      entry.cdpTargetUrl = null;
+      entry.cdpTargetId = null;
       for (const [, p] of entry.cdpPending) {
         clearTimeout(p.timer);
         p.reject(new Error("CDP WebSocket closed."));
@@ -1562,6 +1621,11 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
       broadcast(entry, { type: "status", streaming: false });
       const hasListeners = entry.subscribers.size > 0 || entry.relayClients.size > 0;
       if (hasListeners && getBrowserSession(entry.key) && !entry.reconnectTimer) {
+        if (entry.reconnectFailures >= MAX_RECONNECT_FAILURES) {
+          broadcast(entry, { type: "error", message: "Live browser stream is unavailable." });
+          return;
+        }
+        entry.reconnectFailures += 1;
         const delay = entry.backoffMs;
         entry.backoffMs = Math.min(entry.backoffMs * 2, RECONNECT_MAX_MS);
         entry.reconnectTimer = setTimeout(() => {
@@ -1721,12 +1785,12 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
       }, 8_000);
 
       ws.addEventListener("open", () => {
-        if (isPngStreamPreferred()) {
-          void configureHighQualityScreencast(entry.key, { force: true });
-        }
         clearTimeout(openTimeout);
+        closeCdpSocket(entry);
+        entry.cdpMode = false;
         entry.ws = ws;
         entry.backoffMs = RECONNECT_BASE_MS;
+        entry.reconnectFailures = 0;
         settled = true;
         broadcast(entry, { type: "status", streaming: true });
         resolve();
@@ -1742,9 +1806,6 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
         }
         const type = msg.type;
         if (type === "frame" && typeof msg.data === "string" && typeof msg.seq === "number") {
-          if (msg.data.startsWith("/9j/") && isPngStreamPreferred()) {
-            void configureHighQualityScreencast(entry.key);
-          }
           try {
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: "ack", seq: msg.seq }));
@@ -1762,6 +1823,7 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
             },
           };
           entry.latestFrame = frameEvt;
+          entry.lastLiveFrameAt = Date.now();
           broadcast(entry, frameEvt);
         } else if (type === "url" && typeof msg.url === "string") {
           broadcast(entry, { type: "url", url: msg.url });
@@ -1770,9 +1832,6 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
           emitBrowserConsole(entry.key, msg);
           broadcast(entry, { type: "console", entry: msg });
         } else if (type === "tabs" && Array.isArray(msg.tabs)) {
-          if (isPngStreamPreferred()) {
-            void configureHighQualityScreencast(entry.key, { force: true });
-          }
           broadcast(entry, { type: "tabs", tabs: msg.tabs });
         } else if (type === "status") {
           broadcast(entry, {
@@ -1785,7 +1844,14 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
 
       ws.addEventListener("close", () => {
         clearTimeout(openTimeout);
-        if (entry.ws === ws) entry.ws = null;
+        if (entry.ws !== ws) {
+          if (!settled) {
+            settled = true;
+            reject(new Error("Browser stream WebSocket was superseded before opening."));
+          }
+          return;
+        }
+        entry.ws = null;
         if (!settled) {
           settled = true;
           reject(new Error("Browser stream WebSocket closed before opening."));
@@ -1793,6 +1859,11 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
         }
         broadcast(entry, { type: "status", streaming: false });
         if ((entry.subscribers.size > 0 || entry.relayClients.size > 0) && getBrowserSession(entry.key) && !entry.reconnectTimer) {
+          if (entry.reconnectFailures >= MAX_RECONNECT_FAILURES) {
+            broadcast(entry, { type: "error", message: "Live browser stream is unavailable." });
+            return;
+          }
+          entry.reconnectFailures += 1;
           const delay = entry.backoffMs;
           entry.backoffMs = Math.min(entry.backoffMs * 2, RECONNECT_MAX_MS);
           entry.reconnectTimer = setTimeout(() => {
@@ -1835,7 +1906,12 @@ export function subscribeBrowserStream(
   const key = getCleanSessionKey(sessionKey);
   const entry = getOrCreateEntry(key);
   clearIdleCloseTimer(entry);
+  const hadConsumers = entry.subscribers.size > 0 || entry.relayClients.size > 0;
   entry.subscribers.add(listener);
+  if (!hadConsumers) {
+    entry.reconnectFailures = 0;
+    entry.backoffMs = RECONNECT_BASE_MS;
+  }
 
   if (entry.latestFrame) {
     try {

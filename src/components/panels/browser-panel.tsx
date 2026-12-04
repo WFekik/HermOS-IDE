@@ -365,8 +365,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const activeMouseButtonRef = React.useRef<number | null>(null);
   const windowDragCleanupRef = React.useRef<(() => void) | null>(null);
   const pendingWheelRef = React.useRef<{
-    x: number;
-    y: number;
+    clientX: number;
+    clientY: number;
     deltaX: number;
     deltaY: number;
     modifiers: number;
@@ -492,20 +492,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       canvas.height = pending.bitmap.height;
     }
     const dpr = getNormalizedDevicePixelRatio();
-    const rect = canvas.getBoundingClientRect();
-    const cssBox =
-      rect.width > 0 && rect.height > 0
-        ? { width: rect.width, height: rect.height }
-        : computeFittedViewportDimensions(
-            frameDimsRef.current ?? {
-              deviceWidth: pending.deviceWidth,
-              deviceHeight: pending.deviceHeight,
-              pixelWidth: pending.bitmap.width,
-              pixelHeight: pending.bitmap.height,
-            },
-            outerSizeRef.current,
-            dpr,
-          );
+    // Derive the CSS box from cached metrics instead of reading layout on every
+    // painted frame — a forced sync layout at 144 Hz stalls scroll smoothness.
+    const cssBox = computeFittedViewportDimensions(
+      frameDimsRef.current ?? {
+        deviceWidth: pending.deviceWidth,
+        deviceHeight: pending.deviceHeight,
+        pixelWidth: pending.bitmap.width,
+        pixelHeight: pending.bitmap.height,
+      },
+      outerSizeRef.current,
+      dpr,
+    );
     const oneToOne = isCanvasOneToOne(pending.bitmap, cssBox, dpr);
     canvas.style.imageRendering = oneToOne ? "pixelated" : "auto";
     const ctx = canvas.getContext("2d", { alpha: false });
@@ -882,10 +880,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     let wsRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let wsRetryCount = 0;
     let receivedFrame = false;
+    let fallbackInFlight = false;
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
 
     const triggerFallbackFrame = () => {
-      if (cancelled || receivedFrame) return;
+      if (cancelled || receivedFrame || fallbackInFlight) return;
+      fallbackInFlight = true;
       void fetchScreenshot(normalizedSessionKey)
         .then((res) => {
           if (cancelled || receivedFrame || !res.dataUrl) return;
@@ -896,7 +896,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             measuredViewportRef.current?.height || 720,
           );
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          fallbackInFlight = false;
+        });
     };
 
     fallbackTimer = setTimeout(triggerFallbackFrame, 2000);
@@ -929,8 +932,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 : "/api/browser/stream?mode=info&upgrade=1";
               void fetch(infoUrl, { credentials: "include", cache: "no-store" }).catch(() => {});
             }
-          } else {
-            upgradeAttemptsRef.current = 0;
           }
           receivedFrame = true;
           setStreamError(null);
@@ -1062,7 +1063,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             return;
           }
           wsOpened = true;
-          wsRetryCount = 0;
+          // The retry budget stays cumulative for this effect: a socket that
+          // opens and immediately closes must not restart the cycle forever.
           closeEventSource();
           streamWsRef.current = socket;
           setStreamConnected(true);
@@ -1290,12 +1292,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       const next = pendingWheelRef.current;
       pendingWheelRef.current = null;
       if (!next) return;
+      const { x, y } = projectCoords(next.clientX, next.clientY);
       lastWheelSentAtRef.current = performance.now();
       dispatchLiveInput({
         type: "input_mouse",
         eventType: "mouseWheel",
-        x: next.x,
-        y: next.y,
+        x,
+        y,
         deltaX: next.deltaX,
         deltaY: next.deltaY,
         modifiers: next.modifiers,
@@ -1304,55 +1307,42 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      const { x, y } = projectCoords(e.clientX, e.clientY);
       const pageH = frameDimsRef.current?.deviceHeight || 800;
       const norm = normalizeWheelDelta(e.deltaX, e.deltaY, e.deltaMode, pageH);
       const modifiers = getKeyboardModifiers(e);
       const now = performance.now();
       const hasPendingRaf = wheelRafRef.current !== null;
-      const isBurst = hasPendingRaf || now - lastWheelSentAtRef.current < 16;
-      if (!isBurst && typeof requestAnimationFrame !== "function") {
-        lastWheelSentAtRef.current = now;
-        dispatchLiveInput({
-          type: "input_mouse",
-          eventType: "mouseWheel",
-          x,
-          y,
-          deltaX: norm.deltaX,
-          deltaY: norm.deltaY,
+      if (hasPendingRaf || now - lastWheelSentAtRef.current < 32) {
+        // Coalesce trackpad bursts into one projected coordinate read and one
+        // dispatch per frame instead of one per native wheel event.
+        const prev = pendingWheelRef.current;
+        pendingWheelRef.current = {
+          clientX: e.clientX,
+          clientY: e.clientY,
+          deltaX: Number(((prev?.deltaX ?? 0) + norm.deltaX).toFixed(2)),
+          deltaY: Number(((prev?.deltaY ?? 0) + norm.deltaY).toFixed(2)),
           modifiers,
-        });
+        };
+        if (!hasPendingRaf) {
+          if (typeof requestAnimationFrame === "function") {
+            wheelRafRef.current = requestAnimationFrame(flushWheel);
+          } else {
+            flushWheel();
+          }
+        }
         return;
       }
-      if (!hasPendingRaf && now - lastWheelSentAtRef.current >= 16) {
-        // Leading-edge immediate dispatch for instant wheel responsiveness.
-        lastWheelSentAtRef.current = now;
-        dispatchLiveInput({
-          type: "input_mouse",
-          eventType: "mouseWheel",
-          x,
-          y,
-          deltaX: norm.deltaX,
-          deltaY: norm.deltaY,
-          modifiers,
-        });
-        return;
-      }
-      const prev = pendingWheelRef.current;
-      pendingWheelRef.current = {
+      lastWheelSentAtRef.current = now;
+      const { x, y } = projectCoords(e.clientX, e.clientY);
+      dispatchLiveInput({
+        type: "input_mouse",
+        eventType: "mouseWheel",
         x,
         y,
-        deltaX: Number(((prev?.deltaX ?? 0) + norm.deltaX).toFixed(2)),
-        deltaY: Number(((prev?.deltaY ?? 0) + norm.deltaY).toFixed(2)),
+        deltaX: norm.deltaX,
+        deltaY: norm.deltaY,
         modifiers,
-      };
-      if (wheelRafRef.current === null) {
-        if (typeof requestAnimationFrame === "function") {
-          wheelRafRef.current = requestAnimationFrame(flushWheel);
-        } else {
-          flushWheel();
-        }
-      }
+      });
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => {

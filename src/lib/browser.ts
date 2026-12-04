@@ -1117,7 +1117,39 @@ export async function runBrowserCli(args: string[], sessionKey = "default"): Pro
   return runCli(args, sessionKey);
 }
 
+const RETRYABLE_CLI_COMMANDS = new Set([
+  "cdp-url",
+  "eval",
+  "get",
+  "open",
+  "screenshot",
+  "snapshot",
+  "status",
+  "stream",
+  "tabs",
+  "wait",
+]);
+
 async function runCli(
+  args: string[],
+  sessionKey = "default",
+  opts?: { timeoutMs?: number },
+): Promise<RunResult> {
+  const first = await runCliOnce(args, sessionKey, opts);
+  if (
+    first.ok ||
+    !RETRYABLE_CLI_COMMANDS.has(args[0] ?? "") ||
+    !/invalid response|EOF while parsing a value/i.test(first.error ?? "")
+  ) {
+    return first;
+  }
+  // A daemon that answered with an empty body never executed the command; a
+  // single retry covers the startup/restart race without duplicating mutations.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  return runCliOnce(args, sessionKey, opts);
+}
+
+async function runCliOnce(
   args: string[],
   sessionKey = "default",
   opts?: { timeoutMs?: number },

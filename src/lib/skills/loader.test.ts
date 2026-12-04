@@ -47,6 +47,7 @@ import {
   scanWorkspaceSkills,
   importSkillFromMarkdown,
   importSkillFromZip,
+  importSkillFiles,
   importSkillFromUrl,
   loadSkillInstructions,
 } from "./loader";
@@ -155,6 +156,23 @@ describe("skills/loader", () => {
     const res = await importSkillFromZip("user-1", goodZip.toBuffer());
     expect(res.parsed.name).toBe("bundled-skill");
     expect(fs.existsSync(path.join(res.targetDir, "references", "guide.md"))).toBe(true);
+  });
+
+  it("rejects oversized declared ZIP entries and preserves installed files when re-import fails", async () => {
+    const bigZip = new AdmZip();
+    bigZip.addFile("SKILL.md", Buffer.alloc(1024 * 1024 + 1));
+    await expect(importSkillFromZip("user-1", bigZip.toBuffer())).rejects.toThrow(/exceeds 1MB limit/);
+
+    await importSkillFromMarkdown("user-1", "---\nname: keep-me\ndescription: original\n---\nbody");
+    const skillDir = path.join(tempRoot, "skills", "user-1", "keep-me");
+    const original = fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8");
+
+    const files = [
+      { path: "SKILL.md", content: "---\nname: keep-me\ndescription: replaced\n---\nnew" },
+      ...Array.from({ length: 101 }, (_, i) => ({ path: `f${i}.md`, content: "x" })),
+    ];
+    await expect(importSkillFiles("user-1", files)).rejects.toThrow(/must contain 1-100 files/);
+    expect(fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8")).toBe(original);
   });
 
   it("resolves GitHub blob/repo URLs and imports SKILL.md via fetchWithSsrf", async () => {

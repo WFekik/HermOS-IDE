@@ -600,6 +600,26 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     expect(getBrowserRuntimeStatus().managedDir).toBe(getManagedBrowserDir());
   });
 
+  it("retries a daemon empty-response race instead of surfacing a JSON parse error", async () => {
+    let call = 0;
+    spawnMock.mockImplementation(() => {
+      call += 1;
+      return makeMockChild(() =>
+        call === 1
+          ? {
+              code: 1,
+              stderr:
+                "Invalid response: EOF while parsing a value at line 1 column 0 (the command produced no output)",
+            }
+          : { code: 0, stdout: call === 2 ? "https://example.com" : "" },
+      );
+    });
+
+    const res = await browserOpen("https://example.com", "retry_user");
+    expect(res.ok).toBe(true);
+    expect(call).toBeGreaterThanOrEqual(2);
+  });
+
   it("resolves runCli on exit even when Windows daemon keeps stdout/stderr pipes open without close EOF", async () => {
     mockCheckUrlHost.mockResolvedValue(null);
     const createdChildren: Array<{

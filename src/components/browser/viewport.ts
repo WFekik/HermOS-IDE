@@ -127,9 +127,12 @@ export function isCanvasOneToOne(
   ) {
     return false;
   }
+  // Sub-pixel rounding at fractional DPRs can leave up to ~1px of drift even
+  // when the bitmap is still 1:1; a tighter cutoff flips smoothing off/on
+  // between frames and produces visible grain.
   return (
-    Math.abs(bitmap.width - cssSize.width * dpr) < 0.75 &&
-    Math.abs(bitmap.height - cssSize.height * dpr) < 0.75
+    Math.abs(bitmap.width - cssSize.width * dpr) <= 1 &&
+    Math.abs(bitmap.height - cssSize.height * dpr) <= 1
   );
 }
 

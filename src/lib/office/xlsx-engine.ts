@@ -2556,7 +2556,7 @@ export function parseXlsxBuffer(
 
   const sharedStrings = parseSharedStrings(zip);
   const { cellStyles, isDateStyle, hasStyle } = parseSpreadsheetStyles(zip, themeColors);
-  const mediaState: MediaLoaderState = { cache: new Map(), count: 0 };
+  const mediaState: MediaLoaderState = { cache: new Map(), count: 0, totalBytes: 0 };
 
   const wbView = firstChild(firstChild(wbDoc, "bookViews"), "workbookView");
   const activeTabRaw = numAttr(wbView, "activeTab") ?? 0;

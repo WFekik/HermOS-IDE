@@ -33,7 +33,7 @@ export const GET = withErrorHandler(
     const user = await requireUser();
     const { id } = await params;
     const workspaceDir = (await getActiveWorkspace(user.id).catch(() => null))?.rootDir ?? null;
-    const loaded = await loadSkillInstructions(user.id, decodeURIComponent(id), workspaceDir);
+    const loaded = await loadSkillInstructions(user.id, id, workspaceDir);
     if (!loaded) {
       // Fall back to disabled DB row check so UI can still inspect disabled skills.
       const systemId = await getSystemUserId();
@@ -81,10 +81,11 @@ export const PATCH = withErrorHandler(
         nameOverride: row.name,
         source: row.source,
       });
-      if (parsed.data.enabled !== undefined && parsed.data.enabled !== res.row.enabled) {
+      const desiredEnabled = parsed.data.enabled ?? row.enabled;
+      if (desiredEnabled !== res.row.enabled) {
         const updated = await db.plugin.update({
           where: { id: res.row.id },
-          data: { enabled: parsed.data.enabled },
+          data: { enabled: desiredEnabled },
         });
         bumpIntegrationsVersion(user.id);
         return ok({ skill: toPluginDTO(updated) });

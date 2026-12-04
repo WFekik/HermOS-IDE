@@ -237,7 +237,11 @@ export async function connectMcpClient(server: {
       throw new Error(`MCP stdio servers are disabled on this deployment: ${commandsDisabled}`);
     }
 
-    const argsArray = resolveMcpArgs(server.args, undefined, server.cwd) ?? [];
+    const configuredEnv =
+      typeof server.env === "string"
+        ? tryDecryptJson<Record<string, string>>(server.env)
+        : server.env;
+    const argsArray = resolveMcpArgs(server.args, configuredEnv ?? undefined, server.cwd) ?? [];
 
     const envObj = buildSafeStdioEnv(server.env);
     transport = new StdioClientTransport({

@@ -20,6 +20,8 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const MAX_SKILL_UPLOAD_BYTES = 5 * 1024 * 1024;
+
 const importBodySchema = z.object({
   mode: z.enum(["markdown", "url", "local", "files"]).default("markdown"),
   name: z.string().trim().max(80).optional(),
@@ -53,6 +55,9 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     const name = typeof form.get("name") === "string" ? String(form.get("name")) : undefined;
     if (!(file instanceof File)) {
       return apiError("Upload must include a 'file' field.", 400);
+    }
+    if (file.size > MAX_SKILL_UPLOAD_BYTES) {
+      return apiError("Uploaded skill archive exceeds 5MB limit.", 413);
     }
     const buf = Buffer.from(await file.arrayBuffer());
     if (file.name.toLowerCase().endsWith(".zip")) {

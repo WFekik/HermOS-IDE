@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   subscribeBrowserStream,
   sendBrowserInput,
+  ensureStreamPort,
   closeBrowserStream,
   normalizeKeyboardInput,
   encodeWsTextFrame,
@@ -141,6 +142,213 @@ describe("browser-stream", () => {
       "user_stream",
     );
 
+    unsub();
+  });
+
+  it("closes the legacy relay socket instead of broadcasting two interleaved screencasts", async () => {
+    let cdpAvailable = false;
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-handover",
+      url: "https://example.com",
+      title: "Example",
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) => {
+      if (args[0] === "get" && args[1] === "cdp-url") {
+        return cdpAvailable
+          ? { ok: true, stdout: "ws://127.0.0.1:59877/devtools/browser/b", stderr: "" }
+          : { ok: false, stdout: "", stderr: "not ready" };
+      }
+      if (args[0] === "stream" && args[1] === "status") {
+        return { ok: true, stdout: JSON.stringify({ enabled: true, port: 49160 }), stderr: "" };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [{
+        id: "p1",
+        type: "page",
+        url: "https://example.com",
+        webSocketDebuggerUrl: "ws://127.0.0.1:59877/devtools/page/p1",
+      }],
+    }));
+
+    const unsub = subscribeBrowserStream("user_stream", () => {});
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.some((w) => w.url.includes(":49160"))).toBe(true),
+    );
+    const legacy = FakeWebSocket.instances.find((w) => w.url.includes(":49160"))!;
+
+    cdpAvailable = true;
+    await ensureStreamPort("user_stream");
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/p1"))).toBe(true),
+    );
+    expect(legacy.readyState).toBe(FakeWebSocket.CLOSED);
+    unsub();
+  });
+
+  it("ignores a stale CDP close event instead of rejecting the replacement socket's pending calls", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-stale",
+      url: "https://example.com",
+      title: "Example",
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) =>
+      args[0] === "get" && args[1] === "cdp-url"
+        ? { ok: true, stdout: "ws://127.0.0.1:59878/devtools/browser/b", stderr: "" }
+        : { ok: true, stdout: "", stderr: "" },
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [{
+        id: "p2",
+        type: "page",
+        url: "https://example.com",
+        webSocketDebuggerUrl: "ws://127.0.0.1:59878/devtools/page/p2",
+      }],
+    }));
+    FakeWebSocket.onSend = (ws, raw) => {
+      const parsed = JSON.parse(raw) as { id?: number; method?: string };
+      if (typeof parsed.id === "number" && parsed.method !== "Input.dispatchKeyEvent") {
+        queueMicrotask(() => ws.emit("message", { data: JSON.stringify({ id: parsed.id, result: {} }) }));
+      }
+    };
+
+    const unsub = subscribeBrowserStream("user_stream", () => {});
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/p2"))).toBe(true),
+    );
+    const stale = FakeWebSocket.instances.find((w) => w.url.includes("/devtools/page/p2"))!;
+    stale.emit("close", {});
+
+    await vi.waitFor(
+      () =>
+        expect(
+          FakeWebSocket.instances.filter((w) => w.url.includes("/devtools/page/p2")).length,
+        ).toBe(2),
+      { timeout: 3000 },
+    );
+    const fresh = FakeWebSocket.instances.filter((w) => w.url.includes("/devtools/page/p2"))[1];
+
+    const inputPromise = sendBrowserInput("user_stream", {
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "a",
+      code: "KeyA",
+      modifiers: 0,
+    });
+    await vi.waitFor(() =>
+      expect(fresh.sent.some((s) => s.includes('"Input.dispatchKeyEvent"'))).toBe(true),
+    );
+    stale.emit("close", {});
+    const call = fresh.sent
+      .map((s) => JSON.parse(s) as { id: number; method: string })
+      .find((m) => m.method === "Input.dispatchKeyEvent")!;
+    fresh.emit("message", { data: JSON.stringify({ id: call.id, result: {} }) });
+    expect(await inputPromise).toEqual({ ok: true });
+    unsub();
+  });
+
+  it("selects the page matching the active session instead of the browser's default homepage", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-target",
+      url: "http://localhost:5173/",
+      title: "Local app",
+      createdAt: Date.now(),
+      trust: "trusted-loopback",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) =>
+      args[0] === "get" && args[1] === "cdp-url"
+        ? { ok: true, stdout: "ws://127.0.0.1:59879/devtools/browser/b", stderr: "" }
+        : { ok: true, stdout: "", stderr: "" },
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          id: "homepage",
+          type: "page",
+          url: "https://www.msn.com/",
+          webSocketDebuggerUrl: "ws://127.0.0.1:59879/devtools/page/homepage",
+        },
+        {
+          id: "app",
+          type: "page",
+          url: "http://localhost:5173/",
+          webSocketDebuggerUrl: "ws://127.0.0.1:59879/devtools/page/app",
+        },
+      ],
+    }));
+
+    const unsub = subscribeBrowserStream("user_stream", () => {});
+    await vi.waitFor(() =>
+      expect(
+        FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/app")),
+      ).toBe(true),
+    );
+    expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/homepage"))).toBe(false);
+    unsub();
+  });
+
+  it("does not emit a competing full-resolution screenshot while live screencast frames are flowing", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-settled",
+      url: "https://example.com",
+      title: "Example",
+      createdAt: Date.now(),
+      trust: "public",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) =>
+      args[0] === "get" && args[1] === "cdp-url"
+        ? { ok: true, stdout: "ws://127.0.0.1:59880/devtools/browser/b", stderr: "" }
+        : { ok: true, stdout: "", stderr: "" },
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [{
+        id: "p3",
+        type: "page",
+        url: "https://example.com",
+        webSocketDebuggerUrl: "ws://127.0.0.1:59880/devtools/page/p3",
+      }],
+    }));
+    FakeWebSocket.onSend = (ws, raw) => {
+      const parsed = JSON.parse(raw) as { id?: number };
+      if (typeof parsed.id === "number") {
+        queueMicrotask(() => ws.emit("message", { data: JSON.stringify({ id: parsed.id, result: {} }) }));
+      }
+    };
+
+    const unsub = subscribeBrowserStream("user_stream", () => {});
+    await vi.waitFor(() =>
+      expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/p3"))).toBe(true),
+    );
+    const cdpWs = FakeWebSocket.instances.find((w) => w.url.includes("/devtools/page/p3"))!;
+    cdpWs.sent.length = 0;
+
+    cdpWs.emit("message", {
+      data: JSON.stringify({
+        method: "Page.frameNavigated",
+        params: { frame: { id: "f", url: "https://example.com" } },
+      }),
+    });
+    cdpWs.emit("message", {
+      data: JSON.stringify({
+        method: "Page.screencastFrame",
+        params: { data: "iVBORw0KGgoAAAANSUhEUg==", sessionId: 1, metadata: {} },
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(cdpWs.sent.some((s) => s.includes('"Page.captureScreenshot"'))).toBe(false);
     unsub();
   });
 

@@ -8,6 +8,7 @@ export const EMU_PER_POINT = 12700; // 914400 EMU/in / 72 pt/in
 export const MAX_XML_ENTRY_BYTES = 10 * 1024 * 1024;
 export const MAX_MEDIA_ENTRY_BYTES = 8 * 1024 * 1024;
 export const MAX_MEDIA_COUNT = 100;
+export const MAX_MEDIA_TOTAL_BYTES = 24 * 1024 * 1024;
 
 export const SAFE_IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -80,6 +81,7 @@ export interface RelEntry {
 export interface MediaLoaderState {
   cache: Map<string, string>;
   count: number;
+  totalBytes: number;
 }
 
 export interface ParsedTheme {
@@ -497,7 +499,7 @@ export function loadSafeMediaDataUri(
 ): string | null {
   const normalized = archivePath.replace(/^\/+/, "");
   if (state.cache.has(normalized)) return state.cache.get(normalized)!;
-  if (state.count >= MAX_MEDIA_COUNT) return null;
+  if (state.count >= MAX_MEDIA_COUNT || state.totalBytes >= MAX_MEDIA_TOTAL_BYTES) return null;
 
   const ext = path.posix.extname(normalized).toLowerCase();
   const mime = SAFE_IMAGE_MIME[ext];
@@ -508,12 +510,16 @@ export function loadSafeMediaDataUri(
   if (!entry || entry.isDirectory || entry.header.size > MAX_MEDIA_ENTRY_BYTES) {
     return null;
   }
+  if (state.totalBytes + entry.header.size > MAX_MEDIA_TOTAL_BYTES) return null;
   const buf = entry.getData();
-  if (buf.length > MAX_MEDIA_ENTRY_BYTES) return null;
+  if (buf.length > MAX_MEDIA_ENTRY_BYTES || state.totalBytes + buf.length > MAX_MEDIA_TOTAL_BYTES) {
+    return null;
+  }
 
   const dataUri = `data:${mime};base64,${buf.toString("base64")}`;
   state.cache.set(normalized, dataUri);
   state.count++;
+  state.totalBytes += buf.length;
   return dataUri;
 }
 

@@ -1116,7 +1116,7 @@ export function parseDocxBuffer(buf: Buffer): RealDocxView {
   const styles = parseDocxStyles(zip);
   const numbering = parseDocxNumbering(zip);
   const rels = parseRelationships(zip, "word/_rels/document.xml.rels");
-  const mediaState: MediaLoaderState = { cache: new Map(), count: 0 };
+  const mediaState: MediaLoaderState = { cache: new Map(), count: 0, totalBytes: 0 };
   const numCounters = new Map<string, number>();
 
   const sectPr = firstChild(body, "sectPr") ?? collectDescendants(body, "sectPr")[0];
@@ -2072,7 +2072,7 @@ export function parsePptxBuffer(buf: Buffer): RealPptxView {
 
   const core = parseCoreProps(zip);
   const presRels = parseRelationships(zip, "ppt/_rels/presentation.xml.rels");
-  const mediaState: MediaLoaderState = { cache: new Map(), count: 0 };
+  const mediaState: MediaLoaderState = { cache: new Map(), count: 0, totalBytes: 0 };
 
   const sldSz = firstChild(presDoc, "sldSz");
   const slideCx = numAttr(sldSz, "cx") || 12192000;

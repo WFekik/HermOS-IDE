@@ -286,16 +286,16 @@ function safeResolveUnder(baseDir: string, relPath: string): string {
   return resolved;
 }
 
-function writeSkillBundleFiles(
+function validateSkillBundleFiles(
   targetDir: string,
   files: Array<{ path: string; content: Buffer | string }>,
-): void {
+): Array<{ absPath: string; buf: Buffer }> {
   if (files.length === 0 || files.length > MAX_SKILL_FILES) {
     throw new Error(`Skill bundle must contain 1-${MAX_SKILL_FILES} files.`);
   }
 
   let totalBytes = 0;
-  const validated = files.map((f) => {
+  return files.map((f) => {
     const buf = typeof f.content === "string" ? Buffer.from(f.content, "utf8") : f.content;
     if (buf.length > MAX_SINGLE_FILE_BYTES) {
       throw new Error(`Skill file ${f.path} exceeds 1MB limit.`);
@@ -306,12 +306,6 @@ function writeSkillBundleFiles(
     }
     return { absPath: safeResolveUnder(targetDir, f.path), buf };
   });
-
-  fs.mkdirSync(targetDir, { recursive: true });
-  for (const item of validated) {
-    fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
-    fs.writeFileSync(item.absPath, item.buf);
-  }
 }
 
 export async function importSkillFiles(
@@ -355,8 +349,13 @@ export async function importSkillFiles(
 
   const userDir = getUserSkillsDir(userId);
   const targetDir = safeResolveUnder(userDir, slug);
+  const validated = validateSkillBundleFiles(targetDir, stripped);
   fs.rmSync(targetDir, { recursive: true, force: true });
-  writeSkillBundleFiles(targetDir, stripped);
+  fs.mkdirSync(targetDir, { recursive: true });
+  for (const item of validated) {
+    fs.mkdirSync(path.dirname(item.absPath), { recursive: true });
+    fs.writeFileSync(item.absPath, item.buf);
+  }
 
   const manifest = {
     format: "agentskills-md",
@@ -456,13 +455,16 @@ export async function importSkillFromZip(
       throw new Error(`Symlink ZIP entry rejected: ${entry.entryName}`);
     }
 
+    if (entry.header.size > MAX_SINGLE_FILE_BYTES) {
+      throw new Error(`ZIP entry ${entry.entryName} exceeds 1MB limit.`);
+    }
+    totalBytes += entry.header.size;
+    if (totalBytes > MAX_SKILL_TOTAL_BYTES) {
+      throw new Error("Extracted skill ZIP exceeds 5MB limit.");
+    }
     const data = entry.getData();
     if (data.length > MAX_SINGLE_FILE_BYTES) {
       throw new Error(`ZIP entry ${entry.entryName} exceeds 1MB limit.`);
-    }
-    totalBytes += data.length;
-    if (totalBytes > MAX_SKILL_TOTAL_BYTES) {
-      throw new Error("Extracted skill ZIP exceeds 5MB limit.");
     }
     extracted.push({ path: entryName, content: data });
   }
