@@ -57,6 +57,7 @@ export function buildPermissionTarget(
     case "browser_console":
     case "browser_errors":
     case "browser_close":
+    case "browser_tabs":
       return `use browser (${toolName.replace("browser_", "")})`;
     case "web_search":
       return `search \`${getStr("query")}\``;

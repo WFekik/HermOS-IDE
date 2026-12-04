@@ -1995,6 +1995,7 @@ const BROWSER_TOOL_LABEL_KEYS: Record<string, { key: string; fallback: string }>
   browser_errors: { key: "tool_browser_errors", fallback: "Browser errors" },
   browser_reload: { key: "tool_browser_reload", fallback: "Browser reload" },
   browser_download: { key: "tool_browser_download", fallback: "Browser download" },
+  browser_tabs: { key: "tool_browser_tabs", fallback: "Browser tabs" },
   browser_close: { key: "tool_browser_close", fallback: "Browser close" },
 };
 

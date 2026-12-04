@@ -68,6 +68,7 @@ import {
   emitBrowserActivity,
   resolveScopedBrowserKey,
 } from "@/lib/browser";
+import { listBrowserTabs } from "@/lib/browser-stream";
 import { loadSkillInstructions } from "@/lib/skills/loader";
 import {
   getWorkspaceDiagnostics,
@@ -461,6 +462,16 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     openWorldHint: true,
     description:
       "Close the shared browser session and release page/cookies.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "browser_tabs",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+    description:
+      "List the open pages (tabs) currently in the shared browser session — id, url and title. Use before re-navigating to reuse an already-open page instead of reopening it.",
     inputSchema: { type: "object", properties: {}, required: [] },
   },
   {
@@ -3902,6 +3913,15 @@ async function runToolImpl(
           const closeR = await browserClose(browserKey);
           if (!closeR.ok) return { ok: false, result: { error: closeR.error } };
           return { ok: true, result: { closed: true } };
+        });
+      }
+      case "browser_tabs": {
+        const parsed = browserVoidSchema.safeParse(args);
+        if (!parsed.success) return { ok: false, result: { error: formatZodError(parsed.error) } };
+        return withBrowserActivity(ctx, "browser_tabs", null, async (browserKey) => {
+          const r = await listBrowserTabs(browserKey);
+          if (!r.ok) return { ok: false, result: { error: r.error } };
+          return { ok: true, result: { tabs: r.tabs, count: r.tabs?.length ?? 0 } };
         });
       }
       case "browser_hover": {

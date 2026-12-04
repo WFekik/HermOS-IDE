@@ -817,6 +817,7 @@ interface CdpTargetEntry {
   id?: string;
   type?: string;
   url?: string;
+  title?: string;
   webSocketDebuggerUrl?: string;
 }
 
@@ -867,9 +868,33 @@ function extractTargetIdFromWsUrl(wsUrl: string): string | null {
   return m?.[1] ?? null;
 }
 
+export interface BrowserTabInfo {
+  id: string;
+  url: string;
+  title: string;
+}
+
+export async function listBrowserTabs(
+  sessionKey: string,
+): Promise<{ ok: boolean; tabs?: BrowserTabInfo[]; error?: string }> {
+  if (!getBrowserSession(sessionKey)) {
+    return { ok: false, error: "No active browser session. Open a page first." };
+  }
+  const resolved = await resolveLoopbackCdpTargets(sessionKey);
+  if (!resolved) {
+    return { ok: false, error: "Browser DevTools endpoint unavailable." };
+  }
+  const tabs = resolved.pages.map((p) => ({
+    id: p.id ?? "",
+    url: p.url ?? "",
+    title: typeof p.title === "string" ? p.title : "",
+  }));
+  return { ok: true, tabs };
+}
+
 async function resolveLoopbackCdpTargets(
   sessionKey: string,
-): Promise<{ browserWsUrl: string; pageWsUrl: string; targetId: string | null } | null> {
+): Promise<{ browserWsUrl: string; pageWsUrl: string; targetId: string | null; pages: CdpTargetEntry[] } | null> {
   let res: { ok: boolean; stdout: string };
   try {
     res = await runBrowserCli(["get", "cdp-url"], sessionKey);
@@ -922,6 +947,7 @@ async function resolveLoopbackCdpTargets(
       browserWsUrl: browserUrl.toString(),
       pageWsUrl,
       targetId: preferred.id ?? extractTargetIdFromWsUrl(pageWsUrl),
+      pages,
     };
   } catch {
     return null;

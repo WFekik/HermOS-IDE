@@ -1346,6 +1346,7 @@ export const zh: Record<string, string> = {
   "tool_browser_errors": "浏览器错误",
   "tool_browser_download": "浏览器下载",
   "tool_browser_close": "关闭浏览器",
+  "tool_browser_tabs": "浏览器标签页",
   "tool_lsp_diagnostics": "LSP 诊断",
   "tool_lsp_hover": "LSP 悬停",
   "tool_lsp_definition": "LSP 定义",

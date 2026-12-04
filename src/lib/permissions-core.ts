@@ -195,6 +195,7 @@ export function actionForTool(toolName: string): PermissionAction | null {
     case "browser_press":
     case "browser_close":
     case "browser_download":
+    case "browser_tabs":
     case "browser_click":
     case "browser_hover":
     case "browser_type":

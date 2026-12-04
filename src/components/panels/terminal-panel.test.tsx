@@ -226,7 +226,7 @@ describe("TerminalPanel", () => {
     expect(screen.getByRole("button", { name: "Add custom task" })).toBeDefined();
   });
 
-  it("preserves target workspace localStorage on switch, aborts in-flight command, executes echo via shell, and assigns unique #N tab names", async () => {
+  it("preserves target workspace localStorage on switch, keeps in-flight command running, executes echo via shell, and assigns unique #N tab names", async () => {
     window.localStorage.setItem(
       "hermos:terminal:tabs:ws-b",
       JSON.stringify([
@@ -287,8 +287,59 @@ describe("TerminalPanel", () => {
     rerender(<TerminalPanel />);
 
     expect(await screen.findByText("ws-b-saved-output")).toBeTruthy();
-    expect(capturedSignal?.aborted).toBe(true);
+    expect(capturedSignal?.aborted).toBe(false);
     const savedB = JSON.parse(window.localStorage.getItem("hermos:terminal:tabs:ws-b") || "[]");
     expect(savedB[0].lines.some((l: { text: string }) => l.text === "ws-b-saved-output")).toBe(true);
+  });
+
+  it("keeps the command running and replays buffered output when the panel unmounts mid-command", async () => {
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamController = controller;
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({ type: "start", command: "sleep 1", startedAt: 1 })}\n\n`,
+                ),
+              );
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+    );
+
+    const { unmount } = render(<TerminalPanel />);
+    const input = screen.getByLabelText("terminal_input_aria");
+    fireEvent.change(input, { target: { value: "sleep 1" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+
+    act(() => {
+      streamController?.enqueue(
+        encoder.encode(
+          `data: ${JSON.stringify({ type: "chunk", stream: "stdout", text: "partial output\\n" })}\n\n`,
+        ),
+      );
+    });
+    expect(await screen.findByText(/partial output/)).toBeDefined();
+
+    unmount();
+
+    await act(async () => {
+      streamController?.enqueue(
+        encoder.encode(
+          `data: ${JSON.stringify({ type: "done", ok: true, exitCode: 0, durationMs: 10, command: "sleep 1" })}\n\n`,
+        ),
+      );
+      streamController?.close();
+    });
+
+    render(<TerminalPanel />);
+    expect(await screen.findByText(/partial output/)).toBeDefined();
+    expect(await screen.findByText(/exit 0/)).toBeDefined();
   });
 });

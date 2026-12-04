@@ -1346,6 +1346,7 @@ export const ar: Record<string, string> = {
   "tool_browser_errors": "أخطاء المتصفح",
   "tool_browser_download": "تنزيل عبر المتصفح",
   "tool_browser_close": "إغلاق المتصفح",
+  "tool_browser_tabs": "علامات التبويب للمتصفح",
   "tool_lsp_diagnostics": "تشخيصات LSP",
   "tool_lsp_hover": "تلميح LSP",
   "tool_lsp_definition": "تعريف LSP",

@@ -1346,6 +1346,7 @@ export const ru: Record<string, string> = {
   "tool_browser_errors": "Ошибки браузера",
   "tool_browser_download": "Загрузка в браузере",
   "tool_browser_close": "Закрыть браузер",
+  "tool_browser_tabs": "Вкладки браузера",
   "tool_lsp_diagnostics": "Диагностика LSP",
   "tool_lsp_hover": "Подсказка LSP",
   "tool_lsp_definition": "Определение LSP",

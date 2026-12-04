@@ -71,6 +71,11 @@ const MAX_VISIBLE_LINES = 1000;
 const MAX_PERSISTED_LINES = 200;
 const MAX_PERSISTED_HISTORY = 50;
 
+const inFlightOutputCache = new Map<string, Line[]>();
+const inFlightTabIds = new Set<string>();
+const flightKey = (wsId: string | null | undefined, tabId: string) =>
+  `${wsId ?? "__default__"}::${tabId}`;
+
 function makeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -147,6 +152,16 @@ function loadSavedTabs(
   }
 }
 
+function withCachedOutput(
+  tabs: TerminalTab[],
+  wsId: string | null | undefined,
+): TerminalTab[] {
+  return tabs.map((tab) => {
+    const cached = inFlightOutputCache.get(flightKey(wsId, tab.id));
+    return cached ? { ...tab, lines: cached } : tab;
+  });
+}
+
 export function TerminalPanel() {
   const { t, language } = useTranslation();
   const langKey = language ?? "en";
@@ -157,7 +172,7 @@ export function TerminalPanel() {
   const welcomeText = t("terminal_welcome");
 
   const [tabs, setTabs] = React.useState<TerminalTab[]>(() =>
-    loadSavedTabs(activeWorkspace?.id, defaultShell, welcomeText),
+    withCachedOutput(loadSavedTabs(activeWorkspace?.id, defaultShell, welcomeText), activeWorkspace?.id),
   );
   const [activeTabId, setActiveTabId] = React.useState<string>(
     () => tabs[0]?.id ?? "",
@@ -169,7 +184,20 @@ export function TerminalPanel() {
     Record<string, number | null>
   >({});
   const [busyTabIds, setBusyTabIds] = React.useState<Record<string, boolean>>(
-    {},
+    () => {
+      const initial: Record<string, boolean> = {};
+      const ws = activeWorkspace?.id;
+      for (const key of inFlightTabIds) {
+        const sep = key.lastIndexOf("::");
+        if (sep === -1) continue;
+        const wsPart = key.slice(0, sep);
+        const tabPart = key.slice(sep + 2);
+        if ((wsPart === "__default__" ? undefined : wsPart) === ws) {
+          initial[tabPart] = true;
+        }
+      }
+      return initial;
+    },
   );
   const [detectedTasks, setDetectedTasks] = React.useState<QuickTask[]>([]);
   const [customTasks, setCustomTasks] = React.useState<QuickTask[]>([]);
@@ -200,18 +228,28 @@ export function TerminalPanel() {
   React.useEffect(() => {
     if (prevWsIdRef.current === activeWorkspace?.id) return;
     prevWsIdRef.current = activeWorkspace?.id;
-    for (const ctrl of abortMapRef.current.values()) ctrl.abort();
-    abortMapRef.current.clear();
+    // Keep in-flight commands alive across workspace switches; their streamed
+    // output keeps accumulating in the module cache and is replayed on return.
     setInputByTab({});
     setHistIdxByTab({});
     setBusyTabIds({});
-    const restored = loadSavedTabs(
+    const restored = withCachedOutput(
+      loadSavedTabs(activeWorkspace?.id, defaultShell, welcomeText),
       activeWorkspace?.id,
-      defaultShell,
-      welcomeText,
     );
     restoredTabsRef.current = restored;
     setTabs(restored);
+    const busy: Record<string, boolean> = {};
+    for (const key of inFlightTabIds) {
+      const sep = key.lastIndexOf("::");
+      if (sep === -1) continue;
+      const wsPart = key.slice(0, sep);
+      const tabPart = key.slice(sep + 2);
+      if ((wsPart === "__default__" ? undefined : wsPart) === activeWorkspace?.id) {
+        busy[tabPart] = true;
+      }
+    }
+    setBusyTabIds(busy);
     setActiveTabId(restored[0]?.id ?? "");
   }, [activeWorkspace?.id, defaultShell, welcomeText]);
 
@@ -236,15 +274,6 @@ export function TerminalPanel() {
       // Ignore storage quota errors
     }
   }, [tabs, activeWorkspace?.id]);
-
-  // Abort any in-flight command on unmount
-  React.useEffect(() => {
-    const aborts = abortMapRef.current;
-    return () => {
-      for (const ctrl of aborts.values()) ctrl.abort();
-      aborts.clear();
-    };
-  }, []);
 
   // Discover workspace scripts/commands from the file tree without blind 404 probes
   React.useEffect(() => {
@@ -418,6 +447,9 @@ export function TerminalPanel() {
     }
 
     const requestWsId = activeWorkspace?.id;
+    const flightKeyRef = flightKey(requestWsId, targetTabId);
+    inFlightTabIds.add(flightKeyRef);
+    inFlightOutputCache.set(flightKeyRef, prefixLines);
     setBusyTabIds((prev) => ({ ...prev, [targetTabId]: true }));
     const controller = new AbortController();
     abortMapRef.current.set(targetTabId, controller);
@@ -433,12 +465,16 @@ export function TerminalPanel() {
         cancelAnimationFrame(rafHandle);
         rafHandle = null;
       }
-      if (prevWsIdRef.current !== requestWsId) return;
       const streamedLines: Line[] = lineBuffer.getLines();
       const tail = extraLine ? [...streamedLines, makeLine(extraLine)] : streamedLines;
+      const snapshot = [...prefixLines, ...tail].slice(-MAX_VISIBLE_LINES);
+      // Mirror into the module cache so an unmounted/remounting panel replays
+      // in-flight output instead of losing it.
+      inFlightOutputCache.set(flightKeyRef, snapshot);
+      if (prevWsIdRef.current !== requestWsId) return;
       updateTab(targetTabId, (prev) => ({
         ...prev,
-        lines: [...prefixLines, ...tail].slice(-MAX_VISIBLE_LINES),
+        lines: snapshot,
       }));
     };
 
@@ -520,9 +556,8 @@ export function TerminalPanel() {
       if (abortMapRef.current.get(targetTabId) === controller) {
         abortMapRef.current.delete(targetTabId);
       }
-      if (prevWsIdRef.current === requestWsId) {
-        setBusyTabIds((prev) => ({ ...prev, [targetTabId]: false }));
-      }
+      inFlightTabIds.delete(flightKeyRef);
+      setBusyTabIds((prev) => ({ ...prev, [targetTabId]: false }));
     }
   };
 

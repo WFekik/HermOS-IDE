@@ -471,6 +471,7 @@ describe("Empirical Stress-Test: Browser Tool Return Value Structures", () => {
       "browser_console",
       "browser_errors",
       "browser_download",
+      "browser_tabs",
     ];
 
     for (const toolName of browserTools) {

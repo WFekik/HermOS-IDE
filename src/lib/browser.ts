@@ -1542,7 +1542,10 @@ export async function browserOpen(
     dprBySession.set(key, vp.dpr);
   }
 
-  const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : [])];
+  // Launch on a blank page: without an explicit URL the daemon opens its
+  // default homepage, which then competes with the requested tab for the
+  // screencast/CDP target.
+  const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), "about:blank"];
   const launchRes = await runCli(launchArgs, key);
   if (!launchRes.ok) {
     if (!hadSession) {

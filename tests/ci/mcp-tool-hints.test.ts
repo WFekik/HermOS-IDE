@@ -2,11 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { BUILTIN_TOOLS } from '../../src/lib/ai/tools';
 
 describe('MCP & OpenAI Directory Tool Declarations Integrity (M8ven Compliance)', () => {
-  it('declares all 53 built-in tools', () => {
-    expect(BUILTIN_TOOLS.length).toBe(53);
+  it('declares all 54 built-in tools', () => {
+    expect(BUILTIN_TOOLS.length).toBe(54);
   });
 
-  it('guarantees all 53 tools have explicit boolean hints required by OpenAI and M8ven', () => {
+  it('guarantees all 54 tools have explicit boolean hints required by OpenAI and M8ven', () => {
     for (const tool of BUILTIN_TOOLS) {
       expect(
         typeof tool.readOnlyHint,
@@ -47,6 +47,7 @@ describe('MCP & OpenAI Directory Tool Declarations Integrity (M8ven Compliance)'
       'browser_wait',
       'browser_console',
       'browser_errors',
+      'browser_tabs',
     ];
     for (const name of readOnlyTools) {
       const tool = BUILTIN_TOOLS.find((t) => t.name === name);

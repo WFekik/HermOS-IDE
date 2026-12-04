@@ -1346,6 +1346,7 @@ export const pt: Record<string, string> = {
   "tool_browser_errors": "Erros do navegador",
   "tool_browser_download": "Baixar no navegador",
   "tool_browser_close": "Fechar navegador",
+  "tool_browser_tabs": "Abas do navegador",
   "tool_lsp_diagnostics": "Diagnósticos LSP",
   "tool_lsp_hover": "Hover LSP",
   "tool_lsp_definition": "Definição LSP",

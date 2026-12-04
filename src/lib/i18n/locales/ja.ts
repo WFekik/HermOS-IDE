@@ -1346,6 +1346,7 @@ export const ja: Record<string, string> = {
   "tool_browser_errors": "ブラウザエラー",
   "tool_browser_download": "ブラウザダウンロード",
   "tool_browser_close": "ブラウザを閉じる",
+  "tool_browser_tabs": "ブラウザタブ",
   "tool_lsp_diagnostics": "LSP 診断",
   "tool_lsp_hover": "LSP ホバー",
   "tool_lsp_definition": "LSP 定義",
