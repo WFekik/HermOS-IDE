@@ -17,6 +17,11 @@ Local-first desktop IDE with autonomous subagent execution, native OOXML editing
 - **TypeScript LSP, Git & Workspace Dock**: Added LSP diagnostics/definitions/references/completions, interactive Git stage/commit/pull/push/discard actions, Dock Launcher, unified panel fullscreen toggle, and Media panel.
 - **Local/Offline Mode & Leaner Agent Core**: Added Copilot device auth, keyless local endpoints, offline fallbacks, tighter scope-focused guidance, calibrated turn reasoning, and resilient subagent idle/error handling.
 - **UI & Microsoft Store Pipeline**: Fixed \`ask_question\` scrolling and sticky Submit Answer actions, neutralized stop controls, and added automated Partner Center Store release notes and Azure env validation.
+- **Browser Stability & Native Scrolling**: Bounded live-stream reconnects so a dropping socket can no longer respawn endlessly, removed the competing low/high-quality frame sources, coalesced wheel input for native-feel scrolling, selected the page matching your session URL instead of the browser's default homepage, and added a single safe retry for empty daemon responses.
+- **Import & Document Hardening**: ZIP declared-size checks before inflation, a 5 MB skill upload cap, non-destructive failed skill re-imports, preserved skill enabled state on edit, resolved MCP \`\${VAR}\` env placeholders on agent/reconnect paths, and a cumulative Office media memory budget.
+
+#### Verified end-to-end
+Typecheck, ESLint, \`cargo check\`, 2731 tests (236 files), and the production standalone build + smoke checks are all green.
 
 #### Downloads & Verification
 Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
