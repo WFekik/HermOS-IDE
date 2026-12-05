@@ -5,6 +5,19 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.1.7" || tag === "1.1.7") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Chat Loading Fix**: Resolved the \`Stream request failed (500)\` error in Microsoft Store builds. The packaged server could reference Turbopack's hashed external module for TypeScript without shipping the alias, so agent routes failed before streaming started.
+- **Hardened Desktop Packaging**: External module aliases are now materialized as real files instead of symlinks/junctions, and MSIX packaging refuses to ship a bundle whose server code references a missing module.
+- **Store Updates**: Windows updates are delivered by the Microsoft Store. Close HermOS before installing an update so Windows can replace the running package without error \`0x80073D02\`.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.1.6" || tag === "1.1.6") {
     return `### HermOS IDE ${tag}
 

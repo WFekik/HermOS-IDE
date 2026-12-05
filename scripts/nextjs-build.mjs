@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { materializeHashedExternals } from "./standalone-externals.mjs";
 
 process.env.NODE_ENV = "production";
 
@@ -456,6 +457,14 @@ try {
   bundleAgentBrowserIntoStandalone();
   // [fix: bundle typescript runtime/libs + adm-zip into standalone]
   bundleRuntimeLibsIntoStandalone();
+  // Turbopack aliases externals as junctions under `.next-build/node_modules`;
+  // MSIX packaging drops reparse points, leaving `require("<pkg>-<hash>")`
+  // unresolvable. Replace them with real files and fail if any remain.
+  materializeHashedExternals({
+    standaloneDir: fileURLToPath(
+      new URL("../.next-build/standalone", import.meta.url),
+    ),
+  });
   // [fix: copy public assets into standalone]
   copyPublicIntoStandalone();
   // [fix: copy client static assets into standalone]

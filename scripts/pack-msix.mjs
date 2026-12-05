@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import sharp from 'sharp';
+import { materializeHashedExternals } from './standalone-externals.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -178,7 +179,15 @@ export function prepareStagingDirectory(stagingDir, sources = defaultStagingSour
   }
   const destUp = path.join(stagingDir, '_up_', '.next-build', 'standalone');
   fs.mkdirSync(path.dirname(destUp), { recursive: true });
-  fs.cpSync(sources.standalone, destUp, { recursive: true });
+  // MSIX cannot represent symlinks/junctions; dereference while staging so
+  // MakeAppx receives plain files regardless of how the standalone was built.
+  fs.cpSync(sources.standalone, destUp, { recursive: true, dereference: true });
+  // Repairs a stale standalone and throws before packing if any external
+  // module required by the server bundle is still missing.
+  materializeHashedExternals({
+    standaloneDir: destUp,
+    repoNodeModules: path.join(ROOT_DIR, 'node_modules'),
+  });
 
   return stagingDir;
 }
