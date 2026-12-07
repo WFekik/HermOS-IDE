@@ -1203,8 +1203,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       liveSeqRef.current = sameSession ? Math.max(liveSeqRef.current, seq) : seq;
       liveNullStreakRef.current = 0;
       setSession(polledSession);
-      if (!urlInputFocusedRef.current && polledSession.url !== urlInputRef.current) {
-        setUrlInput(polledSession.url);
+      if (!urlInputFocusedRef.current && !openMut.isPending && polledSession.url !== urlInputRef.current) {
+        if (polledSession.url !== "about:blank" && !polledSession.url.startsWith("edge://")) {
+          setUrlInput(polledSession.url);
+        }
       }
     } else if (prev) {
       if (
@@ -1393,11 +1395,15 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const { mutate: triggerOpenBrowser } = openMut;
   React.useEffect(() => {
     const trimmed = initialUrl?.trim();
-    if (!trimmed || autoOpenedInitialRef.current === trimmed || session || sessionQuery.isLoading) {
+    if (!trimmed || autoOpenedInitialRef.current === trimmed || sessionQuery.isLoading) {
+      return;
+    }
+    const targetUrl = normalizeBrowserUrl(trimmed);
+    if (session && session.url === targetUrl) {
+      autoOpenedInitialRef.current = trimmed;
       return;
     }
     autoOpenedInitialRef.current = trimmed;
-    const targetUrl = normalizeBrowserUrl(trimmed);
     setUrlInput(targetUrl);
     triggerOpenBrowser(targetUrl);
   }, [initialUrl, session, sessionQuery.isLoading, triggerOpenBrowser]);

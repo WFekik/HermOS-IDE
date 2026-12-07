@@ -11,7 +11,7 @@ import {
   computeFittedViewportDimensions,
   projectCursorToViewport,
 } from "./browser-panel";
-import { openBrowser, sendBrowserInput } from "@/components/browser/types";
+import { normalizeBrowserUrl, openBrowser, sendBrowserInput } from "@/components/browser/types";
 import {
   buildKeyboardInputPayload,
   isBrowserFocusAddressBarShortcut,
@@ -1848,5 +1848,67 @@ describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
     expect(ws.sent.some((m) => m.includes('"KeyL"'))).toBe(false);
 
     Object.defineProperty(window, "devicePixelRatio", { value: origDpr, configurable: true });
+  });
+
+  it("normalizes :port shorthands and opens initialUrl localhost:<port> even when stale edge://newtab session exists", async () => {
+    expect(normalizeBrowserUrl(":5173")).toBe("http://localhost:5173");
+    expect(normalizeBrowserUrl(":3001/health")).toBe("http://localhost:3001/health");
+    expect(normalizeBrowserUrl("localhost:5173")).toBe("http://localhost:5173");
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-stale",
+            url: "edge://newtab/",
+            title: "New tab",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      ok: true,
+      session: {
+        id: "s-stale",
+        url: "http://localhost:5173",
+        title: "Local App",
+        createdAt: Date.now(),
+        trust: "trusted-loopback",
+        seq: 2,
+      },
+      title: "Local App",
+      snapshot: "",
+      trust: "trusted-loopback",
+    } as any);
+
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <BrowserPanel sessionKey="tab-local" initialUrl="localhost:5173" />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/open",
+        expect.objectContaining({
+          url: "http://localhost:5173",
+          sessionKey: "tab-local",
+        }),
+        expect.anything(),
+      );
+    });
+    const urlInput = screen.getByLabelText("browser_url") as HTMLInputElement;
+    expect(urlInput.value).toBe("http://localhost:5173");
   });
 });

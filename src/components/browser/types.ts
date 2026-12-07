@@ -476,6 +476,10 @@ export function normalizeBrowserUrl(raw: string): string {
   if (!trimmed) return "";
   // Already has an explicit scheme.
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // Bare port shorthand (e.g. :3000, :5173/app) -> http://localhost:<port>
+  if (/^:\d+(?:\/.*)?$/.test(trimmed)) {
+    return `http://localhost${trimmed}`;
+  }
   // Loopback, local host, or IP with or without port (e.g. localhost:3000, 127.0.0.1:5173, [::1]:8080)
   if (/^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|::1)(?::\d+)?(?:\/.*)?$/i.test(trimmed)) {
     return `http://${trimmed}`;
