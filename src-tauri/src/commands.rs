@@ -272,6 +272,7 @@ pub fn reveal_in_file_manager(path: String) -> Result<(), String> {
 }
 
 const ALLOWLISTED_MSSTORE_PDP_URI: &str = "ms-windows-store://pdp/?productid=9njxknss00wq";
+const ALLOWLISTED_MSSTORE_UPDATES_URI: &str = "ms-windows-store://downloadsandupdates";
 
 fn validate_open_external_url(raw_url: &str, target_os: &str) -> Result<String, String> {
   let trimmed = raw_url.trim();
@@ -286,7 +287,7 @@ fn validate_open_external_url(raw_url: &str, target_os: &str) -> Result<String, 
   }
 
   let lower = trimmed.to_ascii_lowercase();
-  if lower == ALLOWLISTED_MSSTORE_PDP_URI {
+  if lower == ALLOWLISTED_MSSTORE_PDP_URI || lower == ALLOWLISTED_MSSTORE_UPDATES_URI {
     if target_os != "windows" {
       return Err("Microsoft Store URI is only supported on Windows".to_string());
     }
@@ -310,36 +311,101 @@ fn validate_open_external_url(raw_url: &str, target_os: &str) -> Result<String, 
   Ok(trimmed.to_string())
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn build_open_url_command_spec(
   clean_url: &str,
   target_os: &str,
 ) -> Result<(&'static str, Vec<String>), String> {
   match target_os {
-    "windows" => Ok(("explorer.exe", vec![clean_url.to_string()])),
     "macos" => Ok(("open", vec![clean_url.to_string()])),
     "linux" => Ok(("xdg-open", vec![clean_url.to_string()])),
+    "windows" => Err("Windows URLs are opened with ShellExecuteW".to_string()),
     other => Err(format!("Opening external URLs is unsupported on OS: {}", other)),
   }
 }
 
+#[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+extern "system" {
+  fn ShellExecuteW(
+    hwnd: *mut core::ffi::c_void,
+    lpoperation: *const u16,
+    lpfile: *const u16,
+    lpparameters: *const u16,
+    lpdirectory: *const u16,
+    nshowcmd: i32,
+  ) -> *mut core::ffi::c_void;
+}
+
+/// ShellExecuteW reports failure through its return value, unlike spawning
+/// `explorer.exe` (which succeeds even when the protocol handler does
+/// nothing). That difference is what lets the Store fallbacks actually run.
+#[cfg(target_os = "windows")]
+fn open_url_on_windows(url: &str) -> Result<(), String> {
+  use std::os::windows::ffi::OsStrExt;
+
+  let wide: Vec<u16> = std::ffi::OsStr::new(url)
+    .encode_wide()
+    .chain(std::iter::once(0))
+    .collect();
+  // SAFETY: `wide` is a null-terminated UTF-16 string that outlives the call;
+  // all optional pointers are null (default verb, no parameters/directory).
+  let code = unsafe {
+    ShellExecuteW(
+      std::ptr::null_mut(),
+      std::ptr::null(),
+      wide.as_ptr(),
+      std::ptr::null(),
+      std::ptr::null(),
+      1, // SW_SHOWNORMAL
+    )
+  } as isize;
+
+  if shell_execute_succeeded(code) {
+    Ok(())
+  } else {
+    Err(format!("Failed to open URL (ShellExecuteW error {code})"))
+  }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn shell_execute_succeeded(code: isize) -> bool {
+  // ShellExecuteW returns a value <= 32 on failure (see SE_ERR_*).
+  code > 32
+}
+
 /// Tauri command: Open an external URL (https/http/mailto or allowlisted
-/// Microsoft Store PDP URI) using the native OS launcher without a shell.
+/// Microsoft Store URIs) with the native OS launcher, never through a shell.
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
   let os = current_reveal_os();
   let clean_url = validate_open_external_url(&url, os)?;
-  let (program, args) = build_open_url_command_spec(&clean_url, os)?;
-  let mut cmd = Command::new(program);
-  cmd.args(&args);
-  spawn_detached_helper(cmd)
+
+  #[cfg(target_os = "windows")]
+  {
+    open_url_on_windows(&clean_url)
+  }
+
+  #[cfg(not(target_os = "windows"))]
+  {
+    let (program, args) = build_open_url_command_spec(&clean_url, os)?;
+    let mut cmd = Command::new(program);
+    cmd.args(&args);
+    spawn_detached_helper(cmd)
+  }
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn is_msix_package_full_name_result(code: u32) -> bool {
+fn msix_package_state_from_code(code: u32) -> Option<bool> {
   // ERROR_INSUFFICIENT_BUFFER (122) when querying buffer length with null ptr,
   // or ERROR_SUCCESS (0) indicates an active MSIX package identity.
   // APPMODEL_ERROR_NO_PACKAGE (15700) indicates unpackaged Win32 (NSIS/MSI/dev).
-  code == 122 || code == 0
+  // Anything else is inconclusive and must not be reported as legacy.
+  match code {
+    122 | 0 => Some(true),
+    15700 => Some(false),
+    _ => None,
+  }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -348,10 +414,11 @@ fn is_msix_exe_path(path: &Path) -> bool {
   lower.contains("\\windowsapps\\")
 }
 
-/// Tauri command: Returns true when running inside a Windows MSIX package
-/// (Store install), false for unpackaged NSIS/MSI/dev or non-Windows builds.
+/// Tauri command: Some(true) when running inside a Windows MSIX package
+/// (Store install), Some(false) for unpackaged NSIS/MSI/dev or non-Windows
+/// builds, and None when the probe was inconclusive (never report legacy).
 #[tauri::command]
-pub fn is_msix_package() -> bool {
+pub fn is_msix_package() -> Option<bool> {
   #[cfg(target_os = "windows")]
   {
     type GetCurrentPackageFullNameFn = unsafe extern "system" fn(*mut u32, *mut u16) -> u32;
@@ -373,18 +440,21 @@ pub fn is_msix_package() -> bool {
         let func: GetCurrentPackageFullNameFn = unsafe { std::mem::transmute(proc) };
         let mut len: u32 = 0;
         let code = unsafe { func(&mut len as *mut u32, std::ptr::null_mut()) };
-        return is_msix_package_full_name_result(code);
+        if let Some(state) = msix_package_state_from_code(code) {
+          return Some(state);
+        }
       }
     }
 
     std::env::current_exe()
-      .map(|exe| is_msix_exe_path(&exe))
-      .unwrap_or(false)
+      .ok()
+      .map(|exe| Some(is_msix_exe_path(&exe)))
+      .unwrap_or(None)
   }
 
   #[cfg(not(target_os = "windows"))]
   {
-    false
+    Some(false)
   }
 }
 
@@ -484,9 +554,17 @@ mod tests {
         .expect("allowlisted msstore"),
       "ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ"
     );
+    assert_eq!(
+      validate_open_external_url("ms-windows-store://downloadsandupdates", "windows")
+        .expect("allowlisted msstore updates"),
+      "ms-windows-store://downloadsandupdates"
+    );
     assert!(
       validate_open_external_url("ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ", "macos")
         .is_err()
+    );
+    assert!(
+      validate_open_external_url("ms-windows-store://downloadsandupdates", "linux").is_err()
     );
     assert!(validate_open_external_url("ms-windows-store://home", "windows").is_err());
     assert!(
@@ -499,15 +577,7 @@ mod tests {
   }
 
   #[test]
-  fn build_open_url_command_spec_maps_each_desktop_os() {
-    assert_eq!(
-      build_open_url_command_spec("ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ", "windows")
-        .expect("win"),
-      (
-        "explorer.exe",
-        vec!["ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ".to_string()]
-      )
-    );
+  fn build_open_url_command_spec_maps_mac_and_linux() {
     assert_eq!(
       build_open_url_command_spec("https://example.com", "macos").expect("mac"),
       ("open", vec!["https://example.com".to_string()])
@@ -516,13 +586,25 @@ mod tests {
       build_open_url_command_spec("https://example.com", "linux").expect("linux"),
       ("xdg-open", vec!["https://example.com".to_string()])
     );
+    assert!(build_open_url_command_spec("https://example.com", "windows").is_err());
+  }
+
+  #[test]
+  fn shell_execute_succeeded_rejects_error_codes() {
+    assert!(shell_execute_succeeded(33));
+    assert!(shell_execute_succeeded(42));
+    assert!(!shell_execute_succeeded(0));
+    assert!(!shell_execute_succeeded(2));
+    assert!(!shell_execute_succeeded(31));
+    assert!(!shell_execute_succeeded(32));
   }
 
   #[test]
   fn msix_detection_helpers_classify_codes_and_paths() {
-    assert!(is_msix_package_full_name_result(122));
-    assert!(is_msix_package_full_name_result(0));
-    assert!(!is_msix_package_full_name_result(15700));
+    assert_eq!(msix_package_state_from_code(122), Some(true));
+    assert_eq!(msix_package_state_from_code(0), Some(true));
+    assert_eq!(msix_package_state_from_code(15700), Some(false));
+    assert_eq!(msix_package_state_from_code(1168), None);
     assert!(is_msix_exe_path(Path::new(
       r"C:\Program Files\WindowsApps\walidfekik.HermOSIDE_1.1.5.0_x64__abc\app.exe"
     )));

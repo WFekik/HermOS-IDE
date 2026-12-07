@@ -6,6 +6,11 @@ import {
   LANGUAGE_STORAGE_KEY,
   type SupportedLanguage,
 } from '@/lib/i18n';
+import {
+  MSSTORE_PDP_URI,
+  MSSTORE_UPDATES_URI,
+  MSSTORE_URL,
+} from '@/lib/store-links';
 
 /** Synchronous translator for this non-React module (toasts). Reads the
  * stored UI language; unknown/missing locale chunks fall back to English
@@ -65,8 +70,7 @@ const RELEASE_REPO = "https://github.com/WFekik/HermOS-IDE";
  * delivered by the Store client, not the Tauri updater (no Windows updater
  * artifacts are published anymore). Also the migration target for legacy
  * NSIS/MSI installs. */
-export const MSSTORE_URL = "https://apps.microsoft.com/detail/9NJXKNSS00WQ";
-export const MSSTORE_PDP_URI = "ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ";
+export { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI, MSSTORE_URL };
 
 /** True when running as a desktop app on a Store-distributed platform
  * (Windows). Such builds never use the Tauri updater: availability is
@@ -80,24 +84,123 @@ export function isStoreDistributed(): boolean {
 }
 
 /** True when the Windows desktop app is running with MSIX package identity
- * (Microsoft Store install) rather than a legacy NSIS/MSI install. */
-export async function isMsixPackage(): Promise<boolean> {
+ * (Microsoft Store install), false for a legacy NSIS/MSI install, and null
+ * when the probe failed (old backend, IPC hiccup). Callers must treat null as
+ * unknown — never as legacy, or Store builds would be offered a migration. */
+export async function isMsixPackage(): Promise<boolean | null> {
   if (!isStoreDistributed()) return false;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const res = await invoke<unknown>("is_msix_package");
-    return res === true;
+    return typeof res === "boolean" ? res : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-/** Open the Microsoft Store listing via native ms-windows-store:// protocol
- * first, falling back to the HTTPS web listing if unavailable. */
-export async function openMicrosoftStorePage(): Promise<boolean> {
+export const MSSTORE_UPDATE_FAILED_EVENT = "msstore-update-failed";
+
+export type StoreUpdateStartStatus =
+  | "started"
+  | "no-update"
+  | "not-packaged"
+  | "unavailable";
+
+export interface StoreUpdateStartResult {
+  status: StoreUpdateStartStatus;
+  message?: string;
+}
+
+const STORE_UPDATE_STATUSES: ReadonlySet<string> = new Set([
+  "started",
+  "no-update",
+  "not-packaged",
+  "unavailable",
+]);
+
+function parseStoreUpdateResult(value: unknown): StoreUpdateStartResult | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as { status?: unknown; message?: unknown };
+  if (typeof record.status !== "string" || !STORE_UPDATE_STATUSES.has(record.status)) {
+    return null;
+  }
+  return {
+    status: record.status as StoreUpdateStartStatus,
+    message: typeof record.message === "string" ? record.message : undefined,
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Microsoft Store request timed out")),
+      timeoutMs,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Ask the packaged app to hand the update to Microsoft Store. StoreContext
+ * performs a real update check and queues download/install, instead of only
+ * opening a product page that says "Installed". Transient failures are
+ * retried; `unavailable` lets the caller fall back to the Store updates page.
+ */
+export async function startMicrosoftStoreUpdate(): Promise<StoreUpdateStartResult> {
+  if (!isStoreDistributed()) return { status: "not-packaged" };
+
+  const MAX_ATTEMPTS = 3;
+  let lastMessage = "";
+  let invoke: typeof import("@tauri-apps/api/core").invoke;
+  try {
+    ({ invoke } = await import("@tauri-apps/api/core"));
+  } catch (error) {
+    return {
+      status: "unavailable",
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const raw = await withTimeout(invoke<unknown>("start_msstore_update"), 24000);
+      const result = parseStoreUpdateResult(raw);
+      if (result && (result.status !== "unavailable" || attempt === MAX_ATTEMPTS)) {
+        return result;
+      }
+      lastMessage = result?.message ?? "Malformed Microsoft Store update response";
+    } catch (error) {
+      lastMessage = error instanceof Error ? error.message : String(error);
+    }
+    if (attempt < MAX_ATTEMPTS) await sleep(600 * attempt);
+  }
+
+  return { status: "unavailable", message: lastMessage || undefined };
+}
+
+/** Open the Microsoft Store via the native ms-windows-store:// protocol first,
+ * falling back to the HTTPS web listing if unavailable. `updates` targets the
+ * Downloads & updates page, which immediately re-checks installed apps. */
+export async function openMicrosoftStorePage(
+  target: "product" | "updates" = "product",
+): Promise<boolean> {
+  const nativeUri = target === "updates" ? MSSTORE_UPDATES_URI : MSSTORE_PDP_URI;
   try {
     const { openExternalUrl } = await import("@/lib/open-external");
-    if (await openExternalUrl(MSSTORE_PDP_URI)) return true;
+    if (await openExternalUrl(nativeUri)) return true;
     return await openExternalUrl(MSSTORE_URL);
   } catch {
     return false;
@@ -400,20 +503,30 @@ export async function checkForUpdates(
     return { status: "up-to-date", currentVersion: data?.version || currentVersion };
   };
   const queryRemoteFallback = async (source?: "msstore"): Promise<UpdateCheckResult | null> => {
-    try {
-      const endpoint =
-        source === "msstore"
-          ? "/api/version?checkRemote=true&source=msstore"
-          : "/api/version?checkRemote=true";
-      const res = await fetch(endpoint, {
-        signal: versionCheckSignal(),
-      });
-      if (!res.ok) return null;
-      return parseVersionPayload(await res.json());
-    } catch {
-      // ignore
+    const endpoint =
+      source === "msstore"
+        ? "/api/version?checkRemote=true&source=msstore"
+        : "/api/version?checkRemote=true";
+    const MAX_ATTEMPTS = 3;
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const res = await fetch(endpoint, {
+          signal: versionCheckSignal(),
+        });
+        if (res.ok) return parseVersionPayload(await res.json());
+        // 4xx is a definitive answer for GitHub. A rejected Store request
+        // cannot be read as "up-to-date", so it keeps retrying and ends as
+        // an error the UI can act on.
+        if (res.status < 500 && source !== "msstore") return null;
+      } catch {
+        // Network/timeout — retry with a short backoff.
+      }
+      if (attempt < MAX_ATTEMPTS) await sleep(500 * attempt);
     }
-    return null;
+    return source === "msstore"
+      ? { status: "error", message: tx("update_store_check_failed") }
+      : null;
   };
 
   if (isStoreDistributed()) {
@@ -422,7 +535,15 @@ export async function checkForUpdates(
     const remote = await queryRemoteFallback("msstore");
     if (remote?.status === "available") {
       if (autoInstall) {
-        await openMicrosoftStorePage();
+        // Let the Store package update itself rather than only opening the
+        // product page (which cannot install an update). Any failure falls
+        // back to the Store pages the user can act on.
+        const started = await startMicrosoftStoreUpdate();
+        if (started.status !== "started") {
+          await openMicrosoftStorePage(
+            started.status === "not-packaged" ? "product" : "updates",
+          );
+        }
       }
       return { ...remote, releaseUrl: MSSTORE_URL, source: "msstore" };
     }

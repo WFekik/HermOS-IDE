@@ -4,8 +4,13 @@
  * and web browser mode (window.open with noopener/noreferrer).
  */
 
-export const MSSTORE_PDP_URI = "ms-windows-store://pdp/?ProductId=9NJXKNSS00WQ";
-const ALLOWLISTED_STORE_URI_LOWER = MSSTORE_PDP_URI.toLowerCase();
+import { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI } from "@/lib/store-links";
+
+export { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI };
+
+const ALLOWLISTED_STORE_URIS = new Set(
+  [MSSTORE_PDP_URI, MSSTORE_UPDATES_URI].map((uri) => uri.toLowerCase()),
+);
 
 export function isAllowedUrlScheme(url: string): boolean {
   if (!url || typeof url !== "string") return false;
@@ -15,7 +20,7 @@ export function isAllowedUrlScheme(url: string): boolean {
     trimmed.startsWith("http://") ||
     trimmed.startsWith("https://") ||
     trimmed.startsWith("mailto:") ||
-    trimmed === ALLOWLISTED_STORE_URI_LOWER
+    ALLOWLISTED_STORE_URIS.has(trimmed)
   );
 }
 
@@ -55,7 +60,7 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
       console.warn("[openExternalUrl] API open failed, falling back to window.open", e);
     }
 
-    if (trimmed.toLowerCase() === ALLOWLISTED_STORE_URI_LOWER) {
+    if (ALLOWLISTED_STORE_URIS.has(trimmed.toLowerCase())) {
       return false;
     }
   }

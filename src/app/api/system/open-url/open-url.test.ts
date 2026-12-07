@@ -80,6 +80,19 @@ describe("POST /api/system/open-url", () => {
     expect(body.ok).toBe(true);
   });
 
+  it("allows the allowlisted Microsoft Store updates URI", async () => {
+    const req = new NextRequest("http://127.0.0.1:3000/api/system/open-url", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "ms-windows-store://downloadsandupdates" }),
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+  });
+
   it("rejects arbitrary non-allowlisted ms-windows-store URIs", async () => {
     const req = new NextRequest("http://127.0.0.1:3000/api/system/open-url", {
       method: "POST",

@@ -30,6 +30,8 @@ const DEVCENTER_BASE = "https://manage.devcenter.microsoft.com/v1.0/my";
 const TAG_REGEX = /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 const SUBMISSION_POLL_INTERVAL_MS = 30_000;
 const SUBMISSION_POLL_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_SCREENSHOTS_DIR = path.join(ROOT_DIR, "msstore", "screenshots");
+const MAX_DESKTOP_SCREENSHOTS = 10;
 
 export function validateConfig(env = process.env) {
   const tag = env.RELEASE_TAG;
@@ -157,9 +159,105 @@ export function applyReleaseNotes(
   return updated;
 }
 
-export function buildZipBundle(msixPath, outPath) {
+export function collectScreenshots(dir = DEFAULT_SCREENSHOTS_DIR) {
+  if (!fs.existsSync(dir)) return [];
+  const entries = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".png"))
+    .sort((a, b) => a.name.localeCompare(b.name, "en"));
+
+  return entries.map((entry) => {
+    const cleanTitle = entry.name
+      .replace(/\.png$/i, "")
+      .replace(/^\d+[-_]?/, "")
+      .replace(/[-_]+/g, " ")
+      .trim();
+    return {
+      fileName: `screenshots/${entry.name}`,
+      fullPath: path.join(dir, entry.name),
+      description: cleanTitle ? `HermOS IDE — ${cleanTitle}` : "HermOS IDE screenshot",
+    };
+  });
+}
+
+/**
+ * Stage repository PNG screenshots into English Partner Center listings as
+ * `PendingUpload` (`imageType: "Screenshot"`), skipping files already present
+ * and respecting Microsoft Store's 10-desktop-screenshot cap.
+ * Returns the deduplicated list of screenshot files that must be added to the ZIP.
+ */
+export function applyScreenshots(
+  submission,
+  screenshots,
+  { maxScreenshots = MAX_DESKTOP_SCREENSHOTS } = {},
+) {
+  if (!Array.isArray(screenshots) || screenshots.length === 0) return [];
+  const listings = pick(submission, "listings");
+  if (!listings || typeof listings !== "object" || Array.isArray(listings)) {
+    return [];
+  }
+
+  const locales = Object.keys(listings);
+  if (locales.length === 0) return [];
+
+  const englishLocales = locales.filter((loc) => /^en(?:[-_]|$)/i.test(loc));
+  const targets = englishLocales.length > 0 ? englishLocales : locales;
+
+  const filesToUpload = new Map();
+  for (const locale of targets) {
+    const entry = listings[locale];
+    const baseListing = pick(entry, "baseListing");
+    if (!baseListing || typeof baseListing !== "object") continue;
+
+    const imagesKey = findKey(baseListing, "images") ?? "images";
+    if (!Array.isArray(baseListing[imagesKey])) {
+      baseListing[imagesKey] = [];
+    }
+    const images = baseListing[imagesKey];
+
+    const isActiveScreenshot = (img) =>
+      String(pick(img, "imageType") || "").toLowerCase() === "screenshot" &&
+      String(pick(img, "fileStatus") || "").toLowerCase() !== "pendingdelete";
+
+    let activeCount = images.filter(isActiveScreenshot).length;
+    const existingNames = new Set(
+      images
+        .filter((img) => String(pick(img, "fileStatus") || "").toLowerCase() !== "pendingdelete")
+        .map((img) => String(pick(img, "fileName") || "").replace(/\\/g, "/").toLowerCase()),
+    );
+
+    for (const shot of screenshots) {
+      const normalized = shot.fileName.replace(/\\/g, "/").toLowerCase();
+      if (existingNames.has(normalized)) continue;
+      if (activeCount >= maxScreenshots) {
+        console.warn(
+          `[msstore] Skipping screenshot ${shot.fileName} for ${locale}: Store limit of ${maxScreenshots} screenshots reached.`,
+        );
+        break;
+      }
+      images.push({
+        fileName: shot.fileName,
+        fileStatus: "PendingUpload",
+        imageType: "Screenshot",
+        description: shot.description,
+      });
+      existingNames.add(normalized);
+      activeCount++;
+      filesToUpload.set(normalized, shot);
+    }
+  }
+
+  return Array.from(filesToUpload.values());
+}
+
+export function buildZipBundle(msixPath, outPath, extraFiles = []) {
   const zip = new AdmZip();
   zip.addLocalFile(msixPath);
+  for (const file of extraFiles) {
+    const normalized = String(file.fileName || path.basename(file.fullPath)).replace(/\\/g, "/");
+    const zipDir = path.posix.dirname(normalized);
+    zip.addLocalFile(file.fullPath, zipDir === "." ? "" : zipDir);
+  }
   zip.writeZip(outPath);
   return outPath;
 }
@@ -297,13 +395,19 @@ async function main() {
   const notesApplied = applyReleaseNotes(submission, storeNotes, {
     isFirstSubmission: !lastPublishedId,
   });
+  const screenshots = collectScreenshots();
+  const screenshotsToUpload = applyScreenshots(submission, screenshots);
   await devCenterApi(token, "PUT", `/applications/${appId}/submissions/${submissionId}`, submission);
   console.log(
     `[msstore] Draft ${submissionId} updated with package ${msixName}` +
-      (notesApplied ? ` and release notes (${storeNotes.length} chars).` : "."),
+      (notesApplied ? ` and release notes (${storeNotes.length} chars)` : "") +
+      (screenshotsToUpload.length > 0
+        ? ` and ${screenshotsToUpload.length} screenshot(s)`
+        : "") +
+      ".",
   );
 
-  buildZipBundle(msixPath, bundlePath);
+  buildZipBundle(msixPath, bundlePath, screenshotsToUpload);
   console.log(`[msstore] Uploading package bundle (${(fs.statSync(bundlePath).size / 1024 / 1024).toFixed(1)} MB)...`);
   await uploadBundle(fileUploadUrl, bundlePath);
   fs.rmSync(bundlePath, { force: true });

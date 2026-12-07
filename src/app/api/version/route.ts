@@ -1,12 +1,11 @@
 import { NextRequest } from "next/server";
 import { getAppInfo, isNewerVersion, parseSemver } from "@/lib/version";
-import { ok, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
+import { ok, apiError, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
 import { withRateLimit } from "@/lib/rate-limit";
+import { MSSTORE_PRODUCT_ID, MSSTORE_URL } from "@/lib/store-links";
 
 export const dynamic = "force-dynamic";
 
-const MSSTORE_PRODUCT_ID = "9NJXKNSS00WQ";
-const MSSTORE_URL = `https://apps.microsoft.com/detail/${MSSTORE_PRODUCT_ID}`;
 const STOREEDGE_PRODUCT_URL = `https://storeedgefd.dsx.mp.microsoft.com/v9.0/products/${MSSTORE_PRODUCT_ID}?market=US&locale=en-us`;
 const DISPLAYCATALOG_PRODUCT_URL = `https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=${MSSTORE_PRODUCT_ID}&market=US&languages=en-us&fieldsTemplate=Details`;
 
@@ -220,19 +219,25 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
         (await fetchStoreCatalogVersion(STOREEDGE_PRODUCT_URL)) ??
         (await fetchStoreCatalogVersion(DISPLAYCATALOG_PRODUCT_URL));
 
-      if (storeInfo) {
-        updateInfo = {
-          latestVersion: storeInfo.version,
-          hasUpdate: isNewerStoreVersion(appInfo.version, storeInfo.version),
-          releaseName: storeInfo.title
-            ? `${storeInfo.title} v${storeInfo.version}`
-            : `v${storeInfo.version}`,
-          releaseNotes: storeInfo.releaseNotes || "",
-          publishedAt: storeInfo.publishedAt,
-          releaseUrl: MSSTORE_URL,
-          source: "msstore",
-        };
+      if (!storeInfo) {
+        // An outage must never masquerade as "up-to-date": the client retries
+        // 5xx and then surfaces a failed check with a Store fallback.
+        return apiError("Microsoft Store catalog is unavailable.", 503, {
+          code: "STORE_CATALOG_UNAVAILABLE",
+        });
       }
+
+      updateInfo = {
+        latestVersion: storeInfo.version,
+        hasUpdate: isNewerStoreVersion(appInfo.version, storeInfo.version),
+        releaseName: storeInfo.title
+          ? `${storeInfo.title} v${storeInfo.version}`
+          : `v${storeInfo.version}`,
+        releaseNotes: storeInfo.releaseNotes || "",
+        publishedAt: storeInfo.publishedAt,
+        releaseUrl: MSSTORE_URL,
+        source: "msstore",
+      };
     } else {
       try {
         const res = await fetch(`${appInfo.releasesApiUrl}/latest`, {

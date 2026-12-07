@@ -7,6 +7,7 @@ import { randomUUID } from "crypto";
 import { SCREENSHOT_DIR, APP_DATA_DIR, safeUserId } from "@/lib/paths";
 import { checkUrlHost } from "@/lib/ssrf";
 import { classifyBrowserTrust, type BrowserTrustTier } from "@/lib/browser-trust";
+import { isBrowserInternalPageUrl } from "@/lib/browser-targets";
 import { EventEmitter } from "events";
 
 const browserGlobal = globalThis as typeof globalThis & {
@@ -963,6 +964,51 @@ function getBrowserProfileDir(sessionKey: string): string {
   return path.join(APP_DATA_DIR, "browser-profiles", safeUserId(sessionKey));
 }
 
+export function buildBrowserLaunchArgs(opts: {
+  sessionKey: string;
+  launchDpr?: number;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): string[] {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const rawLaunchArgs = (env.AGENT_BROWSER_ARGS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!rawLaunchArgs.some((a) => a.includes("AutomationControlled"))) {
+    rawLaunchArgs.push("--disable-blink-features=AutomationControlled");
+  }
+  if (platform === "win32" && !rawLaunchArgs.some((a) => a === "--do-not-de-elevate")) {
+    // An elevated Chromium otherwise relaunches unelevated and the initial
+    // process exits before agent-browser can read DevToolsActivePort.
+    rawLaunchArgs.push("--do-not-de-elevate");
+  }
+  if (
+    opts.sessionKey !== "runtime" &&
+    !rawLaunchArgs.some((a) => a.startsWith("--force-device-scale-factor"))
+  ) {
+    const dpr =
+      typeof opts.launchDpr === "number" && Number.isFinite(opts.launchDpr)
+        ? Math.max(1, Math.min(3, Number(opts.launchDpr.toFixed(2))))
+        : 2;
+    rawLaunchArgs.push(`--force-device-scale-factor=${dpr}`);
+  }
+  if (opts.sessionKey !== "runtime" && !rawLaunchArgs.some((a) => a.includes("msDownloadsHub"))) {
+    // Suppress Edge's automatic edge://downloads-hub/ tab hijack on download.
+    rawLaunchArgs.push("--disable-features=msDownloadsHub");
+  }
+  if (opts.sessionKey !== "runtime") {
+    if (!rawLaunchArgs.includes("--no-first-run")) {
+      rawLaunchArgs.push("--no-first-run");
+    }
+    if (!rawLaunchArgs.includes("--no-default-browser-check")) {
+      rawLaunchArgs.push("--no-default-browser-check");
+    }
+  }
+  return rawLaunchArgs;
+}
+
 function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.ProcessEnv {
   const noProxyParts = (process.env.NO_PROXY || process.env.no_proxy || "")
     .split(",")
@@ -973,30 +1019,7 @@ function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.Proce
   }
   const noProxy = noProxyParts.join(",");
   const resolvedRuntime = resolveBrowserExecutablePath();
-  const rawLaunchArgs = (process.env.AGENT_BROWSER_ARGS || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (!rawLaunchArgs.some((a) => a.includes("AutomationControlled"))) {
-    rawLaunchArgs.push("--disable-blink-features=AutomationControlled");
-  }
-  if (
-    sessionKey !== "runtime" &&
-    !rawLaunchArgs.some((a) => a.startsWith("--force-device-scale-factor"))
-  ) {
-    const dpr =
-      typeof launchDpr === "number" && Number.isFinite(launchDpr)
-        ? Math.max(1, Math.min(3, Number(launchDpr.toFixed(2))))
-        : 2;
-    rawLaunchArgs.push(`--force-device-scale-factor=${dpr}`);
-  }
-  if (
-    sessionKey !== "runtime" &&
-    !rawLaunchArgs.some((a) => a.includes("msDownloadsHub"))
-  ) {
-    // Suppress Edge's automatic edge://downloads-hub/ tab hijack on download.
-    rawLaunchArgs.push("--disable-features=msDownloadsHub");
-  }
+  const rawLaunchArgs = buildBrowserLaunchArgs({ sessionKey, launchDpr });
   return {
     ...process.env,
     NODE_ENV: process.env.NODE_ENV ?? "development",
@@ -1373,9 +1396,50 @@ async function getUrl(sessionKey = "default"): Promise<string> {
   return r.stdout.trim();
 }
 
-async function inspectCurrentUrlSsrf(key: string): Promise<{ blocked: string | null; url: string }> {
-  const entryOwner = sessions.get(key)?.id;
-  const currentUrl = await getUrl(key);
+/**
+ * Re-navigate a session back to the page it was working on.
+ *
+ * When the browser process dies the automation daemon relaunches it and binds
+ * the session to whichever tab is active. Edge opens its new-tab page (MSN
+ * feed) on that relaunch, so the session silently moves off the user's page
+ * and every later command acts on the browser's start page instead.
+ */
+async function restoreSessionTarget(
+  key: string,
+  owner: BrowserSession | undefined,
+  intended?: string,
+): Promise<string | null> {
+  const target = (intended ?? owner?.url ?? "").trim();
+  if (!target || isBrowserInternalPageUrl(target)) return null;
+  if (await checkUrlHost(target)) return null;
+  const res = await runCli(["open", target], key);
+  if (!res.ok) return null;
+  if (owner && sessions.get(key) !== owner) return null;
+  await runCli(["wait", "--load", "domcontentloaded"], key);
+  return target;
+}
+
+/** Re-bind the session to its page when the browser dropped the tab binding. */
+async function ensureSessionTarget(key: string): Promise<void> {
+  const owner = sessions.get(key);
+  if (!owner) return;
+  if (!owner.url || isBrowserInternalPageUrl(owner.url)) return;
+  const live = await getUrl(key);
+  if (!live || !isBrowserInternalPageUrl(live)) return;
+  await restoreSessionTarget(key, owner);
+}
+
+async function inspectCurrentUrlSsrf(
+  key: string,
+  intendedUrl?: string,
+): Promise<{ blocked: string | null; url: string }> {
+  const owner = sessions.get(key);
+  const entryOwner = owner?.id;
+  let currentUrl = await getUrl(key);
+  if (isBrowserInternalPageUrl(currentUrl)) {
+    const restored = await restoreSessionTarget(key, owner, intendedUrl ?? owner?.url);
+    if (restored) currentUrl = restored;
+  }
   if (!currentUrl || currentUrl === "about:blank") return { blocked: null, url: currentUrl };
   const blocked = await checkUrlHost(currentUrl);
   if (blocked) {
@@ -1414,10 +1478,24 @@ export async function syncSessionState(
 ): Promise<{ blocked: string | null; url: string; title: string }> {
   const s = sessions.get(key);
   if (!s) return { blocked: null, url: "", title: "" };
-  const [url, title] =
+  const [liveUrl, liveTitle] =
     hint && typeof hint.url === "string"
       ? [hint.url, typeof hint.title === "string" ? hint.title : await getTitle(key)]
       : await Promise.all([getUrl(key), getTitle(key)]);
+  // A relaunched browser hands the session its new-tab page; the session has
+  // to stay bound to the page it was working on.
+  let url = liveUrl;
+  let title = liveTitle;
+  if (isBrowserInternalPageUrl(liveUrl)) {
+    const restored = hint ? null : await restoreSessionTarget(key, s);
+    if (restored) {
+      url = restored;
+      title = await getTitle(key);
+    } else {
+      url = s.url;
+      title = s.title;
+    }
+  }
   if (url && url !== "about:blank") {
     const blocked = await checkUrlHost(url);
     if (blocked) {
@@ -1527,9 +1605,14 @@ export async function browserOpen(
   if (typeof url !== "string" || url.length > MAX_URL_LEN) {
     return err(`Invalid URL. Must be ≤${MAX_URL_LEN} chars.`);
   }
-  const blocked = await checkUrlHost(url);
+  const trimmedUrl = url.trim();
+  const normalizedUrl =
+    /^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::\d+)?(?:\/.*)?$/i.test(trimmedUrl)
+      ? `http://${trimmedUrl}`
+      : trimmedUrl;
+  const blocked = await checkUrlHost(normalizedUrl);
   if (blocked) return err(blocked);
-  const requestedTrust = classifyBrowserTrust(url).tier;
+  const requestedTrust = classifyBrowserTrust(normalizedUrl).tier;
   const vp = normalizeViewport(opts?.viewport);
   const hadSession = sessions.has(key);
   if (!hadSession) {
@@ -1542,47 +1625,71 @@ export async function browserOpen(
     dprBySession.set(key, vp.dpr);
   }
 
-  // Launch on a blank page: without an explicit URL the daemon opens its
-  // default homepage, which then competes with the requested tab for the
-  // screencast/CDP target.
-  const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), "about:blank"];
-  const launchRes = await runCli(launchArgs, key);
-  if (!launchRes.ok) {
+  if (!hadSession) {
+    // Launch on a blank page: without an explicit URL the daemon opens its
+    // default homepage, which then competes with the requested tab for the
+    // screencast/CDP target.
+    const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), "about:blank"];
+    const launchRes = await runCli(launchArgs, key);
+    if (!launchRes.ok) {
+      dprBySession.delete(key);
+      viewportBySession.delete(key);
+      const rt = getBrowserRuntimeStatus();
+      if (!rt.ready) {
+        return err(
+          "No integrated Chromium runtime found. Click 'Provision Integrated Browser' in the Browser panel to install it.",
+        );
+      }
+      return err(launchRes.error || `Failed to launch browser for ${normalizedUrl}.`);
+    }
+    await installNetworkGuards(key, requestedTrust === "public");
+    viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
+    try {
+      await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
+    } catch {
+      /* best-effort HiDPI viewport */
+    }
+  } else {
+    await installNetworkGuards(key, requestedTrust === "public");
+    if (opts?.viewport?.deviceScaleFactor !== undefined) {
+      viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
+      try {
+        await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
+      } catch {
+        /* best-effort HiDPI viewport */
+      }
+    }
+  }
+
+  const isLoopbackUrl = /^https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+    normalizedUrl,
+  );
+  const openArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), normalizedUrl];
+  let openRes = await runCli(openArgs, key);
+  if (isLoopbackUrl) {
+    for (let retry = 0; retry < 2 && !openRes.ok; retry++) {
+      const msg = openRes.error || "";
+      if (!/ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(msg)) break;
+      await new Promise((r) => setTimeout(r, 400 * (retry + 1)));
+      openRes = await runCli(openArgs, key);
+    }
+  }
+  if (!openRes.ok) {
     if (!hadSession) {
       dprBySession.delete(key);
       viewportBySession.delete(key);
+      void runCli(["close"], key).catch(() => {});
     }
-    const rt = getBrowserRuntimeStatus();
-    if (!rt.ready) {
-      return err(
-        "No integrated Chromium runtime found. Click 'Provision Integrated Browser' in the Browser panel to install it.",
-      );
-    }
-    return err(launchRes.error || `Failed to launch browser for ${url}.`);
-  }
-  await installNetworkGuards(key, requestedTrust === "public");
-  viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
-  try {
-    await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
-  } catch {
-    /* best-effort HiDPI viewport */
-  }
-
-  const openRes = await runCli(
-    ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), url],
-    key,
-  );
-  if (!openRes.ok) {
-    return err(openRes.error || `Failed to open ${url}.`);
+    return err(openRes.error || `Failed to open ${normalizedUrl}.`);
   }
   await runCli(["wait", "--load", "domcontentloaded"], key);
 
-  const postNav = await inspectCurrentUrlSsrf(key);
+  const postNav = await inspectCurrentUrlSsrf(key, normalizedUrl);
   if (postNav.blocked) {
     return err(postNav.blocked);
   }
 
-  const finalUrl = postNav.url && postNav.url !== "about:blank" ? postNav.url : url;
+  const finalUrl = postNav.url && postNav.url !== "about:blank" ? postNav.url : normalizedUrl;
   const finalTrust = classifyBrowserTrust(finalUrl).tier;
   if (finalTrust !== requestedTrust) {
     await resetNetworkGuards(key, finalTrust === "public");
@@ -1776,6 +1883,7 @@ export async function browserClick(
   if (!target.ok) return err(target.error);
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
 
   const point = await resolveElementCenter(key, target.selector);
   emitBrowserCursor(key, { action: "move", ...point, label: refOrSelector });
@@ -1818,6 +1926,7 @@ export async function browserType(
   }
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
 
   const point = await resolveElementCenter(key, target.selector);
   emitBrowserCursor(key, { action: "move", ...point, label: refOrSelector });
@@ -1874,6 +1983,7 @@ export async function browserPress(
   }
   if (!sessions.has(sKey)) return err("No active browser session.");
   touchSession(sKey);
+  await ensureSessionTarget(sKey);
   const cliKey = k.replace(/\bCtrl\+/g, "Control+");
   const r = await runCli(["press", cliKey], sKey);
   if (!r.ok) return err(r.error || `Failed to press ${k}.`);
@@ -1977,6 +2087,7 @@ export async function browserScroll(
   pruneStaleSessions();
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
 
   if (opts?.toElement) {
     const target = parseTargetSelector(opts.toElement);
@@ -2048,6 +2159,7 @@ export async function browserHover(
   if (!target.ok) return err(target.error);
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
 
   const point = await resolveElementCenter(key, target.selector);
   emitBrowserCursor(key, { action: "move", ...point, label: refOrSelector });
@@ -2084,6 +2196,7 @@ export async function browserSelect(
   }
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
 
   const point = await resolveElementCenter(key, target.selector);
   emitBrowserCursor(key, { action: "move", ...point, label: refOrSelector });
@@ -2119,6 +2232,7 @@ export async function browserWait(
   pruneStaleSessions();
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
 
   let waitArgs: string[];
   if (opts.selector) {
@@ -2157,6 +2271,7 @@ export async function browserReload(
   pruneStaleSessions();
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
   const r = await runCli(["reload"], key);
   if (!r.ok) return err(r.error || "Failed to reload page.");
   await runCli(["wait", "--load", "domcontentloaded"], key);
@@ -2176,6 +2291,7 @@ export async function browserConsole(
   pruneStaleSessions();
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
   const r = await runCli(["console", ...(opts?.clear ? ["--clear"] : [])], key);
   if (!r.ok) return err(r.error || "Failed to fetch console output.");
   return { ok: true, output: r.stdout.trim() };
@@ -2190,6 +2306,7 @@ export async function browserErrors(
   pruneStaleSessions();
   if (!sessions.has(key)) return err("No active browser session.");
   touchSession(key);
+  await ensureSessionTarget(key);
   const r = await runCli(["errors", ...(opts?.clear ? ["--clear"] : [])], key);
   if (!r.ok) return err(r.error || "Failed to fetch page errors.");
   return { ok: true, output: r.stdout.trim() };

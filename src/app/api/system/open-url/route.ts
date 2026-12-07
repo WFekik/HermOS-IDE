@@ -4,6 +4,11 @@ import { withRateLimit } from "@/lib/rate-limit";
 import { withErrorHandler, parseJson, ok, apiError, unauthorized } from "@/app/api/_lib/helpers";
 import { spawn } from "child_process";
 import os from "os";
+import { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI } from "@/lib/store-links";
+
+const ALLOWLISTED_STORE_URIS = new Set(
+  [MSSTORE_PDP_URI, MSSTORE_UPDATES_URI].map((uri) => uri.toLowerCase()),
+);
 
 export const dynamic = "force-dynamic";
 
@@ -42,15 +47,14 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   }
 
   const protocol = parsedUrl.protocol.toLowerCase();
-  const isAllowlistedStoreUri =
-    rawUrl.toLowerCase() === "ms-windows-store://pdp/?productid=9njxknss00wq";
+  const isAllowlistedStoreUri = ALLOWLISTED_STORE_URIS.has(rawUrl.toLowerCase());
   if (
     protocol !== "http:" &&
     protocol !== "https:" &&
     protocol !== "mailto:" &&
     !isAllowlistedStoreUri
   ) {
-    return apiError("Disallowed URL scheme. Only http, https, mailto, and the Microsoft Store PDP URI are supported.", 400);
+    return apiError("Disallowed URL scheme. Only http, https, mailto, and allowlisted Microsoft Store URIs are supported.", 400);
   }
 
   const platform = os.platform();

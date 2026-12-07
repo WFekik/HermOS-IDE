@@ -6,6 +6,7 @@ import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp,
 import { Button } from "@/components/ui/button";
 import { MessageRenderer, cleanUserMessageContent, MarkdownContent } from "@/components/ide/message-renderer";
 import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
+import { isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
 import { Composer } from "@/components/ide/composer";
 import { EmptyState } from "@/components/ide/empty-state";
 import { useAppStore, isPendingConversationId, hasRealAssistantResponseAfter } from "@/stores/app-store";
@@ -21,13 +22,6 @@ import type { AttachmentDTO, AgentMode, ProviderId } from "@/lib/types";
 import type { UIMessage } from "@/stores/app-store";
 import { cn } from "@/lib/utils";
 import { conversationWidthClass } from "@/lib/color-theme";
-
-const INTERNAL_BG_CMD_PREFIX_RE =
-  /^\[System:\s*Background command finished\]|^\[Background command completed:/i;
-
-export function isInternalBackgroundCommandMessage(content: string): boolean {
-  return INTERNAL_BG_CMD_PREFIX_RE.test((content ?? "").trimStart());
-}
 
 const userDotCache = new WeakMap<UIMessage, { isDot: boolean; preview: string }>();
 

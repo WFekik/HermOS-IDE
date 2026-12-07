@@ -2,7 +2,8 @@
 import * as React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, act, waitFor } from "@testing-library/react";
-import { ChatView, isInternalBackgroundCommandMessage } from "./chat-view";
+import { ChatView } from "./chat-view";
+import { isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
 import { useAppStore } from "@/stores/app-store";
 
 const subStreamSpy = vi.fn(() => () => {});

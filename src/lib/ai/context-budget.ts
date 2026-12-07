@@ -230,3 +230,22 @@ export function shouldTriggerCompaction(opts: {
   }
   return { shouldCompact: false, reason: "none", budget };
 }
+
+/**
+ * True while the full history still fits below the auto-compact threshold.
+ * Pruning/truncation is a pressure valve: callers skip it while this holds so
+ * agents keep their tool results and working context instead of forgetting
+ * what they already did. Unknown windows return false (legacy pruning path).
+ */
+export function hasContextHeadroom(opts: {
+  currentInputTokens: number;
+  contextWindow?: number;
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  systemTokens?: number;
+  contextConfig?: Partial<ContextConfig>;
+}): boolean {
+  const budget = computeContextBudget(opts);
+  if (!budget) return false;
+  return opts.currentInputTokens < budget.triggerThresholdTokens;
+}

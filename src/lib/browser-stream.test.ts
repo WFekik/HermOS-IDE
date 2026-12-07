@@ -6,6 +6,8 @@ import {
   closeBrowserStream,
   normalizeKeyboardInput,
   encodeWsTextFrame,
+  encodeWsBinaryFrame,
+  encodeBinaryFramePacket,
   type BrowserStreamEvent,
 } from "./browser-stream";
 
@@ -295,6 +297,80 @@ describe("browser-stream", () => {
       ).toBe(true),
     );
     expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/homepage"))).toBe(false);
+    unsub();
+  });
+
+  it("never attaches the screencast to the browser's own new-tab page", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-ntp",
+      url: "http://localhost:5173/",
+      title: "Local app",
+      createdAt: Date.now(),
+      trust: "trusted-loopback",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) =>
+      args[0] === "get" && args[1] === "cdp-url"
+        ? { ok: true, stdout: "ws://127.0.0.1:59881/devtools/browser/b", stderr: "" }
+        : { ok: true, stdout: "", stderr: "" },
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          id: "ntp",
+          type: "page",
+          url: "https://ntp.msn.com/edge/ntp?locale=fr&title=Nouvel%20onglet",
+          webSocketDebuggerUrl: "ws://127.0.0.1:59881/devtools/page/ntp",
+        },
+        {
+          id: "app",
+          type: "page",
+          url: "http://localhost:5173/",
+          webSocketDebuggerUrl: "ws://127.0.0.1:59881/devtools/page/app",
+        },
+      ],
+    }));
+
+    const unsub = subscribeBrowserStream("user_stream", () => {});
+    await vi.waitFor(() =>
+      expect(
+        FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/app")),
+      ).toBe(true),
+    );
+    expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/ntp"))).toBe(false);
+    unsub();
+  });
+
+  it("does not attach the screencast to the new-tab feed when the session page is gone", async () => {
+    getBrowserSessionMock.mockReturnValue({
+      id: "sess-ntp-only",
+      url: "http://localhost:5173/",
+      title: "Local app",
+      createdAt: Date.now(),
+      trust: "trusted-loopback",
+      seq: 1,
+    });
+    runBrowserCliMock.mockImplementation(async (args: string[]) =>
+      args[0] === "get" && args[1] === "cdp-url"
+        ? { ok: true, stdout: "ws://127.0.0.1:59882/devtools/browser/b", stderr: "" }
+        : { ok: true, stdout: "", stderr: "" },
+    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          id: "ntp",
+          type: "page",
+          url: "https://ntp.msn.com/edge/ntp?locale=fr&title=Nouvel%20onglet",
+          webSocketDebuggerUrl: "ws://127.0.0.1:59882/devtools/page/ntp",
+        },
+      ],
+    }));
+
+    const unsub = subscribeBrowserStream("user_stream", () => {});
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(FakeWebSocket.instances.some((w) => w.url.includes("/devtools/page/ntp"))).toBe(false);
     unsub();
   });
 
@@ -817,6 +893,178 @@ describe("browser-stream", () => {
     );
 
     unsub();
+  });
+
+  it("packs binary frame packets with raw PNG bytes and binary WebSocket opcode 0x02", () => {
+    const rawPng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const packet = encodeBinaryFramePacket({
+      type: "frame",
+      seq: 42,
+      data: rawPng.toString("base64"),
+      metadata: { deviceWidth: 1280, deviceHeight: 800, deviceScaleFactor: 2 },
+    });
+    const headerLen = packet.readUInt32BE(0);
+    const header = JSON.parse(packet.subarray(4, 4 + headerLen).toString("utf8"));
+    expect(header).toEqual({
+      type: "frame",
+      seq: 42,
+      mime: "image/png",
+      metadata: { deviceWidth: 1280, deviceHeight: 800, deviceScaleFactor: 2 },
+    });
+    expect(packet.subarray(4 + headerLen).equals(rawPng)).toBe(true);
+
+    const wsFrame = encodeWsBinaryFrame(packet);
+    expect(wsFrame[0]).toBe(0x82);
+  });
+
+  it("streams binary frames and bypasses the input promise chain for mouseWheel bursts on the relay", async () => {
+    const http = (await import("node:http")).default;
+    const { EventEmitter } = await import("node:events");
+    let capturedUpgrade: ((req: unknown, sock: unknown, head: Buffer) => void) | null = null;
+    const createServerSpy = vi.spyOn(http, "createServer").mockImplementation(() => {
+      const fakeServer = new EventEmitter() as EventEmitter & {
+        listen: (_port: number, _host: string, cb: () => void) => void;
+        address: () => { port: number };
+        close: () => void;
+      };
+      fakeServer.listen = (_port, _host, cb) => {
+        queueMicrotask(cb);
+      };
+      fakeServer.address = () => ({ port: 57543 });
+      fakeServer.close = () => {};
+      const origOn = fakeServer.on.bind(fakeServer);
+      fakeServer.on = (ev: string, fn: (...args: unknown[]) => void) => {
+        if (ev === "upgrade") capturedUpgrade = fn as typeof capturedUpgrade;
+        return origOn(ev, fn);
+      };
+      return fakeServer as unknown as ReturnType<typeof http.createServer>;
+    });
+
+    try {
+      getBrowserSessionMock.mockReturnValue({
+        id: "sess-binary",
+        url: "https://example.com",
+        title: "Example",
+        createdAt: Date.now(),
+        trust: "public",
+        seq: 1,
+      });
+      runBrowserCliMock.mockImplementation(async (args: string[]) =>
+        args[0] === "get" && args[1] === "cdp-url"
+          ? { ok: true, stdout: "ws://127.0.0.1:59891/devtools/browser/b", stderr: "" }
+          : { ok: true, stdout: "", stderr: "" },
+      );
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => [
+            {
+              id: "p-bin",
+              type: "page",
+              url: "https://example.com",
+              webSocketDebuggerUrl: "ws://127.0.0.1:59891/devtools/page/p-bin",
+            },
+          ],
+        }),
+      );
+      FakeWebSocket.onSend = (ws, raw) => {
+        const parsed = JSON.parse(raw) as { id?: number; method?: string };
+        // Deliberately hold Input.dispatchKeyEvent pending so we prove mouseWheel does NOT queue behind it.
+        if (typeof parsed.id === "number" && parsed.method !== "Input.dispatchKeyEvent") {
+          queueMicrotask(() => ws.emit("message", { data: JSON.stringify({ id: parsed.id, result: {} }) }));
+        }
+      };
+
+      const relayPort = await ensureStreamPort("user_stream");
+      expect(relayPort).toBe(57543);
+      expect(capturedUpgrade).not.toBeNull();
+      const cdpWs = FakeWebSocket.instances.find((w) => w.url.includes("/devtools/page/p-bin"))!;
+      expect(cdpWs).toBeDefined();
+
+      const sock = new EventEmitter() as EventEmitter & {
+        destroyed: boolean;
+        setNoDelay: (noDelay: boolean) => void;
+        write: (data: string | Buffer) => boolean;
+        destroy: () => void;
+        end: (data?: Buffer) => void;
+      };
+      sock.destroyed = false;
+      sock.setNoDelay = () => {};
+      sock.destroy = () => {
+        sock.destroyed = true;
+      };
+      sock.end = () => {
+        sock.destroyed = true;
+      };
+      const receivedFrames: Array<{ opcode: number; payload: Buffer }> = [];
+      sock.write = (data: string | Buffer) => {
+        if (typeof data === "string") return true;
+        const opcode = data[0] & 0x0f;
+        let len = data[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          len = data.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          len = Number(data.readBigUInt64BE(2));
+          off = 10;
+        }
+        receivedFrames.push({ opcode, payload: data.subarray(off, off + len) });
+        return true;
+      };
+
+      capturedUpgrade!(
+        {
+          url: "/?pacing=ack&binary=1",
+          headers: {
+            "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+            origin: "http://127.0.0.1:3000",
+          },
+        },
+        sock,
+        Buffer.alloc(0),
+      );
+
+      const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7]);
+      cdpWs.emit("message", {
+        data: JSON.stringify({
+          method: "Page.screencastFrame",
+          params: {
+            sessionId: 1,
+            data: pngBytes.toString("base64"),
+            metadata: { deviceWidth: 1280, deviceHeight: 800 },
+          },
+        }),
+      });
+
+      const binFrame = receivedFrames.find((f) => f.opcode === 0x02)!;
+      expect(binFrame).toBeDefined();
+      const hLen = binFrame.payload.readUInt32BE(0);
+      const hdr = JSON.parse(binFrame.payload.subarray(4, 4 + hLen).toString("utf8"));
+      expect(hdr.type).toBe("frame");
+      expect(hdr.mime).toBe("image/png");
+      expect(binFrame.payload.subarray(4 + hLen).equals(pngBytes)).toBe(true);
+
+      // Send an un-acked keyDown (stalls inputChain) followed by a masked mouseWheel WS frame;
+      // mouseWheel must still arrive on cdpWs immediately via the synchronous fast path.
+      const mask = Buffer.from([1, 2, 3, 4]);
+      const sendMasked = (obj: Record<string, unknown>) => {
+        const payload = Buffer.from(JSON.stringify(obj), "utf8");
+        const out = Buffer.allocUnsafe(2 + 4 + payload.length);
+        out[0] = 0x81;
+        out[1] = 0x80 | payload.length;
+        mask.copy(out, 2);
+        for (let i = 0; i < payload.length; i++) out[6 + i] = payload[i] ^ mask[i & 3];
+        sock.emit("data", out);
+      };
+      sendMasked({ type: "input_keyboard", eventType: "keyDown", key: "a", code: "KeyA" });
+      sendMasked({ type: "input_mouse", eventType: "mouseWheel", x: 10, y: 20, deltaX: 0, deltaY: 120 });
+
+      expect(cdpWs.sent.some((s) => s.includes('"mouseWheel"'))).toBe(true);
+    } finally {
+      createServerSpy.mockRestore();
+    }
   });
 });
 

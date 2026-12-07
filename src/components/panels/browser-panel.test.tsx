@@ -283,7 +283,8 @@ describe("BrowserPanel Unified Live Preview", () => {
     expect(actionsGroup.contains(urlInput)).toBe(false);
 
     expect(screen.queryByText("localhost:3000")).toBeNull();
-    expect(screen.getByText("localhost:5173")).toBeTruthy();
+    expect(screen.queryByText("localhost:5173")).toBeNull();
+    expect(screen.getByText("github.com")).toBeTruthy();
   });
 
   it("displays a dismissible error banner when navigation fails and rejects { ok: false } envelopes defensively", async () => {
@@ -587,7 +588,7 @@ describe("BrowserPanel Unified Live Preview", () => {
     });
   });
 
-  it("exposes google.com quick link alongside localhost:5173 in empty state", async () => {
+  it("exposes general quick links without hardcoded dev ports in empty state", async () => {
     vi.mocked(apiGet).mockImplementation(async (url: string) => {
       if (url.startsWith("/api/browser/session")) return { session: null } as any;
       if (url === "/api/browser/runtime") {
@@ -606,7 +607,8 @@ describe("BrowserPanel Unified Live Preview", () => {
 
     renderPanel();
     expect(await screen.findByText("google.com")).toBeTruthy();
-    expect(screen.getByText("localhost:5173")).toBeTruthy();
+    expect(screen.getByText("github.com")).toBeTruthy();
+    expect(screen.queryByText("localhost:5173")).toBeNull();
   });
 
   it("blocks non-http(s) hrefs on Open in new tab and deduplicates console feed across events/stream", async () => {
@@ -1910,5 +1912,123 @@ describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
     });
     const urlInput = screen.getByLabelText("browser_url") as HTMLInputElement;
     expect(urlInput.value).toBe("http://localhost:5173");
+  });
+
+  it("decodes binary ArrayBuffer frames, sends binaryFrames config + decode-complete ack, and coalesces wheel bursts per frame", async () => {
+    const drawImage = vi.fn();
+    const ctxMock = {
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high" as ImageSmoothingQuality,
+      drawImage,
+      clearRect: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctxMock as any);
+    const mockBitmap = { width: 1280, height: 800, close: vi.fn() };
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue(mockBitmap));
+
+    class BinaryMockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      static instances: BinaryMockWebSocket[] = [];
+      readyState = 0;
+      binaryType = "blob";
+      sent: string[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        BinaryMockWebSocket.instances.push(this);
+        queueMicrotask(() => {
+          this.readyState = BinaryMockWebSocket.OPEN;
+          this.onopen?.();
+        });
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = BinaryMockWebSocket.CLOSED;
+      }
+    }
+
+    vi.stubGlobal("WebSocket", BinaryMockWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: string) => {
+        if (input.includes("mode=info")) {
+          return new Response(
+            JSON.stringify({ port: 49340, wsUrl: "ws://127.0.0.1:49340/?pacing=ack&maxFps=0" }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      }),
+    );
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-bin",
+            url: "https://example.com",
+            title: "Example",
+            createdAt: Date.now(),
+            trust: "public",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+    await waitFor(() => expect(BinaryMockWebSocket.instances).toHaveLength(1));
+    const ws = BinaryMockWebSocket.instances[0];
+    expect(ws.binaryType).toBe("arraybuffer");
+    expect(ws.sent).toContain(JSON.stringify({ type: "config", binaryFrames: true }));
+
+    // Pack binary frame: [4-byte headerLen][UTF-8 JSON header][PNG bytes]
+    const headerBytes = new TextEncoder().encode(
+      JSON.stringify({
+        type: "frame",
+        seq: 9,
+        mime: "image/png",
+        metadata: { deviceWidth: 1280, deviceHeight: 800 },
+      }),
+    );
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const packet = new ArrayBuffer(4 + headerBytes.length + pngBytes.length);
+    new DataView(packet).setUint32(0, headerBytes.length, false);
+    new Uint8Array(packet, 4, headerBytes.length).set(headerBytes);
+    new Uint8Array(packet, 4 + headerBytes.length).set(pngBytes);
+
+    act(() => {
+      ws.onmessage?.({ data: packet });
+    });
+
+    await waitFor(() => {
+      expect(ws.sent).toContain(JSON.stringify({ type: "ack", seq: 9 }));
+    });
+    const viewport = await screen.findByLabelText("Live browser viewport for https://example.com");
+    await waitFor(() => expect(drawImage).toHaveBeenCalledWith(mockBitmap, 0, 0));
+
+    // Wheel burst within the same frame dispatches leading edge and coalesces subsequent events
+    act(() => {
+      viewport.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: 200, clientY: 200, deltaY: 50 }));
+      viewport.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: 200, clientY: 200, deltaY: 30 }));
+      viewport.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, clientX: 200, clientY: 200, deltaY: 20 }));
+    });
+    await waitFor(() => {
+      const wheelMsgs = ws.sent
+        .map((s) => JSON.parse(s) as { eventType?: string; deltaY?: number })
+        .filter((m) => m.eventType === "mouseWheel");
+      const totalDelta = wheelMsgs.reduce((sum, m) => sum + (m.deltaY ?? 0), 0);
+      expect(totalDelta).toBe(100);
+      expect(wheelMsgs.length).toBeLessThanOrEqual(2);
+    });
   });
 });

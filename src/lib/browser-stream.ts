@@ -13,6 +13,7 @@ import {
   runBrowserCli,
   syncSessionState,
 } from "@/lib/browser";
+import { isBrowserChromePageUrl } from "@/lib/browser-targets";
 
 export interface BrowserFrameMetadata {
   deviceWidth: number;
@@ -82,6 +83,7 @@ export type BrowserInputPayload =
 interface RelayWsClient {
   socket: net.Socket;
   pacing: "ack" | "push";
+  binaryFrames: boolean;
   awaitingAckSeq: number | null;
   pendingLatestFrame: Extract<BrowserStreamEvent, { type: "frame" }> | null;
   recvBuf: Buffer;
@@ -505,26 +507,64 @@ function isAllowedLoopbackOrigin(originHeader?: string): boolean {
   }
 }
 
-export function encodeWsTextFrame(text: string): Buffer {
-  const payload = Buffer.from(text, "utf8");
+function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
   const len = payload.length;
   let header: Buffer;
   if (len < 126) {
     header = Buffer.allocUnsafe(2);
-    header[0] = 0x81;
+    header[0] = 0x80 | (opcode & 0x0f);
     header[1] = len;
   } else if (len < 65536) {
     header = Buffer.allocUnsafe(4);
-    header[0] = 0x81;
+    header[0] = 0x80 | (opcode & 0x0f);
     header[1] = 126;
     header.writeUInt16BE(len, 2);
   } else {
     header = Buffer.allocUnsafe(10);
-    header[0] = 0x81;
+    header[0] = 0x80 | (opcode & 0x0f);
     header[1] = 127;
     header.writeBigUInt64BE(BigInt(len), 2);
   }
   return Buffer.concat([header, payload]);
+}
+
+export function encodeWsTextFrame(text: string): Buffer {
+  return encodeWsFrame(0x01, Buffer.from(text, "utf8"));
+}
+
+export function encodeWsBinaryFrame(payload: Buffer): Buffer {
+  return encodeWsFrame(0x02, payload);
+}
+
+function sniffMimeFromBase64(b64: string): "image/png" | "image/webp" | "image/jpeg" {
+  if (b64.startsWith("iVBOR")) return "image/png";
+  if (b64.startsWith("UklGR")) return "image/webp";
+  return "image/jpeg";
+}
+
+/**
+ * Packs a frame event as `[uint32BE headerLen][UTF-8 JSON header][raw image bytes]`
+ * so binary WebSocket consumers decode directly via native Buffer/Uint8Array
+ * without multi-MB JSON.parse or JS atob/charCodeAt loops.
+ */
+export function encodeBinaryFramePacket(
+  evt: Extract<BrowserStreamEvent, { type: "frame" }>,
+): Buffer {
+  const headerBuf = Buffer.from(
+    JSON.stringify({
+      type: "frame",
+      seq: evt.seq,
+      mime: sniffMimeFromBase64(evt.data),
+      metadata: evt.metadata,
+    }),
+    "utf8",
+  );
+  const imageBuf = Buffer.from(evt.data, "base64");
+  const packet = Buffer.allocUnsafe(4 + headerBuf.length + imageBuf.length);
+  packet.writeUInt32BE(headerBuf.length, 0);
+  headerBuf.copy(packet, 4);
+  imageBuf.copy(packet, 4 + headerBuf.length);
+  return packet;
 }
 
 function encodeWsControlFrame(opcode: number, payload: Buffer = Buffer.alloc(0)): Buffer {
@@ -536,7 +576,11 @@ function encodeWsControlFrame(opcode: number, payload: Buffer = Buffer.alloc(0))
   return header;
 }
 
-function sendToRelayClient(client: RelayWsClient, evt: BrowserStreamEvent): void {
+function sendToRelayClient(
+  client: RelayWsClient,
+  evt: BrowserStreamEvent,
+  cachedBinaryFrame?: Buffer,
+): void {
   if (client.closed || client.socket.destroyed) return;
   if (evt.type === "frame" && client.pacing === "ack") {
     if (client.awaitingAckSeq !== null) {
@@ -546,6 +590,11 @@ function sendToRelayClient(client: RelayWsClient, evt: BrowserStreamEvent): void
     client.awaitingAckSeq = evt.seq;
   }
   try {
+    if (evt.type === "frame" && client.binaryFrames) {
+      const wsFrame = cachedBinaryFrame ?? encodeWsBinaryFrame(encodeBinaryFramePacket(evt));
+      client.socket.write(wsFrame);
+      return;
+    }
     client.socket.write(encodeWsTextFrame(JSON.stringify(evt)));
   } catch {
     client.closed = true;
@@ -660,6 +709,9 @@ function processRelaySocketFrames(entry: StreamEntry, client: RelayWsClient): vo
           sendToRelayClient(client, nextFrame);
         }
       } else if (msg.type === "config") {
+        if (typeof msg.binaryFrames === "boolean") {
+          client.binaryFrames = msg.binaryFrames;
+        }
         if (msg.pacing === "push" || msg.pacing === "ack") {
           client.pacing = msg.pacing;
           if (client.pacing === "push") {
@@ -684,7 +736,47 @@ function processRelaySocketFrames(entry: StreamEntry, client: RelayWsClient): vo
   }
 }
 
+function isFireAndForgetCdpMouse(payload: BrowserInputPayload): payload is Extract<
+  BrowserInputPayload,
+  { type: "input_mouse" }
+> {
+  return (
+    payload.type === "input_mouse" &&
+    (payload.eventType === "mouseWheel" ||
+      (payload.eventType === "mouseMoved" && (payload.buttons ?? 0) === 0))
+  );
+}
+
+function buildCdpMouseParams(
+  payload: Extract<BrowserInputPayload, { type: "input_mouse" }>,
+): Record<string, unknown> {
+  return {
+    type: payload.eventType,
+    x: payload.x,
+    y: payload.y,
+    ...(payload.button !== undefined ? { button: payload.button } : {}),
+    ...(payload.buttons !== undefined ? { buttons: payload.buttons } : {}),
+    ...(payload.clickCount !== undefined ? { clickCount: payload.clickCount } : {}),
+    ...(payload.deltaX !== undefined ? { deltaX: payload.deltaX } : {}),
+    ...(payload.deltaY !== undefined ? { deltaY: payload.deltaY } : {}),
+    ...(payload.modifiers !== undefined ? { modifiers: payload.modifiers } : {}),
+  };
+}
+
 function enqueueRelayClientInput(entry: StreamEntry, payload: BrowserInputPayload): void {
+  // Wheel and hover bursts must bypass the serialized promise chain when CDP is open
+  // so scrolling never stalls behind queued clicks, keystrokes, or Promise hops.
+  if (
+    isFireAndForgetCdpMouse(payload) &&
+    entry.cdpWs &&
+    entry.cdpWs.readyState === WebSocket.OPEN
+  ) {
+    sendCdpFireAndForget(entry, "Input.dispatchMouseEvent", buildCdpMouseParams(payload));
+    if (payload.eventType === "mouseMoved") {
+      probeAndEmitCursorStyle(entry, payload.x, payload.y);
+    }
+    return;
+  }
   entry.inputChain = entry.inputChain
     .then(() => dispatchRelayClientInput(entry, payload))
     .catch(() => {});
@@ -735,6 +827,7 @@ async function ensureRelayServer(entry: StreamEntry): Promise<number> {
 
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
     const pacing = reqUrl.searchParams.get("pacing") === "push" ? "push" : "ack";
+    const binaryFrames = reqUrl.searchParams.get("binary") === "1";
     const accept = crypto
       .createHash("sha1")
       .update(wsKey.trim() + WS_MAGIC_GUID)
@@ -751,6 +844,7 @@ async function ensureRelayServer(entry: StreamEntry): Promise<number> {
     const client: RelayWsClient = {
       socket: netSock,
       pacing,
+      binaryFrames,
       awaitingAckSeq: null,
       pendingLatestFrame: null,
       recvBuf: head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0),
@@ -827,7 +921,10 @@ function isIgnoredInternalTargetUrl(url?: string): boolean {
     url.startsWith("edge://downloads-hub") ||
     url.startsWith("chrome://downloads") ||
     url.startsWith("devtools://") ||
-    url.startsWith("chrome-extension://")
+    url.startsWith("chrome-extension://") ||
+    // The engine's own start page is never the session's page: adopting it
+    // would stream the browser's new tab instead of the requested document.
+    isBrowserChromePageUrl(url)
   );
 }
 
@@ -1122,6 +1219,10 @@ async function refreshCdpTargetOrScreencast(entry: StreamEntry): Promise<void> {
   if (pageWsUrl && pageWsUrl !== entry.cdpTargetUrl) {
     closeCdpSocket(entry);
     await connectCdp(entry, pageWsUrl).catch(() => {});
+    return;
+  }
+  if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
+    scheduleSettledScreenshot(entry, 40);
   }
 }
 
@@ -1186,21 +1287,8 @@ async function dispatchCdpInput(entry: StreamEntry, payload: BrowserInputPayload
     return;
   }
   if (payload.type === "input_mouse") {
-    const params: Record<string, unknown> = {
-      type: payload.eventType,
-      x: payload.x,
-      y: payload.y,
-      ...(payload.button !== undefined ? { button: payload.button } : {}),
-      ...(payload.buttons !== undefined ? { buttons: payload.buttons } : {}),
-      ...(payload.clickCount !== undefined ? { clickCount: payload.clickCount } : {}),
-      ...(payload.deltaX !== undefined ? { deltaX: payload.deltaX } : {}),
-      ...(payload.deltaY !== undefined ? { deltaY: payload.deltaY } : {}),
-      ...(payload.modifiers !== undefined ? { modifiers: payload.modifiers } : {}),
-    };
-    if (
-      payload.eventType === "mouseWheel" ||
-      (payload.eventType === "mouseMoved" && (payload.buttons ?? 0) === 0)
-    ) {
+    const params = buildCdpMouseParams(payload);
+    if (isFireAndForgetCdpMouse(payload)) {
       // Scroll/pointer bursts must not queue behind CDP round-trips; the live
       // screencast is the source of truth for the painted frame.
       sendCdpFireAndForget(entry, "Input.dispatchMouseEvent", params);
@@ -1733,8 +1821,17 @@ function broadcast(entry: StreamEntry, evt: BrowserStreamEvent): void {
       /* isolate subscriber failures */
     }
   }
+  let cachedBinaryFrame: Buffer | undefined;
+  if (evt.type === "frame") {
+    for (const client of entry.relayClients) {
+      if (client.binaryFrames && client.awaitingAckSeq === null && !client.closed && !client.socket.destroyed) {
+        cachedBinaryFrame = encodeWsBinaryFrame(encodeBinaryFramePacket(evt));
+        break;
+      }
+    }
+  }
   for (const client of [...entry.relayClients]) {
-    sendToRelayClient(client, evt);
+    sendToRelayClient(client, evt, cachedBinaryFrame);
   }
 }
 

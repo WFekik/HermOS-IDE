@@ -21,6 +21,7 @@ export {
   computeContextBudget,
   isContextOverflow,
   shouldTriggerCompaction,
+  hasContextHeadroom,
 } from "./context-budget";
 
 import {

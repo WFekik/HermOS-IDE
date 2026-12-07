@@ -97,6 +97,16 @@ export interface SubagentSession {
     cacheReadTokens: number;
     cacheWriteTokens: number;
   };
+  /** Model context window resolved for this run (drives the context ring). */
+  contextWindow?: number;
+  /** Effective input budget after output/compaction reserves. */
+  maxInputTokens?: number;
+  /** Prompt tokens of the most recent model request (measured when reported). */
+  lastPromptTokens?: number;
+  /** True while lastPromptTokens is a local estimate, not provider usage. */
+  lastPromptTokensEstimated?: boolean;
+  /** How many auto-compactions have been applied to this session's history. */
+  compactionCount?: number;
   createdAt: number;
   completedAt?: number;
   provider: string;

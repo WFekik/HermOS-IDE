@@ -183,7 +183,6 @@ export function BrowserPanel({ sessionKey, initialUrl }: BrowserPanelProps) {
 
 const QUICK_LINKS = [
   "google.com",
-  "localhost:5173",
   "github.com",
   "developer.mozilla.org",
 ];
@@ -205,6 +204,48 @@ function base64ToBlob(b64: string, mime: string): Blob {
     bytes[i] = bin.charCodeAt(i);
   }
   return new Blob([bytes], { type: mime });
+}
+
+let sharedHeaderDecoder: TextDecoder | null = null;
+function decodeBinaryFrameBuffer(buf: ArrayBuffer): {
+  seq?: number;
+  mime: string;
+  deviceWidth: number;
+  deviceHeight: number;
+  blob: Blob;
+} | null {
+  if (buf.byteLength < 8) return null;
+  const view = new DataView(buf);
+  const headerLen = view.getUint32(0, false);
+  if (headerLen <= 0 || 4 + headerLen > buf.byteLength) return null;
+  if (!sharedHeaderDecoder && typeof TextDecoder !== "undefined") {
+    sharedHeaderDecoder = new TextDecoder();
+  }
+  if (!sharedHeaderDecoder) return null;
+  try {
+    const headerBytes = new Uint8Array(buf, 4, headerLen);
+    const header = JSON.parse(sharedHeaderDecoder.decode(headerBytes)) as {
+      type?: string;
+      seq?: number;
+      mime?: string;
+      metadata?: { deviceWidth?: number; deviceHeight?: number };
+    };
+    if (header.type !== "frame") return null;
+    const mime =
+      header.mime === "image/png" || header.mime === "image/webp" || header.mime === "image/jpeg"
+        ? header.mime
+        : "image/png";
+    const imageBytes = new Uint8Array(buf, 4 + headerLen);
+    return {
+      seq: typeof header.seq === "number" ? header.seq : undefined,
+      mime,
+      deviceWidth: header.metadata?.deviceWidth || 1280,
+      deviceHeight: header.metadata?.deviceHeight || 720,
+      blob: new Blob([imageBytes], { type: mime }),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function openStreamEventSource(url: string): EventSource {
@@ -327,6 +368,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const viewportOuterRef = React.useRef<HTMLDivElement | null>(null);
   const viewportRef = React.useRef<HTMLDivElement | null>(null);
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const canvasCtxRef = React.useRef<CanvasRenderingContext2D | null>(null);
+  const canvasCtxElRef = React.useRef<HTMLCanvasElement | null>(null);
+  const lastImageRenderingRef = React.useRef<"pixelated" | "auto" | null>(null);
   const imgRef = React.useRef<HTMLImageElement | null>(null);
   const cursorOverlayRef = React.useRef<AgentCursorOverlayHandle | null>(null);
   const pendingCursorRef = React.useRef<AgentCursorState | null>(null);
@@ -420,9 +464,15 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       framePaintRafRef.current = null;
     }
     if (canvasRef.current) {
-      const ctx = canvasRef.current.getContext("2d");
+      const ctx =
+        canvasCtxElRef.current === canvasRef.current && canvasCtxRef.current
+          ? canvasCtxRef.current
+          : canvasRef.current.getContext("2d");
       ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
     }
+    canvasCtxRef.current = null;
+    canvasCtxElRef.current = null;
+    lastImageRenderingRef.current = null;
     if (imgRef.current) {
       imgRef.current.removeAttribute("src");
     }
@@ -480,6 +530,16 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     lastConsoleEntryRef.current = null;
   }, [normalizedSessionKey, initialUrl, clearFrameBuffers]);
 
+  const sendFrameAck = React.useCallback((seq?: number) => {
+    if (seq !== undefined && streamWsRef.current?.readyState === WebSocket.OPEN) {
+      try {
+        streamWsRef.current.send(JSON.stringify({ type: "ack", seq }));
+      } catch {
+        /* ignore ack send failure */
+      }
+    }
+  }, []);
+
   const paintBitmapPending = React.useCallback((fallbackTicket?: number) => {
     const canvas = canvasRef.current;
     const pending = pendingBitmapRef.current;
@@ -505,8 +565,16 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       dpr,
     );
     const oneToOne = isCanvasOneToOne(pending.bitmap, cssBox, dpr);
-    canvas.style.imageRendering = oneToOne ? "pixelated" : "auto";
-    const ctx = canvas.getContext("2d", { alpha: false });
+    const nextRendering = oneToOne ? "pixelated" : "auto";
+    if (lastImageRenderingRef.current !== nextRendering) {
+      lastImageRenderingRef.current = nextRendering;
+      canvas.style.imageRendering = nextRendering;
+    }
+    if (canvasCtxElRef.current !== canvas || !canvasCtxRef.current) {
+      canvasCtxElRef.current = canvas;
+      canvasCtxRef.current = canvas.getContext("2d", { alpha: false });
+    }
+    const ctx = canvasCtxRef.current;
     if (ctx) {
       ctx.imageSmoothingEnabled = !oneToOne;
       if (!oneToOne) {
@@ -523,19 +591,105 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     } catch {
       /* ignore */
     }
-    if (pending.seq !== undefined && streamWsRef.current?.readyState === WebSocket.OPEN) {
-      try {
-        streamWsRef.current.send(JSON.stringify({ type: "ack", seq: pending.seq }));
-      } catch {
-        /* ignore ack send failure */
-      }
-    }
     return true;
   }, []);
+
+  const scheduleBitmapBlobPaint = React.useCallback(
+    (
+      blob: Blob,
+      deviceWidth: number,
+      deviceHeight: number,
+      seq?: number,
+      fallbackDataUrl?: () => string,
+    ) => {
+      const curDims = frameDimsRef.current;
+      if (!curDims || curDims.deviceWidth !== deviceWidth || curDims.deviceHeight !== deviceHeight) {
+        const nextDims: StreamFrameDims = {
+          deviceWidth,
+          deviceHeight,
+          ...(curDims?.pixelWidth ? { pixelWidth: curDims.pixelWidth } : {}),
+          ...(curDims?.pixelHeight ? { pixelHeight: curDims.pixelHeight } : {}),
+        };
+        frameDimsRef.current = nextDims;
+        setFrameDims(nextDims);
+      }
+
+      const ticket = ++decodeTicketRef.current;
+      void createImageBitmap(blob)
+        .then((bitmap) => {
+          if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
+            bitmap.close();
+            // Still ack so the relay does not stall if a newer frame superseded this one.
+            sendFrameAck(seq);
+            return;
+          }
+          const latestDims = frameDimsRef.current;
+          if (
+            !latestDims ||
+            latestDims.deviceWidth !== deviceWidth ||
+            latestDims.deviceHeight !== deviceHeight ||
+            latestDims.pixelWidth !== bitmap.width ||
+            latestDims.pixelHeight !== bitmap.height
+          ) {
+            const nextDims: StreamFrameDims = {
+              deviceWidth,
+              deviceHeight,
+              pixelWidth: bitmap.width,
+              pixelHeight: bitmap.height,
+            };
+            frameDimsRef.current = nextDims;
+            setFrameDims(nextDims);
+          }
+          if (pendingBitmapRef.current) {
+            try {
+              pendingBitmapRef.current.bitmap.close();
+            } catch {
+              /* ignore */
+            }
+          }
+          pendingBitmapRef.current = { bitmap, ticket, seq, deviceWidth, deviceHeight };
+          // Ack as soon as decode finishes so the next frame pipelines in parallel with VSync paint.
+          sendFrameAck(seq);
+          if (framePaintRafRef.current !== null) return;
+          const flushCanvasPaint = () => {
+            framePaintRafRef.current = null;
+            // If <canvas> isn't mounted yet (first frame), useLayoutEffect([frameDims]) paints it.
+            paintBitmapPending(ticket);
+          };
+          if (typeof requestAnimationFrame === "function") {
+            framePaintRafRef.current = requestAnimationFrame(flushCanvasPaint);
+          } else {
+            flushCanvasPaint();
+          }
+        })
+        .catch(() => {
+          sendFrameAck(seq);
+          if (ticket < paintedTicketRef.current || !fallbackDataUrl) return;
+          const nextSrc = fallbackDataUrl();
+          frameSrcRef.current = nextSrc;
+          pendingFrameSrcRef.current = nextSrc;
+          if (imgRef.current && imgRef.current.src !== nextSrc) {
+            imgRef.current.src = nextSrc;
+          }
+        });
+    },
+    [paintBitmapPending, sendFrameAck],
+  );
 
   const scheduleFramePaint = React.useCallback(
     (b64Data: string, deviceWidth: number, deviceHeight: number, seq?: number) => {
       const mime = sniffFrameMime(b64Data);
+      if (canUseBitmapCanvas()) {
+        scheduleBitmapBlobPaint(
+          base64ToBlob(b64Data, mime),
+          deviceWidth,
+          deviceHeight,
+          seq,
+          () => `data:${mime};base64,${b64Data}`,
+        );
+        return;
+      }
+
       const nextSrc = `data:${mime};base64,${b64Data}`;
       frameSrcRef.current = nextSrc;
       const curDims = frameDimsRef.current;
@@ -549,62 +703,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         frameDimsRef.current = nextDims;
         setFrameDims(nextDims);
       }
-
-      if (canUseBitmapCanvas()) {
-        const ticket = ++decodeTicketRef.current;
-        void createImageBitmap(base64ToBlob(b64Data, mime))
-          .then((bitmap) => {
-            if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
-              bitmap.close();
-              return;
-            }
-            const latestDims = frameDimsRef.current;
-            if (
-              !latestDims ||
-              latestDims.deviceWidth !== deviceWidth ||
-              latestDims.deviceHeight !== deviceHeight ||
-              latestDims.pixelWidth !== bitmap.width ||
-              latestDims.pixelHeight !== bitmap.height
-            ) {
-              const nextDims: StreamFrameDims = {
-                deviceWidth,
-                deviceHeight,
-                pixelWidth: bitmap.width,
-                pixelHeight: bitmap.height,
-              };
-              frameDimsRef.current = nextDims;
-              setFrameDims(nextDims);
-            }
-            if (pendingBitmapRef.current) {
-              try {
-                pendingBitmapRef.current.bitmap.close();
-              } catch {
-                /* ignore */
-              }
-            }
-            pendingBitmapRef.current = { bitmap, ticket, seq, deviceWidth, deviceHeight };
-            if (framePaintRafRef.current !== null) return;
-            const flushCanvasPaint = () => {
-              framePaintRafRef.current = null;
-              // If <canvas> isn't mounted yet (first frame), useLayoutEffect([frameDims]) paints & acks it.
-              paintBitmapPending(ticket);
-            };
-            if (typeof requestAnimationFrame === "function") {
-              framePaintRafRef.current = requestAnimationFrame(flushCanvasPaint);
-            } else {
-              flushCanvasPaint();
-            }
-          })
-          .catch(() => {
-            if (ticket < paintedTicketRef.current) return;
-            pendingFrameSrcRef.current = nextSrc;
-            if (imgRef.current && imgRef.current.src !== nextSrc) {
-              imgRef.current.src = nextSrc;
-            }
-          });
-        return;
-      }
-
       pendingFrameSrcRef.current = nextSrc;
       if (framePaintRafRef.current !== null) return;
       const flushPaint = () => {
@@ -621,7 +719,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         flushPaint();
       }
     },
-    [paintBitmapPending],
+    [scheduleBitmapBlobPaint],
   );
 
   React.useLayoutEffect(() => {
@@ -1044,6 +1142,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         if (cancelled) return;
         let wsOpened = false;
         const socket = new WebSocket(wsUrl);
+        if (canUseBitmapCanvas()) {
+          socket.binaryType = "arraybuffer";
+        }
         ws = socket;
         const connectTimeout = setTimeout(() => {
           if (!wsOpened && !cancelled) {
@@ -1067,10 +1168,30 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           // opens and immediately closes must not restart the cycle forever.
           closeEventSource();
           streamWsRef.current = socket;
+          if (canUseBitmapCanvas()) {
+            try {
+              socket.send(JSON.stringify({ type: "config", binaryFrames: true }));
+            } catch {
+              /* ignore */
+            }
+          }
           setStreamConnected(true);
           setStreamError(null);
         };
         socket.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            const decoded = decodeBinaryFrameBuffer(ev.data);
+            if (!decoded) return;
+            receivedFrame = true;
+            setStreamError(null);
+            scheduleBitmapBlobPaint(
+              decoded.blob,
+              decoded.deviceWidth,
+              decoded.deviceHeight,
+              decoded.seq,
+            );
+            return;
+          }
           if (typeof ev.data === "string") handleStreamPayload(ev.data);
         };
         socket.onerror = () => {
@@ -1115,7 +1236,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
       closeEventSource();
     };
-  }, [session?.id, normalizedSessionKey, streamRetryNonce, scheduleFramePaint, appendConsoleEntry, clearFrameBuffers]);
+  }, [session?.id, normalizedSessionKey, streamRetryNonce, scheduleFramePaint, scheduleBitmapBlobPaint, appendConsoleEntry, clearFrameBuffers]);
 
   // Dynamic HiDPI viewport resize sync matching actual panel dimensions & DPR 1:1
   React.useEffect(() => {
@@ -1314,9 +1435,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       const modifiers = getKeyboardModifiers(e);
       const now = performance.now();
       const hasPendingRaf = wheelRafRef.current !== null;
-      if (hasPendingRaf || now - lastWheelSentAtRef.current < 32) {
-        // Coalesce trackpad bursts into one projected coordinate read and one
-        // dispatch per frame instead of one per native wheel event.
+      const hasDirectWs = streamWsRef.current?.readyState === WebSocket.OPEN;
+      // Dispatch the leading wheel event immediately when idle; coalesce any
+      // intra-frame burst into a single rAF dispatch (no artificial 32ms cap on WS).
+      const minGapMs = hasDirectWs ? 14 : 24;
+      if (hasPendingRaf || now - lastWheelSentAtRef.current < minGapMs) {
         const prev = pendingWheelRef.current;
         pendingWheelRef.current = {
           clientX: e.clientX,

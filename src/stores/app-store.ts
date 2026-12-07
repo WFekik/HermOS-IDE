@@ -894,6 +894,15 @@ export interface Subagent {
   error?: string | null;
   partial?: SubagentPartial | null;
   pendingPermission?: SubagentPendingPermission | null;
+  /** Context telemetry mirrored from the worker for the panel context ring. */
+  contextWindow?: number;
+  maxInputTokens?: number;
+  promptTokens?: number;
+  promptTokensEstimated?: boolean;
+  completionTokens?: number;
+  cacheReads?: number;
+  cacheWrites?: number;
+  compactionCount?: number;
   createdAt: string;
   updatedAt: string;
 }

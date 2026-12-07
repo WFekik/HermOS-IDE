@@ -47,6 +47,7 @@ pwd_output.txt
 # the landing page's generated assets must be tracked (deployed via Pages)
 !hermos-website/*.png
 !hermos-website/*.webp
+!msstore/screenshots/*.png
 verify-*.png
 qa-*.png
 /tmp/

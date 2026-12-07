@@ -155,7 +155,7 @@ function normalizeHostInput(host: string): string {
   return h;
 }
 
-function getSelfListeningPort(): number {
+export function getSelfListeningPort(): number {
   const raw = process.env.PORT;
   if (raw) {
     const p = Number(raw);

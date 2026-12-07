@@ -18,8 +18,11 @@ import {
   isStoreDistributed,
   isMsixPackage,
   releaseTagUrl,
+  startMicrosoftStoreUpdate,
+  MSSTORE_UPDATE_FAILED_EVENT,
   MSSTORE_URL,
   MSSTORE_PDP_URI,
+  MSSTORE_UPDATES_URI,
   InstallBlockedError,
 } from "@/lib/updater";
 import { useTranslation } from "@/hooks/use-translation";
@@ -72,20 +75,52 @@ export function UpdateButton() {
   const tauriDesktop = isTauriDesktop();
   const storeDistributed = isStoreDistributed();
 
-  React.useEffect(() => {
-    if (!storeDistributed) return;
+  const refreshMsixDetection = React.useCallback(() => {
+    if (!storeDistributed) return () => {};
     let cancelled = false;
     isMsixPackage()
       .then((res) => {
         if (!cancelled) setMsixInstalled(res);
       })
       .catch(() => {
-        if (!cancelled) setMsixInstalled(false);
+        // Unknown, not legacy: a failed probe (old backend, IPC hiccup) must
+        // never make a Store build advertise a migration it doesn't need.
+        if (!cancelled) setMsixInstalled(null);
       });
     return () => {
       cancelled = true;
     };
   }, [storeDistributed]);
+
+  React.useEffect(() => refreshMsixDetection(), [refreshMsixDetection]);
+  React.useEffect(() => {
+    if (!menuOpen) return;
+    return refreshMsixDetection();
+  }, [menuOpen, refreshMsixDetection]);
+  React.useEffect(() => {
+    if (!storeDistributed) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    // The Store operation outlives its start command; surface later failures
+    // so the titlebar offers a retry instead of spinning until relaunch.
+    import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<string>(MSSTORE_UPDATE_FAILED_EVENT, (event) => {
+          if (useUpdateStore.getState().status !== "installing") return;
+          setQuitOffer(false);
+          markFailed(event.payload || t("update_failed"));
+        }),
+      )
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [storeDistributed, markFailed, t]);
 
   const handleOpenChange = React.useCallback((nextOpen: boolean) => {
     setMenuOpen(nextOpen);
@@ -109,7 +144,9 @@ export function UpdateButton() {
           })
         : t("update_downloading", { version: latestVersion })
       : status === "installing"
-        ? t("update_installing")
+        ? storeDistributed
+          ? t("update_msstore_started")
+          : t("update_installing")
         : status === "ready-restart"
           ? t("update_ready_restart")
           : status === "failed"
@@ -179,9 +216,32 @@ export function UpdateButton() {
   const inflightRef = React.useRef(false);
   const handleUpdateNow = React.useCallback(async () => {
     if (inflightRef.current || status === "downloading" || status === "installing") return;
-    // Store-distributed Windows builds open Microsoft Store (PDP URI with HTTPS fallback).
+    // Store-distributed Windows builds hand the update to Microsoft Store.
+    // StoreContext updates the installed package; opening the product page
+    // alone only shows "Installed" and cannot apply an update.
     if (storeDistributed) {
-      await openExternalWithFeedback(MSSTORE_PDP_URI, MSSTORE_URL, "store");
+      inflightRef.current = true;
+      setBusy(true);
+      setQuitOffer(false);
+      setLaunchError(null);
+      try {
+        const started = await startMicrosoftStoreUpdate();
+        if (started.status === "started") {
+          setMenuOpen(false);
+          markInstalling();
+          toast.info(t("update_msstore_started"), {
+            id: "app-update-open",
+            duration: 12000,
+          });
+        } else {
+          const target =
+            started.status === "not-packaged" ? MSSTORE_PDP_URI : MSSTORE_UPDATES_URI;
+          await openExternalWithFeedback(target, MSSTORE_URL, "store");
+        }
+      } finally {
+        inflightRef.current = false;
+        setBusy(false);
+      }
       return;
     }
     // Web/dev builds have no in-app installer — open the release page.
@@ -229,6 +289,7 @@ export function UpdateButton() {
       setBusy(false);
     }
   }, [
+    t,
     status,
     storeDistributed,
     manualUrl,
@@ -359,9 +420,11 @@ export function UpdateButton() {
           )}
 
           {status === "installing" && (
-            <div className="px-3 pb-2 flex items-center gap-2">
-              <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
-              <p className="text-xs text-muted-foreground">{t("update_installing")}</p>
+            <div className="px-3 pb-2 flex items-start gap-2">
+              <Loader2 className="size-3.5 mt-0.5 shrink-0 animate-spin text-muted-foreground" />
+              <p className="text-xs text-muted-foreground">
+                {storeDistributed ? t("update_msstore_started") : t("update_installing")}
+              </p>
             </div>
           )}
 
@@ -398,18 +461,20 @@ export function UpdateButton() {
                     : t("update_now")}
               </Button>
             )}
-            {status === "failed" && quitOffer && tauriDesktop && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="w-full justify-start gap-2"
-                onClick={handleQuitNow}
-              >
-                <Power className="size-3.5" />
-                {t("update_quit_now")}
-              </Button>
-            )}
+            {((status === "failed" && quitOffer) ||
+              (status === "installing" && storeDistributed)) &&
+              tauriDesktop && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="w-full justify-start gap-2"
+                  onClick={handleQuitNow}
+                >
+                  <Power className="size-3.5" />
+                  {t("update_quit_now")}
+                </Button>
+              )}
             {status === "ready-restart" && tauriDesktop && (
               <Button type="button" size="sm" className="w-full justify-start gap-2" onClick={handleRestartNow}>
                 <RotateCcw className="size-3.5" />

@@ -1663,6 +1663,7 @@ interface RunningCommand {
   stdout: string;
   stderr: string;
   execId?: string;
+  outputListeners?: Set<() => void>;
 }
 
 interface GlobalCmdRegistry {
@@ -1928,8 +1929,38 @@ function resolveCommandWaiters(
   }
 }
 
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const LOCAL_DEV_URL_RE =
+  /\b(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{1,5})(?:\/[^\s"'`<>)}\]]*)?)/gi;
+
 /**
- * Waits for a running background command to finish up to `timeoutMs` (or resolves null on timeout/abort).
+ * Extracts local server URLs printed by dev servers/watchers (stripping ANSI
+ * escape codes, normalizing wildcard bind hosts `0.0.0.0`/`[::]` to `localhost`,
+ * and excluding HermOS IDE's own listening port).
+ */
+export function extractDetectedDevUrls(text: string, excludePort?: number): string[] {
+  if (!text) return [];
+  const clean = text.replace(ANSI_CSI_RE, "");
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const match of clean.matchAll(LOCAL_DEV_URL_RE)) {
+    const port = Number(match[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
+    if (excludePort !== undefined && port === excludePort) continue;
+    const raw = match[1]
+      .replace(/[.,;:!?)]+$/, "")
+      .replace(/^(https?:\/\/)(?:0\.0\.0\.0|\[::\])/i, "$1localhost");
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      out.push(raw);
+    }
+  }
+  return out;
+}
+
+/**
+ * Waits for a running background command to finish up to `timeoutMs` (or resolves
+ * null on timeout, abort, or when `opts.readyPattern` matches live output).
  */
 export function waitForCommandCompletion(
   userId: string,
@@ -1937,12 +1968,23 @@ export function waitForCommandCompletion(
   timeoutMs: number,
   signal?: AbortSignal,
   execId?: string,
+  opts?: { readyPattern?: RegExp },
 ): Promise<CompletedCommand | null> {
   // Target specific execId when provided, or fall back to current conversation alias owner.
   const key = execId ? `${userId}:${conversationId}:${execId}` : commandKey(userId, conversationId);
   const existing = completedCommands.get(key);
   if (existing) return Promise.resolve(existing);
-  if (!runningCommands.has(key)) return Promise.resolve(null);
+  const regEntry = runningCommands.get(key);
+  if (!regEntry) return Promise.resolve(null);
+
+  const readyPattern = opts?.readyPattern;
+  const matchesReady = () => {
+    if (!readyPattern) return false;
+    const combined = `${regEntry.stdout}\n${regEntry.stderr}`.replace(ANSI_CSI_RE, "");
+    readyPattern.lastIndex = 0;
+    return readyPattern.test(combined);
+  };
+  if (matchesReady()) return Promise.resolve(null);
 
   return new Promise((resolve) => {
     const waiters = commandWaiters.get(key) ?? [];
@@ -1951,11 +1993,15 @@ export function waitForCommandCompletion(
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     let done = false;
+    let onOutput: (() => void) | null = null;
     const settle = (value: CompletedCommand | null) => {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
+      if (onOutput && regEntry.outputListeners) {
+        regEntry.outputListeners.delete(onOutput);
+      }
       const list = commandWaiters.get(key) ?? [];
       const idx = list.indexOf(resolve);
       if (idx !== -1) {
@@ -1965,6 +2011,14 @@ export function waitForCommandCompletion(
       resolve(value);
     };
     const onAbort = () => settle(null);
+
+    if (readyPattern) {
+      onOutput = () => {
+        if (matchesReady()) settle(null);
+      };
+      if (!regEntry.outputListeners) regEntry.outputListeners = new Set();
+      regEntry.outputListeners.add(onOutput);
+    }
 
     timer = setTimeout(() => settle(null), timeoutMs);
     timer.unref?.();
@@ -2824,7 +2878,12 @@ export function startBackgroundCommand(
     const text = decodeBuffer(chunk);
     const wasCapped = stdout.length >= MAX_COMMAND_OUTPUT;
     stdout = appendCapped(stdout, text);
-    if (regEntry) regEntry.stdout = stdout;
+    if (regEntry) {
+      regEntry.stdout = stdout;
+      if (regEntry.outputListeners) {
+        for (const listener of regEntry.outputListeners) listener();
+      }
+    }
     if (!wasCapped) opts?.onProgress?.(text);
   });
 
@@ -2832,7 +2891,12 @@ export function startBackgroundCommand(
     const text = decodeBuffer(chunk);
     const wasCapped = stderr.length >= MAX_COMMAND_OUTPUT;
     stderr = appendCapped(stderr, text);
-    if (regEntry) regEntry.stderr = stderr;
+    if (regEntry) {
+      regEntry.stderr = stderr;
+      if (regEntry.outputListeners) {
+        for (const listener of regEntry.outputListeners) listener();
+      }
+    }
     if (!wasCapped) opts?.onProgress?.(text);
   });
 

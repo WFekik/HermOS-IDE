@@ -8,6 +8,8 @@ import {
   resolveMsixPath,
   replacePackages,
   applyReleaseNotes,
+  collectScreenshots,
+  applyScreenshots,
   buildZipBundle,
 } from "../../scripts/publish-to-msstore.mjs";
 import {
@@ -119,19 +121,99 @@ describe("Microsoft Store submission helper (publish-to-msstore.mjs)", () => {
   });
 
   describe("buildZipBundle", () => {
-    it("zips the msix so the archive root holds the package file", () => {
+    it("zips the msix and any staged screenshots into their archive paths", () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermos-msstore-"));
       try {
         const msixPath = path.join(dir, "HermOS.IDE_1.2.0_x64.msix");
+        const shotPath = path.join(dir, "01-app.png");
         fs.writeFileSync(msixPath, "fake-msix-bytes");
+        fs.writeFileSync(shotPath, "fake-png-bytes");
         const bundlePath = path.join(dir, "bundle.zip");
-        buildZipBundle(msixPath, bundlePath);
+        buildZipBundle(msixPath, bundlePath, [
+          { fileName: "screenshots/01-app.png", fullPath: shotPath },
+        ]);
         const zip = new AdmZip(bundlePath);
-        expect(zip.getEntries().map((e) => e.entryName)).toEqual(["HermOS.IDE_1.2.0_x64.msix"]);
+        expect(zip.getEntries().map((e) => e.entryName)).toEqual([
+          "HermOS.IDE_1.2.0_x64.msix",
+          "screenshots/01-app.png",
+        ]);
         expect(zip.readAsText("HermOS.IDE_1.2.0_x64.msix")).toBe("fake-msix-bytes");
+        expect(zip.readAsText("screenshots/01-app.png")).toBe("fake-png-bytes");
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("collectScreenshots & applyScreenshots", () => {
+    it("discovers the repository Microsoft Store screenshots as valid PNGs >= 1366x768", () => {
+      const shots = collectScreenshots();
+      expect(shots.length).toBeGreaterThanOrEqual(2);
+      for (const shot of shots) {
+        expect(shot.fileName).toMatch(/^screenshots\/.*\.png$/);
+        const buf = fs.readFileSync(shot.fullPath);
+        // PNG signature + IHDR dimensions
+        expect(buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+        const width = buf.readUInt32BE(16);
+        const height = buf.readUInt32BE(20);
+        expect(width).toBeGreaterThanOrEqual(1366);
+        expect(height).toBeGreaterThanOrEqual(768);
+      }
+    });
+
+    it("stages new screenshots as PendingUpload while preserving existing images and the 10-slot Store cap", () => {
+      const submission = {
+        listings: {
+          "en-us": {
+            baseListing: {
+              images: [
+                { fileName: "logo.png", fileStatus: "Uploaded", imageType: "StoreLogoSquare" },
+                { fileName: "screenshots/existing.png", fileStatus: "Uploaded", imageType: "Screenshot" },
+              ],
+            },
+          },
+          "fr-fr": {
+            baseListing: {
+              images: [{ fileName: "fr.png", fileStatus: "Uploaded", imageType: "Screenshot" }],
+            },
+          },
+        },
+      };
+      const shots = [
+        { fileName: "screenshots/existing.png", fullPath: "/tmp/existing.png", description: "Existing" },
+        { fileName: "screenshots/01-workspace.png", fullPath: "/tmp/01.png", description: "Workspace" },
+        { fileName: "screenshots/02-review.png", fullPath: "/tmp/02.png", description: "Review" },
+      ];
+
+      const toUpload = applyScreenshots(submission, shots);
+      expect(toUpload.map((s) => s.fileName)).toEqual([
+        "screenshots/01-workspace.png",
+        "screenshots/02-review.png",
+      ]);
+      expect(submission.listings["en-us"].baseListing.images).toHaveLength(4);
+      expect(submission.listings["en-us"].baseListing.images[2]).toEqual({
+        fileName: "screenshots/01-workspace.png",
+        fileStatus: "PendingUpload",
+        imageType: "Screenshot",
+        description: "Workspace",
+      });
+      // Non-English listings are left untouched.
+      expect(submission.listings["fr-fr"].baseListing.images).toHaveLength(1);
+    });
+
+    it("stops before exceeding Microsoft Store's 10-screenshot cap", () => {
+      const existing = Array.from({ length: 9 }, (_, i) => ({
+        fileName: `old-${i}.png`,
+        fileStatus: "Uploaded",
+        imageType: "Screenshot",
+      }));
+      const submission = { listings: { "en-us": { baseListing: { images: existing } } } };
+      const toUpload = applyScreenshots(submission, [
+        { fileName: "screenshots/a.png", fullPath: "/tmp/a.png", description: "A" },
+        { fileName: "screenshots/b.png", fullPath: "/tmp/b.png", description: "B" },
+      ]);
+      expect(toUpload.map((s) => s.fileName)).toEqual(["screenshots/a.png"]);
+      expect(submission.listings["en-us"].baseListing.images).toHaveLength(10);
     });
   });
 

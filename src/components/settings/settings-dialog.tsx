@@ -1593,7 +1593,7 @@ function AboutTab() {
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     try {
-      const { checkForUpdates, isStoreDistributed, openMicrosoftStorePage } = await import("@/lib/updater");
+      const { checkForUpdates, isStoreDistributed, startMicrosoftStoreUpdate, openMicrosoftStorePage } = await import("@/lib/updater");
       const res = await checkForUpdates(false);
       if (res.status === "up-to-date") {
         toast.success(`${t("up_to_date")} (v${res.currentVersion}).`);
@@ -1623,7 +1623,19 @@ function AboutTab() {
             ? {
                 label: t("update_in_msstore"),
                 onClick: () => {
-                  void openMicrosoftStorePage();
+                  void (async () => {
+                    const started = await startMicrosoftStoreUpdate();
+                    if (started.status === "started") {
+                      toast.info(t("update_msstore_started"), {
+                        id: "app-update-open",
+                        duration: 12000,
+                      });
+                      return;
+                    }
+                    await openMicrosoftStorePage(
+                      started.status === "not-packaged" ? "product" : "updates",
+                    );
+                  })();
                 },
               }
             : res.releaseUrl

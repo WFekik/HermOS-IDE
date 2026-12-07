@@ -5,6 +5,22 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.1.8" || tag === "1.1.8") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **In-App Microsoft Store Updates**: Store-installed Windows builds now trigger Microsoft Store package updates directly via \`Windows.Services.Store\` (\`StoreContext\` with owner-window binding), report real catalog outages instead of masking them as up-to-date, and fall back to the Store Downloads & updates page via \`ShellExecuteW\`.
+- **Subagent Context Telemetry & Auto-Compaction**: Added live context-window rings, token/cache usage telemetry, and automatic history compaction to subagent workers; preserved full tool outputs verbatim while context headroom remains; and rendered compaction summaries cleanly while hiding internal background wake messages.
+- **Browser Smooth Scrolling & Binary Streaming**: Switched live preview relay frames to zero-copy binary WebSocket packets with decode-complete ACKs, bypassed the serialized input chain for wheel/pointer bursts, and enabled per-frame wheel coalescing with lossless PNG visuals preserved.
+- **Dev Server & Browser Preview Flow**: Added \`readyPattern\` early-return and automatic \`detectedUrls\` extraction to \`run_command\`, removed hardcoded \`localhost:5173\` quick links, and added loopback connection-refused retries in \`browser_open\`.
+- **Browser Session & Target Resilience**: Added \`--do-not-de-elevate\` on Windows launches, filtered internal browser new-tab/chrome pages from CDP streaming and session sync, and restored the active session URL automatically if the browser relaunches.
+- **Microsoft Store Listing**: Added desktop Store screenshots to automated Partner Center submissions.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.1.7" || tag === "1.1.7") {
     return `### HermOS IDE ${tag}
 

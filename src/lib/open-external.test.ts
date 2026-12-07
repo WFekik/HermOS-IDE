@@ -6,6 +6,7 @@ import {
   openExternalUrl,
   setupGlobalLinkInterceptor,
   MSSTORE_PDP_URI,
+  MSSTORE_UPDATES_URI,
 } from "./open-external";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -20,10 +21,12 @@ describe("open-external", () => {
       expect(isAllowedUrlScheme("HTTPS://GITHUB.COM")).toBe(true);
     });
 
-    it("allows mailto links and the allowlisted Microsoft Store PDP URI", () => {
+    it("allows mailto links and the allowlisted Microsoft Store URIs", () => {
       expect(isAllowedUrlScheme("mailto:support@hermos.ai")).toBe(true);
       expect(isAllowedUrlScheme(MSSTORE_PDP_URI)).toBe(true);
       expect(isAllowedUrlScheme("ms-windows-store://pdp/?productid=9njxknss00wq")).toBe(true);
+      expect(isAllowedUrlScheme(MSSTORE_UPDATES_URI)).toBe(true);
+      expect(isAllowedUrlScheme("MS-WINDOWS-STORE://DownloadsAndUpdates")).toBe(true);
     });
 
     it("rejects javascript:, data:, file:, arbitrary store URIs, and other unsafe schemes", () => {

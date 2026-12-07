@@ -18,6 +18,7 @@ import {
   resolvePreserveRecentBudget,
   computeContextBudget,
   shouldTriggerCompaction,
+  hasContextHeadroom,
   planCompaction,
   fitCompactionPrompt,
   runStreamingCompaction,
@@ -926,5 +927,39 @@ describe("runStreamingCompaction", () => {
     });
     expect(res.summaryText).toBe("");
     expect(res.usedFallback).toBe(false);
+  });
+});
+
+describe("hasContextHeadroom — history is only trimmed under context pressure", () => {
+  it("keeps the full history when it fits below the compaction threshold", () => {
+    expect(
+      hasContextHeadroom({
+        currentInputTokens: 10_000,
+        contextWindow: 200_000,
+        maxOutputTokens: 8_000,
+      }),
+    ).toBe(true);
+  });
+
+  it("reports pressure once history reaches or passes the threshold", () => {
+    const budget = computeContextBudget({ contextWindow: 100_000, maxOutputTokens: 8_000 })!;
+    expect(
+      hasContextHeadroom({
+        currentInputTokens: budget.triggerThresholdTokens,
+        contextWindow: 100_000,
+        maxOutputTokens: 8_000,
+      }),
+    ).toBe(false);
+    expect(
+      hasContextHeadroom({
+        currentInputTokens: budget.triggerThresholdTokens + 5_000,
+        contextWindow: 100_000,
+        maxOutputTokens: 8_000,
+      }),
+    ).toBe(false);
+  });
+
+  it("falls back to the legacy pruning path when the window is unknown", () => {
+    expect(hasContextHeadroom({ currentInputTokens: 100 })).toBe(false);
   });
 });

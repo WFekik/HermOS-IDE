@@ -15,9 +15,11 @@ import {
   installWithRetries,
   InstallBlockedError,
   isMsixPackage,
+  startMicrosoftStoreUpdate,
   openMicrosoftStorePage,
   MSSTORE_URL,
   MSSTORE_PDP_URI,
+  MSSTORE_UPDATES_URI,
 } from './updater';
 import * as openExternal from './open-external';
 import { getAppVersion } from './version';
@@ -435,6 +437,30 @@ describe('updater', () => {
       });
     });
 
+    it('Windows Store catalog outage reports an error instead of a false up-to-date', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+        json: async () => ({ code: 'STORE_CATALOG_UNAVAILABLE' }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
+
+      vi.useFakeTimers();
+      try {
+        const pending = checkForUpdates(false);
+        await vi.advanceTimersByTimeAsync(5000);
+        const res = await pending;
+        expect(res.status).toBe('error');
+        expect(mockFetch).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('macOS/Linux desktop continues using Tauri native updater and non-msstore fallback', async () => {
       Object.defineProperty(navigator, 'userAgent', {
         value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
@@ -453,7 +479,7 @@ describe('updater', () => {
       expect(res.status).toBe('up-to-date');
     });
 
-    it('isMsixPackage delegates to Rust is_msix_package command on Windows desktop', async () => {
+    it('isMsixPackage reports package identity and leaves probe failures unknown', async () => {
       Object.defineProperty(navigator, 'userAgent', {
         value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         configurable: true,
@@ -462,8 +488,14 @@ describe('updater', () => {
       await expect(isMsixPackage()).resolves.toBe(true);
       expect(mockInvoke).toHaveBeenCalledWith('is_msix_package');
 
-      mockInvoke.mockRejectedValueOnce(new Error('missing'));
+      mockInvoke.mockResolvedValueOnce(false);
       await expect(isMsixPackage()).resolves.toBe(false);
+
+      mockInvoke.mockRejectedValueOnce(new Error('missing'));
+      await expect(isMsixPackage()).resolves.toBeNull();
+
+      mockInvoke.mockResolvedValueOnce('yes');
+      await expect(isMsixPackage()).resolves.toBeNull();
     });
 
     it('openMicrosoftStorePage tries ms-windows-store:// PDP URI first then falls back to HTTPS URL', async () => {
@@ -477,12 +509,53 @@ describe('updater', () => {
       expect(openSpy).toHaveBeenNthCalledWith(2, MSSTORE_URL);
     });
 
-    it('checkForUpdates(true) on Windows Store opens Microsoft Store directly when update is available', async () => {
+    it('openMicrosoftStorePage targets the Store updates page when asked', async () => {
+      const openSpy = vi
+        .spyOn(openExternal, 'openExternalUrl')
+        .mockResolvedValueOnce(true);
+
+      await expect(openMicrosoftStorePage('updates')).resolves.toBe(true);
+      expect(openSpy).toHaveBeenNthCalledWith(1, MSSTORE_UPDATES_URI);
+    });
+
+    it('startMicrosoftStoreUpdate hands the update to StoreContext', async () => {
       Object.defineProperty(navigator, 'userAgent', {
         value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         configurable: true,
       });
-      const openSpy = vi.spyOn(openExternal, 'openExternalUrl').mockResolvedValueOnce(true);
+      mockInvoke.mockResolvedValueOnce({ status: 'started' });
+
+      await expect(startMicrosoftStoreUpdate()).resolves.toEqual({ status: 'started' });
+      expect(mockInvoke).toHaveBeenCalledWith('start_msstore_update');
+    });
+
+    it('startMicrosoftStoreUpdate retries transient failures before giving up', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      vi.useFakeTimers();
+      try {
+        mockInvoke.mockRejectedValue(new Error('IPC down'));
+        const pending = startMicrosoftStoreUpdate();
+        await vi.advanceTimersByTimeAsync(5000);
+        await expect(pending).resolves.toMatchObject({
+          status: 'unavailable',
+          message: 'IPC down',
+        });
+        expect(mockInvoke).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('checkForUpdates(true) on Windows Store starts the Store package update', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      mockInvoke.mockResolvedValueOnce({ status: 'started' });
+      const openSpy = vi.spyOn(openExternal, 'openExternalUrl');
       vi.stubGlobal(
         'fetch',
         vi.fn().mockResolvedValue({
@@ -500,8 +573,36 @@ describe('updater', () => {
       );
 
       const res = await checkForUpdates(true);
-      expect(openSpy).toHaveBeenCalledWith(MSSTORE_PDP_URI);
+      expect(mockInvoke).toHaveBeenCalledWith('start_msstore_update');
+      expect(openSpy).not.toHaveBeenCalled();
       expect(res).toMatchObject({ status: 'available', latestVersion: '1.2.0', source: 'msstore' });
+    });
+
+    it('checkForUpdates(true) falls back to the Store product page for legacy installs', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      mockInvoke.mockResolvedValueOnce({ status: 'not-packaged' });
+      const openSpy = vi.spyOn(openExternal, 'openExternalUrl').mockResolvedValue(true);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({
+            version: '1.1.5',
+            update: {
+              hasUpdate: true,
+              latestVersion: '1.2.0',
+              releaseUrl: MSSTORE_URL,
+              source: 'msstore',
+            },
+          }),
+        }),
+      );
+
+      await checkForUpdates(true);
+      expect(openSpy).toHaveBeenCalledWith(MSSTORE_PDP_URI);
     });
   });
 });

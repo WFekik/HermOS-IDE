@@ -183,16 +183,16 @@ describe("GET /api/version", () => {
     });
   });
 
-  it("never falls back to GitHub when Microsoft Store catalog endpoints fail", async () => {
+  it("fails with 503 (never GitHub, never up-to-date) when Microsoft Store catalog endpoints fail", async () => {
     const mockFetch = vi.fn().mockRejectedValue(new Error("Store unreachable"));
     vi.stubGlobal("fetch", mockFetch);
 
     const req = new NextRequest("http://127.0.0.1:3000/api/version?checkRemote=true&source=msstore");
     const res = await GET(req);
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(503);
     const body = await res.json();
 
-    expect(body.update).toBeNull();
+    expect(body.code).toBe("STORE_CATALOG_UNAVAILABLE");
     for (const [url] of mockFetch.mock.calls) {
       expect(String(url)).not.toContain("github.com");
     }

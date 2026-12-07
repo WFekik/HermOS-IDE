@@ -344,4 +344,45 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
       }),
     );
   });
+
+  it("extracts detected dev server URLs (excluding HermOS port) and forwards readyPattern in run_command", async () => {
+    const urls = workspaceMod.extractDetectedDevUrls(
+      "\x1b[32m  ➜  Local:   http://localhost:4321/\x1b[0m\n  Self: http://localhost:3000/\n  Net:  http://0.0.0.0:8080/app",
+      3000,
+    );
+    expect(urls).toEqual(["http://localhost:4321/", "http://localhost:8080/app"]);
+
+    vi.spyOn(workspaceMod, "startBackgroundCommand").mockReturnValueOnce({
+      ok: true,
+      commandId: "u-w2:conv-w2:exec-dev",
+    });
+    const waitSpy = vi.spyOn(workspaceMod, "waitForCommandCompletion").mockResolvedValueOnce(null);
+    vi.spyOn(workspaceMod, "getRunningCommand").mockReturnValueOnce({
+      commandId: "u-w2:conv-w2:exec-dev",
+      command: "npm run dev",
+      startTime: Date.now(),
+      stdout: "ready in 220 ms\nLocal: http://127.0.0.1:4321/\n",
+      stderr: "",
+    });
+
+    const res = await runTool(
+      "run_command",
+      { command: "npm run dev", WaitMsBeforeAsync: 15000, readyPattern: "localhost:|127\\.0\\.0\\.1:|ready" },
+      ctx,
+    );
+    expect(res.ok).toBe(true);
+    expect(waitSpy).toHaveBeenCalledWith(
+      "u-w2",
+      "conv-w2",
+      15000,
+      undefined,
+      "exec-dev",
+      expect.objectContaining({ readyPattern: expect.any(RegExp) }),
+    );
+    expect(res.result).toMatchObject({
+      status: "running",
+      url: "http://127.0.0.1:4321/",
+      detectedUrls: ["http://127.0.0.1:4321/"],
+    });
+  });
 });

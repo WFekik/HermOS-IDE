@@ -52,6 +52,15 @@ export interface Subagent {
   partial?: { content: string; thinking?: string };
   /** Non-null while the subagent is blocked on a user permission decision. */
   pendingPermission?: SubagentPendingPermission;
+  /** Context telemetry for the panel's context ring (same semantics as main). */
+  contextWindow?: number;
+  maxInputTokens?: number;
+  promptTokens?: number;
+  promptTokensEstimated?: boolean;
+  completionTokens?: number;
+  cacheReads?: number;
+  cacheWrites?: number;
+  compactionCount?: number;
   createdAt: number | string;
   updatedAt?: number | string;
   completedAt?: number;
@@ -205,6 +214,14 @@ function sessionToSubagent(session: SubagentSession): Subagent {
     error: session.error,
     partial: session.partial,
     pendingPermission: session.pendingPermission,
+    contextWindow: session.contextWindow,
+    maxInputTokens: session.maxInputTokens,
+    promptTokens: session.lastPromptTokens,
+    promptTokensEstimated: session.lastPromptTokensEstimated,
+    completionTokens: session.totalMeasuredUsage?.completionTokens,
+    cacheReads: session.totalMeasuredUsage?.cacheReadTokens,
+    cacheWrites: session.totalMeasuredUsage?.cacheWriteTokens,
+    compactionCount: session.compactionCount,
     createdAt: session.createdAt,
     updatedAt: session.completedAt ?? session.createdAt,
     completedAt: session.completedAt,

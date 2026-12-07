@@ -8,6 +8,7 @@ use std::time::Duration;
 use tauri::{Manager, RunEvent};
 
 mod commands;
+mod msstore;
 mod server;
 mod window;
 
@@ -1447,6 +1448,7 @@ pub fn run() {
       commands::reveal_in_file_manager,
       commands::open_external_url,
       commands::is_msix_package,
+      msstore::start_msstore_update,
       get_backend_url,
       stop_node_sidecar,
       check_install_locks

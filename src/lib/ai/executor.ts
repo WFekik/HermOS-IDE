@@ -17,6 +17,7 @@ import {
   isCompactionMarker,
   computeContextBudget,
   shouldTriggerCompaction,
+  hasContextHeadroom,
   runStreamingCompaction,
   type ContextConfig,
   type CompactionVia,
@@ -74,6 +75,7 @@ import {
 import { cancelPendingQuestionsForConversation, raceWithAbort } from "@/lib/question-prompt";
 import { audit } from "@/app/api/_lib/helpers";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
+import { getSelfListeningPort } from "@/lib/ssrf";
 import { BASE_SYSTEM_RULES, composeSystemPrompt } from "@/lib/ai/system-prompt";
 import { parseMentions, parseCommands, type ParsedMention } from "@/lib/mentions";
 import {
@@ -4711,8 +4713,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         const cwd = activeWs.name ? `./ (${activeWs.name})` : "./";
         const wsRoot = activeWs.rootDir;
         const runtimeMode = process.env.HERMOS_DESKTOP === "true" ? "Desktop App (Tauri Native)" : "Web Server / Dev";
-        const appPort = process.env.PORT || (process.env.HERMOS_DESKTOP === "true" ? "3001+" : "3000");
-        envBlock = `\n\n## Build Environment\n- **Runtime Mode**: ${runtimeMode}\n- **Platform**: ${platform}\n- **Shell**: ${shell}\n- **Working directory**: ${cwd}\n- **Workspace root**: ${wsRoot}\n- **Temporary & Sessions Directory**: ${ensureHermosTempDir()} (all modes have access to sessions and temp storage under com.hermos-ide)\n- **Date**: ${new Date().toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric", month: "short", day: "numeric" })}\n- **Path style**: Use workspace-relative paths (e.g., \`src/app/page.tsx\`). Never use absolute server paths like \`C:\\ROOT\\workspaces\\...\` or \`/home/user/workspaces/...\`.\n- **Dev servers**: HermOS IDE itself runs on internal port ${appPort}. The user's project dev server runs on the port its own tooling defines — read the project's scripts/config to find it. When opening web pages (browser_open), always target the project's dev server, NEVER HermOS IDE's internal port (${appPort}).`;
+        const appPort = String(getSelfListeningPort());
+        envBlock = `\n\n## Build Environment\n- **Runtime Mode**: ${runtimeMode}\n- **Platform**: ${platform}\n- **Shell**: ${shell}\n- **Working directory**: ${cwd}\n- **Workspace root**: ${wsRoot}\n- **Temporary & Sessions Directory**: ${ensureHermosTempDir()} (all modes have access to sessions and temp storage under com.hermos-ide)\n- **Date**: ${new Date().toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric", month: "short", day: "numeric" })}\n- **Path style**: Use workspace-relative paths (e.g., \`src/app/page.tsx\`). Never use absolute server paths like \`C:\\ROOT\\workspaces\\...\` or \`/home/user/workspaces/...\`.\n- **Dev servers**: HermOS IDE listens on port ${appPort}. To preview a project app, start its dev server with \`run_command\` passing \`WaitMsBeforeAsync:15000\` and \`readyPattern\` (so it returns immediately with \`detectedUrls\` once listening), then call \`browser_open\` with the printed URL (never port ${appPort}).`;
       }
     } catch {
       envBlock = "";
@@ -5500,9 +5502,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
         let history = mapHistory(applyCompactionWindow(cachedRows));
 
-        // Apply OpenCode Stage 1: Prune old tool outputs (configurable
-        // protection window). Token estimates come from the memoized cache.
-        let { messages: prunedHistory } = pruneOldToolOutputs(history, ctxConfig, tokenOf);
+        // Stage 1 tool-output pruning is applied below, only once the history
+        // actually approaches the context budget. While there is headroom the
+        // full transcript (tool results included) is sent verbatim so the agent
+        // never forgets what it did or where it is.
+        let prunedHistory = history;
 
         const reasoningState =
           cachedReasoningState ?? (cachedReasoningState = await getModelReasoningState(user.id, req.provider, req.model));
@@ -5527,11 +5531,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         const modelContextWindow = modelContextInfo.contextWindow || undefined;
         const modelMaxOutput = await getRunModelMaxOutput();
         const systemTokens = estimateTokens(iterSystemPrompt + toolSection);
-        // Use PRE-truncation token count for overflow detection. After truncateHistory
-        // runs, keptTokens already fits within the budget, so checking it would always
-        // say "no overflow" — and auto-compact would never trigger.
-        let preTruncationTokens =
-          prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
         // Grounded Context: compute usable input budget from the resolved context window.
         const contextBudget = computeContextBudget({
           contextWindow: modelContextWindow,
@@ -5539,6 +5538,23 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           systemTokens,
           contextConfig: ctxConfig,
         });
+        const fullHistoryTokens = history.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
+        if (
+          !hasContextHeadroom({
+            currentInputTokens: fullHistoryTokens,
+            contextWindow: modelContextWindow,
+            maxOutputTokens: modelMaxOutput,
+            systemTokens,
+            contextConfig: ctxConfig,
+          })
+        ) {
+          prunedHistory = pruneOldToolOutputs(history, ctxConfig, tokenOf).messages;
+        }
+        // Use PRE-truncation token count for overflow detection. After truncateHistory
+        // runs, keptTokens already fits within the budget, so checking it would always
+        // say "no overflow" — and auto-compact would never trigger.
+        let preTruncationTokens =
+          prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
         const effectiveInputBudget =
           contextBudget?.usableInputBudget ??
           resolveEffectiveMaxInputBudget({ contextWindow: modelContextWindow }) ??

@@ -119,7 +119,24 @@ import { getIntegrationsVersion } from "@/lib/integrations-cache";
 import { ConvergenceDetector } from "./convergence";
 import { refreshProviderModels, probeLocalModelContextWindow } from "@/lib/provider-fetch";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
-import { truncateHistory, pruneOldToolOutputs, estimateTokens, estimateMessageTokens } from "@/lib/ai/context";
+import {
+  truncateHistory,
+  pruneOldToolOutputs,
+  estimateTokens,
+  estimateMessageTokens,
+  buildCompactionPrompt,
+  extractCompactionSummary,
+  isCompactionMarker,
+  runStreamingCompaction,
+  selectCompactionTail,
+} from "@/lib/ai/context";
+import {
+  hasContextHeadroom,
+  resolveEffectiveMaxInputBudget,
+  resolvePreserveRecentBudget,
+  shouldTriggerCompaction,
+} from "@/lib/ai/context-budget";
+import type { SecuritySettings } from "@/lib/security-types";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
 import { recoverGroqTpmRateLimit } from "./token-budget";
@@ -372,6 +389,13 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     }
     let byok = initialByok;
     let modelLimits = await resolveSubagentModelLimits(session.userId, session.provider, byok.model, byok.baseUrl);
+    updateSession(sessionId, {
+      contextWindow: modelLimits.contextWindow,
+      maxInputTokens: resolveEffectiveMaxInputBudget({
+        contextWindow: modelLimits.contextWindow,
+        maxOutputTokens: modelLimits.maxOutput,
+      }),
+    });
     const availableTools = pickTools(session.allowedTools);
     let loadedIntegrationsVersion = getIntegrationsVersion(session.userId);
     let discoveryBlock = await buildDiscoveryBlock(session.userId);
@@ -399,6 +423,10 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       cacheWriteTokens: priorTotals?.cacheWriteTokens ?? 0,
     };
     let sawMeasured = false;
+    // Auto-compaction runs only once the context budget fills up, and never
+    // re-summarizes the same history twice in a row: after a successful cut we
+    // wait for fresh turns before considering it again.
+    let messagesAfterLastCompaction = 0;
 
     const effectiveMaxIterations = session.maxIterations ?? MAX_SUBAGENT_ITERATIONS;
     for (let iter = 0; iter < effectiveMaxIterations; iter++) {
@@ -430,7 +458,60 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         appendProgress(sessionId, `Background command "${completedCmd.command.slice(0, 30)}" completed`);
       }
 
-      const currentMessages = live.messages;
+      // Auto-compact before the next model call once history reaches the
+      // usable-budget threshold. Below the threshold the full history (tool
+      // results included) is kept verbatim so the worker never loses track.
+      const compactionSystemPrompt =
+        scrubPromptString(session.systemPrompt + discoveryBlock, securitySettings) ?? "";
+      const compactionSystemTokens = estimateTokens(compactionSystemPrompt, byok.model);
+      const preCompactionTokens =
+        compactionSystemTokens +
+        live.messages.reduce((sum, m) => sum + estimateMessageTokens(m, byok.model), 0);
+      const compactionTrigger = shouldTriggerCompaction({
+        currentInputTokens: preCompactionTokens,
+        contextWindow: modelLimits.contextWindow,
+        maxOutputTokens: modelLimits.maxOutput,
+        systemTokens: compactionSystemTokens,
+      });
+      const hasFreshTurns = live.messages.length >= messagesAfterLastCompaction + 4;
+      if (compactionTrigger.shouldCompact && hasFreshTurns) {
+        const usableBudget = compactionTrigger.budget?.usableInputBudget;
+        if (usableBudget && usableBudget > 0) {
+          appendProgress(sessionId, "Context budget reached — compacting history");
+          try {
+            const compacted = await compactSubagentHistory({
+              messages: live.messages,
+              systemTokens: compactionSystemTokens,
+              provider: session.provider,
+              model: byok.model,
+              byok,
+              maxPromptTokens: usableBudget,
+              maxTokens: modelLimits.maxOutput,
+              signal: sessionAbort.signal,
+              securitySettings,
+            });
+            if (compacted) {
+              const beforeCount = live.messages.length;
+              messagesAfterLastCompaction = compacted.messages.length;
+              updateSession(sessionId, {
+                messages: compacted.messages,
+                compactionCount: (live.compactionCount ?? 0) + 1,
+                lastPromptTokens: compacted.promptTokens,
+                lastPromptTokensEstimated: true,
+              });
+              appendProgress(
+                sessionId,
+                `Context compacted — ${beforeCount} messages → ${compacted.messages.length}`,
+              );
+            }
+          } catch (err) {
+            if (sessionAbort.signal.aborted) return;
+            console.warn("[subagent] auto-compact failed:", err);
+          }
+        }
+      }
+
+      const currentMessages = internalGet(sessionId)?.messages ?? live.messages;
 
       updateSession(sessionId, { status: "thinking" });
       appendProgress(sessionId, `Iteration ${iter + 1}: thinking`);
@@ -542,11 +623,22 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
           const subagentSystemPrompt =
             scrubPromptString(session.systemPrompt + discoveryBlock, securitySettings) ?? "";
           const systemTokens = estimateTokens(subagentSystemPrompt, byok.model);
-          const { messages: prunedMsgs } = pruneOldToolOutputs(
-            truncationMsgs,
-            { contextWindow: effectiveContextWindow },
-            estimateMsg,
-          );
+          // Pruning/truncation is a pressure valve, not a routine: while the
+          // whole history still fits, every tool result stays verbatim.
+          const historyTokens = truncationMsgs.reduce((sum, m) => sum + estimateMsg(m), 0);
+          const hasFreeContext = hasContextHeadroom({
+            currentInputTokens: historyTokens + systemTokens,
+            contextWindow: effectiveContextWindow,
+            maxOutputTokens: maxTokens ?? 0,
+            systemTokens,
+          });
+          const { messages: prunedMsgs } = hasFreeContext
+            ? { messages: truncationMsgs }
+            : pruneOldToolOutputs(
+                truncationMsgs,
+                { contextWindow: effectiveContextWindow },
+                estimateMsg,
+              );
           const truncatedRes = truncateHistory(
             prunedMsgs,
             subagentSystemPrompt,
@@ -568,6 +660,15 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             })),
             securitySettings,
           );
+
+          // Live context reading for the panel ring. Provider-measured usage
+          // replaces this estimate as soon as the stream reports it.
+          if (attempts === 0) {
+            updateSession(sessionId, {
+              lastPromptTokens: (truncatedRes.keptTokens ?? 0) + systemTokens,
+              lastPromptTokensEstimated: true,
+            });
+          }
 
           // Normalize thinking level; unknown resolves to "auto" allowing provider default.
           const tl = normalizeThinkingLevel(session.thinkingLevel);
@@ -777,9 +878,13 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
         measuredUsage: iterMeasured,
       });
-      if (sawMeasured) {
-        updateSession(sessionId, { totalMeasuredUsage: { ...totalMeasured } });
-      }
+      const measuredPromptTokens = (iterMeasured as MeasuredUsage | undefined)?.promptTokens;
+      updateSession(sessionId, {
+        ...(sawMeasured ? { totalMeasuredUsage: { ...totalMeasured } } : {}),
+        ...(measuredPromptTokens !== undefined
+          ? { lastPromptTokens: measuredPromptTokens, lastPromptTokensEstimated: false }
+          : {}),
+      });
       // Turn committed — drop live partial draft in favor of the durable message.
       clearSubagentPartial(sessionId);
 
@@ -1516,6 +1621,168 @@ async function resolveSubagentModelLimits(
     maxOutput = undefined;
   }
   return { contextWindow, maxOutput };
+}
+
+const SUBAGENT_COMPACTION_SYSTEM_PROMPT =
+  "You are a context-compression assistant. Produce structured summaries.";
+
+interface SubagentCompactionResult {
+  messages: SubagentSessionMessage[];
+  summaryText: string;
+  /** Estimated prompt tokens (system + compacted history) after the cut. */
+  promptTokens: number;
+}
+
+/**
+ * Fold older subagent history into an anchored `<context_summary>` while
+ * keeping the original task and the most recent turns verbatim. Mirrors the
+ * main executor's auto-compaction so long-running workers keep their bearings
+ * instead of silently dropping tool results once the budget fills up.
+ */
+export async function compactSubagentHistory(opts: {
+  messages: SubagentSessionMessage[];
+  systemTokens: number;
+  provider: string;
+  model: string;
+  byok: { baseUrl: string; apiKey: string; model: string };
+  maxPromptTokens: number;
+  maxTokens?: number;
+  signal: AbortSignal;
+  securitySettings: SecuritySettings;
+}): Promise<SubagentCompactionResult | null> {
+  const { messages } = opts;
+  const anchorIdx = messages.findIndex(
+    (m) => m.role === "user" && !isCompactionMarker(m.content),
+  );
+  let summaryIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user" && isCompactionMarker(messages[i].content)) {
+      summaryIdx = i;
+      break;
+    }
+  }
+
+  // Cut indices must match the full runtime history, including its leading
+  // system entry. Prior summary markers stay in the window for grouping but
+  // are never re-summarized.
+  const window = messages.slice();
+  if (window.length < 3) return null;
+
+  const estimate = (m: SubagentSessionMessage) => estimateMessageTokens(m, opts.model);
+  const preserveTokens = resolvePreserveRecentBudget(opts.maxPromptTokens);
+  const plannedCut = selectCompactionTail(window, preserveTokens, {
+    estimateMessageTokensFn: estimate,
+  });
+  let cutIndex = plannedCut ?? 0;
+  if (plannedCut === null) {
+    // Even the newest message exceeds the preserve budget. Keep only the
+    // latest message group, including the assistant call for tool results.
+    const lastIndex = window.length - 1;
+    cutIndex = lastIndex;
+    if (window[lastIndex].role === "tool") {
+      cutIndex = 0;
+      for (let i = lastIndex - 1; i > 0; i--) {
+        if (window[i].role === "assistant") {
+          cutIndex = i;
+          break;
+        }
+      }
+    }
+  }
+  if (cutIndex <= 0) return null;
+
+  const dropped = window.slice(0, cutIndex).filter((m) => !isCompactionMarker(m.content));
+  const tail = window.slice(cutIndex).filter((m) => !isCompactionMarker(m.content));
+  if (dropped.length < 2 || tail.length === 0) return null;
+
+  const previousSummary =
+    summaryIdx >= 0
+      ? extractCompactionSummary(messages[summaryIdx].content) || undefined
+      : undefined;
+
+  const streamSummary = async (
+    prompt: string,
+    onDelta: (chunk: string) => void,
+  ): Promise<string> => {
+    let acc = "";
+    if (opts.provider === "anthropic") {
+      for await (const chunk of streamAnthropic(
+        opts.byok.baseUrl,
+        opts.byok.apiKey,
+        opts.model,
+        SUBAGENT_COMPACTION_SYSTEM_PROMPT,
+        [{ role: "user", content: prompt }],
+        [],
+        opts.maxTokens,
+        undefined,
+        opts.signal,
+        undefined,
+        false,
+        "initial",
+      )) {
+        if (chunk.type === "content" && chunk.text) {
+          acc += chunk.text;
+          onDelta(chunk.text);
+        }
+      }
+      return acc;
+    }
+
+    const wireMessages: OpenAIMessage[] = [
+      { role: "system", content: SUBAGENT_COMPACTION_SYSTEM_PROMPT },
+      { role: "user", content: prompt },
+    ];
+    for await (const chunk of streamOpenAICompatible(
+      opts.byok.baseUrl,
+      opts.byok.apiKey,
+      opts.model,
+      wireMessages,
+      [],
+      opts.maxTokens,
+      opts.provider,
+      undefined,
+      undefined,
+      opts.signal,
+      "initial",
+    )) {
+      if (chunk.type === "content" && chunk.text) {
+        acc += chunk.text;
+        onDelta(chunk.text);
+      }
+    }
+    return acc;
+  };
+
+  const result = await runStreamingCompaction({
+    via: "auto",
+    messages: dropped,
+    previousSummary,
+    maxPromptTokens: opts.maxPromptTokens,
+    model: opts.model,
+    buildPrompt: (transcript) => buildCompactionPrompt({ transcript, previousSummary }),
+    scrubPrompt: (raw) => scrubPromptString(raw, opts.securitySettings) ?? "",
+    signal: opts.signal,
+    streamSummary,
+  });
+
+  const summaryText = result.summaryText.trim();
+  if (!summaryText) return null;
+
+  const summaryMessage: SubagentSessionMessage = {
+    role: "user",
+    content: `<context_summary compacted="true">\n${summaryText}\n</context_summary>`,
+  };
+  // The OpenAI wire converter emits the overridden system prompt only when
+  // the history retains its leading system entry.
+  const nextMessages = messages
+    .slice(0, Math.max(0, anchorIdx))
+    .filter((m) => m.role === "system");
+  if (anchorIdx >= 0) nextMessages.push(messages[anchorIdx]);
+  nextMessages.push(summaryMessage, ...tail);
+
+  const promptTokens =
+    opts.systemTokens + nextMessages.reduce((sum, m) => sum + estimate(m), 0);
+  return { messages: nextMessages, summaryText, promptTokens };
 }
 
 function cleanBase(url: string): string {

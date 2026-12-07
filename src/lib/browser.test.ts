@@ -15,6 +15,8 @@ import {
   browserReload,
   browserHover,
   browserSelect,
+  browserExtractText,
+  syncSessionState,
   findAgentBrowserCommand,
   resolveBrowserDownloadPath,
   copyDownloadToWorkspace,
@@ -23,6 +25,7 @@ import {
   emitBrowserCursor,
   type BrowserCursorEvent,
   resolveBrowserExecutablePath,
+  buildBrowserLaunchArgs,
   getBrowserRuntimeStatus,
   getManagedBrowserDir,
   resolveScopedBrowserKey,
@@ -229,6 +232,131 @@ describe("Browser Session Registry", () => {
   });
 });
 
+describe("Browser session target hijack recovery", () => {
+  const MSN_NTP = "https://ntp.msn.com/edge/ntp?locale=fr&title=Nouvel%20onglet";
+  const APP_URL = "http://localhost:5173/";
+
+  /**
+   * Emulates a browser whose tab binding was lost: the daemon rebinds the
+   * session to the engine's own new-tab page (Edge opens it after a crash).
+   */
+  function mockReloadedBrowser(state: { url: string; calls: string[]; failOpen?: boolean }) {
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const argv = args ?? [];
+        const joined = argv.join(" ");
+        state.calls.push(joined);
+        const openIdx = argv.indexOf("open");
+        if (openIdx >= 0) {
+          if (state.failOpen) return { code: 1, stderr: "browser is gone" };
+          const target = argv[openIdx + 1] ?? "";
+          if (target && !target.startsWith("--")) state.url = target;
+          return { code: 0, stdout: "✓ Opened" };
+        }
+        if (joined.includes("get url")) return { code: 0, stdout: state.url };
+        if (joined.includes("get title")) {
+          return {
+            code: 0,
+            stdout: state.url.includes("ntp.msn.com") ? "Nouvel onglet" : "Todo App",
+          };
+        }
+        if (joined.includes("snapshot")) {
+          return {
+            code: 0,
+            stdout: state.url.includes("ntp.msn.com")
+              ? '- link "MSN feed" [ref=e1]'
+              : '- textbox "task input" [ref=e2]',
+          };
+        }
+        return { code: 0, stdout: "" };
+      }),
+    );
+  }
+
+  it("re-opens the session page when the browser lands on its new-tab feed", async () => {
+    const state = { url: "", calls: [] as string[] };
+    mockReloadedBrowser(state);
+
+    const opened = await browserOpen(APP_URL, "user_hijack_open");
+    expect(opened.ok).toBe(true);
+    expect(getBrowserSession("user_hijack_open")?.url).toBe(APP_URL);
+
+    // The browser process died and was relaunched onto Edge's new-tab page.
+    state.url = MSN_NTP;
+
+    const snap = await browserSnapshot("user_hijack_open");
+    expect(snap.ok).toBe(true);
+    expect(snap.ok && snap.snapshot).toContain("task input");
+    expect(snap.ok && snap.snapshot).not.toContain("MSN feed");
+    expect(state.calls.filter((c) => c.includes(`open ${APP_URL}`)).length).toBe(2);
+
+    await browserClose("user_hijack_open");
+  });
+
+  it("keeps the session bound to its page instead of adopting the new-tab feed", async () => {
+    const state = { url: "", calls: [] as string[] };
+    mockReloadedBrowser(state);
+
+    await browserOpen(APP_URL, "user_hijack_sync");
+    state.url = MSN_NTP;
+
+    const synced = await syncSessionState("user_hijack_sync");
+    expect(synced.url).toBe(APP_URL);
+    expect(getBrowserSession("user_hijack_sync")?.url).toBe(APP_URL);
+
+    await browserClose("user_hijack_sync");
+  });
+
+  it("keeps the session URL when the restore itself fails", async () => {
+    const state = { url: "", calls: [] as string[] };
+    mockReloadedBrowser(state);
+
+    await browserOpen(APP_URL, "user_hijack_failed");
+    state.url = MSN_NTP;
+    state.failOpen = true;
+
+    const synced = await syncSessionState("user_hijack_failed");
+    expect(synced.url).toBe(APP_URL);
+    expect(getBrowserSession("user_hijack_failed")?.url).toBe(APP_URL);
+
+    await browserClose("user_hijack_failed");
+  });
+
+  it("re-binds the session before clicking when the tab binding was lost", async () => {
+    const state = { url: "", calls: [] as string[] };
+    mockReloadedBrowser(state);
+
+    await browserOpen(APP_URL, "user_hijack_click");
+    state.url = MSN_NTP;
+
+    const res = await browserClick("@e2", "user_hijack_click");
+    expect(res.ok).toBe(true);
+    expect(res.ok && res.snapshot).toContain("task input");
+
+    const restoreIdx = state.calls.findIndex((c) => c.includes(`open ${APP_URL}`));
+    const clickIdx = state.calls.findIndex((c) => c.includes("click e2"));
+    expect(restoreIdx).toBeGreaterThanOrEqual(0);
+    expect(clickIdx).toBeGreaterThan(restoreIdx);
+
+    await browserClose("user_hijack_click");
+  });
+
+  it("extracts the session page text instead of the new-tab feed", async () => {
+    const state = { url: "", calls: [] as string[] };
+    mockReloadedBrowser(state);
+
+    await browserOpen(APP_URL, "user_hijack_extract");
+    state.url = MSN_NTP;
+
+    const extracted = await browserExtractText("user_hijack_extract");
+    expect(extracted.ok).toBe(true);
+    expect(extracted.ok && extracted.text).toContain("task input");
+    expect(extracted.ok && extracted.text).not.toContain("MSN feed");
+
+    await browserClose("user_hijack_extract");
+  });
+});
+
 describe("Browser URL Normalization & Local Dev Classification", () => {
   it("preserves explicit http:// and https:// URLs", () => {
     expect(normalizeBrowserUrl("http://localhost:3000")).toBe("http://localhost:3000");
@@ -365,7 +493,10 @@ describe("Browser stale-ref recovery (unknown ref)", () => {
 
     const c = await browserClick("#submit-btn", "user_css");
     expect(c.ok).toBe(true);
-    expect(spawnMock.mock.calls[0][1]).toContain("#submit-btn");
+    const clickCall = spawnMock.mock.calls.find((call: unknown[]) =>
+      (call[1] as string[]).includes("click"),
+    );
+    expect(clickCall?.[1]).toContain("#submit-btn");
 
     const t = await browserType("input[name='q']", "hello", "user_css");
     expect(t.ok).toBe(true);
@@ -545,6 +676,31 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
             : [],
     });
     expect(r).toEqual({ executablePath: edgeExe, source: "system-edge" });
+  });
+
+  it("prevents elevated Windows Chromium from exiting before the CDP port is ready", () => {
+    const windowsArgs = buildBrowserLaunchArgs({
+      sessionKey: "user_edge",
+      platform: "win32",
+      env: {},
+    });
+    expect(windowsArgs).toContain("--do-not-de-elevate");
+    expect(windowsArgs).toContain("--disable-blink-features=AutomationControlled");
+
+    const existingArgs = buildBrowserLaunchArgs({
+      sessionKey: "user_edge",
+      platform: "win32",
+      env: { AGENT_BROWSER_ARGS: "--do-not-de-elevate,--disable-features=msDownloadsHub" },
+    });
+    expect(existingArgs.filter((a) => a === "--do-not-de-elevate")).toHaveLength(1);
+    expect(existingArgs.filter((a) => a === "--disable-features=msDownloadsHub")).toHaveLength(1);
+
+    const linuxArgs = buildBrowserLaunchArgs({
+      sessionKey: "user_linux",
+      platform: "linux",
+      env: {},
+    });
+    expect(linuxArgs).not.toContain("--do-not-de-elevate");
   });
 
   it("prefers chrome-headless-shell over chrome in external ms-playwright cache fallback", () => {
@@ -1246,5 +1402,65 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
       else process.env.HERMOS_DOWNLOADS_DIR = prevDlEnv;
       await rm(isolatedDlDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  it("launches onto about:blank with --no-first-run instead of bare open (MSN/edge://newtab), and normalizes bare localhost:port", async () => {
+    mockCliSuccess();
+    const res = await browserOpen("localhost:5173/app", "user_msn_fix");
+    expect(res.ok).toBe(true);
+
+    const openCalls = spawnMock.mock.calls
+      .filter((c: unknown[]) => Array.isArray(c[1]) && (c[1] as string[]).includes("open"))
+      .map((c: unknown[]) => c[1] as string[]);
+    expect(openCalls.length).toBeGreaterThanOrEqual(2);
+    expect(openCalls[0]).toContain("about:blank");
+    expect(openCalls[1]).toContain("http://localhost:5173/app");
+
+    const env = (spawnMock.mock.calls[0]?.[2] as { env?: Record<string, string> })?.env;
+    expect(env?.AGENT_BROWSER_ARGS).toContain("--no-first-run");
+    expect(env?.AGENT_BROWSER_ARGS).toContain("--no-default-browser-check");
+
+    await browserClose("user_msn_fix");
+  });
+
+  it("retries transient ERR_CONNECTION_REFUSED on loopback dev servers and skips redundant about:blank on in-session navigation", async () => {
+    let loopbackAttempts = 0;
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const openIdx = args.indexOf("open");
+        const targetUrl = openIdx >= 0 ? args[openIdx + 1] : undefined;
+        if (targetUrl === "http://localhost:4321/") {
+          loopbackAttempts++;
+          if (loopbackAttempts === 1) {
+            return { code: 1, stderr: "net::ERR_CONNECTION_REFUSED at http://localhost:4321/" };
+          }
+        }
+        if (args.includes("get") && args.includes("url")) {
+          return { code: 0, stdout: "http://localhost:4321/" };
+        }
+        if (args.includes("get") && args.includes("title")) {
+          return { code: 0, stdout: "Astro Dev" };
+        }
+        return { code: 0, stdout: '- heading "App"' };
+      }),
+    );
+
+    const first = await browserOpen("http://localhost:4321/", "user_retry_loopback");
+    expect(first.ok).toBe(true);
+    expect(loopbackAttempts).toBe(2);
+
+    // Navigating within an existing session goes straight to the new URL without about:blank
+    spawnMock.mockClear();
+    const second = await browserOpen("http://localhost:4321/about", "user_retry_loopback");
+    expect(second.ok).toBe(true);
+    const openTargets = spawnMock.mock.calls
+      .filter((c: unknown[]) => Array.isArray(c[1]) && (c[1] as string[]).includes("open"))
+      .map((c: unknown[]) => {
+        const a = c[1] as string[];
+        return a[a.indexOf("open") + 1];
+      });
+    expect(openTargets).toEqual(["http://localhost:4321/about"]);
+
+    await browserClose("user_retry_loopback");
   });
 });

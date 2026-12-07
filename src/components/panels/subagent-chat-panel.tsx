@@ -9,14 +9,19 @@ import {
   ShieldAlert,
   Maximize2,
   Minimize2,
+  Scissors,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { apiGet } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
 import { MessageRenderer } from "@/components/ide/message-renderer";
+import { ContextCircle } from "@/components/ide/context-circle";
 import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import type { Subagent, SubagentMessage } from "@/lib/ai/subagents";
+import { isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
+import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
+import { resolveEffectiveMaxInputBudget } from "@/lib/ai/context-budget";
 import {
   useAppStore,
   type UIMessage,
@@ -245,6 +250,23 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
             <Minimize2 className="size-3.5" />
           )}
         </Button>
+        {(subagent?.contextWindow || (subagent?.promptTokens ?? 0) > 0) && (
+          <div className="shrink-0" data-testid="subagent-context-usage">
+            <ContextCircle
+              used={subagent?.promptTokens ?? null}
+              max={
+                subagent?.maxInputTokens ??
+                resolveEffectiveMaxInputBudget({ contextWindow: subagent?.contextWindow })
+              }
+              rawContextWindow={subagent?.contextWindow}
+              promptTokens={subagent?.promptTokens ?? 0}
+              completionTokens={subagent?.completionTokens ?? 0}
+              cacheReads={subagent?.cacheReads ?? 0}
+              cacheWrites={subagent?.cacheWrites ?? 0}
+              estimated={subagent?.promptTokensEstimated ?? false}
+            />
+          </div>
+        )}
         <StatusBadge status={status} />
       </div>
 
@@ -315,7 +337,34 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
 
 const SubagentMessageRow = React.memo(
   function SubagentMessageRowInner({ message }: { message: UIMessage }) {
+    const { t } = useTranslation();
     const isUser = message.role === "user";
+
+    if (isUser && isCompactionMarker(message.content)) {
+      const summaryText = extractCompactionSummary(message.content);
+      return (
+        <div className="py-1 animate-slide-in">
+          <div className="rounded-lg border border-border/50 bg-muted/30 px-3 py-2">
+            <div className="mb-1 flex items-center gap-1.5 text-[10px] font-medium text-muted-foreground">
+              <Scissors className="size-3" />
+              {t("context_compacted")}
+            </div>
+            <div className="prose-xs max-w-none text-xs text-muted-foreground/90">
+              <MessageRenderer
+                message={{
+                  ...message,
+                  content: summaryText,
+                  segments: [
+                    { kind: "text", id: `${message.id}-compaction`, content: summaryText },
+                  ],
+                }}
+                variant="subagent"
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     if (isUser) {
       return (
@@ -433,6 +482,10 @@ function mapSubagentMessages(
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (msg.role === "tool" || msg.role === "system") {
+      continue;
+    }
+    // Executor wake messages are model input, not transcript content.
+    if (msg.role === "user" && isInternalBackgroundCommandMessage(msg.content)) {
       continue;
     }
 
