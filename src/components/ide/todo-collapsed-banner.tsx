@@ -12,6 +12,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { subscribeHubTodos } from "@/lib/events-hub";
 import { useAppStore, isPendingConversationId } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 
@@ -105,73 +106,30 @@ export function TodoCollapsedBanner({ conversationId }: TodoCollapsedBannerProps
       setStreamError(false);
       return;
     }
-    const ac = new AbortController();
     let isMounted = true;
     setStreamError(false);
 
-    async function streamTodos(targetId: string) {
-      try {
-        const res = await fetch(
-          `/api/todos/stream?conversationId=${encodeURIComponent(targetId)}`,
-          { signal: ac.signal, credentials: "include" },
-        );
-        if (!res.ok || !res.body) {
-          if (isMounted) setStreamError(true);
-          return;
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (isMounted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let idx;
-          while ((idx = buffer.indexOf("\n\n")) !== -1) {
-            const frame = buffer.slice(0, idx);
-            buffer = buffer.slice(idx + 2);
-            if (frame.startsWith(":")) continue; // heartbeat
-            const lines = frame.split("\n");
-            let event = "message";
-            let dataLine = "";
-            for (const line of lines) {
-              if (line.startsWith("event: ")) event = line.slice(7).trim();
-              else if (line.startsWith("data: ")) dataLine += line.slice(6);
-            }
-            if (!dataLine) continue;
-            try {
-              const parsed = JSON.parse(dataLine);
-              if (event === "snapshot") {
-                const snapshot = (parsed.todos as TodoLite[]) ?? [];
-                if (isMounted) {
-                  setLiveTodos(snapshot);
-                  setHasSeenFirst(true);
-                }
-              } else if (event === "update") {
-                const next = (parsed.todos as TodoLite[]) ?? [];
-                if (isMounted) {
-                  setLiveTodos(next);
-                  setHasSeenFirst(true);
-                }
-              }
-            } catch {
-              // ignore malformed frame
-            }
-          }
-        }
-      } catch (err: any) {
-        if (err?.name === "AbortError" || ac.signal.aborted) {
-          return; // Clean exit on unmount or tab switch
-        }
+    const unsubscribe = subscribeHubTodos(convId, {
+      onSnapshot: (snapshot) => {
+        if (!isMounted) return;
+        setStreamError(false);
+        setLiveTodos(snapshot as TodoLite[]);
+        setHasSeenFirst(true);
+      },
+      onUpdate: (next) => {
+        if (!isMounted) return;
+        setStreamError(false);
+        setLiveTodos(next as TodoLite[]);
+        setHasSeenFirst(true);
+      },
+      onError: () => {
         if (isMounted) setStreamError(true);
-      }
-    }
-
-    void streamTodos(convId);
+      },
+    });
 
     return () => {
       isMounted = false;
-      ac.abort();
+      unsubscribe();
     };
   }, [conversationId]);
 

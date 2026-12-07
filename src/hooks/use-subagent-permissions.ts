@@ -4,27 +4,19 @@ import * as React from "react";
 import { toast } from "sonner";
 import { useAppStore } from "@/stores/app-store";
 import { parseSubagentPermissionEvent } from "@/lib/permission-prompt-events";
+import { subscribeHubSubagentPermissions } from "@/lib/events-hub";
 import { t } from "@/lib/i18n";
 
 /**
- * Surfaces subagent tool approvals for every conversation of the user.
- *
- * The per-conversation subagent stream only reaches the client that has that
- * conversation open, so an approval raised by a worker running in a background
- * conversation stayed invisible until the user switched to it — while the
- * worker parked until its approval window expired. This stream is user-scoped:
- * the request is always delivered, and a request for a conversation that is
- * not on screen raises a toast that jumps to it.
+ * Surfaces subagent tool approvals for every conversation of the user via the
+ * shared `/api/events` SSE hub.
  */
 export function useSubagentPermissionStream(): void {
   React.useEffect(() => {
     if (typeof EventSource === "undefined") return;
     let closed = false;
-    let es: EventSource | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let backoffMs = 1000;
 
-    const handle = (e: MessageEvent) => {
+    const handle = (e: MessageEvent<string>) => {
       if (closed) return;
       let raw: unknown;
       try {
@@ -89,52 +81,10 @@ export function useSubagentPermissionStream(): void {
       });
     };
 
-    const scheduleReconnect = () => {
-      if (closed || reconnectTimer) return;
-      const delay = Math.round(backoffMs * (0.8 + Math.random() * 0.4));
-      backoffMs = Math.min(backoffMs * 2, 30_000);
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        if (!closed) connect();
-      }, delay);
-    };
-
-    const connect = () => {
-      if (closed) return;
-      try {
-        const source = new EventSource("/api/agents/subagents/permissions/stream");
-        es = source;
-        source.onopen = () => {
-          backoffMs = 1000;
-        };
-        source.addEventListener("permission", handle);
-        source.onerror = () => {
-          if (closed || es !== source) return;
-          source.onopen = null;
-          source.onerror = null;
-          source.close();
-          es = null;
-          scheduleReconnect();
-        };
-      } catch {
-        scheduleReconnect();
-      }
-    };
-
-    connect();
-
+    const unsub = subscribeHubSubagentPermissions(handle);
     return () => {
       closed = true;
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (es) {
-        es.onopen = null;
-        es.onerror = null;
-        es.close();
-        es = null;
-      }
+      unsub();
     };
   }, []);
 }

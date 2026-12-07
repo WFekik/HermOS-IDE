@@ -16,6 +16,7 @@ Local-first desktop IDE with autonomous subagent execution, native OOXML editing
 - **Browser Smooth Scrolling & Binary Streaming**: Switched live preview relay frames to zero-copy binary WebSocket packets with decode-complete ACKs, bypassed the serialized input chain for wheel/pointer bursts, and enabled per-frame wheel coalescing with lossless PNG visuals preserved.
 - **Dev Server & Browser Preview Flow**: Added \`readyPattern\` early-return and automatic \`detectedUrls\` extraction to \`run_command\`, removed hardcoded \`localhost:5173\` quick links, and added loopback connection-refused retries in \`browser_open\`.
 - **Browser Session & Target Resilience**: Added \`--do-not-de-elevate\` on Windows launches, filtered internal browser new-tab/chrome pages from CDP streaming and session sync, and restored the active session URL automatically if the browser relaunches.
+- **Multiplexed Events Hub & Responsive Permission Prompts**: Unified the 5 background SSE channels into a single \`/api/events\` connection so HTTP/1.1 connection limits no longer stall permission approvals or background polling, shared approval/todo registries across route chunks via \`globalThis\`, and added in-flight loading state to permission actions.
 - **Microsoft Store Listing**: Added desktop Store screenshots to automated Partner Center submissions.
 
 #### Downloads & Verification

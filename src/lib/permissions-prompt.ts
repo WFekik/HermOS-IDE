@@ -76,7 +76,13 @@ const VALID_DECISIONS: ReadonlySet<PermissionDecision> = new Set([
   "always_allow",
 ]);
 
-const pendingById = new Map<string, PendingApproval>();
+// Share pending approval registry across Next.js route chunks and HMR reloads via globalThis.
+const g = globalThis as typeof globalThis & {
+  __hermosPendingApprovals?: Map<string, PendingApproval>;
+};
+const pendingById =
+  g.__hermosPendingApprovals ??
+  (g.__hermosPendingApprovals = new Map<string, PendingApproval>());
 
 // Crypto-random suffix → collision-proof ids without a mutable counter.
 function newId(): string {

@@ -13,7 +13,12 @@ interface Subscription {
   listener: (todos: AgentTodoLite[]) => void;
 }
 
-const channels = new Map<string, Set<Subscription>>();
+const g = globalThis as typeof globalThis & {
+  __hermosTodoChannels?: Map<string, Set<Subscription>>;
+};
+const channels =
+  g.__hermosTodoChannels ??
+  (g.__hermosTodoChannels = new Map<string, Set<Subscription>>());
 
 function key(userId: string, conversationId: string): string {
   return `${userId}:${conversationId}`;

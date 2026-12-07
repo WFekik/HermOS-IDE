@@ -1,29 +1,11 @@
 "use client";
 
-// Multiplexed singleton client for the `/api/workspace/watch` SSE endpoint.
-//
-// Browsers cap concurrent EventSource connections per host (~6 over
-// HTTP/1.1). Historically every open file tab (and the workspace panel)
-// opened its own EventSource, so a handful of tabs silently starved that
-// pool and watching broke. This module owns exactly ONE EventSource per
-// distinct watch URL and fans frames out to every subscriber:
-//
-//   - `subscribeWatch(url, onEvent, onStatus?)` registers a listener and
-//     bumps a refcount. Identical URLs share a single connection.
-//   - When the last subscriber unsubscribes, the connection and its
-//     timers are torn down.
-//   - An 8-second open watchdog guards every connection attempt: if
-//     `onopen` hasn't fired within 8s, assume the endpoint 404'd or the
-//     connection is hung on a slow network. The source is closed,
-//     subscribers are marked disconnected, and a reconnect is scheduled
-//     with exponential backoff (reset on success), so transient drops
-//     recover automatically for ALL subscribers.
-//
-// Listeners receive the raw `MessageEvent`; each consumer parses frames
-// itself, exactly as it did when it owned its private EventSource.
+import { subscribeHubWatch } from "@/lib/events-hub";
 
 export type WatchEventHandler = (evt: MessageEvent<string>) => void;
 export type WatchStatusHandler = (connected: boolean) => void;
+
+const DEFAULT_WATCH_URL = "/api/workspace/watch";
 
 /** If `onopen` hasn't fired within 8s of connecting, treat the endpoint as unavailable. */
 const OPEN_WATCHDOG_MS = 8000;
@@ -155,6 +137,9 @@ export function subscribeWatch(
   onEvent: WatchEventHandler,
   onStatus?: WatchStatusHandler,
 ): () => void {
+  if (url === DEFAULT_WATCH_URL) {
+    return subscribeHubWatch(onEvent, onStatus);
+  }
   let entry = watches.get(url);
   if (!entry) {
     entry = {

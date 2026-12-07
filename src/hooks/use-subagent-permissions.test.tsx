@@ -78,13 +78,14 @@ describe("useSubagentPermissionStream", () => {
     globalThis.EventSource = originalEventSource;
   });
 
-  it("stores the approval of a background conversation and raises a toast", () => {
+  it("stores the approval of a background conversation and raises a toast", async () => {
     render(<Harness />);
+    await Promise.resolve();
     const source = FakeEventSource.instances[0];
-    expect(source.url).toBe("/api/agents/subagents/permissions/stream");
+    expect(source.url).toBe("/api/events?channels=subagentPermissions");
 
     act(() => {
-      source.emit("permission", permissionFrame("conv-bg"));
+      source.emit("subagent_permission", permissionFrame("conv-bg"));
     });
 
     const prompt = useAppStore.getState().permissionPromptsByConversation["conv-bg"];
@@ -98,34 +99,38 @@ describe("useSubagentPermissionStream", () => {
     expect((options as { description: string }).description).toContain("Background chat");
   });
 
-  it("does not toast for the conversation the user is looking at", () => {
+  it("does not toast for the conversation the user is looking at", async () => {
     render(<Harness />);
+    await Promise.resolve();
     const source = FakeEventSource.instances[0];
 
     act(() => {
-      source.emit("permission", permissionFrame("conv-active"));
+      source.emit("subagent_permission", permissionFrame("conv-active"));
     });
 
     expect(useAppStore.getState().permissionPrompt?.id).toBe("pa_0123456789abcdef");
     expect(toastMock).not.toHaveBeenCalled();
   });
 
-  it("ignores malformed frames", () => {
+  it("ignores malformed frames", async () => {
     render(<Harness />);
+    await Promise.resolve();
     const source = FakeEventSource.instances[0];
 
     act(() => {
-      source.emit("permission", { sessionId: "sa-1" });
+      source.emit("subagent_permission", { sessionId: "sa-1" });
     });
 
     expect(useAppStore.getState().permissionPromptsByConversation).toEqual({});
     expect(toastMock).not.toHaveBeenCalled();
   });
 
-  it("closes the stream on unmount", () => {
+  it("closes the stream on unmount", async () => {
     const { unmount } = render(<Harness />);
+    await Promise.resolve();
     const source = FakeEventSource.instances[0];
     unmount();
+    await Promise.resolve();
     expect(source.closed).toBe(true);
   });
 });

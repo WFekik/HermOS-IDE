@@ -18,6 +18,7 @@ import {
   Ban,
   ShieldCheck,
   Clock,
+  Loader2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Textarea } from "@/components/ui/textarea";
@@ -1493,13 +1494,39 @@ export function PermissionPromptCard({
   onResolve,
 }: {
   prompt: NonNullable<ReturnType<typeof useAppStore.getState>["permissionPrompt"]>;
-  onResolve: (decision: "allow-once" | "always-allow" | "deny", opts?: { silent?: boolean }) => void;
+  onResolve: (
+    decision: "allow-once" | "always-allow" | "deny",
+    opts?: { silent?: boolean },
+  ) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
   const resolveRef = React.useRef(onResolve);
   React.useEffect(() => {
     resolveRef.current = onResolve;
   });
+  const [pendingDecision, setPendingDecision] = React.useState<
+    "allow-once" | "always-allow" | "deny" | null
+  >(null);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  React.useEffect(() => {
+    setPendingDecision(null);
+  }, [prompt.id]);
+
+  const handleDecision = async (decision: "allow-once" | "always-allow" | "deny") => {
+    if (pendingDecision) return;
+    setPendingDecision(decision);
+    try {
+      await resolveRef.current(decision);
+    } finally {
+      if (mountedRef.current) setPendingDecision(null);
+    }
+  };
   const ttlMs = prompt.ttlMs !== undefined ? prompt.ttlMs : PERMISSION_APPROVAL_TTL_MS;
   const hasTtl = typeof ttlMs === "number" && Number.isFinite(ttlMs) && ttlMs > 0;
   const [remaining, setRemaining] = React.useState(() =>
@@ -1584,11 +1611,12 @@ export function PermissionPromptCard({
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => onResolve("deny")}
+            disabled={pendingDecision !== null}
+            onClick={() => void handleDecision("deny")}
             className="h-7 gap-1 whitespace-nowrap px-2 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
             aria-label={t("deny")}
           >
-            <Ban className="size-3" />
+            {pendingDecision === "deny" ? <Loader2 className="size-3 animate-spin" /> : <Ban className="size-3" />}
             {t("deny")}
           </Button>
           {/* An outside-workspace approval is one-shot by design: a durable
@@ -1598,21 +1626,31 @@ export function PermissionPromptCard({
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => onResolve("always-allow")}
+              disabled={pendingDecision !== null}
+              onClick={() => void handleDecision("always-allow")}
               className="h-7 gap-1 whitespace-nowrap px-2 text-[11px]"
               aria-label={t("always_allow")}
             >
-              <ShieldCheck className="size-3" />
+              {pendingDecision === "always-allow" ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <ShieldCheck className="size-3" />
+              )}
               {t("always_allow")}
             </Button>
           )}
           <Button
             size="sm"
-            onClick={() => onResolve("allow-once")}
+            disabled={pendingDecision !== null}
+            onClick={() => void handleDecision("allow-once")}
             className="h-7 gap-1 whitespace-nowrap bg-brand px-2.5 text-[11px] text-brand-foreground hover:bg-brand/90"
             aria-label={t("allow_once")}
           >
-            <Check className="size-3" />
+            {pendingDecision === "allow-once" ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Check className="size-3" />
+            )}
             {t("allow_once")}
           </Button>
         </div>
