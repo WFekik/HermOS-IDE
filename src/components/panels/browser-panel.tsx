@@ -2190,8 +2190,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   <span>{activitySteps.length}</span>
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-[22rem] p-0">
-                <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+              <PopoverContent
+                align="end"
+                collisionPadding={8}
+                className="flex max-h-[min(60vh,24rem)] w-[22rem] flex-col overflow-hidden p-0"
+              >
+                <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
                   {browserActivity.active ? (
                     <Loader2 className="size-3.5 shrink-0 animate-spin text-brand" />
                   ) : (
@@ -2202,7 +2206,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                     {t("browser_steps_count", { count: activitySteps.length })}
                   </span>
                 </div>
-                <ScrollArea className="max-h-72">
+                <ScrollArea className="min-h-0 flex-1">
                   <ol className="px-1.5 py-1.5">
                     {activitySteps.map((step, i) => {
                       const isLast = i === activitySteps.length - 1;
@@ -2257,7 +2261,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   </ol>
                 </ScrollArea>
                 {browserActivity.active && (
-                  <div className="border-t border-border/60 p-1.5">
+                  <div className="shrink-0 border-t border-border/60 p-1.5">
                     <Button
                       size="sm"
                       variant="ghost"
