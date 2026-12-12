@@ -99,6 +99,9 @@ export async function isMsixPackage(): Promise<boolean | null> {
 }
 
 export const MSSTORE_UPDATE_FAILED_EVENT = "msstore-update-failed";
+/** Emitted once the Store finished downloading/staging the package: the only
+ * remaining action is restarting the app. */
+export const MSSTORE_UPDATE_READY_EVENT = "msstore-update-ready";
 
 export type StoreUpdateStartStatus =
   | "started"

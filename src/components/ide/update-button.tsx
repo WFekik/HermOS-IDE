@@ -20,6 +20,7 @@ import {
   releaseTagUrl,
   startMicrosoftStoreUpdate,
   MSSTORE_UPDATE_FAILED_EVENT,
+  MSSTORE_UPDATE_READY_EVENT,
   MSSTORE_URL,
   MSSTORE_PDP_URI,
   MSSTORE_UPDATES_URI,
@@ -101,26 +102,35 @@ export function UpdateButton() {
     if (!storeDistributed) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    let unlistenReady: (() => void) | undefined;
     // The Store operation outlives its start command; surface later failures
-    // so the titlebar offers a retry instead of spinning until relaunch.
+    // so the titlebar offers a retry instead of spinning until relaunch, and
+    // flip to the restart action once the package is staged.
     import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<string>(MSSTORE_UPDATE_FAILED_EVENT, (event) => {
+      .then(async ({ listen }) => {
+        const cleanupFailed = await listen<string>(MSSTORE_UPDATE_FAILED_EVENT, (event) => {
           if (useUpdateStore.getState().status !== "installing") return;
           setQuitOffer(false);
           markFailed(event.payload || t("update_failed"));
-        }),
-      )
-      .then((cleanup) => {
-        if (disposed) cleanup();
-        else unlisten = cleanup;
+        });
+        const cleanupReady = await listen(MSSTORE_UPDATE_READY_EVENT, () => {
+          markReadyRestart();
+        });
+        if (disposed) {
+          cleanupFailed();
+          cleanupReady();
+        } else {
+          unlisten = cleanupFailed;
+          unlistenReady = cleanupReady;
+        }
       })
       .catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenReady?.();
     };
-  }, [storeDistributed, markFailed, t]);
+  }, [storeDistributed, markFailed, markReadyRestart, t]);
 
   const handleOpenChange = React.useCallback((nextOpen: boolean) => {
     setMenuOpen(nextOpen);
@@ -326,7 +336,11 @@ export function UpdateButton() {
   // ".../tag/v" garbage link — degrade to the error text and hide version actions.
   const hasVersion = latestVersion !== "";
   const inFlight = status === "downloading" || status === "installing" || busy;
-  const Icon = inFlight ? Loader2 : status === "failed" ? RotateCcw : Download;
+  const Icon = inFlight
+    ? Loader2
+    : status === "failed" || status === "ready-restart"
+      ? RotateCcw
+      : Download;
 
   const storePrimaryLabel =
     msixInstalled === false

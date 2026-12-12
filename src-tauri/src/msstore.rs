@@ -147,8 +147,9 @@ async fn start_windows_store_update(app: tauri::AppHandle) -> Result<StoreUpdate
   .await?;
 
   // Keep the operation alive in the background so the Store can finish the
-  // queue while the webview keeps rendering. Windows closes the app when
-  // the update needs the package to be replaced.
+  // queue while the webview keeps rendering. Once the package is staged the
+  // frontend flips to a single "restart" action; Windows may also close the
+  // app when the update needs the package to be replaced.
   tauri::async_runtime::spawn(async move {
     let fail = |message: String| {
       log::warn!("[msstore] Store update failed: {message}");
@@ -159,6 +160,9 @@ async fn start_windows_store_update(app: tauri::AppHandle) -> Result<StoreUpdate
         Ok(state) => {
           if let Some(message) = store_update_failure_message(state) {
             fail(message);
+          } else if state == windows::Services::Store::StorePackageUpdateState::Completed {
+            log::info!("[msstore] Store update staged; restart required");
+            let _ = app.emit("msstore-update-ready", ());
           } else {
             log::info!("[msstore] Store update operation completed: {state:?}");
           }

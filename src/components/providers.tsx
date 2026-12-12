@@ -50,7 +50,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
     let idleHandle: number | undefined;
 
     import("@/lib/updater")
-      .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, isStoreDistributed, openMicrosoftStorePage }) => {
+      .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, isStoreDistributed, openMicrosoftStorePage, isMsixPackage, startMicrosoftStoreUpdate }) => {
         // Verify-on-launch: if a previous update was staged but we are still
         // on the old version, the installer did not apply — say so loudly
         // with retry + manual fallback instead of failing silently again.
@@ -109,7 +109,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
         // (update-store) — no auto-dismiss toast, the user decides.
         updaterTimeout = setTimeout(() => {
           const run = () =>
-            checkForUpdates(false).then((result) => {
+            checkForUpdates(false).then(async (result) => {
               if (result.status === "available") {
                 useUpdateStore.getState().markAvailable({
                   currentVersion: result.currentVersion,
@@ -119,6 +119,17 @@ export function Providers({ children }: { children: React.ReactNode }) {
                   releaseUrl: result.releaseUrl,
                   source: result.source,
                 });
+                // Store builds download the update in the background right
+                // away, so the only remaining action is restarting.
+                if (isStoreDistributed()) {
+                  const packaged = await isMsixPackage().catch(() => null);
+                  if (packaged === true) {
+                    const started = await startMicrosoftStoreUpdate();
+                    if (started.status === "started") {
+                      useUpdateStore.getState().markInstalling();
+                    }
+                  }
+                }
               }
             }).catch(() => {});
           if (

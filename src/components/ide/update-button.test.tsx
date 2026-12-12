@@ -99,8 +99,8 @@ describe("UpdateButton", () => {
       .mockResolvedValue({ status: "started" });
     type FailureHandler = (event: { payload: string }) => void;
     let failureHandler: FailureHandler | undefined;
-    tauriEventMocks.listen.mockImplementation(async (_name: string, handler: FailureHandler) => {
-      failureHandler = handler;
+    tauriEventMocks.listen.mockImplementation(async (name: string, handler: FailureHandler) => {
+      if (name === updater.MSSTORE_UPDATE_FAILED_EVENT) failureHandler = handler;
       return vi.fn();
     });
 
@@ -137,6 +137,36 @@ describe("UpdateButton", () => {
       expect(startSpy).toHaveBeenCalledTimes(2);
       expect(useUpdateStore.getState().status).toBe("installing");
     });
+  });
+
+  it("flips to the restart action when the Store finishes staging the update", async () => {
+    vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
+    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
+    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(true);
+    type ReadyHandler = () => void;
+    let readyHandler: ReadyHandler | undefined;
+    tauriEventMocks.listen.mockImplementation(async (name: string, handler: ReadyHandler) => {
+      if (name === updater.MSSTORE_UPDATE_READY_EVENT) readyHandler = handler;
+      return vi.fn();
+    });
+
+    useUpdateStore.getState().markAvailable({
+      currentVersion: "1.1.5",
+      latestVersion: "1.2.0",
+      releaseUrl: updater.MSSTORE_URL,
+      source: "msstore",
+    });
+    useUpdateStore.getState().markInstalling();
+
+    render(<UpdateButton />);
+    await waitFor(() => expect(readyHandler).toBeDefined());
+    await act(async () => {
+      readyHandler!();
+    });
+
+    await waitFor(() => expect(useUpdateStore.getState().status).toBe("ready-restart"));
+    fireEvent.click(screen.getByRole("button", { name: en.update_ready_restart }));
+    expect(await screen.findByRole("button", { name: en.update_restart_now })).toBeTruthy();
   });
 
   it("never offers migration while package identity is unknown", async () => {
