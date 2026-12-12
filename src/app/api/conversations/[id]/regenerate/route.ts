@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { executeChat } from "@/lib/ai/executor";
+import { isLocalProvider } from "@/lib/ai/providers";
 import { registerAgentAbort, unregisterAgentAbort } from "@/lib/agent-abort";
 import { cancelPendingForConversation } from "@/lib/permissions-prompt";
 import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
@@ -174,15 +175,20 @@ export async function POST(
   // Does NOT abort on client disconnect / browser hard refresh.
   const abortController = new AbortController();
 
-  // Rolling inactivity timeout — mirrors /api/agents/chat.
+  // Rolling inactivity timeout — mirrors /api/agents/chat. Local providers get
+  // no deadline: prompt prefill can be silent for a long time while the server
+  // is still working, and the executor enforces activity-based stream timeouts.
+  const inactivityTimeoutMs = isLocalProvider(conv.provider as ProviderId) ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;
   const resetInactivityTimer = () => {
     if (inactivityTimer) clearTimeout(inactivityTimer);
+    inactivityTimer = null;
+    if (inactivityTimeoutMs <= 0) return;
     inactivityTimer = setTimeout(() => {
       inactivityAborted = true;
       abortController.abort();
-    }, 300_000);
+    }, inactivityTimeoutMs);
   };
   resetInactivityTimer();
 

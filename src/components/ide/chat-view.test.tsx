@@ -3,7 +3,7 @@ import * as React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, act, waitFor } from "@testing-library/react";
 import { ChatView } from "./chat-view";
-import { isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
+import { isInternalAgentMessage, isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
 import { useAppStore } from "@/stores/app-store";
 
 const subStreamSpy = vi.fn(() => () => {});
@@ -117,6 +117,17 @@ describe("ChatView", () => {
     expect(isInternalBackgroundCommandMessage("[System: Background command finished]\nstdout: ok")).toBe(true);
     expect(isInternalBackgroundCommandMessage("[Background command completed: npm run dev]")).toBe(true);
     expect(isInternalBackgroundCommandMessage("Please run npm run dev")).toBe(false);
+    expect(
+      isInternalAgentMessage(
+        "Note: Your previous response did not use the required tool_call format. To call a tool...",
+      ),
+    ).toBe(true);
+    expect(isInternalAgentMessage("Your previous response was empty. Please respond or call a tool.")).toBe(true);
+    expect(isInternalAgentMessage("[SYSTEM ERROR: Output loop detected. You produced identical")).toBe(true);
+    expect(
+      isInternalAgentMessage("Please proceed and output your response or execute the necessary tools."),
+    ).toBe(true);
+    expect(isInternalAgentMessage("Please run npm run dev")).toBe(false);
 
     useAppStore.setState({
       activeConversationId: "conv-bg-filter",
@@ -138,6 +149,12 @@ describe("ChatView", () => {
           role: "user",
           content: "[Background command completed: npm test]\nAll 10 tests passed",
           createdAt: new Date(3000).toISOString(),
+        },
+        {
+          id: "msg-internal-3",
+          role: "user",
+          content: "[SYSTEM ERROR: Output loop detected. You produced identical text output in consecutive iterations]",
+          createdAt: new Date(3500).toISOString(),
         },
         {
           id: "msg-asst-1",

@@ -10,7 +10,9 @@ import {
   Maximize2,
   Minimize2,
   Scissors,
+  Square,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { apiGet } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
@@ -19,7 +21,7 @@ import { MessageRenderer } from "@/components/ide/message-renderer";
 import { ContextCircle } from "@/components/ide/context-circle";
 import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import type { Subagent, SubagentMessage } from "@/lib/ai/subagents";
-import { isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
+import { isInternalAgentMessage } from "@/lib/ai/internal-messages";
 import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
 import { resolveEffectiveMaxInputBudget } from "@/lib/ai/context-budget";
 import {
@@ -39,6 +41,7 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
   const chatLayoutMode = useAppStore((s) => s.chatLayoutMode);
   const focusBrowserPanel = useAppStore((s) => s.focusBrowserPanel);
   const restoreChatLayout = useAppStore((s) => s.restoreChatLayout);
+  const stopSubagent = useAppStore((s) => s.stopSubagent);
   const [subagent, setSubagent] = React.useState<Subagent | null>(null);
   const [messages, setMessages] = React.useState<SubagentMessage[] | null>(null);
   const [uiMessages, setUiMessages] = React.useState<UIMessage[]>([]);
@@ -49,6 +52,7 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
   const [liveToolCalls, setLiveToolCalls] = React.useState<SubagentPartialToolCall[]>([]);
   const [liveCreatedAt, setLiveCreatedAt] = React.useState("");
   const [sseConnected, setSseConnected] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
 
   const scrollRef = React.useRef<HTMLDivElement | null>(null);
   const stickRef = React.useRef(true);
@@ -208,6 +212,21 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
     subagent?.createdAt != null ? String(subagent.createdAt) : "";
 
   const status = subagent?.status || "pending";
+  const isTerminal =
+    status === "completed" || status === "failed" || status === "cancelled";
+
+  const handleStop = React.useCallback(async () => {
+    if (!subagent || isTerminal || stopping) return;
+    setStopping(true);
+    try {
+      await stopSubagent(subagent.id);
+      setSubagent((prev) => (prev ? { ...prev, status: "cancelled" } : prev));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("cancelled"));
+    } finally {
+      setStopping(false);
+    }
+  }, [subagent, isTerminal, stopping, stopSubagent, t]);
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -266,6 +285,24 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
               estimated={subagent?.promptTokensEstimated ?? false}
             />
           </div>
+        )}
+        {!isTerminal && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1 px-2 text-[11px] text-muted-foreground hover:text-rose-500 shrink-0"
+            onClick={() => void handleStop()}
+            disabled={stopping}
+            aria-label={t("stop_agent")}
+            title={t("stop_agent")}
+          >
+            {stopping ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Square className="size-3 fill-current" />
+            )}
+            {t("stop")}
+          </Button>
         )}
         <StatusBadge status={status} />
       </div>
@@ -485,7 +522,7 @@ function mapSubagentMessages(
       continue;
     }
     // Executor wake messages are model input, not transcript content.
-    if (msg.role === "user" && isInternalBackgroundCommandMessage(msg.content)) {
+    if (msg.role === "user" && isInternalAgentMessage(msg.content)) {
       continue;
     }
 

@@ -25,14 +25,14 @@ describe("Realtime auto-compact trigger integrity", () => {
     // after the usage emit — not only in the pre-call check at the top of
     // the next iteration (which never runs when the crossing happened on the
     // final response of a run).
-    const triggerIdx = executorSrc.indexOf("auto-compact triggered post-response");
+    const triggerIdx = executorSrc.indexOf("auto-compact precompute started post-response");
     expect(triggerIdx).toBeGreaterThan(usageAnchor);
     const usageBlockEnd = executorSrc.indexOf("Extract <think> content", triggerIdx);
     expect(usageBlockEnd).toBeGreaterThan(triggerIdx);
   });
 
   it("guards the post-response trigger against aborts, double-runs, and unknown budgets", () => {
-    const triggerIdx = executorSrc.indexOf("auto-compact triggered post-response");
+    const triggerIdx = executorSrc.indexOf("auto-compact precompute started post-response");
     const guardBlock = executorSrc.slice(Math.max(0, triggerIdx - 900), triggerIdx);
     expect(guardBlock).toContain("!signal?.aborted");
     expect(guardBlock).toContain("!autoCompactTriggered");
@@ -42,12 +42,18 @@ describe("Realtime auto-compact trigger integrity", () => {
     expect(guardBlock).toContain("Math.max(preTruncationTokens, lastPromptTokens)");
   });
 
-  it("keeps the working history consistent after a post-response compaction", () => {
-    const triggerIdx = executorSrc.indexOf("auto-compact triggered post-response");
-    const after = executorSrc.slice(triggerIdx, triggerIdx + 800);
-    expect(after).toContain("autoCompactTriggered = true");
-    expect(after).toContain("mapHistory(applyCompactionWindow(cachedRows))");
-    expect(after).toContain("pruneOldToolOutputs(history, ctxConfig, tokenOf)");
+  it("starts the summary in the background after a post-response trigger", () => {
+    const triggerIdx = executorSrc.indexOf("auto-compact precompute started post-response");
+    expect(triggerIdx).toBeGreaterThan(0);
+    const after = executorSrc.slice(triggerIdx, triggerIdx + 500);
+    expect(after).toContain("startCompactionPrecompute(effectiveInputBudget)");
+    // The next pre-call check swaps the summary in and rebuilds history.
+    const compactIdx = executorSrc.indexOf("const compactContextNow = async (");
+    const compactBody = executorSrc.slice(compactIdx, compactIdx + 4000);
+    expect(compactBody).toContain("held?.key === compactionPrefixKey(window, cutIndex)");
+    expect(compactBody).toContain("held.promise");
+    // Held summaries survive the run that wrote them (opencode service model).
+    expect(executorSrc).toContain("const heldCompactions = new Map");
   });
 });
 
@@ -94,13 +100,13 @@ describe("Realtime streaming compaction & reserve-budget contracts", () => {
         onDone: (e) => phases.push(`done:${e.usedFallback}`),
       },
       streamSummary: async (_prompt, onDelta) => {
-        onDelta("chunk-1 ");
+        onDelta("## Objective\n");
         onDelta("chunk-2");
-        return "chunk-1 chunk-2";
+        return "## Objective\nchunk-2";
       },
     });
     expect(phases).toEqual(["start:pruning", "phase:summarizing", "done:false"]);
-    expect(chunks).toEqual(["chunk-1 ", "chunk-2"]);
-    expect(result.summaryText).toBe("chunk-1 chunk-2");
+    expect(chunks).toEqual(["## Objective\n", "chunk-2"]);
+    expect(result.summaryText).toBe("## Objective\nchunk-2");
   });
 });

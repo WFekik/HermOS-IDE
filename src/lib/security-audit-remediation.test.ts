@@ -155,12 +155,12 @@ describe("Security Audit Remediation Regression Suite", () => {
       expect(await checkUrlHost("http://127.0.0.1:9000/")).toBeNull();
     });
 
-    it("blocks dangerous infrastructure/admin ports, metadata IPs, and own listening port", async () => {
-      expect(await checkUrlHost("http://127.0.0.1:6379/")).toMatch(/blocked/);
-      expect(await checkUrlHost("http://127.0.0.1:22/")).toMatch(/blocked/);
-      expect(await checkUrlHost("http://localhost:5432/")).toMatch(/blocked/);
-      expect(await checkUrlHost("http://127.0.0.1:2375/")).toMatch(/blocked/);
-      expect(await checkUrlHost("http://127.0.0.1:3306/")).toMatch(/blocked/);
+    it("allows all loopback service ports, blocks metadata IPs, and own listening port", async () => {
+      expect(await checkUrlHost("http://127.0.0.1:6379/")).toBeNull();
+      expect(await checkUrlHost("http://127.0.0.1:22/")).toBeNull();
+      expect(await checkUrlHost("http://localhost:5432/")).toBeNull();
+      expect(await checkUrlHost("http://127.0.0.1:2375/")).toBeNull();
+      expect(await checkUrlHost("http://127.0.0.1:3306/")).toBeNull();
       expect(await checkUrlHost("http://169.254.169.254/latest/meta-data/")).toMatch(/not allowed/);
 
       const prevPort = process.env.PORT;

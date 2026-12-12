@@ -41,6 +41,10 @@ export type BrowserActorSource = "user" | "agent" | "subagent";
 
 export interface BrowserActivityEvent {
   sessionKey: string;
+  /** User-facing scope (`conv:<id>` / `sa:<id>`) used for dock tabs and locking. */
+  scopeKey?: string;
+  /** Identifies one agent/subagent run; steps reset when it changes. */
+  runId?: string;
   active: boolean;
   source: BrowserActorSource;
   tool?: string;
@@ -242,6 +246,178 @@ export function emitBrowserConsole(sessionKey: string, entry: unknown): void {
     sessionKey: getCleanSessionKey(sessionKey),
     entry,
   });
+}
+
+/** Shown to the agent after the user stops its browser control mid-run. */
+export const BROWSER_STOPPED_MESSAGE =
+  "The user stopped agent control of the browser. Do not call browser tools again in this turn; respond to the user instead.";
+
+interface BrowserControlState {
+  browserKey: string;
+  /** Identifies one agent/subagent run; the panel groups activity steps by it. */
+  runId: string;
+  stopped: boolean;
+  /** True once the agent actually drove the browser in this run. */
+  engaged: boolean;
+  source: BrowserActorSource;
+  tool?: string;
+  url?: string;
+  conversationId?: string;
+  parentConversationId?: string;
+}
+
+const browserControls = new Map<string, BrowserControlState>();
+const activeCliChildren = new Map<string, Set<ChildProcess>>();
+const stoppedBrowserKeys = new Set<string>();
+
+function normalizeControlKey(activityKey: string): string {
+  return getCleanSessionKey(activityKey);
+}
+
+/**
+ * Start a new agent/subagent run: browser control is available again and the
+ * UI lock starts disengaged. Returns the run id carried by activity events.
+ */
+export function beginBrowserControlScope(activityKey: string): string {
+  const key = normalizeControlKey(activityKey);
+  const runId = randomUUID();
+  const state = browserControls.get(key);
+  if (state) {
+    // A previous run that never emitted its end (crash, lost SSE) must not
+    // leave the panel locked forever.
+    if (state.engaged) {
+      emitBrowserActivity(state.browserKey, {
+        scopeKey: key,
+        runId: state.runId,
+        active: false,
+        source: state.source,
+        tool: state.tool,
+        url: state.url,
+        conversationId: state.conversationId,
+        parentConversationId: state.parentConversationId,
+      });
+    }
+    state.stopped = false;
+    state.engaged = false;
+    state.runId = runId;
+    stoppedBrowserKeys.delete(state.browserKey);
+    return runId;
+  }
+  browserControls.set(key, {
+    browserKey: key,
+    runId,
+    stopped: false,
+    engaged: false,
+    source: "agent",
+  });
+  return runId;
+}
+
+/** Record the browser a run is driving; returns the run id for activity events. */
+export function registerBrowserControl(
+  activityKey: string,
+  browserKey: string,
+  meta: Pick<
+    BrowserControlState,
+    "source" | "tool" | "url" | "conversationId" | "parentConversationId"
+  >,
+): string {
+  const key = normalizeControlKey(activityKey);
+  const state = browserControls.get(key);
+  if (state) {
+    state.browserKey = browserKey;
+    state.engaged = true;
+    Object.assign(state, meta);
+    return state.runId;
+  }
+  const runId = randomUUID();
+  browserControls.set(key, {
+    browserKey,
+    runId,
+    stopped: false,
+    engaged: true,
+    ...meta,
+  });
+  return runId;
+}
+
+export function isBrowserControlStopped(activityKey: string): boolean {
+  const state = browserControls.get(normalizeControlKey(activityKey));
+  return Boolean(state?.stopped || (state && stoppedBrowserKeys.has(state.browserKey)));
+}
+
+/**
+ * End of the run: release the UI lock if the agent engaged the browser. The
+ * lock spans the whole run (not each tool call) so the user cannot act on the
+ * agent's browser behind its back.
+ */
+export function endBrowserControlScope(activityKey: string, runId?: string): void {
+  const key = normalizeControlKey(activityKey);
+  const state = browserControls.get(key);
+  if (!state || !state.engaged) return;
+  // A superseded run must not unlock the browser of the run that replaced it.
+  if (runId && state.runId !== runId) return;
+  state.engaged = false;
+  emitBrowserActivity(state.browserKey, {
+    scopeKey: key,
+    runId: state.runId,
+    active: false,
+    source: state.source,
+    tool: state.tool,
+    url: state.url,
+    conversationId: state.conversationId,
+    parentConversationId: state.parentConversationId,
+  });
+  browserControls.delete(key);
+}
+
+/**
+ * User-initiated stop: reject further browser tool calls for this scope, kill
+ * the CLI process currently driving the session, and release the UI lock.
+ */
+export function stopBrowserControl(activityKey: string): boolean {
+  const key = normalizeControlKey(activityKey);
+  const state = browserControls.get(key);
+  if (!state) return false;
+  state.stopped = true;
+  state.engaged = false;
+  stoppedBrowserKeys.add(state.browserKey);
+
+  const children = activeCliChildren.get(state.browserKey);
+  if (children) {
+    for (const child of Array.from(children)) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* process may have exited between the stop request and the kill */
+      }
+    }
+  }
+
+  emitBrowserActivity(state.browserKey, {
+    scopeKey: key,
+    runId: state.runId,
+    active: false,
+    source: state.source,
+    tool: "browser_stop",
+    url: state.url,
+    conversationId: state.conversationId,
+    parentConversationId: state.parentConversationId,
+  });
+  return true;
+}
+
+function trackCliChild(browserKey: string, child: ChildProcess): void {
+  const children = activeCliChildren.get(browserKey) ?? new Set<ChildProcess>();
+  children.add(child);
+  activeCliChildren.set(browserKey, children);
+}
+
+function untrackCliChild(browserKey: string, child: ChildProcess): void {
+  const children = activeCliChildren.get(browserKey);
+  if (!children) return;
+  children.delete(child);
+  if (children.size === 0) activeCliChildren.delete(browserKey);
 }
 
 class BrowserProcessSupervisor {
@@ -1153,23 +1329,58 @@ const RETRYABLE_CLI_COMMANDS = new Set([
   "wait",
 ]);
 
+/**
+ * Every CLI command for a session must reach the daemon in order: `open`,
+ * `snapshot`, and `get url` interleaving across callers makes the session
+ * report another page's URL/title (or navigate away mid-action).
+ */
+const cliChains = new Map<string, Promise<unknown>>();
+
+function enqueueCli<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
+  const key = getCleanSessionKey(sessionKey);
+  const prev = cliChains.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  cliChains.set(key, tail);
+  void tail.then(() => {
+    if (cliChains.get(key) === tail) cliChains.delete(key);
+  });
+  return run;
+}
+
+/** A browser that just closed/respawned refuses CDP connections for a moment. */
+function isTransientDaemonConnectError(message: string): boolean {
+  return /failed to connect|connection refused|econnrefused|os error 10061/i.test(message);
+}
+
 async function runCli(
   args: string[],
   sessionKey = "default",
   opts?: { timeoutMs?: number },
 ): Promise<RunResult> {
-  const first = await runCliOnce(args, sessionKey, opts);
-  if (
-    first.ok ||
-    !RETRYABLE_CLI_COMMANDS.has(args[0] ?? "") ||
-    !/invalid response|EOF while parsing a value/i.test(first.error ?? "")
-  ) {
-    return first;
-  }
-  // A daemon that answered with an empty body never executed the command; a
-  // single retry covers the startup/restart race without duplicating mutations.
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  return runCliOnce(args, sessionKey, opts);
+  return enqueueCli(sessionKey, async () => {
+    let res = await runCliOnce(args, sessionKey, opts);
+    const retryable = RETRYABLE_CLI_COMMANDS.has(args[0] ?? "");
+    let attempts = 0;
+    // A daemon answering with an empty body never executed the command; a
+    // refused CDP connect never reached the page. Both are safe to retry.
+    while (
+      !res.ok &&
+      retryable &&
+      attempts < 3 &&
+      !stoppedBrowserKeys.has(getCleanSessionKey(sessionKey)) &&
+      (/invalid response|EOF while parsing a value/i.test(res.error ?? "") ||
+        isTransientDaemonConnectError(res.error ?? ""))
+    ) {
+      attempts++;
+      await new Promise((resolve) => setTimeout(resolve, 120 * attempts));
+      res = await runCliOnce(args, sessionKey, opts);
+    }
+    return res;
+  });
 }
 
 async function runCliOnce(
@@ -1231,6 +1442,7 @@ async function runCliOnce(
     }
 
     browserSupervisor.register(child);
+    trackCliChild(cleanKey, child);
 
     const cleanupStreams = () => {
       try {
@@ -1251,6 +1463,7 @@ async function runCliOnce(
       clearTimeout(killTimer);
       if (drainTimer) clearTimeout(drainTimer);
       browserSupervisor.unregister(child);
+      untrackCliChild(cleanKey, child);
       cleanupStreams();
       resolve(res);
     };
@@ -1565,6 +1778,36 @@ function hasExistingDaemonSocket(key: string): boolean {
   }
 }
 
+/**
+ * Adopt a browser left running by an earlier server lifecycle instead of
+ * tearing it down. The profile (cookies, localStorage) and the user's page
+ * survive restarts, and the conversation keeps one browser session.
+ */
+async function adoptExistingBrowserSession(key: string): Promise<BrowserSession | null> {
+  if (!hasExistingDaemonSocket(key)) return null;
+  const [urlRes, titleRes] = await Promise.all([
+    runCli(["get", "url"], key),
+    runCli(["get", "title"], key),
+  ]);
+  if (!urlRes.ok) return null;
+  const liveUrl = urlRes.stdout.trim();
+  const url =
+    !liveUrl || liveUrl === "about:blank" || isBrowserInternalPageUrl(liveUrl)
+      ? "about:blank"
+      : liveUrl;
+  const session: BrowserSession = {
+    id: randomUUID(),
+    url,
+    title: titleRes.ok ? titleRes.stdout.trim() : "",
+    createdAt: Date.now(),
+    trust: classifyBrowserTrust(url).tier,
+    seq: nextSeq(),
+  };
+  sessions.set(key, session);
+  emitSessionChange(key, session);
+  return session;
+}
+
 /** Resize the live Chromium viewport dynamically to match the IDE panel size. */
 export async function browserSetViewport(
   viewport: BrowserViewport,
@@ -1589,6 +1832,20 @@ export async function browserSetViewport(
   }
   if (!r.ok) return err(r.error || "Failed to update viewport size.");
   return { ok: true };
+}
+
+/** Swap `localhost` and `127.0.0.1` so a retry can reach a dev server bound
+ * to only one address family. Returns null for other hosts. */
+function alternateLoopbackHost(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.hostname === "localhost") u.hostname = "127.0.0.1";
+    else if (u.hostname === "127.0.0.1") u.hostname = "localhost";
+    else return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
 }
 
 /** Opens a URL in the session, returning an interactive snapshot and page title. */
@@ -1617,15 +1874,15 @@ export async function browserOpen(
   const hadSession = sessions.has(key);
   if (!hadSession) {
     dprBySession.set(key, vp.dpr);
-    // Close any orphaned daemon from a prior server lifecycle so --force-device-scale-factor matches.
-    if (hasExistingDaemonSocket(key)) {
-      await runCli(["close"], key).catch(() => {});
-    }
   } else if (opts?.viewport?.deviceScaleFactor !== undefined) {
     dprBySession.set(key, vp.dpr);
   }
 
-  if (!hadSession) {
+  // Reusing a live daemon is what keeps cookies/localStorage across app
+  // restarts; closing it here would wipe the page the user was working on.
+  const adopted = !hadSession ? (await adoptExistingBrowserSession(key)) !== null : false;
+
+  if (!sessions.has(key)) {
     // Launch on a blank page: without an explicit URL the daemon opens its
     // default homepage, which then competes with the requested tab for the
     // screencast/CDP target.
@@ -1642,45 +1899,59 @@ export async function browserOpen(
       }
       return err(launchRes.error || `Failed to launch browser for ${normalizedUrl}.`);
     }
-    await installNetworkGuards(key, requestedTrust === "public");
+  }
+
+  await installNetworkGuards(key, requestedTrust === "public");
+  if (!hadSession || adopted || opts?.viewport?.deviceScaleFactor !== undefined) {
     viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
     try {
       await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
     } catch {
       /* best-effort HiDPI viewport */
     }
-  } else {
-    await installNetworkGuards(key, requestedTrust === "public");
-    if (opts?.viewport?.deviceScaleFactor !== undefined) {
-      viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
-      try {
-        await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
-      } catch {
-        /* best-effort HiDPI viewport */
-      }
-    }
   }
 
   const isLoopbackUrl = /^https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::\d+)?(?:\/|$)/i.test(
     normalizedUrl,
   );
-  const openArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), normalizedUrl];
-  let openRes = await runCli(openArgs, key);
+  const openFlags = opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : [];
+  let openRes = await runCli(["open", ...openFlags, normalizedUrl], key);
   if (isLoopbackUrl) {
-    for (let retry = 0; retry < 2 && !openRes.ok; retry++) {
+    // Dev servers take a moment to accept connections, and `localhost` may
+    // resolve to an address family the server is not bound to. Alternate the
+    // host on retry so a 127.0.0.1-only (or IPv6-only) server still opens.
+    const alternateUrl = alternateLoopbackHost(normalizedUrl);
+    const candidates = alternateUrl ? [normalizedUrl, alternateUrl] : [normalizedUrl];
+    for (let attempt = 1; attempt < 5 && !openRes.ok; attempt++) {
       const msg = openRes.error || "";
       if (!/ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(msg)) break;
-      await new Promise((r) => setTimeout(r, 400 * (retry + 1)));
-      openRes = await runCli(openArgs, key);
+      await new Promise((r) => setTimeout(r, Math.min(1500, 300 * attempt)));
+      // Give a starting dev server two tries on the requested host before
+      // switching address family.
+      const target = attempt <= 2 ? normalizedUrl : candidates[attempt % candidates.length];
+      openRes = await runCli(["open", ...openFlags, target], key);
     }
   }
   if (!openRes.ok) {
-    if (!hadSession) {
+    if (!hadSession && !adopted) {
       dprBySession.delete(key);
       viewportBySession.delete(key);
       void runCli(["close"], key).catch(() => {});
+    } else {
+      // Leave the browser on the last good page instead of Chromium's error
+      // document, which the panel would otherwise render as a blank session.
+      const previousUrl = sessions.get(key)?.url;
+      const restoreUrl =
+        previousUrl && !isBrowserInternalPageUrl(previousUrl) ? previousUrl : "about:blank";
+      await runCli(["open", restoreUrl], key).catch(() => {});
     }
-    return err(openRes.error || `Failed to open ${normalizedUrl}.`);
+    const baseError = openRes.error || `Failed to open ${normalizedUrl}.`;
+    const refused = /ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(baseError);
+    const hint =
+      isLoopbackUrl && refused
+        ? ` The dev server is not accepting connections at ${normalizedUrl}: it may still be starting or listening on another port. Check the running command output for the URL it printed (Vite prints "Local: http://localhost:<port>/") and open that exact URL.`
+        : "";
+    return err(baseError + hint);
   }
   await runCli(["wait", "--load", "domcontentloaded"], key);
 
@@ -1695,7 +1966,13 @@ export async function browserOpen(
     await resetNetworkGuards(key, finalTrust === "public");
   }
 
-  const session: BrowserSession = {
+  const [snapResult, title] = await Promise.all([
+    snapshotCompact(key),
+    getTitle(key),
+  ]);
+  // Keep the session id stable for the lifetime of the conversation; a fresh
+  // id on every open made callers believe each navigation was a new browser.
+  const session: BrowserSession = sessions.get(key) ?? {
     id: randomUUID(),
     url: finalUrl,
     title: "",
@@ -1703,13 +1980,12 @@ export async function browserOpen(
     trust: finalTrust,
     seq: nextSeq(),
   };
-  sessions.set(key, session);
-
-  const [snapResult, title] = await Promise.all([
-    snapshotCompact(key),
-    getTitle(key),
-  ]);
+  session.url = finalUrl;
   session.title = title;
+  session.trust = finalTrust;
+  session.createdAt = Date.now();
+  session.seq = nextSeq();
+  sessions.set(key, session);
 
   void startDownloadsWatcher();
   emitSessionChange(key, session);

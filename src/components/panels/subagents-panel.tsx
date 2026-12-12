@@ -12,6 +12,7 @@ import {
   Loader2,
   Compass,
   ShieldAlert,
+  Square,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -69,6 +70,7 @@ export function SubagentsPanel() {
   const subagentsConversationId = useAppStore((s) => s.subagentsConversationId);
   const refreshSubagents = useAppStore((s) => s.refreshSubagents);
   const deleteSubagent = useAppStore((s) => s.deleteSubagent);
+  const stopSubagent = useAppStore((s) => s.stopSubagent);
   const activeSubagentId = useAppStore((s) => s.activeSubagentId);
   const setActiveSubagentId = useAppStore((s) => s.setActiveSubagentId);
   const activeDockTabId = useAppStore((s) => s.activeDockTabId);
@@ -140,6 +142,17 @@ export function SubagentsPanel() {
       }
     },
     [deleteSubagent, t],
+  );
+
+  const handleStop = React.useCallback(
+    async (s: Subagent) => {
+      try {
+        await stopSubagent(s.id);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : t("cancelled"));
+      }
+    },
+    [stopSubagent, t],
   );
 
   const handleSelect = React.useCallback((id: string) => {
@@ -256,6 +269,7 @@ export function SubagentsPanel() {
                 key={s.id}
                 subagent={s}
                 onDelete={handleDelete}
+                onStop={handleStop}
                 onSelect={handleSelect}
               />
             ))}
@@ -272,10 +286,12 @@ const SubagentCard = React.memo(
   function SubagentCardInner({
     subagent,
     onDelete,
+    onStop,
     onSelect,
   }: {
     subagent: Subagent;
     onDelete: (subagent: Subagent) => void;
+    onStop: (subagent: Subagent) => void;
     onSelect: (id: string) => void;
   }) {
     const { t } = useTranslation();
@@ -374,6 +390,27 @@ const SubagentCard = React.memo(
           </TooltipTrigger>
           <TooltipContent side="left">{t("delete")}</TooltipContent>
         </Tooltip>
+
+        {!TERMINAL_STATUSES.has(status) && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="absolute bottom-1.5 end-2 z-10 h-5 gap-1 px-1.5 text-[10px] text-muted-foreground/70 hover:text-rose-500"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStop(subagent);
+                }}
+                aria-label={t("stop_agent")}
+              >
+                <Square className="size-2.5 fill-current" />
+                {t("stop")}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="left">{t("stop_agent")}</TooltipContent>
+          </Tooltip>
+        )}
 
         {/* Ultra-thin progress bar for running / pending subagents */}
         {(isRunning || isPending) && (

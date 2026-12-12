@@ -445,6 +445,9 @@ export interface ParsedToolCall {
   id: string;
   name: string;
   arguments: string;
+  /** Gemini thought signature, required when replaying its function calls. */
+  thought_signature?: string;
+  thoughtSignature?: string;
 }
 
 /**
@@ -472,7 +475,12 @@ export function extractUpstreamError(err: unknown): string {
  * Throws when the body carries an `error` field so the real upstream reason
  * surfaces instead of a silent empty response.
  */
-export function parseNonStreamingResponse(body: string): { content?: string; thinking?: string; toolCalls?: ParsedToolCall[] } | null {
+export function parseNonStreamingResponse(body: string): {
+  content?: string;
+  thinking?: string;
+  toolCalls?: ParsedToolCall[];
+  finishReason?: string;
+} | null {
   // Parse first, then check `error` OUTSIDE the swallow-catch below so the
   // upstream reason propagates instead of being reduced to a silent null.
   let json: any;
@@ -496,12 +504,20 @@ export function parseNonStreamingResponse(body: string): { content?: string; thi
     throw err;
   }
   try {
-    const result: { content?: string; thinking?: string; toolCalls?: ParsedToolCall[] } = {};
+    const result: {
+      content?: string;
+      thinking?: string;
+      toolCalls?: ParsedToolCall[];
+      finishReason?: string;
+    } = {};
 
     // 1. OpenAI-compatible choices format
     const choice = json?.choices?.[0];
     if (choice?.message) {
       const message = choice.message;
+      if (typeof choice.finish_reason === "string" && choice.finish_reason) {
+        result.finishReason = choice.finish_reason;
+      }
       const reasoning = (message.reasoning_content ?? message.reasoning ?? message.thinking ?? message.reasoning_text) as string | undefined;
       if (reasoning) {
         result.thinking = reasoning.trim();
@@ -519,11 +535,26 @@ export function parseNonStreamingResponse(body: string): { content?: string; thi
       if (choice.message.tool_calls?.length) {
         const calls = choice.message.tool_calls
           .filter((tc: any) => tc?.function?.name?.trim())
-          .map((tc: any) => ({
-            id: tc.id ?? "",
-            name: tc.function.name,
-            arguments: typeof tc.function.arguments === "string" ? tc.function.arguments : JSON.stringify(tc.function.arguments ?? {}),
-          }));
+          .map((tc: any) => {
+            const thought_signature =
+              tc.thought_signature ??
+              tc.extra_content?.google?.thought_signature ??
+              tc.function?.thought_signature;
+            const thoughtSignature =
+              tc.thoughtSignature ??
+              tc.extra_content?.google?.thoughtSignature ??
+              tc.function?.thoughtSignature;
+            return {
+              id: tc.id ?? "",
+              name: tc.function.name,
+              arguments:
+                typeof tc.function.arguments === "string"
+                  ? tc.function.arguments
+                  : JSON.stringify(tc.function.arguments ?? {}),
+              ...(thought_signature ? { thought_signature } : {}),
+              ...(thoughtSignature ? { thoughtSignature } : {}),
+            };
+          });
         if (calls.length > 0) result.toolCalls = calls;
       }
       return Object.keys(result).length > 0 ? result : null;
@@ -531,6 +562,10 @@ export function parseNonStreamingResponse(body: string): { content?: string; thi
 
     // 2. Responses API format (e.g. OpenCode Zen Muse Spark /v1/responses)
     if (Array.isArray(json?.output) && json.output.length > 0) {
+      if (json.status === "incomplete") {
+        result.finishReason =
+          json.incomplete_details?.reason === "max_output_tokens" ? "length" : "incomplete";
+      }
       for (const item of json.output) {
         if (item.type === "message") {
           if (typeof item.content === "string") {

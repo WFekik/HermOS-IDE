@@ -279,5 +279,7 @@ function mapStatus(s: SessionStatus): SubagentStatus {
       return "completed";
     case "failed":
       return "failed";
+    case "cancelled":
+      return "cancelled";
   }
 }

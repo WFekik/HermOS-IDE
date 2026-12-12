@@ -92,6 +92,8 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
         enqueueJson({
           type: "activity",
           sessionKey: payload.sessionKey,
+          scopeKey: payload.scopeKey,
+          runId: payload.runId,
           active: payload.active,
           source: payload.source,
           tool: payload.tool,

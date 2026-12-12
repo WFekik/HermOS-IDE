@@ -151,7 +151,11 @@ function maybeDeliver(entry: DeliveryEntry): void {
       rolledBack.push(id);
       continue;
     }
-    if (session.status === "completed" || session.status === "failed") {
+    if (
+      session.status === "completed" ||
+      session.status === "failed" ||
+      session.status === "cancelled"
+    ) {
       terminal.push(id);
     }
   }

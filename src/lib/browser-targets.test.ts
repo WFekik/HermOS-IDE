@@ -27,6 +27,7 @@ describe("browser target URL classification", () => {
 
   it("treats the blank document as an internal page", () => {
     expect(isBrowserInternalPageUrl("about:blank")).toBe(true);
+    expect(isBrowserInternalPageUrl("chrome-error://chromewebdata/")).toBe(true);
     expect(isBrowserInternalPageUrl("ABOUT:BLANK")).toBe(true);
     expect(isBrowserInternalPageUrl("edge://newtab/")).toBe(true);
     expect(isBrowserInternalPageUrl("http://localhost:5173/")).toBe(false);

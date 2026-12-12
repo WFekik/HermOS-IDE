@@ -37,6 +37,7 @@ import {
 import { cn } from "@/lib/utils";
 import { FILE_OP_TOOLS, computeDiffStats, formatBytes } from "@/lib/tool-ui-shared";
 import { sanitizeContent, sanitizeThinkingContent, extractThinkingAndContent } from "@/lib/sanitize-content";
+import { stripMentionContext } from "@/lib/ai/mention-context";
 import type { AttachmentDTO } from "@/lib/types";
 import type { UIMessage } from "@/stores/app-store";
 // NOTE: external links are opened via the global interceptor in
@@ -166,6 +167,11 @@ const HIDDEN_TOOLS = new Set([
   "command_stop",
 ]);
 
+/** Browser automation calls are surfaced in the Browser panel, not the chat. */
+function isHiddenTool(name: string): boolean {
+  return HIDDEN_TOOLS.has(name) || name.startsWith("browser_");
+}
+
 export function mergeSegments(
   rawSegments: any[],
   toolCallById: Map<string, LiveToolCall>,
@@ -179,7 +185,7 @@ export function mergeSegments(
     if (seg.kind === "tool_call") {
       const tc = toolCallById.get(seg.toolCallId ?? "");
       // Skip hidden tool calls and ghost tool calls so that adjacent reasoning blocks merge cleanly
-      if (!tc || HIDDEN_TOOLS.has(tc.name)) {
+      if (!tc || isHiddenTool(tc.name)) {
         continue;
       }
       renderedToolIds.add(tc.id);
@@ -211,7 +217,7 @@ export function mergeSegments(
 
   // Ensure any liveToolCalls not yet in segments are appended so they never disappear
   for (const [id, tc] of toolCallById.entries()) {
-    if (!renderedToolIds.has(id) && !HIDDEN_TOOLS.has(tc.name)) {
+    if (!renderedToolIds.has(id) && !isHiddenTool(tc.name)) {
       renderedToolIds.add(id);
       result.push({
         kind: "tool_call",
@@ -371,7 +377,7 @@ function SegmentedMessageRenderer({
         }
         const tc = toolCallById.get(seg.toolCallId ?? "");
         if (!tc) return null;
-        if (HIDDEN_TOOLS.has(tc.name)) return null;
+        if (isHiddenTool(tc.name)) return null;
 
         if (tc.name === "ask_question") {
           return <QuestionCallBlock key={seg.id} tc={tc} />;
@@ -1465,7 +1471,7 @@ export function preprocessContent(content: string): string {
 
 export function cleanUserMessageContent(content: string): string {
   if (!content) return "";
-  let base = content
+  let base = stripMentionContext(content)
     .replace(/<context_summary(?:\s+[^>]*)?>/gi, "")
     .replace(/<\/context_summary>/gi, "");
   // Display-only strip of the system-appended attachment block. The marker is
@@ -2752,7 +2758,7 @@ export function groupFlatToolCalls(toolCalls: LiveToolCall[]): FlatGroupItem[] {
   };
 
   for (const tc of toolCalls) {
-    if (HIDDEN_TOOLS.has(tc.name)) continue;
+    if (isHiddenTool(tc.name)) continue;
     const kind = toolGroupKind(tc.name);
     if (!kind) {
       flush();
@@ -2800,7 +2806,7 @@ export function groupSegmentItems(
       result.push({ type: "seg", seg });
     } else if (seg.kind === "tool_call") {
       const tc = toolCallById.get(seg.toolCallId ?? "");
-      if (!tc || HIDDEN_TOOLS.has(tc.name)) continue;
+      if (!tc || isHiddenTool(tc.name)) continue;
 
       const kind = toolGroupKind(tc.name);
       if (!kind) {

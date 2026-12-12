@@ -405,6 +405,25 @@ describe("parseNonStreamingResponse", () => {
     expect(result!.toolCalls![0].name).toBe("valid");
   });
 
+  it("preserves Gemini thought signatures on non-streaming tool calls", () => {
+    const body = JSON.stringify({
+      choices: [{
+        message: {
+          tool_calls: [{
+            id: "call_1",
+            function: { name: "read_file", arguments: '{"path":"a.ts"}' },
+            extra_content: { google: { thought_signature: "sig-1" } },
+          }],
+        },
+      }],
+    });
+    const result = parseNonStreamingResponse(body);
+    expect(result!.toolCalls![0]).toMatchObject({
+      name: "read_file",
+      thought_signature: "sig-1",
+    });
+  });
+
   it("returns null for malformed JSON", () => {
     expect(parseNonStreamingResponse("{not-json}")).toBeNull();
   });

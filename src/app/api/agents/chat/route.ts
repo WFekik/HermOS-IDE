@@ -12,6 +12,7 @@ import type { ChatRequest, ChatStreamEvent } from "@/lib/types";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { consumeWakeGrant } from "@/lib/ai/subagent-delivery";
 import { isLocalProvider } from "@/lib/ai/providers";
+import { StreamCoalescer } from "@/lib/ai/stream-coalescer";
 import { withErrorHandler, parseJson, apiError } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
@@ -112,14 +113,18 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   const abortController = new AbortController();
 
   // Rolling inactivity timeout: aborts ONLY if the provider goes completely silent for
-  // the inactivity window (5 minutes for remote providers; 10 minutes for local offline
-  // servers that may spend minutes on large-context prompt prefill before the first token).
+  // the inactivity window. Local offline servers get no deadline here: prompt
+  // prefill of a large context can be silent for a long time while the server is
+  // still working, and the stream reader already enforces an activity-based
+  // timeout once tokens start flowing.
   const isLocal = isLocalProvider(chatReq.provider);
-  const inactivityTimeoutMs = isLocal ? 600_000 : 300_000;
+  const inactivityTimeoutMs = isLocal ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;
   const resetInactivityTimer = () => {
     if (inactivityTimer) clearTimeout(inactivityTimer);
+    inactivityTimer = null;
+    if (inactivityTimeoutMs <= 0) return;
     inactivityTimer = setTimeout(() => {
       inactivityAborted = true;
       abortController.abort();
@@ -140,16 +145,24 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
       } catch {
         closed = true;
       }
-      const emit = (event: ChatStreamEvent) => {
-        if (event.type !== "stream_heartbeat") {
-          resetInactivityTimer();
-        }
+      const writeEvent = (event: ChatStreamEvent) => {
         if (closed) return;
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
         } catch {
           closed = true;
         }
+      };
+      // Token deltas are coalesced into ~40ms frames; tool/lifecycle events
+      // flush first so their ordering is never interleaved with buffered text.
+      const coalescer = new StreamCoalescer(writeEvent);
+      const emit = (event: ChatStreamEvent) => {
+        if (event.type !== "stream_heartbeat") {
+          resetInactivityTimer();
+        }
+        if (coalescer.push(event)) return;
+        coalescer.flush();
+        writeEvent(event);
       };
       // Heartbeat keepalive (some proxies close idle SSE)
       const heartbeat = setInterval(() => {
@@ -179,6 +192,7 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
           emit({ type: "error", message: msg, code: "EXECUTOR_CRASH" });
         }
       } finally {
+        coalescer.flush();
         clearInterval(heartbeat);
         if (inactivityTimer) clearTimeout(inactivityTimer);
         unregisterAgentAbort(chatReq.conversationId, abortController);

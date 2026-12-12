@@ -21,7 +21,11 @@ export function isBrowserChromePageUrl(url: string | undefined | null): boolean 
     lower.startsWith("chrome://newtab") ||
     lower.startsWith("chrome://new-tab-page") ||
     lower.startsWith("edge://welcome") ||
-    lower.startsWith("edge://crash")
+    lower.startsWith("edge://crash") ||
+    // Chromium parks a failed navigation on its error document; the session
+    // must treat that as "not on a user page" and restore the previous tab.
+    lower.startsWith("chrome-error:") ||
+    lower.startsWith("edge-error:")
   ) {
     return true;
   }

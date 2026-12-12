@@ -33,6 +33,8 @@ import {
   clearSubagentPartial,
   publishSubagentPermission,
   subscribeSubagentUpdates,
+  abortSession,
+  isTerminalSubagentStatus,
   type SubagentPendingPermission,
 } from "./subagent-session";
 import {
@@ -54,6 +56,7 @@ import {
   ensureAgentTempDir,
 } from "@/lib/workspace";
 import { ensureHermosTempDir } from "@/lib/paths";
+import { beginBrowserControlScope, endBrowserControlScope, stopBrowserControl } from "@/lib/browser";
 import {
   evaluateToolPermission,
   getPermissions,
@@ -70,9 +73,11 @@ import {
   browserSubagentScopeKey,
   grantBrowserUseSession,
   hasBrowserUseSession,
+  clearBrowserUseSession,
 } from "@/lib/ai/subagent-permissions";
 import {
   createPendingApproval,
+  cancelPendingApproval,
   resolvePendingApproval,
   type PermissionDecision,
 } from "@/lib/permissions-prompt";
@@ -242,13 +247,71 @@ function selectSubagentPrompt(allowedTools?: string[], uiLanguage?: string): str
   return `${base}\n- LANGUAGE: conduct internal thinking/reasoning in ${langName} (${uiLanguage}), and report in the language used in the task prompt.`;
 }
 
+/** Worker status writes must never resurrect a session that reached a terminal state. */
+function updateSessionIfLive(sessionId: string, patch: Partial<SubagentSession>): void {
+  const live = internalGet(sessionId);
+  if (!live || isTerminalSubagentStatus(live.status)) return;
+  updateSession(sessionId, patch);
+}
+
 /** Apply a terminal transition and queue the report for the main agent. */
 function finishSubagent(sessionId: string, patch: Partial<SubagentSession>): void {
+  const current = internalGet(sessionId);
+  // A user cancellation is authoritative: a late worker write must not flip a
+  // terminal status back to completed/failed.
+  if (current && isTerminalSubagentStatus(current.status)) {
+    updateSession(sessionId, { pendingPermission: undefined });
+    return;
+  }
   // A terminal transition always drops any pending approval marker; the
   // worker's approval wait resolves deny via its own error path.
   updateSession(sessionId, { pendingPermission: undefined, ...patch });
   const live = internalGet(sessionId);
   if (live) enqueueSubagentReport(live.userId, live.parentConversationId, sessionId);
+}
+
+/**
+ * Stop a live subagent: abort its worker and any running command, release its
+ * browser grant, and persist a terminal `cancelled` state so awaiters resolve
+ * instead of hanging until timeout.
+ */
+export function cancelSubagent(
+  userId: string,
+  id: string,
+): { ok: true } | { ok: false; reason: "not_found" | "terminal"; error: string } {
+  const session = getSession(userId, id);
+  if (!session) {
+    return { ok: false, reason: "not_found", error: "Subagent not found (or does not belong to you)." };
+  }
+  if (isTerminalSubagentStatus(session.status)) {
+    return { ok: false, reason: "terminal", error: "Subagent already finished." };
+  }
+
+  const approvalId = session.pendingPermission?.approvalId;
+  abortSession(id);
+  if (approvalId) {
+    try {
+      cancelPendingApproval(approvalId);
+    } catch {
+      /* approval may already be resolved */
+    }
+  }
+  try {
+    stopRunningCommand(userId, id);
+  } catch {
+    /* best-effort cleanup */
+  }
+  clearBrowserUseSession(browserSubagentScopeKey(userId, id));
+  // Release the panel lock and kill any browser CLI process this subagent is
+  // driving; abortSession alone does not interrupt an awaited browser tool.
+  stopBrowserControl(`sa:${id}`);
+  finishSubagent(id, {
+    status: "cancelled",
+    error: "Cancelled by user.",
+    completedAt: Date.now(),
+  });
+  appendProgress(id, "Cancelled by user");
+  return { ok: true };
 }
 
 /** Tools a subagent must never hold — recursion and parent-only orchestration. */
@@ -366,7 +429,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     return;
   }
 
-  updateSession(sessionId, { status: "thinking" });
+  const browserRunId = beginBrowserControlScope(`sa:${sessionId}`);
+  updateSessionIfLive(sessionId, { status: "thinking" });
   if (!opts?.resume) {
     appendProgress(sessionId, "Subagent started");
     appendMessage(sessionId, { role: "system", content: session.systemPrompt });
@@ -379,6 +443,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
   try {
     const initialByok = await resolveProvider(session.userId, session.provider, session.model);
+    if (sessionAbort.signal.aborted) return;
     if (!initialByok) {
       finishSubagent(sessionId, {
         status: "failed",
@@ -513,7 +578,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
       const currentMessages = internalGet(sessionId)?.messages ?? live.messages;
 
-      updateSession(sessionId, { status: "thinking" });
+      updateSessionIfLive(sessionId, { status: "thinking" });
       appendProgress(sessionId, `Iteration ${iter + 1}: thinking`);
 
       let iterContent = "";
@@ -529,7 +594,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         partialTimeout = null;
         lastPartialFlush = Date.now();
         const live = internalGet(sessionId);
-        if (!live || live.status === "completed" || live.status === "failed") return;
+        if (!live || isTerminalSubagentStatus(live.status)) return;
         streamSubagentPartial(sessionId, cleanContent(iterContent), iterThinking, iterPartialTools);
       };
       const schedulePartial = () => {
@@ -890,12 +955,12 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
       if (toolCalls.length === 0) {
         stoppedAfterAnswer = true;
-        updateSession(sessionId, { status: "completing" });
+        updateSessionIfLive(sessionId, { status: "completing" });
         appendProgress(sessionId, "Final answer — building report");
         break;
       }
 
-      updateSession(sessionId, { status: "tool_exec" });
+      updateSessionIfLive(sessionId, { status: "tool_exec" });
       appendProgress(sessionId, `Executing ${toolCalls.length} tool(s)`);
 
       const toolCtx: ToolCtx = {
@@ -1292,6 +1357,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       });
     }
   } finally {
+    endBrowserControlScope(`sa:${sessionId}`, browserRunId);
     // Clean up partial streaming state, abort listeners, cached screenshots, and running commands on exit.
     clearSubagentPartial(sessionId);
     unregisterSessionAbort(sessionId, sessionAbort);
@@ -1326,7 +1392,7 @@ export function reviveSubagent(
       error: "This subagent was discarded by an undo and cannot be resumed.",
     };
   }
-  if (session.status !== "completed" && session.status !== "failed") {
+  if (!isTerminalSubagentStatus(session.status)) {
     // Live session — may not read it, that is accepted and documented in the note.
     // Architect mode may not steer a running Agent-mode worker: the message
     // would reach a session that still holds write tools and let it modify the
@@ -1439,7 +1505,7 @@ export async function awaitSubagentApproval(
     createdAt: Date.now(),
     ttlMs: SUBAGENT_PERMISSION_APPROVAL_TTL_MS,
   };
-  updateSession(sessionId, { status: "awaiting_permission", pendingPermission: pending });
+  updateSessionIfLive(sessionId, { status: "awaiting_permission", pendingPermission: pending });
   appendProgress(sessionId, `Awaiting user approval: ${target}`);
   publishSubagentPermission(session.userId, session.parentConversationId, sessionId);
 
@@ -1820,6 +1886,11 @@ export function toOpenAIMessages(
   const out: OpenAIMessage[] = [];
   // Track emitted tool_use IDs to ensure tool results always follow valid assistant calls.
   const emittedToolCallIds = new Set<string>();
+  // An assistant turn whose tool never produced a result (aborted/cancelled)
+  // must not be replayed: providers reject tool_calls without matching results.
+  const availableToolResults = new Set(
+    msgs.filter((m) => m.role === "tool" && m.toolCallId).map((m) => m.toolCallId as string),
+  );
   const historyLen = msgs.length;
   let pendingScreenshots: string[] = [];
 
@@ -1858,20 +1929,23 @@ export function toOpenAIMessages(
       const msg: OpenAIMessage = { role: "assistant", content: assistantContent };
       if (reasoningEcho && hasThinking) msg.reasoning_content = m.thinking;
       if (m.toolCalls && m.toolCalls.length > 0) {
-        msg.tool_calls = m.toolCalls.map((tc) => {
-          if (tc.id) emittedToolCallIds.add(tc.id);
-          return {
-            id: tc.id,
-            type: "function" as const,
-            function: {
-              name: tc.name,
-              arguments:
-                typeof tc.arguments === "string"
-                  ? tc.arguments
-                  : JSON.stringify(tc.arguments),
-            },
-          };
-        });
+        const valid = m.toolCalls.filter((tc) => tc.id && availableToolResults.has(tc.id));
+        if (valid.length > 0) {
+          msg.tool_calls = valid.map((tc) => {
+            if (tc.id) emittedToolCallIds.add(tc.id);
+            return {
+              id: tc.id,
+              type: "function" as const,
+              function: {
+                name: tc.name,
+                arguments:
+                  typeof tc.arguments === "string"
+                    ? tc.arguments
+                    : JSON.stringify(tc.arguments),
+              },
+            };
+          });
+        }
       }
       // Skip empty assistant messages without content or valid tool calls.
       if (!assistantContent || !assistantContent.trim()) {
@@ -1917,19 +1991,27 @@ function toAnthropicHistory(
   toolCallId?: string;
   toolCalls?: Array<{ id: string; name: string; args: string }>;
 }> {
+  const availableToolResults = new Set(
+    msgs.filter((m) => m.role === "tool" && m.toolCallId).map((m) => m.toolCallId as string),
+  );
   return msgs
     .filter((m) => m.role !== "system")
-    .map((m) => ({
-      role: m.role as string,
-      content: m.content ?? "",
-      toolCallId: m.toolCallId,
-      toolCalls: m.toolCalls?.map((tc) => ({
-        id: tc.id,
-        name: tc.name,
-        args:
-          typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments),
-      })),
-    }));
+    .map((m) => {
+      const toolCalls = m.toolCalls
+        ?.filter((tc) => tc.id && availableToolResults.has(tc.id))
+        .map((tc) => ({
+          id: tc.id,
+          name: tc.name,
+          args:
+            typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments),
+        }));
+      return {
+        role: m.role as string,
+        content: m.content ?? "",
+        toolCallId: m.toolCallId,
+        ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
+      };
+    });
 }
 
 function parseArgs(s: string): Record<string, unknown> {
@@ -2918,7 +3000,7 @@ export async function awaitSubagents(
       out.push({ id, name: session.name, status: "completed", report: session.report ?? null, error: null });
       continue;
     }
-    if (session.status === "failed") {
+    if (session.status === "failed" || session.status === "cancelled") {
       out.push({ id, name: session.name, status: "failed", report: null, error: session.error ?? "Unknown failure" });
       continue;
     }
@@ -2969,7 +3051,7 @@ export async function awaitSubagents(
       if (session.status === "completed") {
         pending.delete(updatedId);
         resolver({ status: "completed", report: session.report ?? null, error: null });
-      } else if (session.status === "failed") {
+      } else if (session.status === "failed" || session.status === "cancelled") {
         pending.delete(updatedId);
         resolver({ status: "failed", report: null, error: session.error ?? "Unknown failure" });
       }
@@ -3003,7 +3085,7 @@ export async function awaitSubagents(
       const latest = internalGet(id);
       if (latest?.status === "completed") {
         out.push({ id, name: latest.name ?? session.name, status: "completed", report: latest.report ?? null, error: null });
-      } else if (latest?.status === "failed") {
+      } else if (latest?.status === "failed" || latest?.status === "cancelled") {
         out.push({ id, name: latest.name ?? session.name, status: "failed", report: null, error: latest.error ?? "Unknown failure" });
       } else {
         out.push({ id, name: session.name, status: "failed", report: null, error: "Timeout or aborted" });

@@ -1093,35 +1093,90 @@ export interface FittedCompactionPrompt {
 
 const DEFAULT_COMPACTION_TRANSCRIPT_TOKENS = 24_000;
 
-function formatCompactionTranscriptMessage(
-  msg: HistoryMessage,
-  perMsgCharCap: number,
-): string {
-  let content = msg.content ?? "";
+/** Characters kept, from both ends, when a transcript level shortens a value. */
+const TRANSCRIPT_CLIP_CHARS = 2_000;
+
+/** Cap one message's content for the compaction transcript (level 0 policy). */
+function capCompactionMessageContent(msg: HistoryMessage, perMsgCharCap: number): string {
+  const content = msg.content ?? "";
   if (msg.role === "tool") {
     const toolCap = Math.min(COMPACTION_TOOL_OUTPUT_MAX_CHARS, Math.max(240, Math.floor(perMsgCharCap * 0.6)));
     if (content.length > toolCap) {
-      content =
-        content.slice(0, toolCap) +
-        `\n…[tool output truncated to ${toolCap} chars for compaction]`;
+      return content.slice(0, toolCap) + `\n…[tool output truncated to ${toolCap} chars for compaction]`;
     }
-  } else if (msg.role === "user") {
+    return content;
+  }
+  if (msg.role === "user") {
     const isSynthetic =
       content.includes("[File:") ||
       content.includes("--- FILE CONTENT START ---") ||
       (content.includes("@") && content.length > 2000);
     const synthCap = Math.min(COMPACTION_SYNTHETIC_MAX_CHARS, Math.max(300, Math.floor(perMsgCharCap * 0.6)));
     if (isSynthetic && content.length > synthCap) {
-      content =
-        content.slice(0, synthCap) +
-        `\n…[synthetic text truncated to ${synthCap} chars for compaction]`;
-    } else if (content.length > perMsgCharCap) {
-      content = content.slice(0, perMsgCharCap) + "\n…[message truncated for compaction]";
+      return content.slice(0, synthCap) + `\n…[synthetic text truncated to ${synthCap} chars for compaction]`;
     }
-  } else if (content.length > perMsgCharCap) {
-    content = content.slice(0, perMsgCharCap) + "\n…[message truncated for compaction]";
   }
-  return `[${msg.role.toUpperCase()}]: ${content}`;
+  if (content.length > perMsgCharCap) {
+    return content.slice(0, perMsgCharCap) + "\n…[message truncated for compaction]";
+  }
+  return content;
+}
+
+/** Keep both ends of a long value: the setup and the newest detail survive. */
+function clipTranscriptText(value: string, max: number): string {
+  if (value.length <= max) return value;
+  const head = Math.floor(max * 0.6);
+  const tail = Math.max(0, max - head);
+  return `${value.slice(0, head)}\n…[${value.length - max} chars omitted]…\n${value.slice(-tail)}`;
+}
+
+/** Group messages into exchanges: a user message and everything after it. */
+function groupCompactionExchanges(messages: HistoryMessage[]): number[][] {
+  const groups: number[][] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (groups.length === 0 || messages[i].role === "user") groups.push([i]);
+    else groups[groups.length - 1].push(i);
+  }
+  return groups;
+}
+
+/**
+ * One exchange rendered at an opencode-style shortening level:
+ * 0 whole · 1 tool outputs clipped · 2 outputs removed + assistant text clipped ·
+ * 3 user text only · 4 omitted.
+ */
+function renderCompactionExchange(
+  messages: HistoryMessage[],
+  indices: number[],
+  level: number,
+  perMsgCharCap: number,
+): string {
+  if (level >= 4) return "";
+  const lines: string[] = [];
+  for (const idx of indices) {
+    const msg = messages[idx];
+    const content = msg.content ?? "";
+    if (level >= 3) {
+      if (msg.role !== "user") continue;
+      lines.push(`[USER]: ${clipTranscriptText(content, TRANSCRIPT_CLIP_CHARS)}`);
+      continue;
+    }
+    if (msg.role === "tool") {
+      lines.push(
+        level >= 2
+          ? "[TOOL]: (tool output omitted)"
+          : `[TOOL]: ${capCompactionMessageContent(msg, perMsgCharCap)}`,
+      );
+      continue;
+    }
+    const capped = capCompactionMessageContent(msg, perMsgCharCap);
+    const body =
+      level >= 2 && msg.role === "assistant"
+        ? clipTranscriptText(capped, TRANSCRIPT_CLIP_CHARS)
+        : capped;
+    lines.push(`[${msg.role.toUpperCase()}]: ${body}`);
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -1162,44 +1217,74 @@ export function fitCompactionPrompt(
     : DEFAULT_COMPACTION_TRANSCRIPT_TOKENS;
 
   const perMsgCharCap = Math.min(3_000, Math.max(300, Math.floor(transcriptBudget * 2)));
-  const formatted = messages.map((m) => formatCompactionTranscriptMessage(m, perMsgCharCap));
-  const blockTokens = formatted.map((b) => estimateTokens(b, model) + 4);
+  const exchanges = groupCompactionExchanges(messages);
+  const LEVELS = [0, 1, 2, 3, 4];
+  const renders = exchanges.map((indices) =>
+    LEVELS.map((level) => renderCompactionExchange(messages, indices, level, perMsgCharCap)),
+  );
+  const sizeMemo = new Map<string, number>();
+  const sizeOf = (exchange: number, level: number): number => {
+    const key = `${exchange}:${level}`;
+    const hit = sizeMemo.get(key);
+    if (hit !== undefined) return hit;
+    const text = renders[exchange][level];
+    const value = text ? estimateTokens(text, model) + 4 : 0;
+    sizeMemo.set(key, value);
+    return value;
+  };
 
-  const firstUserIdx = messages.findIndex((m) => m.role === "user");
-  const selected = new Set<number>();
-  let usedTokens = 0;
+  const levels = exchanges.map(() => 0);
+  let usedTokens = exchanges.reduce((sum, _, i) => sum + sizeOf(i, 0), 0);
+  const firstUserExchange = exchanges.findIndex(
+    (indices) => messages[indices[0]].role === "user",
+  );
+  const newestExchange = exchanges.length - 1;
 
-  if (firstUserIdx >= 0 && blockTokens[firstUserIdx] <= transcriptBudget) {
-    selected.add(firstUserIdx);
-    usedTokens += blockTokens[firstUserIdx];
-  }
-
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (selected.has(i)) continue;
-    if (usedTokens + blockTokens[i] <= transcriptBudget) {
-      selected.add(i);
-      usedTokens += blockTokens[i];
-    } else if (selected.size > (firstUserIdx >= 0 && selected.has(firstUserIdx) ? 1 : 0)) {
-      // Stop once we hit the boundary so recent history stays contiguous.
-      break;
+  // opencode's flattenAndDropOldest: every exchange reaches a level before any
+  // reaches the next one, so detail is lost from the oldest history first. The
+  // newest exchange is never omitted and the task anchor always survives.
+  for (let level = 1; level <= 4 && usedTokens > transcriptBudget; level++) {
+    for (let i = 0; i < exchanges.length && usedTokens > transcriptBudget; i++) {
+      if (levels[i] >= level) continue;
+      if (level >= 4 && (i === newestExchange || i === firstUserExchange)) continue;
+      usedTokens += sizeOf(i, level) - sizeOf(i, levels[i]);
+      levels[i] = level;
     }
   }
 
-  let includedIndices = Array.from(selected).sort((a, b) => a - b);
-  let transcript: string;
-  if (includedIndices.length === 0) {
-    // Even the single anchor/latest message exceeded transcriptBudget: hard-slice cleanly.
-    const fallbackIdx = firstUserIdx >= 0 ? firstUserIdx : messages.length - 1;
-    const maxChars = Math.max(256, transcriptBudget * 3);
-    transcript = formatted[fallbackIdx].slice(0, maxChars);
-    includedIndices = [fallbackIdx];
-  } else {
-    transcript = includedIndices.map((idx) => formatted[idx]).join("\n\n---\n\n");
+  let transcript = exchanges
+    .map((_, i) => renders[i][levels[i]])
+    .filter(Boolean)
+    .join("\n\n---\n\n");
+  let truncatedForBudget = levels.some((level) => level > 0);
+  let includedMessages = exchanges.reduce((count, indices, i) => {
+    const level = levels[i];
+    if (level >= 4) return count;
+    return (
+      count +
+      indices.filter((idx) => {
+        const role = messages[idx].role;
+        if (level >= 3) return role === "user";
+        if (level >= 2) return role !== "tool";
+        return true;
+      }).length
+    );
+  }, 0);
+
+  if (!transcript) {
+    // Nothing renderable within the budget: hard-slice the anchor/latest.
+    const fallbackIdx =
+      firstUserExchange >= 0 ? exchanges[firstUserExchange][0] : messages.length - 1;
+    transcript = capCompactionMessageContent(messages[fallbackIdx], perMsgCharCap).slice(
+      0,
+      Math.max(256, transcriptBudget * 3),
+    );
+    includedMessages = 1;
+    truncatedForBudget = true;
   }
 
   let prompt = applyScrub(build(transcript));
   let estimatedTokens = estimateTokens(prompt, model);
-  let truncatedForBudget = includedIndices.length < messages.length;
 
   // Final safety pass in case scrubPrompt or separators pushed tokens slightly past limit.
   if (hasBudget && estimatedTokens > maxPromptTokens! - summaryReserve && transcript.length > 256) {
@@ -1215,15 +1300,25 @@ export function fitCompactionPrompt(
   return {
     prompt,
     transcript,
-    includedMessages: includedIndices.length,
+    includedMessages,
     totalMessages: messages.length,
     estimatedTokens,
     truncatedForBudget,
   };
 }
 
-export interface CompactionStreamCallbacks {
-  onStart?: (info: {
+/**
+ * The summary stream hit its output limit: the partial text is cut mid-summary
+ * and must not be persisted as if it were complete.
+ */
+export class CompactionIncompleteError extends Error {
+  constructor(message = "Compaction summary reached the output token limit") {
+    super(message);
+    this.name = "CompactionIncompleteError";
+  }
+}
+
+export interface CompactionStreamCallbacks {  onStart?: (info: {
     compactionId: string;
     via: CompactionVia;
     droppedCount: number;
@@ -1276,8 +1371,33 @@ export interface StreamingCompactionResult {
   promptInfo: FittedCompactionPrompt;
 }
 
-function generateCompactionId(): string {
-  try {
+const MAX_COMPACTION_SUMMARY_CHARS = 12_000;
+
+/** Bound a generated summary so it cannot re-overflow the context budget. */
+function capCompactionSummary(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_COMPACTION_SUMMARY_CHARS) return trimmed;
+  return (
+    trimmed.slice(0, MAX_COMPACTION_SUMMARY_CHARS) +
+    "\n\n…[summary truncated to fit the context budget]"
+  );
+}
+
+const SUMMARY_TEMPLATE_HEADINGS = COMPACTION_SUMMARY_TEMPLATE.split("\n")
+  .map((line) => line.trim())
+  .filter((line) => line.startsWith("## "));
+
+const SUMMARY_TEMPLATE_NUDGE =
+  "The previous response did not fill in the required summary template. Do not call tools. Return the summary as text using the exact section headings from the template.";
+
+/** opencode-style check: the reply must carry at least one template heading. */
+function hasSummaryTemplate(text: string): boolean {
+  if (!text.trim()) return false;
+  const lines = new Set(text.split("\n").map((line) => line.trim()));
+  return SUMMARY_TEMPLATE_HEADINGS.some((heading) => lines.has(heading));
+}
+
+function generateCompactionId(): string {  try {
     const fn = (globalThis as { crypto?: { randomUUID?: () => string } })?.crypto?.randomUUID;
     if (typeof fn === "function") return `cmp_${fn.call((globalThis as { crypto: Crypto }).crypto)}`;
   } catch { /* fallback below */ }
@@ -1343,10 +1463,29 @@ export async function runStreamingCompaction(
       summaryText = (returned || streamedBuf).trim();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : String(err);
-      summaryText = streamedBuf.trim();
+      // A summary cut off by the output limit is unusable; let the
+      // deterministic structured summary take over.
+      summaryText = err instanceof CompactionIncompleteError ? "" : streamedBuf.trim();
     }
   } else {
     errorMsg = "Aborted";
+  }
+
+  // opencode nudges once when the reply ignores the summary template, then
+  // fails; here a still-unusable reply falls through to the deterministic
+  // structured summary so the run can continue. The retry is not streamed so
+  // the compaction banner only shows the first attempt.
+  if (summaryText && !hasSummaryTemplate(summaryText) && !opts.signal?.aborted) {
+    try {
+      const nudged = await opts.streamSummary(
+        `${promptInfo.prompt}\n\n${SUMMARY_TEMPLATE_NUDGE}`,
+        () => {},
+      );
+      if (nudged.trim()) summaryText = nudged.trim();
+    } catch (err) {
+      errorMsg ??= err instanceof Error ? err.message : String(err);
+    }
+    if (!hasSummaryTemplate(summaryText)) summaryText = "";
   }
 
   if (!summaryText && !opts.signal?.aborted) {
@@ -1361,6 +1500,9 @@ export async function runStreamingCompaction(
       });
     }
   }
+
+  // A runaway summary must not re-overflow the context it was meant to shrink.
+  summaryText = capCompactionSummary(summaryText);
 
   const tokensAfter = estimateTokens(summaryText, opts.model);
   opts.callbacks?.onDone?.({

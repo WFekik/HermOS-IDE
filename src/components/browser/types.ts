@@ -462,6 +462,17 @@ export async function closeBrowser(sessionKey?: string | null): Promise<BrowserC
   );
 }
 
+/** Stops the agent controlling this browser scope and releases the UI lock. */
+export async function stopAgentBrowser(sessionKey: string): Promise<void> {
+  assertBrowserOk(
+    await apiPost<BrowserCloseResponse>(
+      "/api/browser/stop",
+      withSessionBody({}, sessionKey),
+    ),
+    "Failed to stop agent browser control.",
+  );
+}
+
 /* ----------------------------- URL helpers ----------------------------- */
 
 /**

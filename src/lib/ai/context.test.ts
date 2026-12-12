@@ -22,6 +22,7 @@ import {
   planCompaction,
   fitCompactionPrompt,
   runStreamingCompaction,
+  CompactionIncompleteError,
   TOOL_OUTPUT_CLEARED,
   DEFAULT_CONTEXT_CONFIG,
   type CompactionCutMessage,
@@ -854,6 +855,24 @@ describe("planCompaction & fitCompactionPrompt", () => {
     expect(fitted.includedMessages).toBe(55);
     expect(fitted.truncatedForBudget).toBe(false);
   });
+
+  it("shortens the oldest exchanges first and never omits the newest exchange", () => {
+    const msgs: HistoryMessage[] = [];
+    for (let turn = 0; turn < 12; turn++) {
+      msgs.push({ role: "user", content: `ask ${turn} ` + "u ".repeat(200) });
+      msgs.push({ role: "assistant", content: `answer ${turn} ` + "a ".repeat(200) });
+      msgs.push({ role: "tool", content: `tool ${turn} ` + "t ".repeat(400) });
+    }
+
+    const fitted = fitCompactionPrompt({ messages: msgs, maxPromptTokens: 4_000 });
+
+    // Anchor and newest user ask survive even when everything else is shortened.
+    expect(fitted.transcript).toContain("ask 0");
+    expect(fitted.transcript).toContain("ask 11");
+    expect(fitted.truncatedForBudget).toBe(true);
+    expect(fitted.includedMessages).toBeLessThan(msgs.length);
+    expect(fitted.estimatedTokens).toBeLessThanOrEqual(4_000);
+  });
 });
 
 describe("runStreamingCompaction", () => {
@@ -927,6 +946,88 @@ describe("runStreamingCompaction", () => {
     });
     expect(res.summaryText).toBe("");
     expect(res.usedFallback).toBe(false);
+  });
+
+  it("caps a runaway summary so it cannot re-overflow the context", async () => {
+    // Realistic prose: a long run of one repeated character is pathological
+    // for the BPE encoder and says nothing about the cap.
+    const huge =
+      "## Objective\n- Big task\n" +
+      Array.from({ length: 2_600 }, (_, i) => `detail-${i}`).join(" ");
+    const res = await runStreamingCompaction({
+      via: "auto",
+      messages: [
+        { role: "user", content: "Big task" },
+        { role: "assistant", content: "Working" },
+      ],
+      maxPromptTokens: 16_000,
+      streamSummary: async () => huge,
+    });
+    expect(huge.length).toBeGreaterThan(12_000);
+    expect(res.summaryText.length).toBeLessThan(huge.length);
+    expect(res.summaryText).toContain("[summary truncated");
+  }, 20_000);
+
+  it("retries once with a template nudge when the summary ignores the headings", async () => {
+    const prompts: string[] = [];
+    const res = await runStreamingCompaction({
+      via: "auto",
+      messages: [
+        { role: "user", content: "Fix bug" },
+        { role: "assistant", content: "Done" },
+      ],
+      maxPromptTokens: 16_000,
+      streamSummary: async (prompt) => {
+        prompts.push(prompt);
+        return prompts.length === 1
+          ? "I fixed the bug and everything is fine."
+          : "## Objective\n- Fix bug\n\n## Work State\n### Completed\n- Fixed";
+      },
+    });
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("required summary template");
+    expect(res.summaryText).toContain("## Objective");
+    expect(res.usedFallback).toBe(false);
+  });
+
+  it("falls back to the deterministic summary when the retry still ignores the template", async () => {
+    let calls = 0;
+    const res = await runStreamingCompaction({
+      via: "auto",
+      messages: [
+        { role: "user", content: "Fix bug" },
+        { role: "assistant", content: "Done" },
+      ],
+      maxPromptTokens: 16_000,
+      streamSummary: async () => {
+        calls++;
+        return "still just prose";
+      },
+    });
+
+    expect(calls).toBe(2);
+    expect(res.usedFallback).toBe(true);
+    expect(res.summaryText.length).toBeGreaterThan(0);
+  });
+
+  it("discards a length-truncated partial summary and uses the fallback", async () => {
+    const res = await runStreamingCompaction({
+      via: "auto",
+      messages: [
+        { role: "user", content: "Fix bug" },
+        { role: "assistant", content: "Done" },
+      ],
+      maxPromptTokens: 16_000,
+      streamSummary: async (_prompt, onDelta) => {
+        onDelta("## Objective\n- partial");
+        throw new CompactionIncompleteError();
+      },
+    });
+
+    expect(res.usedFallback).toBe(true);
+    expect(res.summaryText).not.toContain("- partial");
+    expect(res.summaryText.length).toBeGreaterThan(0);
   });
 });
 

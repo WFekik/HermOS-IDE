@@ -243,6 +243,9 @@ function computeBrowserAutoFocus(
 
 function clearBrowserActivityForConversation(convId: string): void {
   const store = useAppStore.getState();
+  // Belt and braces: the server also emits an inactive event at run end, but
+  // a lost event must not leave the panel locked forever.
+  store.setBrowserScopeActive(`conv:${convId}`, false);
   const ownerConvId = store.browserActivity.conversationId;
   if (!ownerConvId || ownerConvId === convId) {
     if (store.browserActivity.active && store.browserActivity.sessionKey) {
@@ -942,7 +945,7 @@ function useChatStreamActionsInternal(
       }
       case "browser_activity": {
         const targetConvId = evt.conversationId ?? convId;
-        const effectiveSessionKey = evt.sessionKey ?? `conv:${targetConvId}`;
+        const effectiveSessionKey = evt.scopeKey ?? evt.sessionKey ?? `conv:${targetConvId}`;
         if (evt.active) {
           const actorSource = evt.source ?? "agent";
           const targetTabId = browserDockTabId(effectiveSessionKey);

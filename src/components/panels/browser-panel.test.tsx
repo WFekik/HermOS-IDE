@@ -129,7 +129,7 @@ describe("BrowserPanel Unified Live Preview", () => {
     expect(screen.queryByText("browser_snapshot")).toBeNull();
   });
 
-  it("renders subagent active banner, chat collapse/peek controls, and live stream viewport without blocking shield", async () => {
+  it("locks the viewport and navigation while a subagent controls the browser, and stops on demand", async () => {
     useAppStore.setState({
       browserAgentActive: true,
       browserActivity: {
@@ -138,6 +138,7 @@ describe("BrowserPanel Unified Live Preview", () => {
         tool: "browser_click",
         url: "http://localhost:4200",
         conversationId: "c1",
+        sessionKey: "conv:c1",
       },
       chatLayoutMode: "collapsed",
       chatPeekOpen: false,
@@ -174,15 +175,17 @@ describe("BrowserPanel Unified Live Preview", () => {
     renderPanel();
 
     await waitFor(() => {
-      expect(screen.getByText("Subagent is browsing…")).toBeTruthy();
+      expect(screen.getByLabelText("browser_stop_agent")).toBeTruthy();
     });
-    expect(screen.getByText("browser_click")).toBeTruthy();
+    // The lock is silent: no controlling strip or overlay text.
+    expect(screen.queryByText("Subagent is browsing…")).toBeNull();
+    expect(screen.queryByText("browser_agent_controlling")).toBeNull();
 
-    // Peek Chat button works when chat is collapsed
-    fireEvent.click(screen.getByText("Peek Chat"));
+    // Peek Chat stays available while the browser itself is locked.
+    fireEvent.click(screen.getByLabelText("Peek Chat"));
     expect(useAppStore.getState().chatPeekOpen).toBe(true);
 
-    // Emit a live stream frame and verify interactive viewport renders
+    // Emit a live stream frame and verify the locked viewport renders.
     await waitFor(() => expect(MockEventSource.instances.length).toBeGreaterThan(0));
     const streamEs = MockEventSource.instances.find((i) => i.url === "/api/browser/stream");
     expect(streamEs).toBeDefined();
@@ -201,13 +204,70 @@ describe("BrowserPanel Unified Live Preview", () => {
       expect(screen.getByLabelText("Live browser viewport for http://localhost:4200")).toBeTruthy();
     });
 
-    // Clicking the live viewport forwards pointer input directly (no lock shield!)
+    expect(screen.getByTestId("browser-agent-lock")).toBeTruthy();
+    expect((screen.getByLabelText("Back") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText("browser_url") as HTMLInputElement).disabled).toBe(true);
+
+    // Pointer input must not reach the agent's page while it is locked.
     const viewport = screen.getByLabelText("Live browser viewport for http://localhost:4200");
+    fireEvent.mouseDown(viewport, { button: 0, clientX: 50, clientY: 50 });
+    expect(vi.mocked(fetch)).not.toHaveBeenCalledWith(
+      "/api/browser/input",
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    // The stop control releases the lock and tells the server to stop the agent.
+    fireEvent.click(screen.getByLabelText("browser_stop_agent"));
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith("/api/browser/stop", {
+        sessionKey: "conv:c1",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("browser-agent-lock")).toBeNull();
+    });
     fireEvent.mouseDown(viewport, { button: 0, clientX: 50, clientY: 50 });
     expect(vi.mocked(fetch)).toHaveBeenCalledWith(
       "/api/browser/input",
       expect.objectContaining({ method: "POST" }),
     );
+  });
+
+  it("shows the agent browser activity trail in the header popover", async () => {
+    useAppStore.setState({
+      browserActivityTrails: {
+        "tab-activity": [
+          { id: "s1", tool: "browser_open", url: "http://localhost:4200/", at: 1, done: true },
+          { id: "s2", tool: "browser_click", url: "http://localhost:4200/", at: 2, done: false },
+        ],
+      },
+      browserActivityRunIds: { "tab-activity": "run-1" },
+      lastBrowserActivityScope: "tab-activity",
+    });
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") return { session: null } as any;
+      if (url === "/api/browser/downloads") return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+
+    fireEvent.click(await screen.findByLabelText("browser_activity"));
+    expect(await screen.findByText("Browser open")).toBeTruthy();
+    expect(screen.getByText("Browser click")).toBeTruthy();
+    expect(screen.getAllByText("http://localhost:4200/").length).toBeGreaterThan(0);
   });
 
   it("triggers runtime provisioning via POST /api/browser/runtime", async () => {

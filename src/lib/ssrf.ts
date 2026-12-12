@@ -10,13 +10,12 @@ import { Agent } from "undici";
  *   - `SSRF_BLOCK_PRIVATE` unset or "true"  → strict: RFC1918/loopback/link-local/unspecified
  *     ranges are BLOCKED, EXCEPT well-known loopback dev/local-AI hosts (`localhost`,
  *     `localhost.localdomain`, `*.localhost`, `127.0.0.0/8`, `::1`, and IPv4-mapped loopback
- *     forms like `[::ffff:127.0.0.1]`), excluding HermOS IDE's own listening port and
- *     restricted non-HTTP service ports (`BLOCKED_LOOPBACK_PORTS`). Unspecified addresses
- *     (`0.0.0.0`, `::`) are always blocked. Other local hostnames (e.g. a LAN Ollama box)
- *     require `SSRF_BLOCK_PRIVATE=false`.
+ *     forms like `[::ffff:127.0.0.1]`), excluding HermOS IDE's own listening port.
+ *     Unspecified addresses (`0.0.0.0`, `::`) are always blocked. Other local hostnames
+ *     (e.g. a LAN Ollama box) require `SSRF_BLOCK_PRIVATE=false`.
  *   - `SSRF_BLOCK_PRIVATE=false` → lenient: private/loopback allowed (local-first IDE default
- *     behavior), metadata/link-local/unspecified, restricted loopback ports, and HermOS's own
- *     listening port are still blocked.
+ *     behavior), metadata/link-local/unspecified and HermOS's own listening port are still
+ *     blocked.
  *   - Cloud metadata addresses (169.254.169.254 etc.) are ALWAYS rejected, including
  *     encoded/octal/hex/mapped-IPv6 tricks of the same ranges.
  *   - The allowlist matches the *configured* host string, never DNS resolution results, so a
@@ -136,18 +135,6 @@ const LOCAL_LOOPBACK_HOSTS = new Set([
   "::1",
 ]);
 
-/**
- * Non-HTTP infrastructure and database/admin ports that remain blocked on
- * loopback to prevent SSRF against local services (SSH, Redis, Postgres, etc.).
- * Developer web servers on any other port (3001, 4000, 4200, 4321,
- * 5173, 5174, 6006, 8080, 8888, 9000, 1420, etc.) are permitted — EXCEPT
- * HermOS IDE's own listening port (`process.env.PORT`, CLI `-p`/`--port`, or default 3000).
- */
-const BLOCKED_LOOPBACK_PORTS = new Set([
-  0, 22, 23, 25, 53, 111, 135, 139, 445, 512, 513, 514, 1433, 1521, 2049,
-  2375, 2376, 3306, 3389, 5432, 5900, 6379, 6380, 9200, 10250, 11211, 27017,
-]);
-
 function normalizeHostInput(host: string): string {
   let h = host.toLowerCase();
   if (h.endsWith(".")) h = h.slice(0, -1);
@@ -195,14 +182,8 @@ function isLocalAiHost(host: string): boolean {
 /** Combined policy: allowlist first, then class-based policy. */
 function policyErrorFor(host: string, cls: HostClass, port?: number): string | null {
   if (isLocalAiHost(host)) {
-    if (port !== undefined) {
-      const selfPort = getSelfListeningPort();
-      if (port === selfPort) {
-        return `Requests to HermOS IDE's own port (${port}) are blocked.`;
-      }
-      if (BLOCKED_LOOPBACK_PORTS.has(port)) {
-        return `Requests to loopback port ${port} are blocked (restricted non-HTTP service port).`;
-      }
+    if (port !== undefined && port === getSelfListeningPort()) {
+      return `Requests to HermOS IDE's own port (${port}) are blocked.`;
     }
     return null;
   }

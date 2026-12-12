@@ -19,9 +19,12 @@ import {
   shouldTriggerCompaction,
   hasContextHeadroom,
   runStreamingCompaction,
+  CompactionIncompleteError,
+  COMPACTION_SUMMARY_TEMPLATE,
   type ContextConfig,
   type CompactionVia,
 } from "./context";
+import { wrapMentionContext } from "./mention-context";
 import { fitPayloadToBudget, recoverGroqTpmRateLimit } from "./token-budget";
 import { buildDiscoveryBlock } from "./discovery";
 import { ConvergenceDetector } from "./convergence";
@@ -33,7 +36,7 @@ import {
 } from "@/lib/ai/provider-auth";
 import { getIntegrationsVersion } from "@/lib/integrations-cache";
 import { runPluginHooks } from "@/lib/plugins/plugin-runtime";
-import { resolveScopedBrowserKey } from "@/lib/browser";
+import { beginBrowserControlScope, endBrowserControlScope } from "@/lib/browser";
 import { loadSkillInstructions } from "@/lib/skills/loader";
 import { extractToolVisionAttachments, type ToolVisionImage } from "@/lib/ai/vision-attachments";
 import { getSecuritySettings } from "@/lib/security-settings";
@@ -87,7 +90,10 @@ import {
   resolveCommandSafety,
   extractRunCommand,
   ensureAgentTempDir,
+  safePath,
+  getRunningCommand,
 } from "@/lib/workspace";
+import { gitStatus } from "@/lib/git";
 import { mergeReasoningCapability } from "@/lib/provider-models";
 import { getSubagents } from "@/lib/ai/subagents";
 import { createCheckpoint } from "@/lib/checkpoints";
@@ -235,6 +241,19 @@ const MAX_ITERATIONS: number = (() => {
   const n = parseInt(raw, 10);
   return Number.isFinite(n) && n > 0 ? n : Infinity;
 })();
+
+/**
+ * Background compaction summaries held per conversation until the next
+ * compaction needs them. Kept across runs (opencode's service-level
+ * precompute) so a summary started at the end of one turn still saves the
+ * next turn's synchronous compaction.
+ */
+interface HeldCompaction {
+  key: string;
+  promise: Promise<string>;
+  abort: AbortController;
+}
+const heldCompactions = new Map<string, HeldCompaction>();
 
 // Fallback max_tokens only where a provider API REQUIRES the field.
 // See ANTHROPIC_SDK_DEFAULT_MAX_TOKENS in provider-payloads.ts.
@@ -1426,6 +1445,7 @@ type StreamChunk =
   | { type: "tool_calls"; calls: NativeToolCall[] }
   | { type: "finish"; reason: string }
   | { type: "tools_rejected" }
+  | { type: "native_compaction"; text: string }
   | { type: "usage"; usage: MeasuredUsage };
 
 export type OpenAIContentBlock =
@@ -2480,6 +2500,9 @@ export async function* streamOpenAICompatible(
       if (parsed.thinking) yield { type: "thinking", text: parsed.thinking };
       if (parsed.content) yield { type: "content", text: parsed.content };
       if (parsed.toolCalls?.length) yield { type: "tool_calls", calls: parsed.toolCalls };
+      // Surface the finish reason so truncated summaries are detectable on
+      // providers that answer with plain JSON instead of SSE.
+      if (parsed.finishReason) yield { type: "finish", reason: parsed.finishReason };
     }
     const usage = extractUsageFromBody(fullBody);
     if (usage) yield { type: "usage", usage };
@@ -2490,9 +2513,14 @@ export async function* streamOpenAICompatible(
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  const readTimeoutMs = isLocalProvider(providerId, baseUrl)
-    ? EXECUTOR_LOCAL_READ_TIMEOUT_MS
-    : EXECUTOR_READ_TIMEOUT_MS;
+  // While the model is still prefilling a long prompt there is no stream
+  // activity to observe, so local servers get no prefill deadline (the user
+  // can always Stop); once tokens flow, a bounded idle window detects a real
+  // mid-generation stall.
+  const isLocal = isLocalProvider(providerId, baseUrl);
+  const prefillTimeoutMs: number | null = isLocal ? null : EXECUTOR_READ_TIMEOUT_MS;
+  const generationTimeoutMs = isLocal ? EXECUTOR_LOCAL_GENERATION_IDLE_MS : EXECUTOR_READ_TIMEOUT_MS;
+  let sawChunk = false;
   // Native tool-call accumulator (same scheme as the free-tier path).
   const toolCallAccumulator = new Map<
     number,
@@ -2524,15 +2552,24 @@ export async function* streamOpenAICompatible(
 
   const emitAccumulatedToolCalls = () => {
     if (!sawToolCalls || toolCallAccumulator.size === 0) return null;
+    const seenIds = new Set<string>();
     const calls = Array.from(toolCallAccumulator.entries())
       .sort(([a], [b]) => a - b)
-      .map(([, v]) => ({
-        id: v.id,
-        name: v.name,
-        arguments: v.args,
-        thought_signature: v.thought_signature,
-        thoughtSignature: v.thoughtSignature,
-      }))
+      .map(([, v], idx) => {
+        // Some gateways stream function calls without ids (or repeat one id
+        // for parallel calls); the id only has to correlate the call with its
+        // result, so synthesize a unique one when needed.
+        let id = v.id?.trim() || `call_${Date.now().toString(36)}_${idx}`;
+        if (seenIds.has(id)) id = `${id}_${idx}`;
+        seenIds.add(id);
+        return {
+          id,
+          name: v.name,
+          arguments: v.args,
+          thought_signature: v.thought_signature,
+          thoughtSignature: v.thoughtSignature,
+        };
+      })
       .filter((c) => c.name.trim().length > 0); // some providers (e.g. puter) send empty tool_calls in every SSE response — skip those
     if (calls.length === 0) {
       sawToolCalls = false;
@@ -2708,13 +2745,26 @@ export async function* streamOpenAICompatible(
     try {
       if (delta.tool_calls && delta.tool_calls.length > 0) {
         sawToolCalls = true;
+        // Allocate a key that cannot collide with a sparse index set.
+        const nextToolKey = () => {
+          let k = 0;
+          while (toolCallAccumulator.has(k)) k++;
+          return k;
+        };
         for (let tcIdx = 0; tcIdx < delta.tool_calls.length; tcIdx++) {
           const tc = delta.tool_calls[tcIdx];
           let key = typeof tc.index === "number" ? tc.index : tcIdx;
           let existing = toolCallAccumulator.get(key);
 
+          // Providers that omit `index` reuse the same slot every chunk: a
+          // different call id in that slot is a NEW call, not a continuation.
+          if (existing && tc.id && existing.id && tc.id !== existing.id) {
+            key = nextToolKey();
+            existing = undefined;
+          }
+
           if (existing && existing.name && tc.function?.name && existing.name !== tc.function.name && !tc.function.name.startsWith(existing.name) && !existing.name.startsWith(tc.function.name)) {
-            key = toolCallAccumulator.size;
+            key = nextToolKey();
             existing = undefined;
           }
 
@@ -2732,7 +2782,14 @@ export async function* streamOpenAICompatible(
               existing.name = tc.function.name;
             }
           }
-          if (tc.function?.arguments) existing.args += tc.function.arguments;
+          // `arguments` is a string per the OpenAI spec, but some gateways
+          // (notably Gemini's OpenAI-compat endpoint) send a whole object.
+          if (tc.function?.arguments !== undefined && tc.function?.arguments !== null) {
+            existing.args +=
+              typeof tc.function.arguments === "string"
+                ? tc.function.arguments
+                : JSON.stringify(tc.function.arguments);
+          }
           if (tc.thought_signature) existing.thought_signature = tc.thought_signature;
           if (tc.thoughtSignature) existing.thoughtSignature = tc.thoughtSignature;
           if (tc.function?.thought_signature) existing.thought_signature = tc.function.thought_signature;
@@ -2764,9 +2821,14 @@ export async function* streamOpenAICompatible(
   };
 
   while (true) {
-    const res = await readChunkWithIdleTimeout(reader, readTimeoutMs, signal);
+    const res = await readChunkWithIdleTimeout(
+      reader,
+      sawChunk ? generationTimeoutMs : prefillTimeoutMs,
+      signal,
+    );
     const { value, done } = res;
     if (done) break;
+    sawChunk = true;
     buffer += decoder.decode(value, { stream: true });
     let start = 0;
     let nl = buffer.indexOf("\n");
@@ -2955,9 +3017,15 @@ export async function* streamOllamaNative(
     }
   };
 
+  let sawChunk = false;
   while (true) {
-    const { value, done } = await readChunkWithIdleTimeout(reader, EXECUTOR_LOCAL_READ_TIMEOUT_MS, signal);
+    const { value, done } = await readChunkWithIdleTimeout(
+      reader,
+      sawChunk ? EXECUTOR_LOCAL_GENERATION_IDLE_MS : null,
+      signal,
+    );
     if (done) break;
+    sawChunk = true;
     buffer += decoder.decode(value, { stream: true });
     let start = 0;
     let nl = buffer.indexOf("\n");
@@ -2988,11 +3056,13 @@ export async function* streamOllamaNative(
 }
 
 const EXECUTOR_READ_TIMEOUT_MS = 300_000;
-const EXECUTOR_LOCAL_READ_TIMEOUT_MS = 600_000;
+// After the first token, a local model that stops producing chunks for this
+// long is stalled; before the first token there is no deadline at all.
+const EXECUTOR_LOCAL_GENERATION_IDLE_MS = 600_000;
 
 async function readChunkWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  timeoutMs: number,
+  timeoutMs: number | null,
   signal?: AbortSignal,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
   if (signal?.aborted) {
@@ -3001,22 +3071,35 @@ async function readChunkWithIdleTimeout(
   }
   let timeoutId: NodeJS.Timeout | undefined;
   let onAbort: (() => void) | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(new Error("Stream idle timeout: No chunk received for 5 minutes."));
-      void reader.cancel().catch(() => {});
-    }, timeoutMs);
-    if (signal) {
-      onAbort = () => {
-        if (timeoutId) clearTimeout(timeoutId);
-        reject(new Error("Aborted"));
-        void reader.cancel().catch(() => {});
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-  });
+  const guards: Promise<never>[] = [];
+  if (timeoutMs && timeoutMs > 0) {
+    guards.push(
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(
+            new Error(
+              `Stream idle timeout: no chunk received for ${Math.round(timeoutMs / 1000)}s.`,
+            ),
+          );
+          void reader.cancel().catch(() => {});
+        }, timeoutMs);
+      }),
+    );
+  }
+  if (signal) {
+    guards.push(
+      new Promise<never>((_, reject) => {
+        onAbort = () => {
+          if (timeoutId) clearTimeout(timeoutId);
+          reject(new Error("Aborted"));
+          void reader.cancel().catch(() => {});
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    );
+  }
   try {
-    return await Promise.race([reader.read(), timeoutPromise]);
+    return await (guards.length > 0 ? Promise.race([reader.read(), ...guards]) : reader.read());
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
@@ -3210,8 +3293,10 @@ async function getModelMaxOutput(
   return undefined;
 }
 
-async function* streamAnthropic(
-  baseUrl: string,
+/** Endpoints that rejected the Anthropic compaction beta; skip it for them. */
+const anthropicCompactionUnsupported = new Set<string>();
+
+export async function* streamAnthropic(  baseUrl: string,
   apiKey: string,
   model: string,
   systemPrompt: string,
@@ -3223,6 +3308,7 @@ async function* streamAnthropic(
   plan?: ReasoningPlan,
   imageData?: ResolvedImageData,
   toolImages?: Map<string, ToolVisionImage[]>,
+  nativeCompaction?: { trigger?: number; instructions?: string; pauseAfter?: boolean },
 ): AsyncGenerator<StreamChunk> {
   const normalizedBase = baseUrl.replace(/\/$/, "");
   const url = normalizedBase.endsWith("/v1")
@@ -3243,6 +3329,24 @@ async function* streamAnthropic(
     max_tokens: maxTokens ?? ANTHROPIC_SDK_DEFAULT_MAX_TOKENS,
     stream: true,
   };
+
+  // Server-side compaction (beta `compact-2026-01-12`): the provider summarizes
+  // older turns itself and returns a `compaction` block. Used for the summary
+  // call only; the main loop keeps its own window.
+  const ANTHROPIC_COMPACTION_BETA = "compact-2026-01-12";
+  let compactionRequested = Boolean(nativeCompaction) && !anthropicCompactionUnsupported.has(normalizedBase);
+  if (nativeCompaction) {
+    body.context_management = {
+      edits: [
+        {
+          type: "compact_20260112",
+          ...(nativeCompaction.trigger !== undefined ? { trigger: nativeCompaction.trigger } : {}),
+          ...(nativeCompaction.instructions ? { instructions: nativeCompaction.instructions } : {}),
+          ...(nativeCompaction.pauseAfter ? { pause_after_compaction: true } : {}),
+        },
+      ],
+    };
+  }
 
   if (temperature !== undefined) {
     body.temperature = temperature;
@@ -3271,34 +3375,39 @@ async function* streamAnthropic(
     );
     body.tools = cachedTools;
   }
-  let resp = await safeProviderFetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-      "anthropic-beta": "prompt-caching-2024-07-25",
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
-  // If the request failed with 400/405/422 and tools were present, retry without tools
-  // (some providers/models reject the native tools parameter but work fine without it).
-  if (!resp.ok && (resp.status === 400 || resp.status === 405 || resp.status === 422) && body.tools) {
-    delete body.tools;
-    resp = await safeProviderFetch(url, {
+  const betaHeaderFor = (compaction: boolean) =>
+    compaction
+      ? `prompt-caching-2024-07-25,${ANTHROPIC_COMPACTION_BETA}`
+      : "prompt-caching-2024-07-25";
+  const callAnthropic = () =>
+    safeProviderFetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "x-api-key": apiKey,
         "anthropic-version": "2023-06-01",
-        "anthropic-beta": "prompt-caching-2024-07-25",
+        "anthropic-beta": betaHeaderFor(compactionRequested),
       },
       body: JSON.stringify(body),
       signal,
     });
-    if (resp.ok && resp.body) {
-      yield { type: "tools_rejected" };
+  let resp = await callAnthropic();
+  // Retry once without the optional fields a gateway may reject: native
+  // compaction (older API/beta) and tools (some models refuse definitions).
+  if (!resp.ok && (resp.status === 400 || resp.status === 405 || resp.status === 422)) {
+    const droppedTools = Boolean(body.tools);
+    const droppedCompaction = Boolean(body.context_management);
+    if (droppedCompaction) {
+      delete body.context_management;
+      compactionRequested = false;
+      anthropicCompactionUnsupported.add(normalizedBase);
+    }
+    if (droppedTools) delete body.tools;
+    if (droppedTools || droppedCompaction) {
+      resp = await callAnthropic();
+      if (resp.ok && resp.body && droppedTools) {
+        yield { type: "tools_rejected" };
+      }
     }
   }
   if (!resp.ok || !resp.body) {
@@ -3333,6 +3442,9 @@ async function* streamAnthropic(
   }
   const pendingTools = new Map<number, PendingToolUse>();
   const completedTools: NativeToolCall[] = [];
+  // Server-side compaction arrives as its own content block; accumulate its
+  // text so the summary call can use it.
+  const pendingCompaction = new Map<number, string>();
   // Measured usage: input + cache counts arrive on `message_start`, the
   // cumulative output count on `message_delta` (per the Anthropic streaming
   // spec). Merged and yielded once at stream end.
@@ -3364,8 +3476,23 @@ async function* streamAnthropic(
             name: json.content_block.name,
             inputJson: "",
           });
+        } else if (json.type === "content_block_start" && json.content_block?.type === "compaction") {
+          pendingCompaction.set(
+            json.index,
+            typeof json.content_block.content === "string" ? json.content_block.content : "",
+          );
         } else if (json.type === "content_block_delta") {
-          if (json.delta?.type === "text_delta" && json.delta?.text) {
+          if (pendingCompaction.has(json.index)) {
+            const piece =
+              typeof json.delta?.content === "string"
+                ? json.delta.content
+                : typeof json.delta?.text === "string"
+                  ? json.delta.text
+                  : "";
+            if (piece) {
+              pendingCompaction.set(json.index, (pendingCompaction.get(json.index) ?? "") + piece);
+            }
+          } else if (json.delta?.type === "text_delta" && json.delta?.text) {
             yield { type: "content", text: json.delta.text as string };
           } else if (json.delta?.type === "input_json_delta" && json.delta?.partial_json) {
             const pt = pendingTools.get(json.index);
@@ -3376,6 +3503,13 @@ async function* streamAnthropic(
             yield { type: "signature", signature: json.delta.signature as string };
           }
         } else if (json.type === "content_block_stop") {
+          const compacted = pendingCompaction.get(json.index);
+          if (compacted !== undefined) {
+            pendingCompaction.delete(json.index);
+            if (compacted.trim()) {
+              yield { type: "native_compaction", text: compacted };
+            }
+          }
           const pt = pendingTools.get(json.index);
           if (pt) {
             completedTools.push({
@@ -3593,9 +3727,15 @@ export async function getModelContextWindow(
 
 // Sequential tool execution per iteration with per-resource locks across concurrent loops.
 
+/** Bound mention-expanded context so a huge folder/git/terminal block can't flood the prompt. */
+function capMentionContext(text: string, max = 6000): string {
+  return text.length > max ? `${text.slice(0, max)}\n…[truncated]` : text;
+}
+
 export async function buildMentionContext(
   userId: string,
   mentions: ParsedMention[],
+  conversationId?: string,
 ): Promise<{ contextBlock: string; systemPromptOverride?: string; temperatureOverride?: number }> {
   if (!mentions.length) return { contextBlock: "" };
   const parts: string[] = [];
@@ -3722,7 +3862,71 @@ export async function buildMentionContext(
           parts.push(`[Agent preset: "${m.id}" — not found. Available presets: ${allPresets.map((p) => p.name).join(", ")}]`);
         }
       } catch {
-        parts.push(`[Agent preset: "${m.id}" — error]`);
+        parts.push(`[Agent preset: "${m.id}" - error]`);
+      }
+    } else if (m.type === "folder") {
+      if (!wsName) {
+        parts.push(`[Referenced folder: ${m.id} — no workspace]`);
+        continue;
+      }
+      const abs = safePath(userId, wsName, m.id || ".", rootDir);
+      if (!abs) {
+        parts.push(`[Referenced folder: ${m.id} — invalid path]`);
+        continue;
+      }
+      try {
+        const entries = await fsPromises.readdir(abs, { withFileTypes: true });
+        const shown = entries.slice(0, 100);
+        parts.push(
+          `[Referenced folder: ${m.id || "."}]\n` +
+            (shown.length
+              ? shown.map((e) => `${e.isDirectory() ? "dir " : "file"} ${e.name}`).join("\n")
+              : "(empty)") +
+            (entries.length > shown.length ? `\n…[${entries.length - shown.length} more]` : ""),
+        );
+      } catch {
+        parts.push(`[Referenced folder: ${m.id} — not found]`);
+      }
+    } else if (m.type === "rule") {
+      const rules = await loadWorkspaceRules(rootDir).catch(() => "");
+      parts.push(rules.trim() || "[Workspace rules: none found (AGENTS.md / .agents/rules).]");
+    } else if (m.type === "git") {
+      if (!rootDir) {
+        parts.push("[Git context: no workspace]");
+        continue;
+      }
+      try {
+        const st = await gitStatus(rootDir);
+        const files = (label: string, list: Array<{ path: string }>) =>
+          list.length
+            ? `${label}: ${list.slice(0, 20).map((f) => f.path).join(", ")}${
+                list.length > 20 ? ` … +${list.length - 20}` : ""
+              }`
+            : "";
+        const lines = [
+          `[Git context] branch: ${st.branch || "(detached)"}${
+            st.ahead ? ` ahead ${st.ahead}` : ""
+          }${st.behind ? ` behind ${st.behind}` : ""}`,
+          files("Staged", st.staged),
+          files("Modified", st.modified),
+          files("Untracked", st.untracked),
+        ].filter(Boolean);
+        parts.push(capMentionContext(lines.join("\n")));
+      } catch {
+        parts.push("[Git context unavailable.]");
+      }
+    } else if (m.type === "terminal") {
+      const running = conversationId ? getRunningCommand(userId, conversationId) : null;
+      if (!running) {
+        parts.push("[Terminal: no command is currently running.]");
+      } else {
+        parts.push(
+          capMentionContext(
+            `[Running command: ${running.command} (${Math.round(running.elapsed / 1000)}s)]\n--- STDOUT ---\n${running.stdout}${
+              running.stderr.trim() ? `\n--- STDERR ---\n${running.stderr}` : ""
+            }`,
+          ),
+        );
       }
     }
   }
@@ -3855,6 +4059,10 @@ async function handleCommand(opts: {
         buildPrompt: (transcript) => buildCompactionPrompt({ transcript, previousSummary }),
       });
       const summaryText = summaryResult.summaryText;
+      if (!summaryText) {
+        confirmation = "🗜️ Compaction aborted or produced no summary.";
+        break;
+      }
       const summaryTokenEst = estimateMessageTokens({ content: summaryText });
 
       // Insert the summary as a user message (NOT delete old messages — they remain for history/undo).
@@ -4066,7 +4274,20 @@ async function summarizeTranscript(opts: {
 
     const runStreamOnce = async (curAuth: ResolvedProviderAuth): Promise<string> => {
       let acc = "";
+      const nativeSummaries: string[] = [];
       if (provider === "anthropic") {
+        // Let the provider compact server-side when the request is big enough
+        // for its 50K minimum; a rejection silently falls back to the prompt.
+        const promptTokens = estimateTokens(prompt);
+        const nativeCompaction =
+          promptTokens >= 50_000 &&
+          !anthropicCompactionUnsupported.has(curAuth.baseUrl.replace(/\/$/, ""))
+            ? {
+                trigger: Math.max(50_000, Math.floor(promptTokens * 0.9)),
+                pauseAfter: true,
+                instructions: COMPACTION_SUMMARY_TEMPLATE,
+              }
+            : undefined;
         for await (const chunk of streamAnthropic(
           curAuth.baseUrl,
           curAuth.apiKey,
@@ -4077,13 +4298,19 @@ async function summarizeTranscript(opts: {
           reqSignal,
           undefined,
           maxTokens,
+          undefined,
+          undefined,
+          undefined,
+          nativeCompaction,
         )) {
           if (chunk.type === "content" && chunk.text) {
             acc += chunk.text;
             onDelta(chunk.text);
+          } else if (chunk.type === "native_compaction" && chunk.text) {
+            nativeSummaries.push(chunk.text);
           }
         }
-        return acc;
+        return nativeSummaries.length > 0 ? nativeSummaries.join("\n\n") : acc;
       }
 
       const streamMessages: OpenAIMessage[] = [
@@ -4121,11 +4348,17 @@ async function summarizeTranscript(opts: {
               { initiator: "agent" },
             );
 
+      let finishReason: string | undefined;
       for await (const chunk of gen) {
         if (chunk.type === "content" && chunk.text) {
           acc += chunk.text;
           onDelta(chunk.text);
+        } else if (chunk.type === "finish" && chunk.reason) {
+          finishReason = chunk.reason;
         }
+      }
+      if (finishReason === "length") {
+        throw new CompactionIncompleteError();
       }
       return acc;
     };
@@ -4371,7 +4604,14 @@ async function persistQueuedSubagentReports(
       // A rolled-back worker belongs to a discarded transcript — its report
       // must never reappear in the kept conversation.
       if (sess?.rolledBack) continue;
-      if (sess && sess.status !== "completed" && sess.status !== "failed") continue;
+      if (
+        sess &&
+        sess.status !== "completed" &&
+        sess.status !== "failed" &&
+        sess.status !== "cancelled"
+      ) {
+        continue;
+      }
       if (isSubagentReportDelivered(userId, conversationId, q.subagentId)) continue;
       // Claim BEFORE the awaited create: the watcher gates its posts on the
       // delivered mark, so claiming first closes the double-post TOCTOU (a
@@ -4400,7 +4640,7 @@ async function persistQueuedSubagentReports(
             subagentId: q.subagentId,
             name: sess?.name,
             content: q.content,
-            status: sess?.status as "completed" | "failed",
+            status: sess?.status as "completed" | "failed" | "cancelled",
             createdAt: row.createdAt.toISOString(),
           });
         } catch {
@@ -4468,6 +4708,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       return;
     }
 
+    // A new turn re-enables browser control after a previous user stop.
+    const browserRunId = beginBrowserControlScope(`conv:${conversation.id}`);
+
     // 1a. Parse /commands from the leading slash-prefixed token. If this is
     // a known command, handle it (clear / compact / agent / model / help)
     // and return early — no model call is made.
@@ -4495,11 +4738,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     let mentionTemperature: number | undefined;
     if (mentions.length > 0) {
       const { contextBlock, systemPromptOverride: sp, temperatureOverride } =
-        await buildMentionContext(user.id, mentions);
+        await buildMentionContext(user.id, mentions, conversation.id);
       if (sp) systemPromptOverride = sp;
       if (typeof temperatureOverride === "number") mentionTemperature = temperatureOverride;
       if (contextBlock) {
-        augmentedMessage = contextBlock + "\n\n" + req.message;
+        augmentedMessage = wrapMentionContext(contextBlock, req.message);
       }
     }
     const effectiveTemperature = req.temperature ?? mentionTemperature;
@@ -5029,6 +5272,105 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         return cachedMaxOutput || undefined;
       };
 
+      /**
+       * Snapshot the history and decide what a compaction would drop right
+       * now. Shared by the synchronous compaction and the background
+       * precompute so both always agree on the preserved tail.
+       */
+      const planCompactionSnapshot = (effectiveInputBudget: number) => {
+        const window = applyCompactionWindow(cachedRows);
+        if (window.length < 4) return null;
+
+        const tailStart = selectCompactionTail(window, resolvePreserveRecentBudget(effectiveInputBudget), {
+          tailTurns: ctxConfig.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns,
+          estimateMessageTokensFn: tokenOf,
+        });
+        // Skip compaction if insufficient history beyond current turns is preserveable.
+        let cutIndex = tailStart ?? 0;
+        if (cutIndex <= 0) {
+          let lastTurnStart = -1;
+          for (let i = 0; i < window.length; i++) {
+            if (window[i].role === "user" && !isCompactionMarker(window[i].content)) {
+              lastTurnStart = i;
+            }
+          }
+          if (lastTurnStart > 0) {
+            cutIndex = lastTurnStart;
+          }
+        }
+        if (cutIndex <= 0) return null;
+        const firstKept = window[cutIndex];
+        const droppedMsgs = window
+          .slice(0, cutIndex)
+          .filter((m) => !isCompactionMarker(m.content));
+        if (droppedMsgs.length < 2 || !firstKept) return null;
+
+        // Incremental compaction: fold in delta since last compact using previous summary as anchor.
+        const previousSummary = (() => {
+          for (const m of window) {
+            if (m.role === "user") {
+              const text = compactionSummaryText(m.content);
+              if (text) return text;
+            }
+          }
+          return undefined;
+        })();
+
+        const tokensBefore =
+          droppedMsgs.reduce((s, m) => s + tokenOf(m), 0) +
+          window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
+        return { window, cutIndex, droppedMsgs, previousSummary, tokensBefore };
+      };
+
+      /**
+       * Identity of the summarized prefix: a held summary is reused only when
+       * it still covers the same head of history (new tail messages don't
+       * invalidate it, new head messages do).
+       */
+      const compactionPrefixKey = (window: Array<{ id: string }>, cutIndex: number): string =>
+        `${cutIndex}:${window[0]?.id ?? ""}:${window[cutIndex - 1]?.id ?? ""}:${window[cutIndex]?.id ?? ""}`;
+
+      /**
+       * opencode-style background precompute: write the summary while the
+       * agent keeps working, so the next compaction is a swap instead of a
+       * multi-minute stall on a local model.
+       */
+      const startCompactionPrecompute = async (effectiveInputBudget: number): Promise<void> => {
+        const plan = planCompactionSnapshot(effectiveInputBudget);
+        if (!plan) return;
+        const key = compactionPrefixKey(plan.window, plan.cutIndex);
+        const held = heldCompactions.get(conversation.id);
+        if (held?.key === key) return;
+        // A summary for a prefix that no longer exists is wasted inference.
+        held?.abort.abort();
+        const abort = new AbortController();
+        const precomputeSignal = signal
+          ? AbortSignal.any([signal, abort.signal])
+          : abort.signal;
+        const modelWin = await getRunModelContextWindow();
+        const promise = summarizeTranscript({
+          userId: user.id,
+          provider: req.provider,
+          model: req.model,
+          messages: plan.droppedMsgs,
+          previousSummary: plan.previousSummary,
+          maxPromptTokens: effectiveInputBudget,
+          via: "auto",
+          compactionId: safeRandomUUID(),
+          tokensBefore: plan.tokensBefore,
+          signal: precomputeSignal,
+          emit: undefined,
+          numCtx: req.provider === "ollama" ? modelWin : undefined,
+          buildPrompt: (transcript) =>
+            buildCompactionPrompt({ transcript, previousSummary: plan.previousSummary }),
+        })
+          // A heuristic fallback is not a model summary: leave it unconsumed
+          // so the next compaction can retry the model while the loop pauses.
+          .then((r) => (r.usedFallback ? "" : r.summaryText))
+          .catch(() => "");
+        heldCompactions.set(conversation.id, { key, promise, abort });
+      };
+
       /** Streams real-time context compaction when history approaches the budget trigger. */
       const compactContextNow = async (
         effectiveInputBudget: number,
@@ -5037,67 +5379,42 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       ): Promise<boolean> => {
         let activeCompactionId: string | undefined;
         try {
-          const window = applyCompactionWindow(cachedRows);
-          if (window.length < 4) return false;
-
-          const tailStart = selectCompactionTail(window, resolvePreserveRecentBudget(effectiveInputBudget), {
-            tailTurns: ctxConfig.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns,
-            estimateMessageTokensFn: tokenOf,
-          });
-          // Skip compaction if insufficient history beyond current turns is preserveable.
-          let cutIndex = tailStart ?? 0;
-          if (cutIndex <= 0) {
-            let lastTurnStart = -1;
-            for (let i = 0; i < window.length; i++) {
-              if (window[i].role === "user" && !isCompactionMarker(window[i].content)) {
-                lastTurnStart = i;
-              }
-            }
-            if (lastTurnStart > 0) {
-              cutIndex = lastTurnStart;
-            }
-          }
-          if (cutIndex <= 0) return false;
-          const firstKept = window[cutIndex];
-          const droppedMsgs = window
-            .slice(0, cutIndex)
-            .filter((m) => !isCompactionMarker(m.content));
-          if (droppedMsgs.length < 2 || !firstKept) return false;
-
-          // Incremental compaction: fold in delta since last compact using previous summary as anchor.
-          const previousSummary = (() => {
-            for (const m of window) {
-              if (m.role === "user") {
-                const text = compactionSummaryText(m.content);
-                if (text) return text;
-              }
-            }
-            return undefined;
-          })();
-
-          const tokensBefore =
-            droppedMsgs.reduce((s, m) => s + tokenOf(m), 0) +
-            window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
+          const plan = planCompactionSnapshot(effectiveInputBudget);
+          if (!plan) return false;
+          const { window, cutIndex, droppedMsgs, previousSummary, tokensBefore } = plan;
           activeCompactionId = safeRandomUUID();
           const modelWin = await getRunModelContextWindow();
 
-          const summaryResult = await summarizeTranscript({
-            userId: user.id,
-            provider: req.provider,
-            model: req.model,
-            messages: droppedMsgs,
-            previousSummary,
-            maxPromptTokens: effectiveInputBudget,
-            via,
-            compactionId: activeCompactionId,
-            tokensBefore,
-            signal,
-            emit,
-            numCtx: req.provider === "ollama" ? modelWin : undefined,
-            buildPrompt: (transcript) =>
-              buildCompactionPrompt({ transcript, previousSummary }),
-          });
-          const summaryText = summaryResult.summaryText;
+          // Swap in a background summary when it covers exactly this prefix;
+          // otherwise stop it so two summaries never run concurrently.
+          let summaryText = "";
+          const held = heldCompactions.get(conversation.id);
+          if (held?.key === compactionPrefixKey(window, cutIndex)) {
+            summaryText = (await held.promise).trim();
+            heldCompactions.delete(conversation.id);
+          } else if (held) {
+            held.abort.abort();
+            heldCompactions.delete(conversation.id);
+          }
+          if (!summaryText) {
+            const summaryResult = await summarizeTranscript({
+              userId: user.id,
+              provider: req.provider,
+              model: req.model,
+              messages: droppedMsgs,
+              previousSummary,
+              maxPromptTokens: effectiveInputBudget,
+              via,
+              compactionId: activeCompactionId,
+              tokensBefore,
+              signal,
+              emit,
+              numCtx: req.provider === "ollama" ? modelWin : undefined,
+              buildPrompt: (transcript) =>
+                buildCompactionPrompt({ transcript, previousSummary }),
+            });
+            summaryText = summaryResult.summaryText;
+          }
 
           if (summaryText) {
             // Insert summary message at its real place when compaction ends (not before the message).
@@ -6047,8 +6364,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               // loop only runs when ANOTHER model call is about to happen. A
               // run whose final (or late) response crossed the threshold would
               // otherwise sit above the line until the next user message.
-              // Re-check the moment measured usage lands so compaction happens
-              // right here — mid-run or immediately after the answer.
+              // Start the summary in the background now so the next pre-call
+              // check swaps it in instead of stalling the run.
               if (
                 iterMeasured.promptTokens !== undefined &&
                 !signal?.aborted &&
@@ -6058,19 +6375,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 const postResponseTokens = Math.max(preTruncationTokens, lastPromptTokens);
                 if (postResponseTokens >= COMPACTION_TRIGGER_RATIO * effectiveInputBudget) {
                   console.log(
-                    `[context] auto-compact triggered post-response: context=${postResponseTokens} (${Math.round((postResponseTokens / effectiveInputBudget) * 100)}% of effective budget=${Math.round(effectiveInputBudget)})`,
+                    `[context] auto-compact precompute started post-response: context=${postResponseTokens} (${Math.round((postResponseTokens / effectiveInputBudget) * 100)}% of effective budget=${Math.round(effectiveInputBudget)})`,
                   );
-                  const compacted = await compactContextNow(effectiveInputBudget, systemTokens);
-                  if (compacted) {
-                    autoCompactTriggered = true;
-                    // Mirror the pre-call branch: rebuild the working history
-                    // from the compacted cache so the next iteration (and its
-                    // pre-call check) starts from the summarized state.
-                    history = mapHistory(applyCompactionWindow(cachedRows));
-                    prunedHistory = pruneOldToolOutputs(history, ctxConfig, tokenOf).messages;
-                    preTruncationTokens =
-                      prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
-                  }
+                  await startCompactionPrecompute(effectiveInputBudget);
                 }
               }
             }
@@ -7011,7 +7318,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               type: "ui_action",
               action: "switch_panel",
               panel: "browser",
-              sessionKey: resolveScopedBrowserKey(user.id || "default", `conv:${conversation.id}`),
+              sessionKey: `conv:${conversation.id}`,
             });
           }
           await runPluginHooks(
@@ -7759,6 +8066,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         /* emit may be closed */
       }
     } finally {
+      endBrowserControlScope(`conv:${conversation.id}`, browserRunId);
       // Task 38-F.3: clear the heartbeat interval so we don't leak a timer
       // after the run ends (the interval would otherwise keep firing every
       // 5s until the JS process exits, since setInterval keeps the loop alive).

@@ -1,5 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { preprocessContent, isTreeLineContent, splitInlineTree, codeMarkdownRenderer } from "@/components/ide/message-renderer";
+import {
+  preprocessContent,
+  isTreeLineContent,
+  splitInlineTree,
+  codeMarkdownRenderer,
+  groupFlatToolCalls,
+  groupSegmentItems,
+} from "@/components/ide/message-renderer";
 import { CodeBlock } from "@/components/ide/code-block";
 import fc from "fast-check";
 
@@ -958,6 +965,26 @@ describe("cleanUserMessageContent", () => {
     expect(cleanUserMessageContent("")).toBe("");
     expect(cleanUserMessageContent("   ")).toBe("");
   });
+
+  it("strips the delimited @mention context block from the stored user turn", async () => {
+    const { cleanUserMessageContent } = await import("@/components/ide/message-renderer");
+    const { wrapMentionContext } = await import("@/lib/ai/mention-context");
+    const raw = wrapMentionContext(
+      '[Skill "api-design" Instructions]:\n# API design\n\nUse resource nouns.',
+      "@skill:api-design review this endpoint",
+    );
+    expect(cleanUserMessageContent(raw)).toBe("@skill:api-design review this endpoint");
+  });
+
+  it("keeps file contents that contain a literal mention_context closing tag", async () => {
+    const { cleanUserMessageContent } = await import("@/components/ide/message-renderer");
+    const { wrapMentionContext } = await import("@/lib/ai/mention-context");
+    const raw = wrapMentionContext(
+      '[Referenced file: src/lib/ai/mention-context.ts]\n```\nconst s = "</mention_context>";\n```',
+      "explain this",
+    );
+    expect(cleanUserMessageContent(raw)).toBe("explain this");
+  });
 });
 
 describe("formatUserMessageForDisplay", () => {
@@ -1045,6 +1072,40 @@ describe("splitMarkdownIntoBlocks — O(1) streaming block memoization", () => {
     expect(res.settled.length).toBeGreaterThanOrEqual(1);
     expect(res.tail.length).toBeLessThan(3500);
     expect(res.tail).toContain("Final streaming item");
+  });
+});
+
+function toolCall(id: string, name: string): {
+  id: string;
+  name: string;
+  args: string;
+  status: "done";
+} {
+  return { id, name, args: "{}", status: "done" };
+}
+
+describe("browser tool calls stay out of the chat transcript", () => {
+  it("drops browser calls from flat and segment grouping", () => {
+    const grouped = groupFlatToolCalls([
+      toolCall("1", "browser_open"),
+      toolCall("2", "read_file"),
+      toolCall("3", "browser_click"),
+    ]);
+    expect(grouped.map((g) => g.type)).toEqual(["single"]);
+    expect((grouped[0] as any).tc.id).toBe("2");
+
+    const calls = new Map(
+      [
+        toolCall("1", "browser_open"),
+        toolCall("2", "browser_click"),
+      ].map((tc) => [tc.id, tc] as const),
+    );
+    const segments = [
+      { kind: "tool_call", id: "s1", toolCallId: "1" },
+      { kind: "tool_call", id: "s2", toolCallId: "2" },
+    ];
+
+    expect(groupSegmentItems(segments as any[], calls as any)).toEqual([]);
   });
 });
 

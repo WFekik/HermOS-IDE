@@ -871,6 +871,15 @@ export interface BrowserActivityState {
   parentConversationId?: string | null;
 }
 
+/** One browser tool call shown in the Browser panel's activity popover. */
+export interface BrowserActivityStep {
+  id: string;
+  tool: string;
+  url?: string | null;
+  at: number;
+  done: boolean;
+}
+
 export interface PreBrowserLayoutSnapshot {
   sidebarCollapsed: boolean;
   layout: number[];
@@ -1085,6 +1094,20 @@ interface AppState {
   chatPeekOpen: boolean;
   setBrowserAgentActive: (active: boolean) => void;
   setBrowserActivity: (activity: BrowserActivityState | Partial<BrowserActivityState> | null) => void;
+  /** Append a step from the activity SSE stream, keyed by browser scope. */
+  recordBrowserActivityStep: (step: {
+    scopeKey?: string | null;
+    runId?: string | null;
+    tool?: string | null;
+    url?: string | null;
+    active: boolean;
+  }) => void;
+  browserActivityTrails: Record<string, BrowserActivityStep[]>;
+  browserActivityRunIds: Record<string, string>;
+  lastBrowserActivityScope: string | null;
+  /** Scopes whose agent browser run is currently active (lock is per scope). */
+  browserAgentScopes: Record<string, true>;
+  setBrowserScopeActive: (scope: string, active: boolean) => void;
   focusBrowserPanel: (opts?: {
     mode?: Exclude<ChatLayoutMode, "normal">;
     currentLayout?: number[];
@@ -1254,6 +1277,7 @@ interface AppState {
     systemPrompt?: string,
   ) => Promise<Subagent | null>;
   deleteSubagent: (id: string) => Promise<void>;
+  stopSubagent: (id: string) => Promise<void>;
   setThinkingLevel: (level: string) => void;
   setThinkingExpanded: (id: string, open: boolean) => void;
   saveScrollPosition: (conversationId: string, pos: number) => void;
@@ -2125,6 +2149,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     sessionKey: null,
     parentConversationId: null,
   },
+  browserActivityTrails: {},
+  browserActivityRunIds: {},
+  lastBrowserActivityScope: null,
+  browserAgentScopes: {},
+  setBrowserScopeActive: (scope, active) =>
+    set((s) => {
+      if (active) {
+        if (s.browserAgentScopes[scope]) return {};
+        return { browserAgentScopes: { ...s.browserAgentScopes, [scope]: true } };
+      }
+      if (!s.browserAgentScopes[scope]) return {};
+      const next = { ...s.browserAgentScopes };
+      delete next[scope];
+      return { browserAgentScopes: next };
+    }),
   chatLayoutMode: "normal",
   preBrowserLayout: null,
   userPinnedChatLayout: false,
@@ -2202,6 +2241,47 @@ export const useAppStore = create<AppState>((set, get) => ({
         browserAgentActive: next.active,
         browserActivity: next,
       };
+    }),
+  recordBrowserActivityStep: ({ scopeKey, runId, tool, url, active }) =>
+    set((s) => {
+      if (!scopeKey) return {};
+      const previousRunId = s.browserActivityRunIds[scopeKey];
+      const runChanged = Boolean(runId) && runId !== previousRunId;
+      const base = runChanged ? [] : s.browserActivityTrails[scopeKey] ?? [];
+      const nextRunIds = runId
+        ? { ...s.browserActivityRunIds, [scopeKey]: runId }
+        : s.browserActivityRunIds;
+      const commit = (steps: BrowserActivityStep[]) => ({
+        browserActivityTrails: { ...s.browserActivityTrails, [scopeKey]: steps },
+        browserActivityRunIds: nextRunIds,
+        lastBrowserActivityScope: scopeKey,
+      });
+
+      if (!active) {
+        if (base.length === 0) return runChanged ? commit([]) : { lastBrowserActivityScope: scopeKey };
+        const last = base[base.length - 1];
+        return commit(last.done ? base : [...base.slice(0, -1), { ...last, done: true }]);
+      }
+      if (!tool) return runChanged ? commit([]) : {};
+
+      const step: BrowserActivityStep = {
+        // A monotonic-ish unique id: the trail is capped, so its length is not
+        // stable enough to key React rows.
+        id: `${runId ?? "run"}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}:${tool}`,
+        tool,
+        url: url ?? null,
+        at: Date.now(),
+        done: false,
+      };
+      const last = base[base.length - 1];
+      const steps =
+        last && last.tool === tool && (last.url ?? null) === step.url
+          ? [...base.slice(0, -1), { ...last, at: Date.now(), done: false }]
+          : [
+              ...base.map((st) => (st.done ? st : { ...st, done: true })),
+              step,
+            ];
+      return commit(steps.slice(-100));
     }),
   focusBrowserPanel: (opts) =>
     set((s) => {
@@ -2633,6 +2713,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         url: null,
         conversationId: null,
       },
+      browserActivityTrails: {},
+      browserActivityRunIds: {},
+      lastBrowserActivityScope: null,
+      browserAgentScopes: {},
       chatLayoutMode: "normal",
       preBrowserLayout: null,
       userPinnedChatLayout: false,
@@ -5990,6 +6074,59 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       throw e;
     }
+  },
+
+  stopSubagent: async (id) => {
+    const approvalId = get().subagentsById[id]?.pendingPermission?.approvalId;
+    try {
+      await apiPost(`/api/agents/subagents/${encodeURIComponent(id)}/stop`);
+    } catch (e) {
+      if (e instanceof ApiRequestError && (e.status === 404 || e.status === 405)) {
+        throw new Error("Subagents unavailable");
+      }
+      throw e;
+    }
+    if (approvalId) {
+      try {
+        toast.dismiss(`perm-${approvalId}`);
+      } catch {
+        /* toast may already be gone */
+      }
+    }
+    set((s) => {
+      const current = s.subagentsById[id];
+      if (!current) return {};
+      const cancelled: Subagent = { ...current, status: "cancelled" };
+      const nextPartials = { ...s.subagentPartialsById };
+      delete nextPartials[id];
+      // The server cancelled this subagent's pending approval; drop its card
+      // and toast instead of leaving them live forever.
+      const nextByConv = { ...s.permissionPromptsByConversation };
+      const nextQueue = { ...s.permissionPromptQueue };
+      let nextPrompt = s.permissionPrompt;
+      for (const [convId, head] of Object.entries(nextByConv)) {
+        if (head.subagentId !== id) continue;
+        const [promoted, ...rest] = nextQueue[convId] ?? [];
+        if (promoted) nextByConv[convId] = promoted;
+        else delete nextByConv[convId];
+        if (rest.length) nextQueue[convId] = rest;
+        else delete nextQueue[convId];
+        if (nextPrompt?.id === head.id) nextPrompt = promoted ?? null;
+      }
+      for (const [convId, queue] of Object.entries(nextQueue)) {
+        const kept = queue.filter((p) => p.subagentId !== id);
+        if (kept.length) nextQueue[convId] = kept;
+        else delete nextQueue[convId];
+      }
+      return {
+        subagents: s.subagents.map((sa) => (sa.id === id ? cancelled : sa)),
+        subagentsById: { ...s.subagentsById, [id]: cancelled },
+        subagentPartialsById: nextPartials,
+        permissionPromptsByConversation: nextByConv,
+        permissionPromptQueue: nextQueue,
+        permissionPrompt: nextPrompt,
+      };
+    });
   },
 
   setActiveSubagentId: (id) => set({ activeSubagentId: id }),

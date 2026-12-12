@@ -6,7 +6,7 @@ import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp,
 import { Button } from "@/components/ui/button";
 import { MessageRenderer, cleanUserMessageContent, MarkdownContent } from "@/components/ide/message-renderer";
 import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
-import { isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
+import { isInternalAgentMessage } from "@/lib/ai/internal-messages";
 import { Composer } from "@/components/ide/composer";
 import { EmptyState } from "@/components/ide/empty-state";
 import { useAppStore, isPendingConversationId, hasRealAssistantResponseAfter } from "@/stores/app-store";
@@ -52,7 +52,7 @@ export const ChatView = React.memo(function ChatView() {
   const visibleMessages = React.useMemo(
     () =>
       messages.filter(
-        (m) => !(m.role === "user" && isInternalBackgroundCommandMessage(m.content)),
+        (m) => !(m.role === "user" && isInternalAgentMessage(m.content)),
       ),
     [messages],
   );
@@ -772,7 +772,7 @@ function MessageRow({ message }: { message: UIMessage; index: number }) {
   const { t: tRow } = useTranslation();
   const [assistantCopied, setAssistantCopied] = React.useState(false);
 
-  if (message.role === "user" && isInternalBackgroundCommandMessage(message.content)) {
+  if (message.role === "user" && isInternalAgentMessage(message.content)) {
     return null;
   }
 

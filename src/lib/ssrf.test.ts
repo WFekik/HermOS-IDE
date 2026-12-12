@@ -132,13 +132,13 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
     expect(await m.checkUrlHost("http://[::]/")).toMatch(/unspecified/);
   });
 
-  it("blocks restricted non-HTTP service ports and HermOS own PORT on loopback", async () => {
+  it("allows all loopback ports except HermOS own PORT", async () => {
     vi.stubEnv("PORT", "3009");
     const m = await loadSsrf("default");
-    expect(await m.checkUrlHost("http://127.0.0.1:6379/")).toMatch(/blocked/);
-    expect(await m.checkUrlHost("http://localhost:22/")).toMatch(/blocked/);
-    expect(await m.checkUrlHost("http://127.0.0.1:5432/")).toMatch(/blocked/);
-    expect(await m.checkUrlHost("http://127.0.0.1:3306/")).toMatch(/blocked/);
+    expect(await m.checkUrlHost("http://127.0.0.1:6379/")).toBeNull();
+    expect(await m.checkUrlHost("http://localhost:22/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:5432/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3306/")).toBeNull();
     expect(await m.checkUrlHost("http://127.0.0.1:3009/")).toMatch(/own port/);
     expect(await m.checkUrlHost("http://localhost:3009/api")).toMatch(/own port/);
     // Sibling dev ports (including 3000) remain reachable when PORT=3009
@@ -367,11 +367,9 @@ describe("fetchWithSsrf", () => {
     }
   });
 
-  it("still throws an SSRF policy error when accessing a blocked loopback port or private range", async () => {
+  it("still throws an SSRF policy error for HermOS own port or a private range", async () => {
     const { assertUrlAllowed } = await import("./ssrf");
-    await expect(assertUrlAllowed("http://127.0.0.1:6379/")).rejects.toThrow(
-      /URL blocked by SSRF policy/i,
-    );
+    await expect(assertUrlAllowed("http://127.0.0.1:6379/")).resolves.toBeUndefined();
     await expect(assertUrlAllowed("http://169.254.169.254/")).rejects.toThrow(
       /URL blocked by SSRF policy/i,
     );

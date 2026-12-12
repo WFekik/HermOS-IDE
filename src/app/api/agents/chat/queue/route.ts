@@ -15,6 +15,7 @@ import {
   extractAttachmentPreview,
   resolveAttachments,
 } from "@/lib/ai/executor";
+import { wrapMentionContext } from "@/lib/ai/mention-context";
 import { isAgentRunning } from "@/lib/agent-abort";
 import { withErrorHandler, parseJson, ok, apiError } from "@/app/api/_lib/helpers";
 
@@ -41,9 +42,9 @@ async function buildQueueContent(
   const mentions = parseMentions(message);
   let augmentedMessage = message;
   if (mentions.length > 0) {
-    const { contextBlock } = await buildMentionContext(userId, mentions);
+    const { contextBlock } = await buildMentionContext(userId, mentions, conversationId);
     if (contextBlock) {
-      augmentedMessage = contextBlock + "\n\n" + message;
+      augmentedMessage = wrapMentionContext(contextBlock, message);
     }
   }
   if (resolvedAtts.length > 0) {

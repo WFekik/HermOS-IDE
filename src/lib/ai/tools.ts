@@ -67,6 +67,9 @@ import {
   browserDownload,
   getBrowserSession,
   emitBrowserActivity,
+  registerBrowserControl,
+  isBrowserControlStopped,
+  BROWSER_STOPPED_MESSAGE,
   resolveScopedBrowserKey,
 } from "@/lib/browser";
 import { listBrowserTabs } from "@/lib/browser-stream";
@@ -2928,9 +2931,24 @@ async function withBrowserActivity<T extends ToolResult>(
   fn: (browserKey: string) => Promise<T>,
 ): Promise<T> {
   const browserKey = resolveToolBrowserKey(ctx);
+  // `browserKey` is user-scoped (SSE ownership filtering); `activityKey` is the
+  // dock/lock scope the panel uses (`conv:<id>` / `sa:<id>`).
+  const activityKey = ctx?.browserSessionKey?.trim() || browserKey;
   const source = ctx?.parentConversationId ? "subagent" : "agent";
   const initialUrl = targetUrl ?? getBrowserSession(browserKey)?.url ?? undefined;
+  const runId = registerBrowserControl(activityKey, browserKey, {
+    source,
+    tool,
+    url: initialUrl,
+    conversationId: ctx?.conversationId ?? undefined,
+    parentConversationId: ctx?.parentConversationId ?? undefined,
+  });
+  if (isBrowserControlStopped(activityKey)) {
+    return { ok: false, result: { error: BROWSER_STOPPED_MESSAGE, userStopped: true } } as T;
+  }
   emitBrowserActivity(browserKey, {
+    scopeKey: activityKey,
+    runId,
     active: true,
     source,
     tool,
@@ -2938,19 +2956,11 @@ async function withBrowserActivity<T extends ToolResult>(
     conversationId: ctx?.conversationId ?? undefined,
     parentConversationId: ctx?.parentConversationId ?? undefined,
   });
-  try {
-    return await fn(browserKey);
-  } finally {
-    const finalUrl = getBrowserSession(browserKey)?.url ?? initialUrl;
-    emitBrowserActivity(browserKey, {
-      active: false,
-      source,
-      tool,
-      url: finalUrl,
-      conversationId: ctx?.conversationId ?? undefined,
-      parentConversationId: ctx?.parentConversationId ?? undefined,
-    });
+  const result = await fn(browserKey);
+  if (isBrowserControlStopped(activityKey)) {
+    return { ok: false, result: { error: BROWSER_STOPPED_MESSAGE, userStopped: true } } as T;
   }
+  return result;
 }
 
 function isReDoSPattern(pattern: string): boolean {
@@ -3725,10 +3735,24 @@ async function runToolImpl(
         }
 
         // Process still running after block timeout or readyPattern match — surface any detected dev URLs.
-        const running = getRunningCommand(ctx.userId, ctx.conversationId);
+        let running = getRunningCommand(ctx.userId, ctx.conversationId);
+        let detectedUrls = extractDetectedDevUrls(
+          `${running?.stdout ?? ""}\n${running?.stderr ?? ""}`,
+          getSelfListeningPort(),
+        );
+        if (detectedUrls.length === 0) {
+          // Dev servers usually print their URL right after the ready line
+          // (Vite: "ready in ..." then "Local: http://..."); give the output a
+          // moment to land so the agent opens the real port, not a guess.
+          await new Promise((r) => setTimeout(r, 350));
+          running = getRunningCommand(ctx.userId, ctx.conversationId);
+          detectedUrls = extractDetectedDevUrls(
+            `${running?.stdout ?? ""}\n${running?.stderr ?? ""}`,
+            getSelfListeningPort(),
+          );
+        }
         const stdout = running?.stdout ?? "";
         const stderr = running?.stderr ?? "";
-        const detectedUrls = extractDetectedDevUrls(`${stdout}\n${stderr}`, getSelfListeningPort());
         return {
           ok: true,
           result: {
@@ -3835,7 +3859,25 @@ async function runToolImpl(
         const targetUrl = parsed.data.url;
         return withBrowserActivity(ctx, "browser_open", targetUrl, async (browserKey) => {
           const r = await browserOpen(targetUrl, browserKey);
-          if (!r.ok) return { ok: false, result: { error: r.error } };
+          if (!r.ok) {
+            // The agent often guesses a default dev port; point it at the URL
+            // the running command actually printed.
+            const running =
+              ctx?.userId && ctx?.conversationId
+                ? getRunningCommand(ctx.userId, ctx.conversationId)
+                : undefined;
+            const detected = running
+              ? extractDetectedDevUrls(
+                  `${running.stdout}\n${running.stderr}`,
+                  getSelfListeningPort(),
+                )
+              : [];
+            const hint =
+              detected.length > 0 && !detected.includes(targetUrl)
+                ? ` Running dev server URL(s): ${detected.join(", ")}. Open one of these instead.`
+                : "";
+            return { ok: false, result: { error: r.error + hint } };
+          }
           return { ok: true, result: { session: r.session, title: r.title, snapshot: r.snapshot, trust: r.trust } };
         });
       }

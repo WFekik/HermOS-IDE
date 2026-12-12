@@ -4,6 +4,7 @@ import {
   BufferedToolCallStream,
   streamOpenAICompatible,
   streamOllamaNative,
+  streamAnthropic,
   applyCompactionWindow,
 } from "@/lib/ai/executor";
 import type { ToolCall } from "@/lib/types";
@@ -262,6 +263,137 @@ describe("streamOpenAICompatible - Responses API deduplication", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
+describe("streamAnthropic native compaction", () => {
+  it("requests the compaction beta, parses the compaction block, and keeps tool handling intact", async () => {
+    const sseChunks = [
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":60000,"output_tokens":0}}}\n\n',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"compaction"}}\n\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"compaction_delta","content":"## Objective\\n- compacted"}}\n\n',
+      'data: {"type":"content_block_stop","index":0}\n\n',
+      'data: {"type":"message_stop"}\n\n',
+    ];
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of sseChunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+
+    try {
+      const chunks: Array<{ type: string; text?: string }> = [];
+      for await (const chunk of streamAnthropic(
+        "https://api.anthropic.com",
+        "sk-test",
+        "claude-sonnet-5-5",
+        "sys",
+        [{ role: "user", content: "hi" }],
+        undefined,
+        undefined,
+        undefined,
+        1024,
+        undefined,
+        undefined,
+        undefined,
+        { trigger: 55_000, pauseAfter: true },
+      )) {
+        chunks.push(chunk as { type: string; text?: string });
+      }
+
+      const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body ?? "{}"));
+      expect(body.context_management).toEqual({
+        edits: [{ type: "compact_20260112", trigger: 55_000, pause_after_compaction: true }],
+      });
+      const headers = fetchSpy.mock.calls[0]?.[1]?.headers as Record<string, string>;
+      expect(headers["anthropic-beta"]).toContain("compact-2026-01-12");
+      expect(chunks.find((c) => c.type === "native_compaction")).toEqual({
+        type: "native_compaction",
+        text: "## Objective\n- compacted",
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe("streamOpenAICompatible tool-call accumulation (Gemini quirks)", () => {
+  const run = async (frames: string[]) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(new TextEncoder().encode(frame));
+        controller.close();
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+    try {
+      const chunks: any[] = [];
+      for await (const chunk of streamOpenAICompatible(
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "key",
+        "gemini-3-pro",
+        [{ role: "user", content: "read a.ts" }],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "gemini",
+      )) {
+        chunks.push(chunk);
+      }
+      return chunks;
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  };
+
+  it("stringifies object arguments instead of producing [object Object]", async () => {
+    const chunks = await run([
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read_file","arguments":{"path":"a.ts"}}}]}}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    const calls = chunks.find((c) => c.type === "tool_calls")?.calls;
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0].arguments)).toEqual({ path: "a.ts" });
+  });
+
+  it("synthesizes an id when the gateway omits one", async () => {
+    const chunks = await run([
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{\\"path\\":\\"a.ts\\"}"}}]}}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    const calls = chunks.find((c) => c.type === "tool_calls")?.calls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0].id).toMatch(/^call_/);
+  });
+
+  it("dedupes repeated ids for parallel calls in one response", async () => {
+    const chunks = await run([
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.ts\\"}"}},{"index":1,"id":"call_x","function":{"name":"read_file","arguments":"{\\"path\\":\\"b.ts\\"}"}}]}}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    const calls = chunks.find((c) => c.type === "tool_calls")?.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[0].id).not.toBe(calls[1].id);
+  });
+
+  it("merges index-less continuations of one call but separates different ids", async () => {    const chunks = await run([
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"read_file","arguments":"{\\"pa"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"arguments":"th\\":\\"a.ts\\"}"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"read_file","arguments":"{\\"path\\":\\"b.ts\\"}"}}]}}]}\n\n',
+      "data: [DONE]\n\n",
+    ]);
+    const calls = chunks.find((c) => c.type === "tool_calls")?.calls;
+    expect(calls).toHaveLength(2);
+    expect(JSON.parse(calls[0].arguments)).toEqual({ path: "a.ts" });
+    expect(JSON.parse(calls[1].arguments)).toEqual({ path: "b.ts" });
   });
 });
 

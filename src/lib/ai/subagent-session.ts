@@ -9,7 +9,13 @@ export type SubagentStatus =
   | "awaiting_permission"
   | "completing"
   | "completed"
-  | "failed";
+  | "failed"
+  | "cancelled";
+
+/** Terminal statuses never transition again on their own (only an explicit revive). */
+export function isTerminalSubagentStatus(status: SubagentStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
 
 /** Live permission request raised by a subagent and shown to the user. */
 export interface SubagentPendingPermission {
@@ -197,10 +203,10 @@ export function createSession(
 ): SubagentSession {
   const existing = listSessionsByConversation(conversationId);
   if (existing.length >= MAX_PER_CONVERSATION) {
-    // Sort terminal sessions (completed/failed) first, then by createdAt ascending (oldest first)
+    // Sort terminal sessions (completed/failed/cancelled) first, then by createdAt ascending (oldest first)
     existing.sort((a, b) => {
-      const isTerminalA = a.status === "completed" || a.status === "failed";
-      const isTerminalB = b.status === "completed" || b.status === "failed";
+      const isTerminalA = isTerminalSubagentStatus(a.status);
+      const isTerminalB = isTerminalSubagentStatus(b.status);
       if (isTerminalA !== isTerminalB) return isTerminalA ? -1 : 1;
       return a.createdAt - b.createdAt;
     });
@@ -208,7 +214,7 @@ export function createSession(
       const evicted = existing[i];
       // Mark as failed BEFORE deleting so any awaitSubagents() polling this session
       // sees a terminal state and resolves its promise instead of hanging forever.
-      if (evicted.status !== "completed" && evicted.status !== "failed") {
+      if (!isTerminalSubagentStatus(evicted.status)) {
         evicted.status = "failed";
         evicted.error = "Evicted: session cap reached";
         evicted.completedAt = evicted.completedAt ?? Date.now();
@@ -558,7 +564,7 @@ export function clearSubagentsRolledBack(
     // Terminal state + timestamp: without it the session keeps its status
     // ("running") and no completedAt, so the TTL sweep never reclaims it and
     // the whole transcript stays in memory.
-    if (s.status !== "completed" && s.status !== "failed") {
+    if (!isTerminalSubagentStatus(s.status)) {
       s.status = "failed";
       s.error = "Rolled back by transcript undo";
     }

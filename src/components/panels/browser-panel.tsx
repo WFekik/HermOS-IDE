@@ -29,12 +29,18 @@ import {
   Code2,
   MessageSquare,
   Cpu,
+  Square,
+  CheckCircle2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import {
   Tooltip,
   TooltipContent,
@@ -94,6 +100,7 @@ import {
   provisionBrowserRuntime,
   sendBrowserInput,
   closeBrowser,
+  stopAgentBrowser,
   normalizeBrowserUrl,
   toErrorMessage,
   PRESSABLE_KEYS,
@@ -105,6 +112,7 @@ import {
   type BrowserViewportConfig,
 } from "@/components/browser/types";
 import { subscribeBrowserEvents } from "@/lib/browser-client";
+import { tOr } from "@/lib/i18n";
 import { type BrowserTrustTier } from "@/lib/browser-trust";
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
@@ -317,14 +325,23 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   );
   const browserActivity = useAppStore((s) => s.browserActivity);
   const browserAgentActive = useAppStore((s) => s.browserAgentActive);
+  const browserAgentScopes = useAppStore((s) => s.browserAgentScopes);
+  const setBrowserScopeActive = useAppStore((s) => s.setBrowserScopeActive);
+  const browserActivityTrails = useAppStore((s) => s.browserActivityTrails);
+  const lastBrowserActivityScope = useAppStore((s) => s.lastBrowserActivityScope);
+  const activityScope =
+    normalizedSessionKey ?? browserActivity.sessionKey ?? lastBrowserActivityScope;
+  const activitySteps = activityScope ? browserActivityTrails[activityScope] ?? [] : [];
   const chatLayoutMode = useAppStore((s) => s.chatLayoutMode);
   const chatPeekOpen = useAppStore((s) => s.chatPeekOpen);
   const setChatPeekOpen = useAppStore((s) => s.setChatPeekOpen);
+  const setBrowserActivity = useAppStore((s) => s.setBrowserActivity);
   const activityMatchesThisTab = matchesSessionScope(
     browserActivity.sessionKey ?? undefined,
     normalizedSessionKey,
   );
   const activeAgentBusy =
+    (normalizedSessionKey ? Boolean(browserAgentScopes[normalizedSessionKey]) : false) ||
     (browserActivity.active && activityMatchesThisTab) ||
     (!normalizedSessionKey && browserAgentActive);
 
@@ -1409,7 +1426,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const hasLiveFrame = Boolean(frameDims);
   React.useEffect(() => {
     const el = viewportRef.current;
-    if (!el || !session || !hasLiveFrame) return;
+    if (!el || !session || !hasLiveFrame || activeAgentBusy) return;
     const flushWheel = () => {
       wheelRafRef.current = null;
       const next = pendingWheelRef.current;
@@ -1430,6 +1447,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (activeAgentBusy) return;
       const pageH = frameDimsRef.current?.deviceHeight || 800;
       const norm = normalizeWheelDelta(e.deltaX, e.deltaY, e.deltaMode, pageH);
       const modifiers = getKeyboardModifiers(e);
@@ -1478,7 +1496,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
       pendingWheelRef.current = null;
     };
-  }, [session, hasLiveFrame, projectCoords, dispatchLiveInput]);
+  }, [activeAgentBusy, session, hasLiveFrame, projectCoords, dispatchLiveInput]);
+
+  React.useEffect(() => {
+    if (!activeAgentBusy) return;
+    windowDragCleanupRef.current?.();
+    windowDragCleanupRef.current = null;
+    activeMouseButtonRef.current = null;
+    pendingMoveRef.current = null;
+    if (document.activeElement === viewportRef.current) {
+      viewportRef.current?.blur();
+    }
+  }, [activeAgentBusy]);
 
   // Mutations
   const openMut = useMutation({
@@ -1598,6 +1627,22 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     onError: reportError,
   });
 
+  const stopAgentMut = useMutation({
+    mutationFn: (scopeKey: string) => stopAgentBrowser(scopeKey),
+    onMutate: () => setActionError(null),
+    onSuccess: (_data, scopeKey) => {
+      setBrowserScopeActive(scopeKey, false);
+      setBrowserActivity({ active: false });
+    },
+    onError: reportError,
+  });
+
+  const handleStopAgentBrowser = () => {
+    const scopeKey = normalizedSessionKey ?? browserActivity.sessionKey ?? activityScope ?? null;
+    if (!scopeKey) return;
+    void stopAgentMut.mutate(scopeKey);
+  };
+
   const clickMut = useMutation({
     mutationFn: (ref: string) => clickElement(ref, normalizedSessionKey),
     onMutate: (ref) => {
@@ -1657,6 +1702,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   }, [hasLiveFrame]);
 
   const handleGo = () => {
+    if (activeAgentBusy) return;
     const url = normalizeBrowserUrl(urlInput);
     if (!url) {
       toast.error(t("browser_enter_url_error"));
@@ -1669,6 +1715,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   };
 
   const handleQuickLink = (host: string) => {
+    if (activeAgentBusy) return;
     const normalized = normalizeBrowserUrl(host);
     focusViewportSoon();
     setUrlInput(normalized);
@@ -1737,12 +1784,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   );
 
   const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session || activeMouseButtonRef.current !== null) return;
+    if (!session || activeAgentBusy || activeMouseButtonRef.current !== null) return;
     queueMouseMove(e.clientX, e.clientY, e.buttons ?? 0, getKeyboardModifiers(e));
   };
 
   const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session) return;
+    if (!session || activeAgentBusy) return;
     viewportRef.current?.focus({ preventScroll: true });
     e.preventDefault();
     flushPendingMouseMove();
@@ -1793,7 +1840,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   };
 
   const handleViewportMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session) return;
+    if (!session || activeAgentBusy) return;
     if (activeMouseButtonRef.current === null) return;
     windowDragCleanupRef.current?.();
     windowDragCleanupRef.current = null;
@@ -1814,7 +1861,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
 
   const dispatchPasteText = React.useCallback(
     (text: string, rawEvent?: Event) => {
-      if (!sessionIdRef.current || !text) return;
+      if (activeAgentBusy || !sessionIdRef.current || !text) return;
       if (rawEvent) {
         if (handledPasteEventsRef.current.has(rawEvent)) return;
         handledPasteEventsRef.current.add(rawEvent);
@@ -1826,7 +1873,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       pasteFallbackPendingRef.current = false;
       dispatchLiveInput({ type: "insert_text", text });
     },
-    [dispatchLiveInput],
+    [activeAgentBusy, dispatchLiveInput],
   );
 
   const forwardViewportKey = React.useCallback(
@@ -1839,7 +1886,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       eventType: "keyDown" | "keyUp",
       rawEvent?: Event,
     ) => {
-      if (!sessionIdRef.current) return;
+      if (activeAgentBusy || !sessionIdRef.current) return;
       const nativeEvt = rawEvent ?? e.nativeEvent;
       if (nativeEvt && handledKeyEventsRef.current.has(nativeEvt)) {
         return;
@@ -1905,13 +1952,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       e.stopPropagation();
       dispatchLiveInput(buildKeyboardInputPayload(e, eventType));
     },
-    [dispatchLiveInput],
+    [activeAgentBusy, dispatchLiveInput],
   );
 
   // Capture-phase listener when the live viewport holds focus so Backspace,
   // Delete, Tab, Escape, Arrow keys, and Paste never leak to host IDE/WebView bindings.
   React.useEffect(() => {
-    if (!session?.id || !hasLiveFrame || typeof window === "undefined") return;
+    if (activeAgentBusy || !session?.id || !hasLiveFrame || typeof window === "undefined") return;
     const onCaptureKey = (e: KeyboardEvent) => {
       if (document.activeElement !== viewportRef.current) return;
       forwardViewportKey(e, e.type === "keydown" ? "keyDown" : "keyUp", e);
@@ -1932,7 +1979,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       window.removeEventListener("keyup", onCaptureKey, true);
       window.removeEventListener("paste", onCapturePaste, true);
     };
-  }, [session?.id, hasLiveFrame, forwardViewportKey, dispatchPasteText]);
+  }, [activeAgentBusy, session?.id, hasLiveFrame, forwardViewportKey, dispatchPasteText]);
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     forwardViewportKey(e, "keyDown", e.nativeEvent);
@@ -1943,17 +1990,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   };
 
   const handleViewportCompositionStart = () => {
+    if (activeAgentBusy) return;
     isComposingRef.current = true;
   };
 
   const handleViewportCompositionEnd = (e: React.CompositionEvent<HTMLDivElement>) => {
     isComposingRef.current = false;
-    if (!session || !e.data) return;
+    if (activeAgentBusy || !session || !e.data) return;
     dispatchLiveInput({ type: "insert_text", text: e.data });
   };
 
   const handleViewportPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    if (!session) return;
+    if (activeAgentBusy || !session) return;
     const text = e.clipboardData.getData("text");
     if (!text) return;
     e.preventDefault();
@@ -1983,43 +2031,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         activeAgentBusy && "ring-1 ring-inset ring-brand/40",
       )}
     >
-      {/* Non-blocking agent/subagent status strip (user can still interact freely) */}
-      {activeAgentBusy && (
-        <div className="bg-brand/10 text-brand text-[11px] py-1 px-2.5 flex items-center justify-between gap-2 font-medium border-b border-brand/25 shrink-0">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Loader2 className="size-3 animate-spin shrink-0" />
-            <span className="truncate">
-              {browserActivity.source === "subagent"
-                ? "Subagent is browsing…"
-                : t("browser_agent_controlling")}
-            </span>
-            {browserActivity.tool && (
-              <span className="rounded bg-brand/15 px-1.5 py-px font-mono text-[10px] shrink-0">
-                {browserActivity.tool}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {chatLayoutMode === "collapsed" && (
-              <button
-                type="button"
-                onClick={() => setChatPeekOpen(!chatPeekOpen)}
-                className="inline-flex items-center gap-1 rounded border border-brand/30 bg-background/70 px-1.5 py-0.5 text-[10px] text-brand hover:bg-background transition-colors"
-              >
-                <MessageSquare className="size-2.5" />
-                {chatPeekOpen ? "Hide Chat" : "Peek Chat"}
-              </button>
-            )}
-            <Badge
-              variant="outline"
-              className="text-[10px] h-4 border-brand/40 text-brand shrink-0"
-            >
-              {t("live")}
-            </Badge>
-          </div>
-        </div>
-      )}
-
       {/* Clean Antigravity-inspired browser navigation & omnibox chrome */}
       <div
         data-testid="browser-toolbar"
@@ -2032,21 +2043,21 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           <ToolbarIconButton
             label="Back"
             onClick={() => void backMut.mutate()}
-            disabled={!session || backMut.isPending}
+            disabled={!session || backMut.isPending || activeAgentBusy}
           >
             <ArrowLeft className="size-3.5" />
           </ToolbarIconButton>
           <ToolbarIconButton
             label="Forward"
             onClick={() => void forwardMut.mutate()}
-            disabled={!session || forwardMut.isPending}
+            disabled={!session || forwardMut.isPending || activeAgentBusy}
           >
             <ArrowRight className="size-3.5" />
           </ToolbarIconButton>
           <ToolbarIconButton
             label="Reload"
             onClick={() => void reloadMut.mutate()}
-            disabled={!session || reloadMut.isPending}
+            disabled={!session || reloadMut.isPending || activeAgentBusy}
           >
             <RotateCw className={cn("size-3.5", reloadMut.isPending && "animate-spin")} />
           </ToolbarIconButton>
@@ -2060,6 +2071,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             <Input
               ref={urlInputElRef}
               value={urlInput}
+              disabled={activeAgentBusy}
               onChange={(e) => setUrlInput(e.target.value)}
               onFocus={() => {
                 urlInputFocusedRef.current = true;
@@ -2082,7 +2094,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             <button
               type="button"
               onClick={handleGo}
-              disabled={openMut.isPending}
+              disabled={openMut.isPending || activeAgentBusy}
               aria-label={t("browser_open")}
               className="me-1 inline-flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"
             >
@@ -2157,10 +2169,134 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             <Camera className="size-3.5" />
           </ToolbarIconButton>
 
+          {activitySteps.length > 0 && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className={cn(
+                    "h-7 gap-1 rounded-full px-2 font-mono text-[10.5px]",
+                    browserActivity.active ? "text-brand" : "text-muted-foreground",
+                  )}
+                  aria-label={t("browser_activity")}
+                  title={t("browser_activity")}
+                >
+                  {browserActivity.active ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Globe className="size-3.5" />
+                  )}
+                  <span>{activitySteps.length}</span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-[22rem] p-0">
+                <div className="flex items-center gap-2 border-b border-border/60 px-3 py-2">
+                  {browserActivity.active ? (
+                    <Loader2 className="size-3.5 shrink-0 animate-spin text-brand" />
+                  ) : (
+                    <Globe className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="text-[11px] font-medium">{t("browser_activity")}</span>
+                  <span className="ms-auto rounded-full bg-muted px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+                    {t("browser_steps_count", { count: activitySteps.length })}
+                  </span>
+                </div>
+                <ScrollArea className="max-h-72">
+                  <ol className="px-1.5 py-1.5">
+                    {activitySteps.map((step, i) => {
+                      const isLast = i === activitySteps.length - 1;
+                      const running = isLast && browserActivity.active && !step.done;
+                      return (
+                        <li key={step.id} className="relative flex gap-2.5 rounded px-1.5 py-1">
+                          <span className="relative flex w-3 shrink-0 justify-center">
+                            {!isLast && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute bottom-[-6px] top-3.5 w-px bg-border/70"
+                              />
+                            )}
+                            {running ? (
+                              <Loader2 className="mt-0.5 size-3 animate-spin text-brand" />
+                            ) : step.done ? (
+                              <CheckCircle2 className="mt-0.5 size-3 text-brand/70" />
+                            ) : (
+                              <span className="mt-1 size-2 rounded-full border border-muted-foreground/40" />
+                            )}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-baseline gap-1.5">
+                              <span
+                                className={cn(
+                                  "text-[11px] font-medium",
+                                  running ? "text-brand" : "text-foreground/80",
+                                )}
+                              >
+                                {tOr(
+                                  `tool_${step.tool}`,
+                                  step.tool.replace(/^browser_/, "").replace(/_/g, " "),
+                                )}
+                              </span>
+                              <span className="ms-auto shrink-0 font-mono text-[9.5px] tabular-nums text-muted-foreground/50">
+                                {new Date(step.at).toLocaleTimeString([], {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                  second: "2-digit",
+                                })}
+                              </span>
+                            </div>
+                            {step.url && (
+                              <span className="block truncate font-mono text-[10.5px] text-muted-foreground">
+                                {step.url}
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </ScrollArea>
+                {browserActivity.active && (
+                  <div className="border-t border-border/60 p-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 w-full justify-center gap-1.5 text-[11px] text-rose-500 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                      onClick={handleStopAgentBrowser}
+                      disabled={stopAgentMut.isPending}
+                    >
+                      {stopAgentMut.isPending ? (
+                        <Loader2 className="size-3 animate-spin" />
+                      ) : (
+                        <Square className="size-3 fill-current" />
+                      )}
+                      {t("browser_stop_agent")}
+                    </Button>
+                  </div>
+                )}
+              </PopoverContent>
+            </Popover>
+          )}
+
+          {activeAgentBusy && (
+            <ToolbarIconButton
+              label={t("browser_stop_agent")}
+              onClick={handleStopAgentBrowser}
+              disabled={stopAgentMut.isPending}
+              className="text-rose-500 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+            >
+              {stopAgentMut.isPending ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Square className="size-3.5 fill-current" />
+              )}
+            </ToolbarIconButton>
+          )}
+
           <ToolbarIconButton
             label={t("browser_close_session")}
             onClick={() => void closeMut.mutate()}
-            disabled={!session || closeMut.isPending}
+            disabled={!session || closeMut.isPending || activeAgentBusy}
           >
             {closeMut.isPending ? (
               <Loader2 className="size-3.5 animate-spin" />
@@ -2304,6 +2440,15 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   deviceDims={frameDims}
                   renderedDims={fittedViewport}
                 />
+                {activeAgentBusy && (
+                  <div
+                    data-testid="browser-agent-lock"
+                    aria-hidden="true"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    className="absolute inset-0 z-30 cursor-wait"
+                  />
+                )}
                 {!streamConnected && (
                   <div
                     onMouseDown={(e) => e.stopPropagation()}
@@ -2439,8 +2584,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                       setSelectedRef((cur) => (cur === ref ? null : ref));
                       if (ref) setRefDraft(ref);
                     }}
-                    onQuickClick={(ref) => void clickMut.mutate(ref)}
+                    onQuickClick={(ref) => {
+                      if (!activeAgentBusy) void clickMut.mutate(ref);
+                    }}
                     onQuickType={(ref) => {
+                      if (activeAgentBusy) return;
                       setSelectedRef(ref);
                       setRefDraft(ref);
                       setTextDraft("");
@@ -2452,6 +2600,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   <Input
                     value={refDraft}
                     onChange={(e) => setRefDraft(e.target.value)}
+                    disabled={activeAgentBusy}
                     placeholder="@e1 or #id"
                     className="h-6 w-24 font-mono text-[11px]"
                     spellCheck={false}
@@ -2460,8 +2609,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   <Input
                     value={textDraft}
                     onChange={(e) => setTextDraft(e.target.value)}
+                    disabled={activeAgentBusy}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && refDraft.trim()) {
+                      if (e.key === "Enter" && refDraft.trim() && !activeAgentBusy) {
                         e.preventDefault();
                         void typeMut.mutate({ ref: refDraft.trim(), text: textDraft });
                       }
@@ -2476,7 +2626,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                     variant="outline"
                     className="h-6 gap-1 px-2 text-[10px]"
                     onClick={() => refDraft.trim() && void clickMut.mutate(refDraft.trim())}
-                    disabled={clickMut.isPending || !refDraft.trim()}
+                    disabled={clickMut.isPending || !refDraft.trim() || activeAgentBusy}
                   >
                     <MousePointerClick className="size-3" />
                     {t("click")}
@@ -2489,14 +2639,14 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                       refDraft.trim() &&
                       void typeMut.mutate({ ref: refDraft.trim(), text: textDraft })
                     }
-                    disabled={typeMut.isPending || !refDraft.trim()}
+                    disabled={typeMut.isPending || !refDraft.trim() || activeAgentBusy}
                   >
                     <Keyboard className="size-3" />
                     {t("type")}
                   </Button>
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button size="sm" variant="outline" className="h-6 px-2 text-[10px]">
+                      <Button size="sm" variant="outline" className="h-6 px-2 text-[10px]" disabled={activeAgentBusy}>
                         {t("browser_press")}
                       </Button>
                     </DropdownMenuTrigger>
@@ -2514,16 +2664,16 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                     </DropdownMenuContent>
                   </DropdownMenu>
                   <div className="flex items-center overflow-hidden rounded border">
-                    <ScrollBtn label={t("scroll_left")} onClick={() => void scrollMut.mutate("left")}>
+                    <ScrollBtn label={t("scroll_left")} onClick={() => void scrollMut.mutate("left")} disabled={activeAgentBusy}>
                       <ChevronLeft className="size-3" />
                     </ScrollBtn>
-                    <ScrollBtn label={t("scroll_up")} onClick={() => void scrollMut.mutate("up")}>
+                    <ScrollBtn label={t("scroll_up")} onClick={() => void scrollMut.mutate("up")} disabled={activeAgentBusy}>
                       <ChevronUp className="size-3" />
                     </ScrollBtn>
-                    <ScrollBtn label={t("scroll_down")} onClick={() => void scrollMut.mutate("down")}>
+                    <ScrollBtn label={t("scroll_down")} onClick={() => void scrollMut.mutate("down")} disabled={activeAgentBusy}>
                       <ChevronDown className="size-3" />
                     </ScrollBtn>
-                    <ScrollBtn label={t("scroll_right")} onClick={() => void scrollMut.mutate("right")}>
+                    <ScrollBtn label={t("scroll_right")} onClick={() => void scrollMut.mutate("right")} disabled={activeAgentBusy}>
                       <ChevronRight className="size-3" />
                     </ScrollBtn>
                   </div>
@@ -2836,12 +2986,14 @@ function ToolbarIconButton({
   onClick,
   disabled,
   active,
+  className,
   children,
 }: {
   label: string;
   onClick: () => void;
   disabled?: boolean;
   active?: boolean;
+  className?: string;
   children: React.ReactNode;
 }) {
   return (
@@ -2850,7 +3002,7 @@ function ToolbarIconButton({
         <Button
           size="sm"
           variant={active ? "secondary" : "ghost"}
-          className="size-7 rounded-full p-0"
+          className={cn("size-7 rounded-full p-0", className)}
           onClick={onClick}
           disabled={disabled}
           aria-label={label}

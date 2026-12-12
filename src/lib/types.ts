@@ -314,7 +314,7 @@ export type ChatStreamEvent =
       subagentId: string;
       name?: string;
       content: string;
-      status?: "completed" | "failed";
+      status?: "completed" | "failed" | "cancelled";
       createdAt?: string;
     }
   | { type: "rate_limit_retry"; retryAfterMs: number; attempt: number; maxAttempts: number; conversationId: string }
@@ -332,6 +332,8 @@ export type ChatStreamEvent =
       url?: string;
       conversationId?: string;
       sessionKey?: string;
+      scopeKey?: string;
+      runId?: string;
     }
   | {
       type: "background_command_update";

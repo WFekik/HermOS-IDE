@@ -191,20 +191,20 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
     expect(events.some((e) => e.type === "error" && e.code === "PROVIDER_TIMEOUT")).toBe(true);
   });
 
-  it("extends inactivity timeout to 10 minutes for local providers like ollama", async () => {
+  it("imposes no inactivity deadline on local providers during long prompt prefill", async () => {
     vi.mocked(executeChat).mockImplementation(async ({ emit, signal }) => {
       const hb = setInterval(() => {
         emit({ type: "stream_heartbeat", ts: Date.now() });
       }, 5_000);
 
-      // Slow cold-start local prompt prefill (360s) should complete without 5-min cloud timeout.
+      // A one-hour prefill must not be killed: local runs have no route deadline.
       await new Promise<void>((resolve, reject) => {
         const finishTimer = setTimeout(() => {
           clearInterval(hb);
           emit({ type: "delta", content: "local-ok" });
           emit({ type: "done", final: true });
           resolve();
-        }, 360_000);
+        }, 3_600_000);
 
         signal?.addEventListener("abort", () => {
           clearInterval(hb);
@@ -228,7 +228,7 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
     const res = await chatPost(req);
     const eventsPromise = drainSseEvents(res);
 
-    await vi.advanceTimersByTimeAsync(370_000);
+    await vi.advanceTimersByTimeAsync(3_650_000);
     const events = await eventsPromise;
 
     expect(events.some((e) => e.type === "delta" && e.content === "local-ok")).toBe(true);

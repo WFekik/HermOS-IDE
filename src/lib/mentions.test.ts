@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseMentions } from "./mentions";
+import { parseCommands, parseMentions } from "./mentions";
 
 describe("Multi-word Quoted Mentions Parser", () => {
   it("parses single-word unquoted agent mention", () => {
@@ -39,5 +39,34 @@ describe("Multi-word Quoted Mentions Parser", () => {
   it("returns empty id (no mention) for a bare open quote", () => {
     const mentions = parseMentions('Switch to @agent:"');
     expect(mentions).toHaveLength(0);
+  });
+
+  it("normalizes mention type case and dedupes repeated mentions", () => {
+    const mentions = parseMentions(
+      '@File:src/a.ts and @file:src/a.ts again, plus @SKILL:"API Design"',
+    );
+    expect(mentions).toHaveLength(2);
+    expect(mentions[0]).toMatchObject({ type: "file", id: "src/a.ts" });
+    expect(mentions[1]).toMatchObject({ type: "skill", id: "API Design" });
+  });
+});
+
+describe("Slash command parser", () => {
+  it("parses canonical commands case-insensitively", () => {
+    expect(parseCommands("/Clear")).toMatchObject({ command: "clear", args: "" });
+    expect(parseCommands("  /agent  coder ")).toMatchObject({ command: "agent", args: "coder" });
+  });
+
+  it("resolves aliases and unambiguous prefixes", () => {
+    expect(parseCommands("/new")).toMatchObject({ command: "clear" });
+    expect(parseCommands("/compress")).toMatchObject({ command: "compact" });
+    expect(parseCommands("/comp")).toMatchObject({ command: "compact" });
+    expect(parseCommands("/h")).toMatchObject({ command: "help" });
+  });
+
+  it("leaves ambiguous or unknown slashes as plain text", () => {
+    expect(parseCommands("/c")).toBeNull();
+    expect(parseCommands("/boost Fix the UI")).toBeNull();
+    expect(parseCommands("/usr/local/bin")).toBeNull();
   });
 });

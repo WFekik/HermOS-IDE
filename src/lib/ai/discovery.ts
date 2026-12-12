@@ -90,17 +90,24 @@ export async function buildDiscoveryBlock(
     }
 
     const allowedSet = opts?.allowedMcpServerIds ? new Set(opts.allowedMcpServerIds) : null;
-    const mcpServers = Array.from(dedupedMcp.values()).filter(
-      (s) => s.status === "connected" && (!allowedSet || allowedSet.has(s.id)),
+    const allowedMcp = Array.from(dedupedMcp.values()).filter(
+      (s) => !allowedSet || allowedSet.has(s.id),
     );
+    const mcpServers = allowedMcp.filter((s) => s.status === "connected");
+    const unavailableMcp = allowedMcp.filter((s) => s.status !== "connected");
 
     if (mcpServers.length > 0) {
       parts.push(
         "## Connected MCP Servers\n" +
-          "Invoke these tools via `mcp_call({ server, tool, args })`.\n",
+          "Invoke these tools via `mcp_call({ server, tool, args })`. Use them proactively when a task involves the service they expose, and never claim a service is unavailable without checking this list.\n",
       );
       for (const server of mcpServers) {
-        if (!server.tools) continue;
+        if (!server.tools) {
+          parts.push(
+            `### MCP Server: "${sanitizeText(server.name, 80)}"\n(tool metadata not available yet; still callable via mcp_call)\n`,
+          );
+          continue;
+        }
         try {
           if (typeof server.tools !== "string") continue;
           const tools = parseToolsArray(JSON.parse(server.tools));
@@ -118,6 +125,17 @@ export async function buildDiscoveryBlock(
           console.error(`[discovery] Failed to parse tools for MCP server ${server.name}:`, err);
         }
       }
+    }
+
+    if (unavailableMcp.length > 0) {
+      parts.push(
+        "## Registered MCP Servers (not connected)\n" +
+          "These exist but expose no tools until connected; mention them to the user instead of pretending the integration is missing.\n" +
+          unavailableMcp
+            .map((s) => `- \`${sanitizeText(s.name, 80)}\` (${sanitizeText(s.status, 32)})`)
+            .join("\n") +
+          "\n",
+      );
     }
 
     const dedupedPlugins = new Map<string, (typeof allPlugins)[number]>();
@@ -153,7 +171,7 @@ export async function buildDiscoveryBlock(
     if (skillLines.length > 0) {
       parts.push(
         "## Active Skills\n" +
-          "Skills use progressive disclosure. Call `load_skill({ name })` to load full `SKILL.md` instructions when relevant:\n" +
+          "Skills use progressive disclosure. When a task matches a skill's description, call `load_skill({ name })` BEFORE acting instead of guessing at its contents:\n" +
           skillLines.join("\n") +
           "\n",
       );
@@ -200,7 +218,7 @@ export async function buildDiscoveryBlock(
     if (runnableEntries.length > 0) {
       parts.push(
         "## Active Plugins\n" +
-          "Invoke these tools via `plugin_call({ plugin, tool, args })`.\n",
+          "Invoke these tools via `plugin_call({ plugin, tool, args })`; prefer them over ad-hoc shell work when they expose the capability.\n",
       );
       for (const p of runnableEntries) {
         parts.push(

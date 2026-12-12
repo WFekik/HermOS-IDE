@@ -70,6 +70,22 @@ describe("buildDiscoveryBlock", () => {
     expect(none).not.toContain("## Connected MCP Servers");
   });
 
+  it("surfaces connected MCP servers without tool metadata and registered-but-disconnected ones", async () => {
+    mockMcpFind.mockResolvedValue([
+      { id: "mcp-1", userId: "u1", name: "figma", status: "connected", tools: null },
+      { id: "mcp-off", userId: "u1", name: "notion", status: "disconnected", tools: null },
+    ] as never);
+
+    const block = await buildDiscoveryBlock("u1");
+    expect(block).toContain('### MCP Server: "figma"');
+    expect(block).toContain("still callable via mcp_call");
+    expect(block).toContain("## Registered MCP Servers (not connected)");
+    expect(block).toContain("`notion` (disconnected)");
+
+    const filtered = await buildDiscoveryBlock("u1", { allowedMcpServerIds: ["mcp-1"] });
+    expect(filtered).not.toContain("`notion`");
+  });
+
   it("surfaces DB and workspace SKILL.md skills with progressive disclosure and respects user disabled overrides", async () => {
     mockPluginFind.mockResolvedValue([
       {

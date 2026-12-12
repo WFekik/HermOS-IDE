@@ -1,6 +1,6 @@
 /**
- * Parser for inline @mentions (@file, @skill, @mcp, @agent, bare paths) and
- * leading slash commands (/clear, /compact, /agent, /model, /help) in composer inputs.
+ * Parser for inline @mentions (@file, @folder, @skill, @mcp, @agent, @git,
+ * @rule, @terminal, bare paths) and leading slash commands in composer inputs.
  */
 
 
@@ -30,15 +30,27 @@ export interface ParsedCommand {
 const ID_STOP = /[\s@<>[\]{}`|\\()'",;:!]/;
 
 // Matches typed mentions (@type:id) supporting bare tokens and open/closed quotes.
+// Case-insensitive on the type so `@File:` / `@SKILL:` behave like their
+// lowercase forms; the type is normalized when the mention is recorded.
 // Capture order (2..6): closed-double | closed-single | open-double | open-single | bare.
 const TYPED_MENTION_RE =
-  /@(file|folder|skill|mcp|agent|terminal|git|rule):(?:"([^"]+)"|'([^']+)'|"([^"]*)|'([^']*)|([^\s@<>[\]{}`|\\()'",;:!]+))/g;
+  /@(file|folder|skill|mcp|agent|terminal|git|rule):(?:"([^"]+)"|'([^']+)'|"([^"]*)|'([^']*)|([^\s@<>[\]{}`|\\()'",;:!]+))/gi;
 
 // Matches bare file mentions requiring relative/absolute prefix or dot-extension.
 const BARE_FILE_MENTION_RE =
   /@(?:\.{1,2}\/[^\s@<>[\]{}`|\\()'",;:!]+|[a-zA-Z0-9._\-/\\]+\.[a-zA-Z][a-zA-Z0-9]*)/g;
 
 const KNOWN_COMMANDS = new Set(["clear", "compact", "agent", "model", "help"]);
+
+/** Common shorthands for the built-in slash commands. */
+const COMMAND_ALIASES: Record<string, string> = {
+  new: "clear",
+  reset: "clear",
+  compress: "compact",
+  commands: "help",
+  agents: "agent",
+  models: "model",
+};
 
 /** Parse all @mentions in document order with typed mentions taking precedence over bare paths. */
 export function parseMentions(text: string): ParsedMention[] {
@@ -56,11 +68,13 @@ export function parseMentions(text: string): ParsedMention[] {
   while ((m = TYPED_MENTION_RE.exec(text)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
-    const type = m[1] as MentionType;
+    const type = m[1].toLowerCase() as MentionType;
     // Groups 2-6: closed-double, closed-single, open-double, open-single, bare.
     const id = m[2] || m[3] || m[4] || m[5] || m[6] || "";
     if (!id) continue;
     if (overlaps(start, end)) continue;
+    // Repeating the same mention must not duplicate its (possibly huge) context.
+    if (out.some((x) => x.type === type && x.id === id)) continue;
     out.push({ type, id, raw: m[0], startIndex: start, endIndex: end });
     taken.push([start, end]);
   }
@@ -102,8 +116,18 @@ export function parseCommands(text: string): ParsedCommand | null {
   // until the end of the first line.
   const m = /^\s*\/([a-zA-Z][a-zA-Z0-9_-]*)[ \t]*([^\r\n]*)?/.exec(text);
   if (!m) return null;
-  const command = m[1].toLowerCase();
-  if (!KNOWN_COMMANDS.has(command)) return null;
+  let command = m[1].toLowerCase();
+  if (!KNOWN_COMMANDS.has(command)) {
+    command = COMMAND_ALIASES[command] ?? command;
+  }
+  if (!KNOWN_COMMANDS.has(command)) {
+    // Resolve an unambiguous prefix (`/comp` → compact) but leave genuinely
+    // unknown slashes as plain text: `/boost`, `/plan`, and path-like inputs
+    // are prompt conventions the model should still see.
+    const prefixed = [...KNOWN_COMMANDS].filter((c) => c.startsWith(command));
+    if (prefixed.length !== 1) return null;
+    command = prefixed[0];
+  }
   const args = (m[2] || "").trim();
   const raw = m[0].trim();
   return { command, args, raw };

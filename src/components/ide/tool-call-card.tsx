@@ -1476,6 +1476,36 @@ export function ToolResultBody({
     }
   }
 
+  // load_skill: the full instructions are model input, so the transcript
+  // shows only the skill identity instead of dumping the whole document.
+  if (
+    tc.name === "load_skill" &&
+    tc.ok !== false &&
+    tc.result &&
+    typeof tc.result === "object" &&
+    !(tc.result as { error?: unknown }).error
+  ) {
+    const r = tc.result as {
+      name?: string;
+      description?: string;
+      allowedTools?: string[];
+    };
+    const skillName =
+      r.name ?? (typeof tc.parsedArgs?.name === "string" ? tc.parsedArgs.name : t("skill"));
+    return (
+      <div className="flex items-center gap-1.5 rounded border border-black/5 bg-black/5 px-2 py-1.5 text-[11px] text-muted-foreground dark:border-white/5 dark:bg-black/30">
+        <Sparkles className="size-3 shrink-0 text-brand" />
+        <span className="font-mono text-foreground">{skillName}</span>
+        {r.description ? <span className="truncate">{r.description}</span> : null}
+        {r.allowedTools && r.allowedTools.length > 0 ? (
+          <span className="ms-auto shrink-0">
+            {t("tools_available_count", { count: r.allowedTools.length })}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+
   // read_file / view_file: render content as code or image
   if (
     (tc.name === "read_file" || tc.name === "view_file") &&

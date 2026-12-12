@@ -149,10 +149,6 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
       "u-w2",
       expect.objectContaining({ active: true, source: "agent", tool: "browser_open" }),
     );
-    expect(browserMod.emitBrowserActivity).toHaveBeenCalledWith(
-      "u-w2",
-      expect.objectContaining({ active: false, source: "agent", tool: "browser_open" }),
-    );
 
     const subRes = await runTool("browser_hover", { ref: "@e2" }, { ...ctx, parentConversationId: "parent-1" });
     expect(subRes.ok).toBe(true);
@@ -167,6 +163,17 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
     expect((await runTool("browser_console", { clear: false }, ctx)).ok).toBe(true);
     expect((await runTool("browser_errors", {}, ctx)).ok).toBe(true);
     expect((await runTool("browser_download", { ref: "@e5", fileName: "report.pdf" }, ctx)).ok).toBe(true);
+
+    // The lock is released at the end of the run, not after each tool call.
+    const activityEvents: Array<Record<string, unknown>> = [];
+    const onActivity = (payload: Record<string, unknown>) => activityEvents.push(payload);
+    browserMod.browserEvents.on("activity", onActivity);
+    browserMod.endBrowserControlScope("u-w2");
+    browserMod.browserEvents.off("activity", onActivity);
+    expect(activityEvents.at(-1)).toMatchObject({
+      active: false,
+      tool: "browser_download",
+    });
   });
 
   it("supports load_skill, lsp_*, and git_* read-only tools", async () => {

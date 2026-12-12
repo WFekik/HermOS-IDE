@@ -37,6 +37,12 @@ import {
   listBrowserDownloads,
   openBrowserDownload,
   revealBrowserDownload,
+  runBrowserCli,
+  beginBrowserControlScope,
+  endBrowserControlScope,
+  registerBrowserControl,
+  isBrowserControlStopped,
+  stopBrowserControl,
 } from "./browser";
 import path from "path";
 import os from "os";
@@ -81,6 +87,23 @@ function makeMockChild(
     if (res.emitClose !== false) {
       child.emit("close", res.code, null);
     }
+  });
+  return child;
+}
+
+function makeHangingChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+    stderr: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+    kill: ReturnType<typeof vi.fn>;
+  };
+  child.stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+  child.stderr = Object.assign(new EventEmitter(), { destroy: vi.fn() });
+  child.kill = vi.fn(() => {
+    setImmediate(() => {
+      child.emit("exit", null, "SIGKILL");
+      child.emit("close", null, "SIGKILL");
+    });
   });
   return child;
 }
@@ -146,6 +169,54 @@ describe("Browser Session Registry", () => {
   it("rejects invalid characters in session key and sanitizes correctly", async () => {
     const res = await browserSnapshot("user:evil;rm -rf /");
     expect(res.ok).toBe(false);
+  });
+
+  it("reuses the same session object across opens instead of minting a new browser", async () => {
+    mockCliSuccess();
+    const first = await browserOpen("https://example.com", "user_A");
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    const firstSeq = first.session.seq;
+
+    const second = await browserOpen("https://example.com/two", "user_A");
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+
+    expect(second.session.id).toBe(first.session.id);
+    expect(second.session.seq).toBeGreaterThan(firstSeq);
+    expect(getBrowserSession("user_A")?.id).toBe(first.session.id);
+  });
+
+  it("serializes concurrent CLI commands for the same session", async () => {
+    let active = 0;
+    let maxActive = 0;
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      const child = makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        let out = "";
+        if (joined.includes("get title")) out = "Mock Page Title";
+        else if (joined.includes("get url")) out = "https://example.com/final";
+        else if (joined.includes("snapshot")) out = '- link "Example Domain"';
+        return { code: 0, stdout: out };
+      });
+      child.once("close", () => {
+        active -= 1;
+      });
+      return child;
+    });
+
+    const opened = await browserOpen("https://example.com", "user_A");
+    expect(opened.ok).toBe(true);
+
+    await Promise.all([
+      browserClick("user_A", "@e1"),
+      browserSnapshot("user_A"),
+      browserReload("user_A"),
+    ]);
+
+    expect(maxActive).toBe(1);
   });
 
   it("agent tools and the panel share ONE session under the same userId key", async () => {
@@ -1462,5 +1533,158 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
     expect(openTargets).toEqual(["http://localhost:4321/about"]);
 
     await browserClose("user_retry_loopback");
+  });
+
+  it("falls back to 127.0.0.1 when localhost keeps refusing (IPv4-only dev server)", async () => {
+    const openTargets: string[] = [];
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const openIdx = args.indexOf("open");
+        if (openIdx >= 0) {
+          const target = args[openIdx + 1];
+          openTargets.push(target);
+          if (target.startsWith("http://localhost:4322")) {
+            return { code: 1, stderr: "net::ERR_CONNECTION_REFUSED at http://localhost:4322/" };
+          }
+        }
+        if (args.includes("get") && args.includes("url")) {
+          return { code: 0, stdout: "http://127.0.0.1:4322/" };
+        }
+        if (args.includes("get") && args.includes("title")) {
+          return { code: 0, stdout: "IPv4 App" };
+        }
+        return { code: 0, stdout: '- heading "App"' };
+      }),
+    );
+
+    const res = await browserOpen("http://localhost:4322/", "user_ipv4_fallback");
+    expect(res.ok).toBe(true);
+    expect(openTargets).toContain("http://127.0.0.1:4322/");
+
+    await browserClose("user_ipv4_fallback");
+  }, 15000);
+
+  it("restores the last good page and explains a refused loopback port", async () => {
+    const openTargets: string[] = [];
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const openIdx = args.indexOf("open");
+        if (openIdx >= 0) {
+          const target = args[openIdx + 1];
+          openTargets.push(target);
+          if (target.includes(":4999")) {
+            return { code: 1, stderr: "net::ERR_CONNECTION_REFUSED at http://localhost:4999/" };
+          }
+        }
+        if (args.includes("get") && args.includes("url")) {
+          return { code: 0, stdout: "http://localhost:4323/" };
+        }
+        if (args.includes("get") && args.includes("title")) {
+          return { code: 0, stdout: "Good App" };
+        }
+        return { code: 0, stdout: '- heading "App"' };
+      }),
+    );
+
+    const first = await browserOpen("http://localhost:4323/", "user_refused_restore");
+    expect(first.ok).toBe(true);
+    openTargets.length = 0;
+
+    const failed = await browserOpen("http://localhost:4999/", "user_refused_restore");
+    expect(failed.ok).toBe(false);
+    if (failed.ok) return;
+    expect(failed.error).toContain("not accepting connections");
+    expect(failed.error).toContain("listening on another port");
+    // The browser is left on the last good page, not on Chromium's error doc.
+    expect(openTargets[openTargets.length - 1]).toBe("http://localhost:4323/");
+
+    await browserClose("user_refused_restore");
+  }, 20000);
+});
+
+describe("Agent browser control", () => {
+  it("locks for the whole run, then releases without refusing later browser use", async () => {
+    const scope = "conv:browser-run-1";
+    const browserKey = "u1:conv:browser-run-1";
+    const runId = beginBrowserControlScope(scope);
+    expect(runId).toBeTruthy();
+    expect(isBrowserControlStopped(scope)).toBe(false);
+
+    const events: Array<Record<string, unknown>> = [];
+    const onActivity = (payload: Record<string, unknown>) => events.push(payload);
+    browserEvents.on("activity", onActivity);
+    expect(
+      registerBrowserControl(scope, browserKey, {
+        source: "agent",
+        tool: "browser_click",
+        url: "http://localhost:5173/",
+      }),
+    ).toBe(runId);
+    endBrowserControlScope(scope);
+    browserEvents.off("activity", onActivity);
+
+    expect(events.at(-1)).toMatchObject({
+      scopeKey: scope,
+      runId,
+      active: false,
+      tool: "browser_click",
+    });
+    // Ending a run is not a stop: the browser stays usable.
+    expect(isBrowserControlStopped(scope)).toBe(false);
+  });
+
+  it("refuses CLI work after a user stop and re-enables it on the next run", async () => {
+    const scope = "conv:browser-stop-1";
+    const browserKey = "u1:conv:browser-stop-1";
+    beginBrowserControlScope(scope);
+    registerBrowserControl(scope, browserKey, { source: "agent", url: "http://localhost:5173/" });
+    const events: Array<Record<string, unknown>> = [];
+    const onActivity = (payload: Record<string, unknown>) => events.push(payload);
+    browserEvents.on("activity", onActivity);
+    expect(stopBrowserControl(scope)).toBe(true);
+    browserEvents.off("activity", onActivity);
+
+    expect(isBrowserControlStopped(scope)).toBe(true);
+    expect(events.at(-1)).toMatchObject({ scopeKey: scope, active: false, tool: "browser_stop" });
+
+    // The stop blocks further AGENT calls (the tool wrapper checks
+    // isBrowserControlStopped); direct/user CLI calls stay usable.
+    const res = await runBrowserCli(["get", "url"], browserKey);
+    expect(res.ok).toBe(true);
+
+    // The next agent turn re-enables browser control.
+    beginBrowserControlScope(scope);
+    expect(isBrowserControlStopped(scope)).toBe(false);
+  });
+
+  it("releases a stale lock when a new run starts without an end event", () => {
+    const scope = "conv:browser-stale-lock";
+    beginBrowserControlScope(scope);
+    registerBrowserControl(scope, "u1:conv:browser-stale-lock", {
+      source: "agent",
+      tool: "browser_open",
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const onActivity = (payload: Record<string, unknown>) => events.push(payload);
+    browserEvents.on("activity", onActivity);
+    beginBrowserControlScope(scope);
+    browserEvents.off("activity", onActivity);
+    expect(events.at(-1)).toMatchObject({ scopeKey: scope, active: false });
+  });
+
+  it("kills the CLI process currently driving the session on stop", async () => {    const scope = "conv:browser-stop-2";
+    const browserKey = "u1:conv:browser-stop-2";
+    beginBrowserControlScope(scope);
+    registerBrowserControl(scope, browserKey, { source: "agent" });
+    const child = makeHangingChild();
+    spawnMock.mockReturnValue(child);
+
+    const pending = runBrowserCli(["eval", "1+1"], browserKey);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopBrowserControl(scope)).toBe(true);
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+
+    const res = await pending;
+    expect(res.ok).toBe(false);
   });
 });

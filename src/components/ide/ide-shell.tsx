@@ -234,13 +234,24 @@ export function IdeShell() {
           url?: string | null;
           title?: string | null;
           sessionKey?: string | null;
+          scopeKey?: string | null;
+          runId?: string | null;
           parentConversationId?: string | null;
           conversationId?: string | null;
           closed?: boolean;
         };
         if (data?.type !== "activity") return;
         const st = useAppStore.getState();
+        const scopeKey = data.scopeKey ?? data.sessionKey ?? null;
         const eventConvId = data.parentConversationId ?? data.conversationId ?? null;
+        st.recordBrowserActivityStep({
+          scopeKey,
+          runId: data.runId ?? null,
+          tool: data.tool ?? null,
+          url: data.url ?? null,
+          active: Boolean(data.active),
+        });
+        if (scopeKey) st.setBrowserScopeActive(scopeKey, Boolean(data.active));
         const matchesActiveConv =
           !st.activeConversationId || !eventConvId || eventConvId === st.activeConversationId;
         if (matchesActiveConv) {
@@ -250,11 +261,11 @@ export function IdeShell() {
             tool: data.tool ?? null,
             url: data.url ?? null,
             conversationId: data.conversationId ?? null,
-            sessionKey: data.sessionKey ?? null,
+            sessionKey: scopeKey,
             parentConversationId: data.parentConversationId ?? null,
           });
         }
-        const targetTabId = browserDockTabId(data.sessionKey);
+        const targetTabId = browserDockTabId(scopeKey);
         const activeTab = resolveEffectiveActiveDockTab(
           st.openDockTabs,
           st.activeDockTabId,
@@ -273,7 +284,7 @@ export function IdeShell() {
               composerFocused: isComposerInputFocused(),
             });
         st.upsertBrowserDockTab({
-          sessionKey: data.sessionKey ?? null,
+          sessionKey: scopeKey,
           url: data.url ?? null,
           title: data.title ?? null,
           busy: Boolean(data.active),

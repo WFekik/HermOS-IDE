@@ -249,6 +249,9 @@ export function buildSubagentReportContent(
     if (!session) {
       return `<subagent_report name="${name}" status="failed">\nSubagent was removed before completing.\n</subagent_report>`;
     }
+    if (session.status === "cancelled") {
+      return `<subagent_report name="${name}" status="cancelled">\n${session.error ?? "Subagent was cancelled by the user."}\n</subagent_report>`;
+    }
     if (session.status === "failed") {
       return `<subagent_report name="${name}" status="failed">\n${session.error ?? "Subagent failed without an error message."}\n</subagent_report>`;
     }

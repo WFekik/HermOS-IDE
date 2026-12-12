@@ -243,6 +243,14 @@ describe("buildSubagentReportContent", () => {
     );
   });
 
+  it("emits a cancelled report instead of treating it as a failure", () => {
+    const s = makeSession("Stopped");
+    updateSession(s.id, { status: "cancelled", error: "Cancelled by user." });
+    expect(buildSubagentReportContent(USER, CONV, s.id)).toBe(
+      '<subagent_report name="Stopped" status="cancelled">\nCancelled by user.\n</subagent_report>',
+    );
+  });
+
   it("emits the no-final-answer marker for a completed session without a report", () => {
     const s = makeSession("Quiet");
     updateSession(s.id, { status: "completed", error: "Subagent did not produce a final answer." });
