@@ -2206,8 +2206,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                     {t("browser_steps_count", { count: activitySteps.length })}
                   </span>
                 </div>
-                <ScrollArea className="min-h-0 flex-1">
-                  <ol className="px-1.5 py-1.5">
+                <ol className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1.5">
                     {activitySteps.map((step, i) => {
                       const isLast = i === activitySteps.length - 1;
                       const running = isLast && browserActivity.active && !step.done;
@@ -2258,8 +2257,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                         </li>
                       );
                     })}
-                  </ol>
-                </ScrollArea>
+                </ol>
                 {browserActivity.active && (
                   <div className="shrink-0 border-t border-border/60 p-1.5">
                     <Button
