@@ -458,6 +458,168 @@ pub fn is_msix_package() -> Option<bool> {
   }
 }
 
+/// Marker written after the Store desktop shortcut is created once, so a
+/// shortcut the user deleted is not resurrected on every launch.
+#[cfg(target_os = "windows")]
+const DESKTOP_SHORTCUT_MARKER: &str = ".desktop_shortcut_created";
+#[cfg(target_os = "windows")]
+const DESKTOP_SHORTCUT_FILE: &str = "HermOS IDE.lnk";
+
+/// `shell:AppsFolder` target for a packaged app: stable across Store updates,
+/// unlike the versioned WindowsApps executable path.
+#[cfg(any(target_os = "windows", test))]
+fn apps_folder_target(aumid: &str) -> String {
+  format!("shell:AppsFolder\\{aumid}")
+}
+
+/// Create a Desktop shortcut for Microsoft Store (MSIX) installs on first
+/// launch. MSIX has no installer hooks, so the app does it once itself.
+#[cfg(target_os = "windows")]
+pub fn ensure_store_desktop_shortcut(app: &tauri::AppHandle) {
+  use tauri::Manager;
+  if !matches!(is_msix_package(), Some(true)) {
+    return;
+  }
+  let Ok(app_data) = app.path().app_data_dir() else {
+    return;
+  };
+  let marker = app_data.join(DESKTOP_SHORTCUT_MARKER);
+  if marker.exists() {
+    return;
+  }
+  match create_store_desktop_shortcut() {
+    Ok(path) => {
+      log::info!("[shortcut] Desktop shortcut created at {}", path.display());
+      let _ = std::fs::write(&marker, b"1");
+    }
+    Err(e) => log::warn!("[shortcut] Could not create Desktop shortcut: {e}"),
+  }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_store_desktop_shortcut(_app: &tauri::AppHandle) {}
+
+#[cfg(target_os = "windows")]
+fn wide_null(value: &str) -> Vec<u16> {
+  use std::os::windows::ffi::OsStrExt;
+  std::ffi::OsStr::new(value)
+    .encode_wide()
+    .chain(std::iter::once(0))
+    .collect()
+}
+
+/// Full application user model id of the running package, via the same
+/// dynamic kernel32 lookup used by `is_msix_package` (no import-lib coupling).
+#[cfg(target_os = "windows")]
+fn current_aumid() -> Option<String> {
+  type GetAumidFn = unsafe extern "system" fn(*mut u32, *mut u16) -> u32;
+  extern "system" {
+    fn GetModuleHandleA(lp_module_name: *const u8) -> *mut core::ffi::c_void;
+    fn GetProcAddress(
+      h_module: *mut core::ffi::c_void,
+      lp_proc_name: *const u8,
+    ) -> *mut core::ffi::c_void;
+  }
+
+  // ERROR_INSUFFICIENT_BUFFER: the length-only probe succeeded.
+  const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+  // SAFETY: kernel32 is loaded in every Win32 process; the API is called with
+  // a valid out-length pointer and either a null or a sized buffer.
+  let k32 = unsafe { GetModuleHandleA(b"kernel32.dll\0".as_ptr()) };
+  if k32.is_null() {
+    return None;
+  }
+  let proc = unsafe { GetProcAddress(k32, b"GetCurrentApplicationUserModelId\0".as_ptr()) };
+  if proc.is_null() {
+    return None;
+  }
+  let func: GetAumidFn = unsafe { std::mem::transmute(proc) };
+  let mut len: u32 = 0;
+  let code = unsafe { func(&mut len, std::ptr::null_mut()) };
+  if code != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+    return None;
+  }
+  let mut buf = vec![0u16; len as usize];
+  let code = unsafe { func(&mut len, buf.as_mut_ptr()) };
+  if code != 0 {
+    return None;
+  }
+  let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+  Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_dir() -> Result<std::path::PathBuf, String> {
+  use windows::Win32::System::Com::CoTaskMemFree;
+  use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT};
+
+  let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
+    .map_err(|e| e.to_string())?;
+  let value = unsafe { raw.to_string() }.map_err(|e| e.to_string());
+  unsafe { CoTaskMemFree(Some(raw.as_ptr() as *const core::ffi::c_void)) };
+  value.map(std::path::PathBuf::from)
+}
+
+/// Writes `%USERPROFILE%\Desktop\HermOS IDE.lnk` pointing at the packaged app
+/// through its AUMID (survives Store updates). Runs on a worker thread with
+/// its own COM apartment.
+#[cfg(target_os = "windows")]
+fn create_store_desktop_shortcut() -> Result<std::path::PathBuf, String> {
+  use windows::core::Interface;
+  use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+  };
+  use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+  let aumid = current_aumid().ok_or_else(|| "no package identity".to_string())?;
+  let target = wide_null(&apps_folder_target(&aumid));
+  let desktop = desktop_dir()?;
+  let shortcut = desktop.join(DESKTOP_SHORTCUT_FILE);
+  let shortcut_wide = wide_null(&shortcut.to_string_lossy());
+  let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+  let exe_wide = wide_null(&exe.to_string_lossy());
+  let description = wide_null("HermOS IDE");
+
+  // SAFETY: all pointers come from null-terminated wide buffers that outlive
+  // the calls; COM is initialized and uninitialized on this thread, and every
+  // HRESULT is checked.
+  unsafe {
+    let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    if hr.is_err() {
+      return Err(format!("CoInitializeEx failed: {hr:?}"));
+    }
+    let result = (|| -> Result<(), String> {
+      let link: IShellLinkW =
+        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+
+      let mut pidl = std::ptr::null_mut();
+      windows::Win32::UI::Shell::SHParseDisplayName(
+        windows::core::PCWSTR(target.as_ptr()),
+        None,
+        &mut pidl,
+        0,
+        None,
+      )
+      .map_err(|e| format!("SHParseDisplayName: {e}"))?;
+      let set_id = link.SetIDList(pidl);
+      windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+      set_id.map_err(|e| e.to_string())?;
+
+      let _ = link.SetIconLocation(windows::core::PCWSTR(exe_wide.as_ptr()), 0);
+      let _ = link.SetDescription(windows::core::PCWSTR(description.as_ptr()));
+
+      let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+      persist
+        .Save(windows::core::PCWSTR(shortcut_wide.as_ptr()), true)
+        .map_err(|e| e.to_string())?;
+      Ok(())
+    })();
+    CoUninitialize();
+    result.map(|()| shortcut)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -611,5 +773,13 @@ mod tests {
     assert!(!is_msix_exe_path(Path::new(
       r"C:\Users\alice\AppData\Local\HermOS IDE\app.exe"
     )));
+  }
+
+  #[test]
+  fn apps_folder_target_uses_the_packaged_identity() {
+    assert_eq!(
+      apps_folder_target("walidfekik.HermOSIDE_8j3q!HermOSIDE"),
+      "shell:AppsFolder\\walidfekik.HermOSIDE_8j3q!HermOSIDE"
+    );
   }
 }

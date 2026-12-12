@@ -1471,6 +1471,13 @@ pub fn run() {
         sweep_legacy_installations(&sweep_handle);
       });
 
+      // Store installs have no installer hooks, so the first launch creates
+      // the Desktop shortcut itself (marker-guarded, MSIX only).
+      let shortcut_handle = app_handle.clone();
+      std::thread::spawn(move || {
+        commands::ensure_store_desktop_shortcut(&shortcut_handle);
+      });
+
       Ok(())
     })
     .build(tauri::generate_context!())

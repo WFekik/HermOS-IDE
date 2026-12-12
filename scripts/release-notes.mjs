@@ -5,6 +5,24 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.1.9" || tag === "1.1.9") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Agent Browser Control & Lock**: The Browser panel locks for the whole agent run, its activity trail (tool, URL, status, timestamps) now lives in the panel header instead of the chat transcript, and one Stop control releases the lock, kills the in-flight browser process, and tells the agent to stop using the browser.
+- **Subagent Stop & Cancellation**: Subagents can be stopped from the panel card or chat header; the terminal \`cancelled\` state resolves awaiters, delivers a cancelled report, clears stuck approvals, and releases the subagent's browser scope.
+- **Resilient Mentions & Slash Commands**: \`@file\`, \`@folder\`, \`@skill\`, \`@mcp\`, \`@agent\`, \`@git\`, \`@rule\`, and \`@terminal\` are case-insensitive, deduplicated, and every type now expands to real context; slash commands resolve aliases and unambiguous prefixes (\`/new\`, \`/compress\`, \`/comp\`).
+- **Smarter Context Compaction**: Background summary precompute that survives across runs, template-conformance retry with a deterministic fallback, exchange-level transcript flattening, bounded summaries, Anthropic native compaction, and no empty summary marker on abort.
+- **Smoother Local Streaming**: SSE token and command-output deltas are coalesced into ~40ms frames, local models get no prompt-prefill deadline, and a mid-generation idle window detects genuine stalls.
+- **Gemini Tool-Call Fixes**: Object-shaped arguments, index-less chunks, duplicate or missing call ids, and thought signatures on non-streaming responses are normalized, so read tools execute and replay correctly.
+- **Windows Store Updates**: Store-installed builds download updates in the background on launch and switch the in-app button to a restart action; migration prompts remain only for genuinely unpackaged installs, and Store builds create a Desktop shortcut on first launch that survives package updates.
+- **Browser & Context Hardening**: Loopback retries with IPv4/IPv6 fallback, Chromium error-page recovery instead of \`about:blank\`, and removal of the hardcoded restricted loopback port list (only HermOS's own port stays blocked).
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.1.8" || tag === "1.1.8") {
     return `### HermOS IDE ${tag}
 
