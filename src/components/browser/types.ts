@@ -403,32 +403,6 @@ export async function provisionBrowserRuntime(): Promise<BrowserRuntimeResponse>
   );
 }
 
-export async function sendBrowserInput(
-  payload: BrowserInputPayload,
-  sessionKey?: string | null,
-): Promise<void> {
-  const res = await fetch("/api/browser/input", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    cache: "no-store",
-    credentials: "include",
-    body: JSON.stringify(withSessionBody(payload as Record<string, unknown>, sessionKey)),
-  });
-  let data: { ok?: boolean; error?: string } | null = null;
-  try {
-    data = (await res.json()) as { ok?: boolean; error?: string };
-  } catch {
-    /* non-JSON error body handled below */
-  }
-  if (!res.ok || data?.ok === false) {
-    throw new ApiRequestError(
-      data?.error || `HTTP ${res.status} ${res.statusText}`.trim(),
-      undefined,
-      res.status,
-    );
-  }
-}
-
 export async function fetchScreenshot(sessionKey?: string | null): Promise<BrowserScreenshotResponse> {
   // Screenshots of large pages can take a while.
   return assertBrowserOk(

@@ -59,27 +59,6 @@ import { SnapshotView } from "@/components/browser/snapshot-view";
 import { ScreenshotDialog } from "@/components/browser/screenshot-dialog";
 import { BrowserDownloadsPopover } from "@/components/browser/downloads-popover";
 import {
-  buildKeyboardInputPayload,
-  getKeyboardModifiers,
-  isBrowserFocusAddressBarShortcut,
-  isComposingKeyEvent,
-  isGlobalIdeShortcut,
-  isPasteShortcut,
-  type KeyboardEventLike,
-} from "@/components/browser/keyboard";
-import {
-  computeFittedViewportDimensions,
-  getNormalizedDevicePixelRatio,
-  isCanvasOneToOne,
-  isLoopbackClientHost,
-  isLoopbackWsUrl,
-  normalizeWheelDelta,
-  projectClientPointToDevice,
-  sanitizeRemoteCursor,
-  snapViewportForDpr,
-  type StreamFrameDims,
-} from "@/components/browser/viewport";
-import {
   browserKeys,
   openBrowser,
   setBrowserViewport,
@@ -98,7 +77,6 @@ import {
   fetchBrowserConsole,
   fetchBrowserRuntime,
   provisionBrowserRuntime,
-  sendBrowserInput,
   closeBrowser,
   stopAgentBrowser,
   normalizeBrowserUrl,
@@ -112,6 +90,7 @@ import {
   type BrowserViewportConfig,
 } from "@/components/browser/types";
 import { subscribeBrowserEvents } from "@/lib/browser-client";
+import { isTauri } from "@/lib/tauri";
 import {
   bindNativeSession,
   closeNativeWebview,
@@ -149,61 +128,6 @@ export interface BrowserPanelProps {
   initialUrl?: string | null;
 }
 
-export type AgentCursorAction =
-  | "move"
-  | "click"
-  | "type"
-  | "scroll"
-  | "press"
-  | "hover"
-  | "select"
-  | "idle";
-
-export interface AgentCursorState {
-  action: AgentCursorAction;
-  x: number;
-  y: number;
-  width?: number;
-  height?: number;
-  deltaX?: number;
-  deltaY?: number;
-  direction?: ScrollDirection;
-  label?: string;
-  ts: number;
-}
-
-export interface AgentCursorOverlayHandle {
-  pushCursor: (cursor: AgentCursorState) => void;
-  reset: () => void;
-}
-
-export function projectCursorToViewport(
-  point: { x: number; y: number; width?: number; height?: number },
-  deviceDims: { deviceWidth: number; deviceHeight: number },
-  renderedDims: { width: number; height: number },
-): { x: number; y: number; width?: number; height?: number } {
-  const dw = Math.max(1, deviceDims.deviceWidth);
-  const dh = Math.max(1, deviceDims.deviceHeight);
-  const rw = Math.max(1, renderedDims.width);
-  const rh = Math.max(1, renderedDims.height);
-  const scaleX = rw / dw;
-  const scaleY = rh / dh;
-  const clampedX = Math.max(0, Math.min(dw, point.x));
-  const clampedY = Math.max(0, Math.min(dh, point.y));
-  return {
-    x: Number((clampedX * scaleX).toFixed(1)),
-    y: Number((clampedY * scaleY).toFixed(1)),
-    ...(typeof point.width === "number"
-      ? { width: Number((Math.max(0, point.width) * scaleX).toFixed(1)) }
-      : {}),
-    ...(typeof point.height === "number"
-      ? { height: Number((Math.max(0, point.height) * scaleY).toFixed(1)) }
-      : {}),
-  };
-}
-
-export { computeFittedViewportDimensions };
-
 export function BrowserPanel({ sessionKey, initialUrl }: BrowserPanelProps) {
   return <BrowserPanelInner sessionKey={sessionKey} initialUrl={initialUrl} />;
 }
@@ -213,75 +137,6 @@ const QUICK_LINKS = [
   "github.com",
   "developer.mozilla.org",
 ];
-
-function canUseBitmapCanvas(): boolean {
-  return typeof window !== "undefined" && typeof createImageBitmap === "function";
-}
-
-function sniffFrameMime(b64: string): "image/png" | "image/webp" | "image/jpeg" {
-  if (b64.startsWith("iVBOR")) return "image/png";
-  if (b64.startsWith("UklGR")) return "image/webp";
-  return "image/jpeg";
-}
-
-function base64ToBlob(b64: string, mime: string): Blob {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mime });
-}
-
-let sharedHeaderDecoder: TextDecoder | null = null;
-function decodeBinaryFrameBuffer(buf: ArrayBuffer): {
-  seq?: number;
-  mime: string;
-  deviceWidth: number;
-  deviceHeight: number;
-  blob: Blob;
-} | null {
-  if (buf.byteLength < 8) return null;
-  const view = new DataView(buf);
-  const headerLen = view.getUint32(0, false);
-  if (headerLen <= 0 || 4 + headerLen > buf.byteLength) return null;
-  if (!sharedHeaderDecoder && typeof TextDecoder !== "undefined") {
-    sharedHeaderDecoder = new TextDecoder();
-  }
-  if (!sharedHeaderDecoder) return null;
-  try {
-    const headerBytes = new Uint8Array(buf, 4, headerLen);
-    const header = JSON.parse(sharedHeaderDecoder.decode(headerBytes)) as {
-      type?: string;
-      seq?: number;
-      mime?: string;
-      metadata?: { deviceWidth?: number; deviceHeight?: number };
-    };
-    if (header.type !== "frame") return null;
-    const mime =
-      header.mime === "image/png" || header.mime === "image/webp" || header.mime === "image/jpeg"
-        ? header.mime
-        : "image/png";
-    const imageBytes = new Uint8Array(buf, 4 + headerLen);
-    return {
-      seq: typeof header.seq === "number" ? header.seq : undefined,
-      mime,
-      deviceWidth: header.metadata?.deviceWidth || 1280,
-      deviceHeight: header.metadata?.deviceHeight || 720,
-      blob: new Blob([imageBytes], { type: mime }),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function openStreamEventSource(url: string): EventSource {
-  try {
-    return new EventSource(url, { withCredentials: true });
-  } catch {
-    return new EventSource(url);
-  }
-}
 
 function matchesSessionScope(
   eventSessionKey: string | undefined,
@@ -296,13 +151,6 @@ function matchesSessionScope(
 }
 
 type InspectorTab = "elements" | "console";
-
-function mapMouseButton(btn: number): "left" | "middle" | "right" | "none" {
-  if (btn === 0) return "left";
-  if (btn === 1) return "middle";
-  if (btn === 2) return "right";
-  return "none";
-}
 
 function safeHttpHref(raw?: string | null): string | undefined {
   if (!raw) return undefined;
@@ -371,14 +219,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const [sseConnected, setSseConnected] = React.useState(false);
 
   // Live stream frame state (dimensions only trigger React render when changed; frames paint via rAF)
-  const [frameDims, setFrameDims] = React.useState<StreamFrameDims | null>(null);
-  const [outerSize, setOuterSize] = React.useState<{ width: number; height: number } | null>(null);
-  const outerSizeRef = React.useRef<{ width: number; height: number } | null>(null);
-  const [streamConnected, setStreamConnected] = React.useState(false);
-  const [streamError, setStreamError] = React.useState<string | null>(null);
-  const [streamRetryNonce, setStreamRetryNonce] = React.useState(0);
   const [actionError, setActionError] = React.useState<string | null>(null);
-  const [remoteCursor, setRemoteCursor] = React.useState<string>("default");
 
   // Native pane (Tauri child webview): when supported, the visible page is a
   // real WebView2 instead of the screencast canvas; the agent attaches to it
@@ -387,6 +228,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const [nativeBound, setNativeBound] = React.useState(false);
   const nativeModeRef = React.useRef(false);
   const nativeCdpPortRef = React.useRef<number | null>(null);
+  const nativeScaleFactorRef = React.useRef<number | null>(null);
   const nativeTargetIdRef = React.useRef<string | null>(null);
   const nativeLabelRef = React.useRef<string | null>(null);
   const nativeReadyRef = React.useRef(false);
@@ -421,69 +263,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const urlInputElRef = React.useRef<HTMLInputElement | null>(null);
   const viewportOuterRef = React.useRef<HTMLDivElement | null>(null);
   const viewportRef = React.useRef<HTMLDivElement | null>(null);
-  const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
-  const canvasCtxRef = React.useRef<CanvasRenderingContext2D | null>(null);
-  const canvasCtxElRef = React.useRef<HTMLCanvasElement | null>(null);
-  const lastImageRenderingRef = React.useRef<"pixelated" | "auto" | null>(null);
-  const imgRef = React.useRef<HTMLImageElement | null>(null);
-  const cursorOverlayRef = React.useRef<AgentCursorOverlayHandle | null>(null);
-  const pendingCursorRef = React.useRef<AgentCursorState | null>(null);
-  const streamWsRef = React.useRef<WebSocket | null>(null);
-  const pendingBitmapRef = React.useRef<{
-    bitmap: ImageBitmap;
-    ticket: number;
-    seq?: number;
-    deviceWidth: number;
-    deviceHeight: number;
-  } | null>(null);
-  // Latest queued bitmap frame awaiting decode; superseded frames are acked
-  // without decoding so backlog never wastes main-thread/GPU decode work.
-  const pendingDecodeRef = React.useRef<{
-    blob: Blob;
-    ticket: number;
-    seq?: number;
-    deviceWidth: number;
-    deviceHeight: number;
-    fallbackDataUrl?: () => string;
-  } | null>(null);
-  const decodeInFlightRef = React.useRef(false);
-  const pumpDecodeRef = React.useRef<() => void>(() => {});
-  const decodeTicketRef = React.useRef(0);
-  const paintedTicketRef = React.useRef(0);
-  const isComposingRef = React.useRef(false);
-  const handledKeyEventsRef = React.useRef(new WeakSet<Event>());
-  const handledPasteEventsRef = React.useRef(new WeakSet<Event>());
-  const suppressedPasteKeyRef = React.useRef(false);
-  const pasteFallbackPendingRef = React.useRef(false);
-  const pasteFallbackTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inFlightHttpInputRef = React.useRef<Promise<void> | null>(null);
-  const frameSrcRef = React.useRef<string>("");
-  const pendingFrameSrcRef = React.useRef<string | null>(null);
-  const framePaintRafRef = React.useRef<number | null>(null);
-  const frameDimsRef = React.useRef<StreamFrameDims | null>(null);
-  const measuredViewportRef = React.useRef<BrowserViewportConfig | null>(null);
-  const appliedViewportRef = React.useRef<string>("");
-  const lastMouseMoveAtRef = React.useRef(0);
-  const pendingMoveRef = React.useRef<{
-    x: number;
-    y: number;
-    modifiers: number;
-    buttons: number;
-    button: "left" | "middle" | "right" | "none";
-  } | null>(null);
-  const moveRafRef = React.useRef<number | null>(null);
-  const activeMouseButtonRef = React.useRef<number | null>(null);
-  const windowDragCleanupRef = React.useRef<(() => void) | null>(null);
-  const pendingWheelRef = React.useRef<{
-    clientX: number;
-    clientY: number;
-    deltaX: number;
-    deltaY: number;
-    modifiers: number;
-  } | null>(null);
-  const wheelRafRef = React.useRef<number | null>(null);
-  const lastWheelSentAtRef = React.useRef(0);
-  const sessionIdRef = React.useRef<string | null>(null);
+    const sessionIdRef = React.useRef<string | null>(null);
   React.useEffect(() => {
     sessionIdRef.current = session?.id ?? null;
   }, [session?.id]);
@@ -515,41 +295,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     setConsoleFeed((list) => [...list.slice(-199), line]);
   }, []);
 
-  const clearFrameBuffers = React.useCallback(() => {
-    decodeTicketRef.current += 1;
-    paintedTicketRef.current = decodeTicketRef.current;
-    if (pendingBitmapRef.current) {
-      try {
-        pendingBitmapRef.current.bitmap.close();
-      } catch {
-        /* ignore */
-      }
-      pendingBitmapRef.current = null;
-    }
-    pendingDecodeRef.current = null;
-    frameDimsRef.current = null;
-    frameSrcRef.current = "";
-    pendingFrameSrcRef.current = null;
-    if (framePaintRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(framePaintRafRef.current);
-      framePaintRafRef.current = null;
-    }
-    if (canvasRef.current) {
-      const ctx =
-        canvasCtxElRef.current === canvasRef.current && canvasCtxRef.current
-          ? canvasCtxRef.current
-          : canvasRef.current.getContext("2d");
-      ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-    }
-    canvasCtxRef.current = null;
-    canvasCtxElRef.current = null;
-    lastImageRenderingRef.current = null;
-    if (imgRef.current) {
-      imgRef.current.removeAttribute("src");
-    }
-  }, []);
-
-  // Reset all per-tab refs & state cleanly if normalizedSessionKey switches on a live instance
+    // Reset all per-tab refs & state cleanly if normalizedSessionKey switches on a live instance
   React.useEffect(() => {
     if (prevSessionKeyPropRef.current === normalizedSessionKey) return;
     prevSessionKeyPropRef.current = normalizedSessionKey;
@@ -557,37 +303,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     liveSeqRef.current = 0;
     liveAppliedAtRef.current = 0;
     liveNullStreakRef.current = 0;
-    appliedViewportRef.current = "";
     autoOpenedInitialRef.current = null;
     prevPolledRef.current = null;
-    pendingCursorRef.current = null;
-    cursorOverlayRef.current?.reset();
-    clearFrameBuffers();
-    if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(moveRafRef.current);
-      moveRafRef.current = null;
-    }
-    if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(wheelRafRef.current);
-      wheelRafRef.current = null;
-    }
-    if (pasteFallbackTimerRef.current !== null) {
-      clearTimeout(pasteFallbackTimerRef.current);
-      pasteFallbackTimerRef.current = null;
-    }
-    windowDragCleanupRef.current?.();
-    windowDragCleanupRef.current = null;
-    activeMouseButtonRef.current = null;
-    pendingMoveRef.current = null;
-    pendingWheelRef.current = null;
-    suppressedPasteKeyRef.current = false;
-    pasteFallbackPendingRef.current = false;
     setSession(null);
-    setFrameDims(null);
-    setStreamConnected(false);
-    setStreamError(null);
     setActionError(null);
-    setRemoteCursor("default");
     setConsoleFeed([]);
     setSelectedRef(null);
     setBusyRef(null);
@@ -599,263 +318,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     setDownloadsOpen(false);
     setActivityOpen(false);
     setShotOpen(false);
-    isComposingRef.current = false;
     lastConsoleEntryRef.current = null;
-  }, [normalizedSessionKey, initialUrl, clearFrameBuffers]);
-
-  const sendFrameAck = React.useCallback((seq?: number) => {
-    if (seq !== undefined && streamWsRef.current?.readyState === WebSocket.OPEN) {
-      try {
-        streamWsRef.current.send(JSON.stringify({ type: "ack", seq }));
-      } catch {
-        /* ignore ack send failure */
-      }
-    }
-  }, []);
-
-  const paintBitmapPending = React.useCallback((fallbackTicket?: number) => {
-    const canvas = canvasRef.current;
-    const pending = pendingBitmapRef.current;
-    if (!canvas || !pending) return false;
-    pendingBitmapRef.current = null;
-    if (canvas.width !== pending.bitmap.width) {
-      canvas.width = pending.bitmap.width;
-    }
-    if (canvas.height !== pending.bitmap.height) {
-      canvas.height = pending.bitmap.height;
-    }
-    const dpr = getNormalizedDevicePixelRatio();
-    // Derive the CSS box from cached metrics instead of reading layout on every
-    // painted frame — a forced sync layout at 144 Hz stalls scroll smoothness.
-    const cssBox = computeFittedViewportDimensions(
-      frameDimsRef.current ?? {
-        deviceWidth: pending.deviceWidth,
-        deviceHeight: pending.deviceHeight,
-        pixelWidth: pending.bitmap.width,
-        pixelHeight: pending.bitmap.height,
-      },
-      outerSizeRef.current,
-      dpr,
-    );
-    const oneToOne = isCanvasOneToOne(pending.bitmap, cssBox, dpr);
-    const nextRendering = oneToOne ? "pixelated" : "auto";
-    if (lastImageRenderingRef.current !== nextRendering) {
-      lastImageRenderingRef.current = nextRendering;
-      canvas.style.imageRendering = nextRendering;
-    }
-    if (canvasCtxElRef.current !== canvas || !canvasCtxRef.current) {
-      canvasCtxElRef.current = canvas;
-      canvasCtxRef.current = canvas.getContext("2d", { alpha: false });
-    }
-    const ctx = canvasCtxRef.current;
-    if (ctx) {
-      ctx.imageSmoothingEnabled = !oneToOne;
-      if (!oneToOne) {
-        ctx.imageSmoothingQuality = "high";
-      }
-      ctx.drawImage(pending.bitmap, 0, 0);
-    }
-    const resolvedTicket = pending.ticket ?? fallbackTicket;
-    if (resolvedTicket !== undefined) {
-      paintedTicketRef.current = Math.max(paintedTicketRef.current, resolvedTicket);
-    }
-    try {
-      pending.bitmap.close();
-    } catch {
-      /* ignore */
-    }
-    return true;
-  }, []);
-
-  const pumpBitmapDecode = React.useCallback(() => {
-    if (decodeInFlightRef.current) return;
-    const job = pendingDecodeRef.current;
-    if (!job) return;
-    pendingDecodeRef.current = null;
-    decodeInFlightRef.current = true;
-    const { blob, ticket, seq, deviceWidth, deviceHeight, fallbackDataUrl } = job;
-    void createImageBitmap(blob)
-      .then((bitmap) => {
-        if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
-          bitmap.close();
-          // Still ack so the relay does not stall if a newer frame superseded this one.
-          sendFrameAck(seq);
-          return;
-        }
-        const latestDims = frameDimsRef.current;
-        if (
-          !latestDims ||
-          latestDims.deviceWidth !== deviceWidth ||
-          latestDims.deviceHeight !== deviceHeight ||
-          latestDims.pixelWidth !== bitmap.width ||
-          latestDims.pixelHeight !== bitmap.height
-        ) {
-          const nextDims: StreamFrameDims = {
-            deviceWidth,
-            deviceHeight,
-            pixelWidth: bitmap.width,
-            pixelHeight: bitmap.height,
-          };
-          frameDimsRef.current = nextDims;
-          setFrameDims(nextDims);
-        }
-        if (pendingBitmapRef.current) {
-          try {
-            pendingBitmapRef.current.bitmap.close();
-          } catch {
-            /* ignore */
-          }
-        }
-        pendingBitmapRef.current = { bitmap, ticket, seq, deviceWidth, deviceHeight };
-        // Ack as soon as decode finishes so the next frame pipelines in parallel with VSync paint.
-        sendFrameAck(seq);
-        if (framePaintRafRef.current !== null) return;
-        const flushCanvasPaint = () => {
-          framePaintRafRef.current = null;
-          // If <canvas> isn't mounted yet (first frame), useLayoutEffect([frameDims]) paints it.
-          paintBitmapPending(ticket);
-        };
-        if (typeof requestAnimationFrame === "function") {
-          framePaintRafRef.current = requestAnimationFrame(flushCanvasPaint);
-        } else {
-          flushCanvasPaint();
-        }
-      })
-      .catch(() => {
-        sendFrameAck(seq);
-        if (ticket < paintedTicketRef.current) return;
-        if (fallbackDataUrl && imgRef.current) {
-          const nextSrc = fallbackDataUrl();
-          frameSrcRef.current = nextSrc;
-          pendingFrameSrcRef.current = nextSrc;
-          if (imgRef.current.src !== nextSrc) {
-            imgRef.current.src = nextSrc;
-          }
-          return;
-        }
-        // Bitmap-canvas mode has no <img> fallback: surface the failure
-        // instead of silently painting nothing on a "connected" stream.
-        if (fallbackDataUrl) {
-          setStreamError("Live preview frame failed to decode.");
-        }
-      })
-      .finally(() => {
-        decodeInFlightRef.current = false;
-        pumpDecodeRef.current();
-      });
-  }, [paintBitmapPending, sendFrameAck]);
-
-  React.useEffect(() => {
-    pumpDecodeRef.current = pumpBitmapDecode;
-  }, [pumpBitmapDecode]);
-
-  const scheduleBitmapBlobPaint = React.useCallback(
-    (
-      blob: Blob,
-      deviceWidth: number,
-      deviceHeight: number,
-      seq?: number,
-      fallbackDataUrl?: () => string,
-    ) => {
-      const curDims = frameDimsRef.current;
-      if (!curDims || curDims.deviceWidth !== deviceWidth || curDims.deviceHeight !== deviceHeight) {
-        const nextDims: StreamFrameDims = {
-          deviceWidth,
-          deviceHeight,
-          ...(curDims?.pixelWidth ? { pixelWidth: curDims.pixelWidth } : {}),
-          ...(curDims?.pixelHeight ? { pixelHeight: curDims.pixelHeight } : {}),
-        };
-        frameDimsRef.current = nextDims;
-        setFrameDims(nextDims);
-      }
-
-      const ticket = ++decodeTicketRef.current;
-      // A still-queued frame superseded before decode starts never decodes.
-      const superseded = pendingDecodeRef.current;
-      if (superseded && superseded.seq !== undefined) sendFrameAck(superseded.seq);
-      pendingDecodeRef.current = { blob, ticket, seq, deviceWidth, deviceHeight, fallbackDataUrl };
-      pumpDecodeRef.current();
-    },
-    [sendFrameAck],
-  );
-
-  const scheduleFramePaint = React.useCallback(
-    (b64Data: string, deviceWidth: number, deviceHeight: number, seq?: number) => {
-      const mime = sniffFrameMime(b64Data);
-      if (canUseBitmapCanvas()) {
-        scheduleBitmapBlobPaint(
-          base64ToBlob(b64Data, mime),
-          deviceWidth,
-          deviceHeight,
-          seq,
-          () => `data:${mime};base64,${b64Data}`,
-        );
-        return;
-      }
-
-      const nextSrc = `data:${mime};base64,${b64Data}`;
-      frameSrcRef.current = nextSrc;
-      const curDims = frameDimsRef.current;
-      if (!curDims || curDims.deviceWidth !== deviceWidth || curDims.deviceHeight !== deviceHeight) {
-        const nextDims: StreamFrameDims = {
-          deviceWidth,
-          deviceHeight,
-          ...(curDims?.pixelWidth ? { pixelWidth: curDims.pixelWidth } : {}),
-          ...(curDims?.pixelHeight ? { pixelHeight: curDims.pixelHeight } : {}),
-        };
-        frameDimsRef.current = nextDims;
-        setFrameDims(nextDims);
-      }
-      pendingFrameSrcRef.current = nextSrc;
-      if (framePaintRafRef.current !== null) return;
-      const flushPaint = () => {
-        framePaintRafRef.current = null;
-        const src = pendingFrameSrcRef.current;
-        pendingFrameSrcRef.current = null;
-        if (src && imgRef.current && imgRef.current.src !== src) {
-          imgRef.current.src = src;
-        }
-      };
-      if (typeof requestAnimationFrame === "function") {
-        framePaintRafRef.current = requestAnimationFrame(flushPaint);
-      } else {
-        flushPaint();
-      }
-    },
-    [scheduleBitmapBlobPaint],
-  );
-
-  React.useLayoutEffect(() => {
-    if (pendingCursorRef.current && cursorOverlayRef.current) {
-      cursorOverlayRef.current.pushCursor(pendingCursorRef.current);
-      pendingCursorRef.current = null;
-    }
-    if (canUseBitmapCanvas()) {
-      paintBitmapPending(decodeTicketRef.current);
-      return;
-    }
-    if (frameDims && imgRef.current && frameSrcRef.current && imgRef.current.src !== frameSrcRef.current) {
-      imgRef.current.src = frameSrcRef.current;
-    }
-  }, [frameDims, paintBitmapPending]);
-
-  React.useEffect(() => {
-    return () => {
-      clearFrameBuffers();
-      if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(moveRafRef.current);
-        moveRafRef.current = null;
-      }
-      if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(wheelRafRef.current);
-        wheelRafRef.current = null;
-      }
-      if (pasteFallbackTimerRef.current !== null) {
-        clearTimeout(pasteFallbackTimerRef.current);
-      }
-      windowDragCleanupRef.current?.();
-    };
-  }, [clearFrameBuffers]);
+  }, [normalizedSessionKey, initialUrl]);
 
   const sessionQuery = useQuery({
     queryKey: sessionKeySet.session,
@@ -928,41 +392,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
               downloadsDir?: string;
               file?: BrowserDownloadItem;
               entry?: unknown;
-              action?: AgentCursorAction;
-              x?: number;
-              y?: number;
-              width?: number;
-              height?: number;
-              deltaX?: number;
-              deltaY?: number;
-              direction?: ScrollDirection;
-              label?: string;
-              ts?: number;
             };
             if (payload.type === "activity") {
               return;
             }
             if (!matchesSessionScope(payload.sessionKey, normalizedSessionKey)) {
-              return;
-            }
-            if (payload.type === "cursor" && payload.action && typeof payload.x === "number" && typeof payload.y === "number") {
-              const nextCursor: AgentCursorState = {
-                action: payload.action,
-                x: payload.x,
-                y: payload.y,
-                width: payload.width,
-                height: payload.height,
-                deltaX: payload.deltaX,
-                deltaY: payload.deltaY,
-                direction: payload.direction,
-                label: payload.label,
-                ts: typeof payload.ts === "number" ? payload.ts : Date.now(),
-              };
-              if (cursorOverlayRef.current) {
-                cursorOverlayRef.current.pushCursor(nextCursor);
-              } else {
-                pendingCursorRef.current = nextCursor;
-              }
               return;
             }
             if (payload.type === "download" && payload.file) {
@@ -1004,12 +438,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             if (payload.closed) {
               liveIdRef.current = null;
               liveSeqRef.current = 0;
-              frameDimsRef.current = null;
-              frameSrcRef.current = "";
-              pendingCursorRef.current = null;
-              cursorOverlayRef.current?.reset();
               setSession(null);
-              setFrameDims(null);
               if (!urlInputFocusedRef.current) setUrlInput("");
               void queryClient.invalidateQueries({ queryKey: sessionKeySet.session });
               return;
@@ -1062,255 +491,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     );
     return unsub;
   }, [queryClient, inspectorOpen, inspectorTab, normalizedSessionKey, sessionKeySet, appendConsoleEntry]);
-
-  // Connect to live CDP frame stream while a browser session is active.
-  // Single transport per run: loopback clients use the direct binary
-  // WebSocket (bounded reconnect); remote clients use EventSource SSE.
-  React.useEffect(() => {
-    if (nativeSupported) {
-      clearFrameBuffers();
-      setFrameDims(null);
-      setStreamConnected(false);
-      setStreamError(null);
-      return;
-    }
-    setStreamConnected(false);
-    setStreamError(null);
-    if (!session?.id) {
-      clearFrameBuffers();
-      setFrameDims(null);
-      setStreamConnected(false);
-      setStreamError(null);
-      setRemoteCursor("default");
-      return;
-    }
-
-    let cancelled = false;
-    let es: EventSource | null = null;
-    let ws: WebSocket | null = null;
-    let wsRetryTimer: ReturnType<typeof setTimeout> | null = null;
-    let wsRetryCount = 0;
-    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-    // One transport per effect run, decided once: loopback clients use the
-    // direct binary WebSocket (with bounded reconnect); remote clients use
-    // SSE (which reconnects natively). No cross-fallback mid-stream.
-    const useDirectWs = isLoopbackClientHost();
-
-    const handleStreamPayload = (raw: string) => {
-      try {
-        const msg = JSON.parse(raw) as {
-          type?: string;
-          seq?: number;
-          data?: string;
-          metadata?: { deviceWidth?: number; deviceHeight?: number; deviceScaleFactor?: number };
-          url?: string;
-          streaming?: boolean;
-          message?: string;
-          entry?: unknown;
-          cursor?: unknown;
-          text?: string;
-        };
-        if (msg.type === "frame" && msg.data) {
-          setStreamError(null);
-          scheduleFramePaint(
-            msg.data,
-            msg.metadata?.deviceWidth || 1280,
-            msg.metadata?.deviceHeight || 720,
-            typeof msg.seq === "number" ? msg.seq : undefined,
-          );
-        } else if (msg.type === "url" && msg.url) {
-          const nextUrl = msg.url;
-          setSession((cur) => (cur ? { ...cur, url: nextUrl } : cur));
-          if (!urlInputFocusedRef.current) setUrlInput(nextUrl);
-        } else if (msg.type === "cursor_style") {
-          setRemoteCursor(sanitizeRemoteCursor(msg.cursor));
-        } else if (
-          (msg.type === "clipboard_copy" || msg.type === "clipboard") &&
-          typeof msg.text === "string" &&
-          msg.text.length > 0
-        ) {
-          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(msg.text).catch(() => {});
-          }
-        } else if (msg.type === "dialog") {
-          appendConsoleEntry("stream", msg);
-        } else if (msg.type === "console" && msg.entry !== undefined) {
-          appendConsoleEntry("stream", msg.entry);
-        } else if (msg.type === "error" && msg.message) {
-          setStreamError(msg.message);
-        }
-      } catch {
-        /* ignore */
-      }
-    };
-
-    const closeEventSource = () => {
-      if (es) {
-        try {
-          es.close();
-        } catch {
-          /* ignore */
-        }
-        es = null;
-      }
-    };
-
-    const startEventSource = () => {
-      if (cancelled || es) return;
-      const streamUrl = normalizedSessionKey
-        ? `/api/browser/stream?sessionKey=${encodeURIComponent(normalizedSessionKey)}`
-        : "/api/browser/stream";
-      try {
-        es = openStreamEventSource(streamUrl);
-        es.onopen = () => {
-          setStreamConnected(true);
-          setStreamError(null);
-        };
-        es.onmessage = (ev) => handleStreamPayload(ev.data);
-        es.onerror = () => {
-          setStreamConnected(false);
-        };
-      } catch {
-        setStreamConnected(false);
-        setStreamError("Live stream unavailable.");
-      }
-    };
-
-    const scheduleWsReconnect = () => {
-      if (cancelled || wsRetryTimer) return;
-      if (wsRetryCount >= 3) {
-        setStreamError("Live browser stream is unavailable.");
-        return;
-      }
-      const delay = 3000 * 2 ** wsRetryCount;
-      wsRetryCount += 1;
-      wsRetryTimer = setTimeout(() => {
-        wsRetryTimer = null;
-        if (!cancelled && (!streamWsRef.current || streamWsRef.current.readyState !== WebSocket.OPEN)) {
-          void startDirectWebSocket();
-        }
-      }, delay);
-    };
-
-    const startDirectWebSocket = async () => {
-      try {
-        const infoUrl = normalizedSessionKey
-          ? `/api/browser/stream?mode=info&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
-          : "/api/browser/stream?mode=info";
-        const res = await fetch(infoUrl, {
-          signal: ac?.signal,
-          credentials: "include",
-          cache: "no-store",
-        });
-        if (cancelled) return;
-        if (!res.ok) {
-          if (res.status >= 500 || res.status === 404) {
-            scheduleWsReconnect();
-          } else {
-            setStreamError(`Live stream unavailable (HTTP ${res.status}).`);
-          }
-          return;
-        }
-        const payload = (await res.json()) as { wsUrl?: string };
-        const wsUrl = typeof payload?.wsUrl === "string" ? payload.wsUrl : null;
-        if (!isLoopbackWsUrl(wsUrl)) {
-          scheduleWsReconnect();
-          return;
-        }
-        if (cancelled) return;
-        let wsOpened = false;
-        const socket = new WebSocket(wsUrl);
-        if (canUseBitmapCanvas()) {
-          socket.binaryType = "arraybuffer";
-        }
-        ws = socket;
-        const connectTimeout = setTimeout(() => {
-          if (!wsOpened && !cancelled) {
-            try {
-              socket.close();
-            } catch {
-              /* ignore */
-            }
-            scheduleWsReconnect();
-          }
-        }, 2500);
-        socket.onopen = () => {
-          clearTimeout(connectTimeout);
-          if (cancelled) {
-            socket.close();
-            return;
-          }
-          wsOpened = true;
-          wsRetryCount = 0;
-          streamWsRef.current = socket;
-          if (canUseBitmapCanvas()) {
-            try {
-              socket.send(JSON.stringify({ type: "config", binaryFrames: true }));
-            } catch {
-              /* ignore */
-            }
-          }
-          setStreamConnected(true);
-          setStreamError(null);
-        };
-        socket.onmessage = (ev) => {
-          if (ev.data instanceof ArrayBuffer) {
-            const decoded = decodeBinaryFrameBuffer(ev.data);
-            if (!decoded) return;
-            setStreamError(null);
-            scheduleBitmapBlobPaint(
-              decoded.blob,
-              decoded.deviceWidth,
-              decoded.deviceHeight,
-              decoded.seq,
-            );
-            return;
-          }
-          if (typeof ev.data === "string") handleStreamPayload(ev.data);
-        };
-        socket.onerror = () => {
-          clearTimeout(connectTimeout);
-          if (streamWsRef.current === socket) streamWsRef.current = null;
-          if (!cancelled) {
-            scheduleWsReconnect();
-          }
-        };
-        socket.onclose = () => {
-          clearTimeout(connectTimeout);
-          if (streamWsRef.current === socket) streamWsRef.current = null;
-          if (!cancelled) {
-            setStreamConnected(false);
-            scheduleWsReconnect();
-          }
-        };
-      } catch {
-        if (!cancelled) {
-          scheduleWsReconnect();
-        }
-      }
-    };
-
-    if (useDirectWs) {
-      void startDirectWebSocket();
-    } else {
-      startEventSource();
-    }
-
-    return () => {
-      cancelled = true;
-      ac?.abort();
-      if (wsRetryTimer) clearTimeout(wsRetryTimer);
-      if (ws) {
-        if (streamWsRef.current === ws) streamWsRef.current = null;
-        try {
-          ws.close();
-        } catch {
-          /* ignore */
-        }
-      }
-      closeEventSource();
-    };
-  }, [session?.id, normalizedSessionKey, streamRetryNonce, scheduleFramePaint, scheduleBitmapBlobPaint, appendConsoleEntry, clearFrameBuffers, nativeSupported]);
 
   // Resolve native-pane support once (Tauri + WebView2 CDP room).
   React.useEffect(() => {
@@ -1489,7 +669,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       if (!label || !nativeReadyRef.current) return;
       const rect = outer.getBoundingClientRect();
       const visible = Boolean(sessionIdRef.current) && !overlayOpenRef.current;
-      const bounds = computeNativeBounds(rect, window.devicePixelRatio || 1, visible);
+      const bounds = computeNativeBounds(
+        rect,
+        nativeScaleFactorRef.current ?? window.devicePixelRatio ?? 1,
+        visible,
+      );
       const sig = `${bounds.x},${bounds.y},${bounds.w},${bounds.h},${bounds.visible}`;
       if (sig === lastSig) return;
       lastSig = sig;
@@ -1513,11 +697,21 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     const ro = new ResizeObserver(sync);
     ro.observe(outer);
     window.addEventListener("resize", sync);
+    const refreshScaleFactor = () => {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().scaleFactor())
+        .then((sf) => {
+          if (Number.isFinite(sf) && sf > 0) nativeScaleFactorRef.current = sf;
+          sync();
+        })
+        .catch(() => {});
+    };
+    refreshScaleFactor();
     const dprMql =
       typeof window.matchMedia === "function"
         ? window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
         : null;
-    const onDprChange = () => sync();
+    const onDprChange = () => refreshScaleFactor();
     dprMql?.addEventListener?.("change", onDprChange);
     sync();
     return () => {
@@ -1527,77 +721,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       dprMql?.removeEventListener?.("change", onDprChange);
     };
   }, [nativeSupported, session?.id]);
-
-  // Dynamic HiDPI viewport resize sync matching actual panel dimensions & DPR 1:1
-  React.useEffect(() => {
-    if (nativeSupported) return;
-    const outer = viewportOuterRef.current;
-    if (!outer || typeof ResizeObserver === "undefined") return;
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let dprMql: MediaQueryList | null = null;
-
-    const measureAndSync = () => {
-      const outerRect = outer.getBoundingClientRect();
-      const outerW = Math.floor(outerRect.width);
-      const outerH = Math.floor(outerRect.height);
-      setOuterSize((prev) => {
-        const next =
-          outerW <= 0 || outerH <= 0
-            ? null
-            : prev && prev.width === outerW && prev.height === outerH
-              ? prev
-              : { width: outerW, height: outerH };
-        outerSizeRef.current = next;
-        return next;
-      });
-      if (outerRect.width < 50 || outerRect.height < 50) return;
-      const dpr = getNormalizedDevicePixelRatio();
-      const snapped = snapViewportForDpr(outerRect.width, outerRect.height, dpr);
-      const { width, height, deviceScaleFactor = 1 } = snapped;
-      measuredViewportRef.current = snapped;
-      if (!session?.id) return;
-      const nextKey = `${width}x${height}x${deviceScaleFactor}`;
-      if (appliedViewportRef.current === nextKey) return;
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        appliedViewportRef.current = nextKey;
-        void setBrowserViewport(snapped, normalizedSessionKey).catch(() => {
-          if (appliedViewportRef.current === nextKey) {
-            appliedViewportRef.current = "";
-          }
-        });
-      }, 60);
-    };
-
-    const watchDpr = () => {
-      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-      dprMql?.removeEventListener?.("change", onDprChange);
-      const dpr = window.devicePixelRatio || 1;
-      dprMql = window.matchMedia(`(resolution: ${dpr}dppx)`);
-      dprMql.addEventListener?.("change", onDprChange);
-    };
-
-    const onDprChange = () => {
-      measureAndSync();
-      watchDpr();
-    };
-
-    measureAndSync();
-    watchDpr();
-    const ro = new ResizeObserver(measureAndSync);
-    ro.observe(outer);
-    if (typeof window !== "undefined") {
-      window.addEventListener("resize", measureAndSync);
-    }
-    return () => {
-      ro.disconnect();
-      dprMql?.removeEventListener?.("change", onDprChange);
-      if (typeof window !== "undefined") {
-        window.removeEventListener("resize", measureAndSync);
-      }
-      if (debounceTimer) clearTimeout(debounceTimer);
-    };
-  }, [session?.id, normalizedSessionKey, nativeSupported]);
 
   // Reconcile polled session truth
   const polledSession = sessionQuery.data?.session ?? null;
@@ -1633,12 +756,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       liveIdRef.current = null;
       liveSeqRef.current = 0;
       liveNullStreakRef.current = 0;
-      frameDimsRef.current = null;
-      frameSrcRef.current = "";
-      pendingCursorRef.current = null;
-      cursorOverlayRef.current?.reset();
       setSession(null);
-      setFrameDims(null);
       setSelectedRef(null);
       setBusyRef(null);
       setTextDraft("");
@@ -1648,164 +766,16 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     }
   }, [polledSession, sessionFetchedAt, queryClient, sessionKeySet]);
 
-  const projectCoords = React.useCallback((clientX: number, clientY: number) => {
-    const frame = frameDimsRef.current;
-    const w = frame?.deviceWidth || 1280;
-    const h = frame?.deviceHeight || 720;
-    const target = canvasRef.current ?? imgRef.current ?? viewportRef.current;
-    if (!target) return { x: 0, y: 0 };
-    return projectClientPointToDevice(
-      clientX,
-      clientY,
-      target.getBoundingClientRect(),
-      { deviceWidth: w, deviceHeight: h },
-    );
-  }, []);
-
-  const dispatchLiveInput = React.useCallback(
-    (payload: Parameters<typeof sendBrowserInput>[0]) => {
-      const ws = streamWsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify(payload));
-          return;
-        } catch {
-          /* fall through to HTTP */
-        }
-      }
-      if (payload.type === "input_mouse") {
-        void sendBrowserInput(payload, normalizedSessionKey).catch(() => {});
-        return;
-      }
-      const prev = inFlightHttpInputRef.current;
-      let nextPromise: Promise<void>;
-      if (!prev) {
-        // Dispatch immediately so idle keyboard inputs fire synchronously with zero queueing delay.
-        nextPromise = sendBrowserInput(payload, normalizedSessionKey).catch(() => {});
-      } else {
-        nextPromise = prev
-          .then(() => sendBrowserInput(payload, normalizedSessionKey))
-          .catch(() => {});
-      }
-      inFlightHttpInputRef.current = nextPromise;
-      void nextPromise.finally(() => {
-        if (inFlightHttpInputRef.current === nextPromise) {
-          inFlightHttpInputRef.current = null;
-        }
-      });
-    },
-    [normalizedSessionKey],
-  );
-
-  const hasLiveFrame = Boolean(frameDims);
-  React.useEffect(() => {
-    const el = viewportRef.current;
-    if (!el || !session || !hasLiveFrame || activeAgentBusy) return;
-    const flushWheel = () => {
-      wheelRafRef.current = null;
-      const next = pendingWheelRef.current;
-      pendingWheelRef.current = null;
-      if (!next) return;
-      const { x, y } = projectCoords(next.clientX, next.clientY);
-      lastWheelSentAtRef.current = performance.now();
-      dispatchLiveInput({
-        type: "input_mouse",
-        eventType: "mouseWheel",
-        x,
-        y,
-        deltaX: next.deltaX,
-        deltaY: next.deltaY,
-        modifiers: next.modifiers,
-      });
-    };
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (activeAgentBusy) return;
-      const pageH = frameDimsRef.current?.deviceHeight || 800;
-      const norm = normalizeWheelDelta(e.deltaX, e.deltaY, e.deltaMode, pageH);
-      const modifiers = getKeyboardModifiers(e);
-      const now = performance.now();
-      const hasPendingRaf = wheelRafRef.current !== null;
-      const hasDirectWs = streamWsRef.current?.readyState === WebSocket.OPEN;
-      // Dispatch the leading wheel event immediately when idle; coalesce any
-      // intra-frame burst into a single rAF dispatch (no artificial 32ms cap on WS).
-      const minGapMs = hasDirectWs ? 14 : 24;
-      if (hasPendingRaf || now - lastWheelSentAtRef.current < minGapMs) {
-        const prev = pendingWheelRef.current;
-        pendingWheelRef.current = {
-          clientX: e.clientX,
-          clientY: e.clientY,
-          deltaX: Number(((prev?.deltaX ?? 0) + norm.deltaX).toFixed(2)),
-          deltaY: Number(((prev?.deltaY ?? 0) + norm.deltaY).toFixed(2)),
-          modifiers,
-        };
-        if (!hasPendingRaf) {
-          if (typeof requestAnimationFrame === "function") {
-            wheelRafRef.current = requestAnimationFrame(flushWheel);
-          } else {
-            flushWheel();
-          }
-        }
-        return;
-      }
-      lastWheelSentAtRef.current = now;
-      const { x, y } = projectCoords(e.clientX, e.clientY);
-      dispatchLiveInput({
-        type: "input_mouse",
-        eventType: "mouseWheel",
-        x,
-        y,
-        deltaX: norm.deltaX,
-        deltaY: norm.deltaY,
-        modifiers,
-      });
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => {
-      el.removeEventListener("wheel", onWheel);
-      if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(wheelRafRef.current);
-        wheelRafRef.current = null;
-      }
-      pendingWheelRef.current = null;
-    };
-  }, [activeAgentBusy, session, hasLiveFrame, projectCoords, dispatchLiveInput]);
-
-  React.useEffect(() => {
-    if (!activeAgentBusy) return;
-    windowDragCleanupRef.current?.();
-    windowDragCleanupRef.current = null;
-    activeMouseButtonRef.current = null;
-    pendingMoveRef.current = null;
-    if (document.activeElement === viewportRef.current) {
-      viewportRef.current?.blur();
-    }
-  }, [activeAgentBusy]);
-
-  // Mutations
+    // Mutations
   const openMut = useMutation({
     mutationFn: (url: string) =>
-      openBrowser(
-        url,
-        undefined,
-        normalizedSessionKey || measuredViewportRef.current
-          ? {
-              ...(normalizedSessionKey ? { sessionKey: normalizedSessionKey } : {}),
-              ...(measuredViewportRef.current ? { viewport: measuredViewportRef.current } : {}),
-            }
-          : undefined,
-      ),
+      openBrowser(url, undefined, normalizedSessionKey ? { sessionKey: normalizedSessionKey } : undefined),
     onMutate: () => setActionError(null),
     onSuccess: (data) => {
       liveIdRef.current = data.session.id;
       liveSeqRef.current = data.session.seq ?? 0;
       liveAppliedAtRef.current = Date.now();
       liveNullStreakRef.current = 0;
-      if (measuredViewportRef.current) {
-        const { width, height, deviceScaleFactor = 1 } = measuredViewportRef.current;
-        appliedViewportRef.current = `${width}x${height}x${deviceScaleFactor}`;
-      }
       void queryClient.cancelQueries({ queryKey: sessionKeySet.session });
       setSession(data.session);
       setUrlInput(data.session.url);
@@ -1835,18 +805,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   }, [initialUrl, session, sessionQuery.isLoading, triggerOpenBrowser]);
 
   const focusViewportSoon = React.useCallback(() => {
-    if (nativeModeRef.current) {
-      if (!nativeReadyRef.current) return;
+    if (nativeModeRef.current && nativeReadyRef.current) {
       const label = nativeLabelRef.current;
       if (label) void focusNativeWebview(label);
-      return;
     }
-    if (frameDimsRef.current && viewportRef.current) {
-      shouldAutoFocusViewportRef.current = false;
-      viewportRef.current.focus({ preventScroll: true });
-      return;
-    }
-    shouldAutoFocusViewportRef.current = true;
   }, []);
 
   const onNavSuccess = React.useCallback(
@@ -1891,12 +853,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       liveIdRef.current = null;
       liveSeqRef.current = 0;
       liveNullStreakRef.current = 0;
-      frameDimsRef.current = null;
-      frameSrcRef.current = "";
-      pendingCursorRef.current = null;
-      cursorOverlayRef.current?.reset();
       setSession(null);
-      setFrameDims(null);
       setUrlInput("");
       setSelectedRef(null);
       setBusyRef(null);
@@ -1975,14 +932,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     onError: reportError,
   });
 
-  const shouldAutoFocusViewportRef = React.useRef(false);
-
-  React.useEffect(() => {
-    if (hasLiveFrame && shouldAutoFocusViewportRef.current && viewportRef.current) {
-      shouldAutoFocusViewportRef.current = false;
-      viewportRef.current.focus({ preventScroll: true });
-    }
-  }, [hasLiveFrame]);
 
   const handleGo = () => {
     if (activeAgentBusy) return;
@@ -2003,293 +952,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     focusViewportSoon();
     setUrlInput(normalized);
     void openMut.mutate(normalized);
-  };
-
-  const flushPendingMouseMove = React.useCallback(() => {
-    if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(moveRafRef.current);
-      moveRafRef.current = null;
-    }
-    const next = pendingMoveRef.current;
-    pendingMoveRef.current = null;
-    if (!next) return;
-    lastMouseMoveAtRef.current = performance.now();
-    dispatchLiveInput({
-      type: "input_mouse",
-      eventType: "mouseMoved",
-      x: next.x,
-      y: next.y,
-      button: next.button,
-      buttons: next.buttons,
-      modifiers: next.modifiers,
-    });
-  }, [dispatchLiveInput]);
-
-  const queueMouseMove = React.useCallback(
-    (clientX: number, clientY: number, buttons: number, modifiers: number) => {
-      if (!sessionIdRef.current) return;
-      const { x, y } = projectCoords(clientX, clientY);
-      const button: "left" | "middle" | "right" | "none" =
-        buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none";
-      pendingMoveRef.current = { x, y, modifiers, buttons, button };
-      if (moveRafRef.current !== null) return;
-      const flushMove = () => {
-        moveRafRef.current = null;
-        const now = performance.now();
-        const hasDirectWs = streamWsRef.current?.readyState === WebSocket.OPEN;
-        if (!hasDirectWs && now - lastMouseMoveAtRef.current < 24) {
-          if (pendingMoveRef.current && typeof requestAnimationFrame === "function") {
-            moveRafRef.current = requestAnimationFrame(flushMove);
-          }
-          return;
-        }
-        const next = pendingMoveRef.current;
-        pendingMoveRef.current = null;
-        if (!next) return;
-        lastMouseMoveAtRef.current = now;
-        dispatchLiveInput({
-          type: "input_mouse",
-          eventType: "mouseMoved",
-          x: next.x,
-          y: next.y,
-          button: next.button,
-          buttons: next.buttons,
-          modifiers: next.modifiers,
-        });
-      };
-      if (typeof requestAnimationFrame === "function") {
-        moveRafRef.current = requestAnimationFrame(flushMove);
-      } else {
-        flushMove();
-      }
-    },
-    [projectCoords, dispatchLiveInput],
-  );
-
-  const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session || activeAgentBusy || activeMouseButtonRef.current !== null) return;
-    queueMouseMove(e.clientX, e.clientY, e.buttons ?? 0, getKeyboardModifiers(e));
-  };
-
-  const handleViewportMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session || activeAgentBusy) return;
-    viewportRef.current?.focus({ preventScroll: true });
-    e.preventDefault();
-    flushPendingMouseMove();
-    const { x, y } = projectCoords(e.clientX, e.clientY);
-    const button = mapMouseButton(e.button);
-    const buttons = e.buttons ?? (e.button === 0 ? 1 : e.button === 2 ? 2 : e.button === 1 ? 4 : 0);
-    activeMouseButtonRef.current = e.button;
-    windowDragCleanupRef.current?.();
-    if (typeof window !== "undefined") {
-      const onWinMove = (ev: MouseEvent) => {
-        queueMouseMove(ev.clientX, ev.clientY, ev.buttons || buttons, getKeyboardModifiers(ev));
-      };
-      const onWinUp = (ev: MouseEvent) => {
-        if (activeMouseButtonRef.current === null) return;
-        windowDragCleanupRef.current?.();
-        windowDragCleanupRef.current = null;
-        activeMouseButtonRef.current = null;
-        flushPendingMouseMove();
-        const upCoords = projectCoords(ev.clientX, ev.clientY);
-        dispatchLiveInput({
-          type: "input_mouse",
-          eventType: "mouseReleased",
-          x: upCoords.x,
-          y: upCoords.y,
-          button: mapMouseButton(ev.button),
-          buttons: ev.buttons ?? 0,
-          clickCount: ev.detail || 1,
-          modifiers: getKeyboardModifiers(ev),
-        });
-      };
-      window.addEventListener("mousemove", onWinMove, true);
-      window.addEventListener("mouseup", onWinUp, true);
-      windowDragCleanupRef.current = () => {
-        window.removeEventListener("mousemove", onWinMove, true);
-        window.removeEventListener("mouseup", onWinUp, true);
-      };
-    }
-    dispatchLiveInput({
-      type: "input_mouse",
-      eventType: "mousePressed",
-      x,
-      y,
-      button,
-      buttons,
-      clickCount: e.detail || 1,
-      modifiers: getKeyboardModifiers(e),
-    });
-  };
-
-  const handleViewportMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!session || activeAgentBusy) return;
-    if (activeMouseButtonRef.current === null) return;
-    windowDragCleanupRef.current?.();
-    windowDragCleanupRef.current = null;
-    activeMouseButtonRef.current = null;
-    flushPendingMouseMove();
-    const { x, y } = projectCoords(e.clientX, e.clientY);
-    dispatchLiveInput({
-      type: "input_mouse",
-      eventType: "mouseReleased",
-      x,
-      y,
-      button: mapMouseButton(e.button),
-      buttons: e.buttons ?? 0,
-      clickCount: e.detail || 1,
-      modifiers: getKeyboardModifiers(e),
-    });
-  };
-
-  const dispatchPasteText = React.useCallback(
-    (text: string, rawEvent?: Event) => {
-      if (activeAgentBusy || !sessionIdRef.current || !text) return;
-      if (rawEvent) {
-        if (handledPasteEventsRef.current.has(rawEvent)) return;
-        handledPasteEventsRef.current.add(rawEvent);
-      }
-      if (pasteFallbackTimerRef.current !== null) {
-        clearTimeout(pasteFallbackTimerRef.current);
-        pasteFallbackTimerRef.current = null;
-      }
-      pasteFallbackPendingRef.current = false;
-      dispatchLiveInput({ type: "insert_text", text });
-    },
-    [activeAgentBusy, dispatchLiveInput],
-  );
-
-  const forwardViewportKey = React.useCallback(
-    (
-      e: KeyboardEventLike & {
-        preventDefault: () => void;
-        stopPropagation: () => void;
-        nativeEvent?: Event;
-      },
-      eventType: "keyDown" | "keyUp",
-      rawEvent?: Event,
-    ) => {
-      if (activeAgentBusy || !sessionIdRef.current) return;
-      const nativeEvt = rawEvent ?? e.nativeEvent;
-      if (nativeEvt && handledKeyEventsRef.current.has(nativeEvt)) {
-        return;
-      }
-      if (isComposingRef.current || isComposingKeyEvent(e)) {
-        return;
-      }
-      if (eventType === "keyDown" && isBrowserFocusAddressBarShortcut(e)) {
-        if (nativeEvt) handledKeyEventsRef.current.add(nativeEvt);
-        e.preventDefault();
-        e.stopPropagation();
-        urlInputElRef.current?.focus();
-        urlInputElRef.current?.select();
-        return;
-      }
-      if (isGlobalIdeShortcut(e)) {
-        return;
-      }
-      // Allow paste event to handle Cmd/Ctrl+V (and Shift+Insert) cleanly via insert_text,
-      // falling back to navigator.clipboard.readText() if the host WebView suppresses paste on <div>.
-      if (eventType === "keyDown" && isPasteShortcut(e)) {
-        suppressedPasteKeyRef.current = true;
-        pasteFallbackPendingRef.current = true;
-        if (nativeEvt) handledKeyEventsRef.current.add(nativeEvt);
-        if (pasteFallbackTimerRef.current !== null) {
-          clearTimeout(pasteFallbackTimerRef.current);
-        }
-        if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
-          pasteFallbackTimerRef.current = setTimeout(() => {
-            pasteFallbackTimerRef.current = null;
-            if (!pasteFallbackPendingRef.current || !sessionIdRef.current) return;
-            pasteFallbackPendingRef.current = false;
-            void navigator.clipboard
-              .readText()
-              .then((text) => {
-                if (text && sessionIdRef.current) {
-                  dispatchLiveInput({ type: "insert_text", text });
-                }
-              })
-              .catch(() => {});
-          }, 30);
-        }
-        return;
-      }
-      if (
-        eventType === "keyUp" &&
-        suppressedPasteKeyRef.current &&
-        (e.key.toLowerCase() === "v" || e.key === "Insert")
-      ) {
-        suppressedPasteKeyRef.current = false;
-        if (nativeEvt) handledKeyEventsRef.current.add(nativeEvt);
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-      if (eventType === "keyDown") {
-        suppressedPasteKeyRef.current = false;
-      }
-      if (nativeEvt) {
-        handledKeyEventsRef.current.add(nativeEvt);
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      dispatchLiveInput(buildKeyboardInputPayload(e, eventType));
-    },
-    [activeAgentBusy, dispatchLiveInput],
-  );
-
-  // Capture-phase listener when the live viewport holds focus so Backspace,
-  // Delete, Tab, Escape, Arrow keys, and Paste never leak to host IDE/WebView bindings.
-  React.useEffect(() => {
-    if (activeAgentBusy || !session?.id || !hasLiveFrame || typeof window === "undefined") return;
-    const onCaptureKey = (e: KeyboardEvent) => {
-      if (document.activeElement !== viewportRef.current) return;
-      forwardViewportKey(e, e.type === "keydown" ? "keyDown" : "keyUp", e);
-    };
-    const onCapturePaste = (e: ClipboardEvent) => {
-      if (document.activeElement !== viewportRef.current) return;
-      const text = e.clipboardData?.getData("text");
-      if (!text) return;
-      e.preventDefault();
-      e.stopPropagation();
-      dispatchPasteText(text, e);
-    };
-    window.addEventListener("keydown", onCaptureKey, true);
-    window.addEventListener("keyup", onCaptureKey, true);
-    window.addEventListener("paste", onCapturePaste, true);
-    return () => {
-      window.removeEventListener("keydown", onCaptureKey, true);
-      window.removeEventListener("keyup", onCaptureKey, true);
-      window.removeEventListener("paste", onCapturePaste, true);
-    };
-  }, [activeAgentBusy, session?.id, hasLiveFrame, forwardViewportKey, dispatchPasteText]);
-
-  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    forwardViewportKey(e, "keyDown", e.nativeEvent);
-  };
-
-  const handleViewportKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    forwardViewportKey(e, "keyUp", e.nativeEvent);
-  };
-
-  const handleViewportCompositionStart = () => {
-    if (activeAgentBusy) return;
-    isComposingRef.current = true;
-  };
-
-  const handleViewportCompositionEnd = (e: React.CompositionEvent<HTMLDivElement>) => {
-    isComposingRef.current = false;
-    if (activeAgentBusy || !session || !e.data) return;
-    dispatchLiveInput({ type: "insert_text", text: e.data });
-  };
-
-  const handleViewportPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
-    if (activeAgentBusy || !session) return;
-    const text = e.clipboardData.getData("text");
-    if (!text) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dispatchPasteText(text, e.nativeEvent);
   };
 
   const snapshot = (snapshotQuery.data?.snapshot as string | undefined) ?? "";
@@ -2678,129 +1340,43 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 </div>
               )}
             </div>
-          ) : frameDims ? (() => {
-            const dpr = getNormalizedDevicePixelRatio();
-            const fittedViewport = computeFittedViewportDimensions(frameDims, outerSize, dpr);
-            return (
-              <div
-                ref={viewportRef}
-                tabIndex={0}
-                onMouseMove={handleViewportMouseMove}
-                onMouseDown={handleViewportMouseDown}
-                onMouseUp={handleViewportMouseUp}
-                onContextMenu={(e) => e.preventDefault()}
-                onKeyDown={handleViewportKeyDown}
-                onKeyUp={handleViewportKeyUp}
-                onCompositionStart={handleViewportCompositionStart}
-                onCompositionEnd={handleViewportCompositionEnd}
-                onPaste={handleViewportPaste}
-                onFocus={() => setViewportFocused(true)}
-                onBlur={() => {
-                  setViewportFocused(false);
-                  isComposingRef.current = false;
-                  windowDragCleanupRef.current?.();
-                  windowDragCleanupRef.current = null;
-                  activeMouseButtonRef.current = null;
-                }}
-                style={{
-                  width: `${fittedViewport.width}px`,
-                  height: `${fittedViewport.height}px`,
-                  maxWidth: "100%",
-                  maxHeight: "100%",
-                  cursor: remoteCursor,
-                  ...(outerSize ? {} : { aspectRatio: `${frameDims.deviceWidth} / ${frameDims.deviceHeight}` }),
-                }}
-                className={cn(
-                  "relative overflow-hidden overscroll-contain bg-white select-none focus:outline-none transition-shadow duration-150",
-                  viewportFocused && "ring-1 ring-inset ring-brand/30",
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+              <Globe className="size-8 text-muted-foreground" />
+              <p className="max-w-sm text-xs text-muted-foreground">
+                {tOr(
+                  "browser_native_unavailable",
+                  "The live browser pane is available in the desktop app on Windows. Open this page in your system browser instead.",
                 )}
-                aria-label={`Live browser viewport for ${session.url}`}
-              >
-                {canUseBitmapCanvas() ? (
-                  <canvas
-                    ref={canvasRef}
-                    aria-label={session.title || session.url}
-                    style={{ imageRendering: "auto" }}
-                    className="block size-full object-contain pointer-events-none"
-                  />
-                ) : (
-                  <img
-                    ref={imgRef}
-                    width={frameDims.deviceWidth}
-                    height={frameDims.deviceHeight}
-                    alt={session.title || session.url}
-                    style={{ imageRendering: "auto" }}
-                    className="block size-full object-contain pointer-events-none"
-                    draggable={false}
-                  />
-                )}
-                <AgentCursorOverlay
-                  ref={cursorOverlayRef}
-                  deviceDims={frameDims}
-                  renderedDims={fittedViewport}
-                />
-                {activeAgentBusy && (
-                  <div
-                    data-testid="browser-agent-lock"
-                    aria-hidden="true"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onContextMenu={(e) => e.preventDefault()}
-                    className="absolute inset-0 z-30 cursor-wait"
-                  />
-                )}
-                {!streamConnected && (
-                  <div
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onMouseUp={(e) => e.stopPropagation()}
-                    className="absolute bottom-2 end-2 flex items-center gap-1.5 rounded-full bg-background/90 px-2.5 py-0.5 text-[10px] text-muted-foreground border backdrop-blur-xs"
+              </p>
+              <div className="flex items-center gap-2">
+                {(safeHttpHref(session.url) || safeHttpHref(urlInput)) && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const href = safeHttpHref(session.url) || safeHttpHref(urlInput);
+                      if (href) window.open(href, "_blank", "noopener,noreferrer");
+                    }}
                   >
-                    {streamError ? (
-                      <>
-                        <AlertTriangle className="size-2.5 text-amber-500" />
-                        <span className="max-w-[180px] truncate">{streamError}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setStreamError(null);
-                            setStreamRetryNonce((n) => n + 1);
-                          }}
-                          className="font-medium text-foreground underline-offset-2 hover:underline"
-                        >
-                          {t("retry")}
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <Loader2 className="size-2.5 animate-spin" />
-                        <span>Syncing live stream…</span>
-                      </>
-                    )}
-                  </div>
+                    <ExternalLink className="size-3.5" />
+                    {tOr("browser_open_system", "Open in System Browser")}
+                  </Button>
+                )}
+                {isTauri() && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      nativeModeRef.current = true;
+                      setNativeSupported(true);
+                      setNativeBindNonce((n) => n + 1);
+                    }}
+                  >
+                    {tOr("browser_native_retry", "Retry Native Browser")}
+                  </Button>
                 )}
               </div>
-            );
-          })() : streamError ? (
-            <div className="flex flex-col items-center justify-center gap-2 p-6 text-center">
-              <AlertTriangle className="size-5 text-amber-500" />
-              <p className="max-w-sm text-xs text-amber-600 dark:text-amber-400">
-                {streamError}
-              </p>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setStreamError(null);
-                  setStreamRetryNonce((n) => n + 1);
-                  void reloadMut.mutate();
-                }}
-              >
-                {t("retry")}
-              </Button>
-            </div>
-          ) : (
-            <div className="flex flex-col items-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="size-5 animate-spin text-brand" />
-              <span>Connecting live preview…</span>
             </div>
           )}
         </div>
@@ -3037,217 +1613,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
 }
 
 /* --------------------------- Sub-components ---------------------------- */
-
-const CURSOR_IDLE_HIDE_MS = 2800;
-const CURSOR_RIPPLE_MS = 520;
-
-interface AgentCursorOverlayProps {
-  deviceDims: { deviceWidth: number; deviceHeight: number };
-  renderedDims: { width: number; height: number };
-  cursor?: AgentCursorState | null;
-}
-
-export const AgentCursorOverlay = React.memo(
-  React.forwardRef<AgentCursorOverlayHandle, AgentCursorOverlayProps>(function AgentCursorOverlay(
-    { deviceDims, renderedDims, cursor: controlledCursor },
-    ref,
-  ) {
-    const [internalCursor, setInternalCursor] = React.useState<AgentCursorState | null>(null);
-    const [visible, setVisible] = React.useState(false);
-    const [rippleSeq, setRippleSeq] = React.useState(0);
-    const [rippleActive, setRippleActive] = React.useState(false);
-    const idleTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-    const rippleTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-
-    const clearTimers = React.useCallback(() => {
-      if (idleTimerRef.current !== null) {
-        clearTimeout(idleTimerRef.current);
-        idleTimerRef.current = null;
-      }
-      if (rippleTimerRef.current !== null) {
-        clearTimeout(rippleTimerRef.current);
-        rippleTimerRef.current = null;
-      }
-    }, []);
-
-    const applyCursor = React.useCallback(
-      (next: AgentCursorState | null) => {
-        clearTimers();
-        if (!next) {
-          setInternalCursor(null);
-          setVisible(false);
-          setRippleActive(false);
-          return;
-        }
-        setInternalCursor(next);
-        if (next.action === "idle") {
-          setVisible(false);
-          setRippleActive(false);
-          return;
-        }
-        setVisible(true);
-        if (next.action === "click") {
-          setRippleSeq((s) => s + 1);
-          setRippleActive(true);
-          rippleTimerRef.current = setTimeout(() => {
-            rippleTimerRef.current = null;
-            setRippleActive(false);
-          }, CURSOR_RIPPLE_MS);
-        } else {
-          setRippleActive(false);
-        }
-        idleTimerRef.current = setTimeout(() => {
-          idleTimerRef.current = null;
-          setVisible(false);
-        }, CURSOR_IDLE_HIDE_MS);
-      },
-      [clearTimers],
-    );
-
-    React.useImperativeHandle(
-      ref,
-      () => ({
-        pushCursor: (next) => applyCursor(next),
-        reset: () => applyCursor(null),
-      }),
-      [applyCursor],
-    );
-
-    React.useEffect(() => {
-      if (controlledCursor !== undefined) {
-        applyCursor(controlledCursor);
-      }
-    }, [controlledCursor, applyCursor]);
-
-    React.useEffect(() => () => clearTimers(), [clearTimers]);
-
-    const active = controlledCursor !== undefined ? controlledCursor : internalCursor;
-    if (!active) return null;
-
-    const projected = projectCursorToViewport(active, deviceDims, renderedDims);
-    const flipLeft = projected.x > Math.max(160, renderedDims.width - 140);
-    const flipTop = projected.y > Math.max(80, renderedDims.height - 44);
-    const showBox =
-      visible &&
-      typeof projected.width === "number" &&
-      typeof projected.height === "number" &&
-      projected.width > 0 &&
-      projected.height > 0 &&
-      (active.action === "move" ||
-        active.action === "click" ||
-        active.action === "hover" ||
-        active.action === "type" ||
-        active.action === "select");
-
-    const badgeText =
-      active.action === "scroll"
-        ? active.label || (active.direction ? `Scroll ${active.direction}` : "Scroll")
-        : active.action === "type"
-          ? active.label || "Typing"
-          : active.action === "press"
-            ? active.label || "Key"
-            : active.action === "hover"
-              ? active.label || "Hover"
-              : active.action === "select"
-                ? active.label || "Select"
-                : active.action === "click"
-                  ? active.label || "Click"
-                  : active.label;
-
-    const ScrollDirIcon =
-      active.action === "scroll"
-        ? active.direction === "up"
-          ? ChevronUp
-          : active.direction === "left"
-            ? ChevronLeft
-            : active.direction === "right"
-              ? ChevronRight
-              : ChevronDown
-        : null;
-
-    return (
-      <div
-        data-testid="agent-cursor-overlay"
-        aria-hidden="true"
-        className={cn(
-          "pointer-events-none absolute inset-0 z-20 overflow-hidden transition-opacity duration-200",
-          visible ? "opacity-100" : "opacity-0",
-        )}
-      >
-        {showBox && (
-          <div
-            data-testid="agent-cursor-target-box"
-            style={{
-              width: `${projected.width}px`,
-              height: `${projected.height}px`,
-              transform: `translate3d(${Math.max(0, projected.x - projected.width! / 2)}px, ${Math.max(0, projected.y - projected.height! / 2)}px, 0)`,
-              transition:
-                "transform 140ms cubic-bezier(0.22, 1, 0.36, 1), width 140ms ease-out, height 140ms ease-out, opacity 180ms ease-out",
-              willChange: "transform, opacity",
-            }}
-            className="absolute left-0 top-0 rounded-md border border-brand/55 bg-brand/10"
-          />
-        )}
-
-        {rippleActive && rippleSeq > 0 && (
-          <div
-            key={rippleSeq}
-            data-testid="agent-cursor-ripple"
-            style={{
-              transform: `translate3d(${projected.x}px, ${projected.y}px, 0)`,
-            }}
-            className="absolute left-0 top-0"
-          >
-            <span className="block size-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-brand/85 bg-brand/20 animate-ping" />
-          </div>
-        )}
-
-        <div
-          data-testid="agent-cursor-pointer"
-          style={{
-            transform: `translate3d(${projected.x}px, ${projected.y}px, 0)`,
-            transition: "transform 140ms cubic-bezier(0.22, 1, 0.36, 1)",
-            willChange: "transform",
-          }}
-          className="absolute left-0 top-0"
-        >
-          <svg
-            width="20"
-            height="20"
-            viewBox="0 0 20 20"
-            fill="none"
-            className={cn(
-              "drop-shadow-[0_1px_3px_rgba(0,0,0,0.45)] transition-transform duration-100",
-              active.action === "click" && rippleActive && "scale-90",
-            )}
-          >
-            <path
-              d="M3.2 2.2L16.4 9.1L10.3 11.1L7.8 17.1L3.2 2.2Z"
-              className="fill-brand stroke-white"
-              strokeWidth="1.5"
-              strokeLinejoin="round"
-            />
-          </svg>
-
-          {badgeText && (
-            <div
-              data-testid="agent-cursor-badge"
-              className={cn(
-                "absolute flex items-center gap-1 whitespace-nowrap rounded-full border border-brand/40 bg-background/90 px-2 py-0.5 text-[10px] font-medium text-foreground shadow-sm backdrop-blur-xs",
-                flipLeft ? "right-2" : "left-4",
-                flipTop ? "bottom-4" : "top-4",
-              )}
-            >
-              {ScrollDirIcon && <ScrollDirIcon className="size-3 text-brand shrink-0" />}
-              {active.action === "type" && <Keyboard className="size-2.5 text-brand shrink-0" />}
-              <span className="max-w-[120px] truncate">{badgeText}</span>
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }),
-);
 
 function TrustBadge({
   trust,

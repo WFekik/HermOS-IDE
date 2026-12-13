@@ -14,7 +14,6 @@ const mockBrowserOpen = vi.hoisted(() => vi.fn());
 const mockBrowserClick = vi.hoisted(() => vi.fn());
 const mockBrowserScroll = vi.hoisted(() => vi.fn());
 const mockBrowserSnapshot = vi.hoisted(() => vi.fn());
-const mockSendBrowserInput = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/browser", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/browser")>();
@@ -27,15 +26,10 @@ vi.mock("@/lib/browser", async (importOriginal) => {
   };
 });
 
-vi.mock("@/lib/browser-stream", () => ({
-  sendBrowserInput: mockSendBrowserInput,
-}));
-
 import { POST as openPost } from "./route";
 import { POST as clickPost } from "../click/route";
 import { POST as scrollPost } from "../scroll/route";
 import { GET as snapshotGet } from "../snapshot/route";
-import { POST as inputPost } from "../input/route";
 
 describe("Browser API routes error propagation", () => {
   beforeEach(() => {
@@ -89,16 +83,5 @@ describe("Browser API routes error propagation", () => {
     );
     expect(snapRes.status).toBe(422);
     expect(await snapRes.json()).toEqual({ error: "No active browser session." });
-
-    mockSendBrowserInput.mockResolvedValueOnce({ ok: false, error: "Input stream not active." });
-    const inputRes = await inputPost(
-      new NextRequest("http://127.0.0.1:3000/api/browser/input", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "insert_text", text: "hi" }),
-      }),
-    );
-    expect(inputRes.status).toBe(422);
-    expect(await inputRes.json()).toEqual({ error: "Input stream not active." });
   });
 });

@@ -879,6 +879,43 @@ export function listBrowserSessions(userId: string): Array<BrowserSession & { se
   return list;
 }
 
+export interface BrowserTabInfo {
+  id: string;
+  url: string;
+  title: string;
+}
+
+/** List tabs of the session's browser (agent-browser tab list; native-attached sessions included). */
+export async function listBrowserTabs(
+  sessionKey = "default",
+): Promise<{ ok: boolean; tabs?: BrowserTabInfo[]; error?: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  pruneStaleSessions();
+  if (!sessions.has(key)) {
+    return { ok: false, error: "No active browser session. Open a page first." };
+  }
+  touchSession(key);
+  const r = await runCli(["tab", "list", "--json"], key);
+  if (!r.ok) return { ok: false, error: r.error || "Failed to list browser tabs." };
+  try {
+    const parsed = JSON.parse(r.stdout) as {
+      data?: { tabs?: Array<{ targetId?: unknown; tabId?: unknown; url?: unknown; title?: unknown }> };
+      tabs?: Array<{ targetId?: unknown; tabId?: unknown; url?: unknown; title?: unknown }>;
+    };
+    const tabs = parsed?.data?.tabs ?? parsed?.tabs ?? [];
+    return {
+      ok: true,
+      tabs: tabs.map((t) => ({
+        id: typeof t?.targetId === "string" ? t.targetId : typeof t?.tabId === "string" ? t.tabId : "",
+        url: typeof t?.url === "string" ? t.url : "",
+        title: typeof t?.title === "string" ? t.title : "",
+      })),
+    };
+  } catch {
+    return { ok: false, error: "Failed to parse browser tab list." };
+  }
+}
+
 export interface ResolveOsDownloadsDeps {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;

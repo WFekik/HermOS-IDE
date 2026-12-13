@@ -179,7 +179,7 @@ import {
   BROWSER_STOPPED_MESSAGE,
   resolveScopedBrowserKey,
 } from "@/lib/browser";
-import { listBrowserTabs } from "@/lib/browser-stream";
+import { listBrowserTabs } from "@/lib/browser";
 import { loadSkillInstructions } from "@/lib/skills/loader";
 import {
   getWorkspaceDiagnostics,
