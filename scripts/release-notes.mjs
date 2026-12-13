@@ -5,6 +5,24 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.2.0" || tag === "1.2.0") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Percentage Context Governance**: Retention settings are now percentages of the selected model's context window (protection window, compaction buffer, output cap) with one shared resolver behind the UI, validation, and engine — the same settings behave identically on a 16k local model and a 1M-token cloud model.
+- **Time-Aware Conversations**: User turns and tool results carry local timestamps, the system prompt states current time, and compaction summaries keep a chronological Timeline — the agent can reason about what happened when, even after compaction.
+- **Unified Compaction**: Manual \`/compact\` now runs the exact automatic pipeline (shared planner, preserved-tail selection, incremental summaries, held background precompute reuse) and accepts an optional focus, e.g. \`/compact keep the failing test output\`.
+- **Hot-Provider Resilience**: Rate limits and overloaded providers get a wide retry ladder with cumulative backoff budgets across the agent, subagents, and summary calls; output-truncated answers now continue instead of ending mid-thought.
+- **Queued & Reattached Runs**: Queued messages clear their mark the moment the model reads them (and restore if the run fails), and dropped streams reattach with sliding-deadline polling that never declares a still-running agent finished.
+- **Subagent Fidelity**: Workers inherit the parent's context governance and MCP allowlist, see workspace skills, and deliver complete multi-segment reports; per-message timestamps show in the subagent panel.
+- **Security Hardening**: Nonce-based Content-Security-Policy (no inline-script allowance), restart-persistent rate limits, a blocking high-severity audit gate in CI, and one-click database backup download in Settings → Security.
+- **Performance**: Anthropic prefix caching for long histories, memoized secret scrubbing and token estimation, and a measured compaction planner shared by every path.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.1.9" || tag === "1.1.9") {
     return `### HermOS IDE ${tag}
 

@@ -48,6 +48,10 @@ describe("system prompt composition", () => {
     expect(BASE_SYSTEM_RULES).toContain("create_artifact");
     expect(BASE_SYSTEM_RULES).toContain("résumé");
     expect(BASE_SYSTEM_RULES).toContain("always reply in the language the user uses in their prompt");
+    // Orientation: the agent must re-read its artifacts/todos instead of guessing state.
+    expect(BASE_SYSTEM_RULES).toContain("ORIENTATION");
+    expect(BASE_SYSTEM_RULES).toContain("re-read your own artifacts");
+    expect(BASE_SYSTEM_RULES).toContain("Never guess your state");
     expect(BASE_SYSTEM_RULES).toContain("Conduct internal thinking and reasoning in the application's selected language");
     expect(BASE_SYSTEM_RULES).toContain("do only what the user asked");
     expect(BASE_SYSTEM_RULES).toContain("load_skill");

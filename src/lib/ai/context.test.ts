@@ -10,18 +10,24 @@ import {
   selectCompactionTail,
   isContextOverflow,
   pruneOldToolOutputs,
-  pruneForOverflow,
   truncateHistory,
   compactConversation,
   isCompactionMarker,
   extractCompactionSummary,
   resolvePreserveRecentBudget,
+  percentOfWindow,
+  resolveOutputCapTokens,
+  resolveCompactionBufferTokens,
+  resolvePruneProtectTokens,
+  resolveUsableInputTokens,
+  resolveEffectiveMaxInputBudget,
   computeContextBudget,
   shouldTriggerCompaction,
   hasContextHeadroom,
   planCompaction,
   fitCompactionPrompt,
   runStreamingCompaction,
+  buildCompactionPrompt,
   CompactionIncompleteError,
   TOOL_OUTPUT_CLEARED,
   DEFAULT_CONTEXT_CONFIG,
@@ -66,10 +72,10 @@ describe("estimateTokens", () => {
   });
 });
 
-describe("isContextOverflow — OpenCode-compatible formula", () => {
-  // Formula:
-  //   reservedOutput = min(maxOutputTokens, outputTokenCap)
-  //   usable         = contextWindow - reservedOutput - compactionBuffer
+describe("isContextOverflow — percentage-based reserves", () => {
+  // Formula (all knobs are percentages of the model window):
+  //   reservedOutput = min(maxOutputTokens, outputTokenCapPercent% × window)
+  //   usable         = window - reservedOutput - compactionBufferPercent% × window
   //   overflow       = inputTokens > usable
 
   it("returns false when contextWindow is 0/unknown", () => {
@@ -78,88 +84,76 @@ describe("isContextOverflow — OpenCode-compatible formula", () => {
   });
 
   it("returns false when inputTokens fit within usable budget", () => {
-    // contextWindow=100000, maxOutputTokens=4096, buffer=20000
-    // reservedOutput = min(4096, 32000) = 4096
-    // usable = 100000 - 4096 - 20000 = 75904
+    // 100k window: output cap 15k, reserved 4096, buffer 10k → usable 85,904
     expect(isContextOverflow(75_000, 100_000, 4_096)).toBe(false);
   });
 
   it("returns true when inputTokens exceed usable budget", () => {
-    // usable = 75904
-    expect(isContextOverflow(76_000, 100_000, 4_096)).toBe(true);
+    expect(isContextOverflow(86_000, 100_000, 4_096)).toBe(true);
     expect(isContextOverflow(100_000, 100_000, 4_096)).toBe(true);
   });
 
-  it("caps maxOutputTokens by outputTokenCap", () => {
-    // maxOutputTokens=100_000 but outputTokenCap=32_000 → reservedOutput=32_000
-    // usable = 100_000 - 32_000 - 20_000 = 48_000
-    expect(isContextOverflow(50_000, 100_000, 100_000)).toBe(true);
-    expect(isContextOverflow(47_000, 100_000, 100_000)).toBe(false);
+  it("caps maxOutputTokens by outputTokenCapPercent", () => {
+    // maxOutputTokens=100k but 15% of 100k → reservedOutput=15k; usable=75k.
+    expect(isContextOverflow(76_000, 100_000, 100_000)).toBe(true);
+    expect(isContextOverflow(74_000, 100_000, 100_000)).toBe(false);
   });
 
-  it("respects custom compactionBuffer override", () => {
-    // contextWindow=100000, maxOutputTokens=0, buffer=10000
-    // usable = 100000 - 0 - 10000 = 90000
+  it("respects a custom compactionBufferPercent override", () => {
+    // 10% buffer of 100k = 10k, no output reserve → usable 90k.
     expect(
-      isContextOverflow(85_000, 100_000, 0, { compactionBuffer: 10_000 }),
+      isContextOverflow(85_000, 100_000, 0, { compactionBufferPercent: 10 }),
     ).toBe(false);
     expect(
-      isContextOverflow(95_000, 100_000, 0, { compactionBuffer: 10_000 }),
+      isContextOverflow(95_000, 100_000, 0, { compactionBufferPercent: 10 }),
     ).toBe(true);
   });
 
-  it("respects custom outputTokenCap override", () => {
-    // contextWindow=100000, maxOutputTokens=100000, cap=16000
-    // reservedOutput = min(100000, 16000) = 16000
-    // usable = 100000 - 16000 - 20000 = 64000
+  it("respects a custom outputTokenCapPercent override", () => {
+    // 16% cap → 16k output reserve; default 10% buffer → usable 74k.
     expect(
-      isContextOverflow(60_000, 100_000, 100_000, { outputTokenCap: 16_000 }),
+      isContextOverflow(60_000, 100_000, 100_000, { outputTokenCapPercent: 16 }),
     ).toBe(false);
     expect(
-      isContextOverflow(70_000, 100_000, 100_000, { outputTokenCap: 16_000 }),
+      isContextOverflow(75_000, 100_000, 100_000, { outputTokenCapPercent: 16 }),
     ).toBe(true);
   });
 
-  it("returns false for usable=0 when contextWindow is too small", () => {
-    // contextWindow=10000, maxOutputTokens=8000, buffer=20000
-    // usable = max(0, 10000 - 8000 - 20000) = 0
-    // overflow only if inputTokens > 0, so any positive input overflows.
-    expect(isContextOverflow(1, 10_000, 8_000)).toBe(true);
-    expect(isContextOverflow(0, 10_000, 8_000)).toBe(false);
+  it("keeps a positive usable budget on small local windows", () => {
+    // 10k window: output cap 15% (1.5k), buffer 10% (1k) → usable 7.5k.
+    expect(isContextOverflow(5_000, 10_000, 8_000)).toBe(false);
+    expect(isContextOverflow(7_000, 10_000, 8_000)).toBe(false);
+    expect(isContextOverflow(7_600, 10_000, 8_000)).toBe(true);
   });
 
   it("uses DEFAULT_CONTEXT_CONFIG when no overrides are passed", () => {
-    // Sanity: with defaults (compactionBuffer=20_000, outputTokenCap=32_000),
-    // a 128k context, 4096 output budget, and 100k input:
-    // usable = 128000 - 4096 - 20000 = 103904
-    // 100_000 fits, 105_000 overflows.
+    // 128k window: output 15% (19.2k), reserved 4096, buffer 12.8k
+    // → usable ≈ 111,104.
     expect(isContextOverflow(100_000, 128_000, 4_096)).toBe(false);
-    expect(isContextOverflow(105_000, 128_000, 4_096)).toBe(true);
+    expect(isContextOverflow(111_000, 128_000, 4_096)).toBe(false);
+    expect(isContextOverflow(112_000, 128_000, 4_096)).toBe(true);
   });
 
-  it("scales compaction buffer for small context windows (local models)", () => {
-    // For 8192 context window, 20k buffer would leave 0 usable space.
-    // Dynamic buffer clamps to 20% (1638 tokens), leaving ~6554 usable tokens.
+  it("scales the compaction buffer with small windows (local models)", () => {
+    // 8192 window: output reserve 0, buffer 819 → usable 7373.
     expect(isContextOverflow(4_000, 8_192, 0)).toBe(false);
-    expect(isContextOverflow(7_000, 8_192, 0)).toBe(true);
+    expect(isContextOverflow(7_000, 8_192, 0)).toBe(false);
+    expect(isContextOverflow(7_400, 8_192, 0)).toBe(true);
   });
 });
 
 describe("resolvePreserveRecentBudget", () => {
-  it("returns MAX_PRESERVE_RECENT_TOKENS for empty/zero budget", () => {
-    expect(resolvePreserveRecentBudget(0)).toBe(8000);
-    expect(resolvePreserveRecentBudget(-100)).toBe(8000);
+  it("returns 0 for empty/zero budget (callers derive from history size)", () => {
+    expect(resolvePreserveRecentBudget(0)).toBe(0);
+    expect(resolvePreserveRecentBudget(-100)).toBe(0);
   });
 
-  it("scales between 2,000 and 8,000 for standard budgets", () => {
-    expect(resolvePreserveRecentBudget(100_000)).toBe(8000);
-    expect(resolvePreserveRecentBudget(20_000)).toBe(5000);
-    expect(resolvePreserveRecentBudget(10_000)).toBe(2500);
-  });
-
-  it("scales floor down gracefully for small budgets (local models)", () => {
-    // For 3000 budget, 25% is 750, min floor is 1200
-    expect(resolvePreserveRecentBudget(3_000)).toBe(1200);
+  it("keeps a fixed 25% of the usable budget at every scale", () => {
+    expect(resolvePreserveRecentBudget(100_000)).toBe(25_000);
+    expect(resolvePreserveRecentBudget(20_000)).toBe(5_000);
+    expect(resolvePreserveRecentBudget(10_000)).toBe(2_500);
+    expect(resolvePreserveRecentBudget(3_000)).toBe(750);
+    expect(resolvePreserveRecentBudget(1_000)).toBe(250);
   });
 });
 
@@ -180,18 +174,17 @@ describe("pruneOldToolOutputs — non-destructive prune", () => {
   });
 
   it("does not mutate the input array", () => {
-    // Use a string long enough to exceed DEFAULT pruneProtectTokens (40k)
-    // so the source will attempt to clear it — but small enough to keep
-    // the encoder call under the 5s default test timeout.
+    // Force a 50-token protection window so the source attempts to clear
+    // the output; assert the original object is untouched regardless.
     const original = { role: "tool", content: "x".repeat(800), toolCallId: "t1" };
     const msgs = [original];
-    pruneOldToolOutputs(msgs, { pruneProtectTokens: 50 });
+    pruneOldToolOutputs(msgs, { protectTokensOverride: 50 });
     expect(msgs[0].content).toBe(original.content);
   });
 
   it("does not touch recent tool outputs (within protect window)", () => {
-    // Build a history where the only tool message fits within
-    // pruneProtectTokens — it must NOT be cleared.
+    // Build a history where the only tool message fits within the
+    // unknown-window fallback protection (40k tokens) — never cleared.
     const recent = "x".repeat(100); // tiny
     const msgs = [
       { role: "tool", content: recent, toolCallId: "t1" },
@@ -204,7 +197,9 @@ describe("pruneOldToolOutputs — non-destructive prune", () => {
   it("clears old tool outputs beyond the protect window", () => {
     // Build a big history with old tool outputs: [user, assistant, tool(old), assistant, tool(old),
     // assistant, tool(recent)] The OLD tool outputs should be cleared; the recent one preserved.
-    const big = "X".repeat(300);
+    // ~1500 tokens each: within a 2000-token protection window (1% of 200k)
+    // only the most recent old output survives; the oldest is cleared.
+    const big = "word ".repeat(1500);
     const msgs = [
       { role: "user", content: "first question" },
       { role: "assistant", content: "thinking..." },
@@ -215,8 +210,8 @@ describe("pruneOldToolOutputs — non-destructive prune", () => {
       { role: "tool", content: "small recent tool result", toolCallId: "t3" },
     ];
     const result = pruneOldToolOutputs(msgs, {
-      // Smaller protect window so we can deterministically force pruning.
-      pruneProtectTokens: 50,
+      contextWindow: 200_000,
+      pruneProtectPercent: 1,
     });
     const clearedCount = result.messages.filter(
       (m) => m.role === "tool" && m.content === TOOL_OUTPUT_CLEARED,
@@ -255,11 +250,18 @@ describe("pruneOldToolOutputs — non-destructive prune", () => {
 
   it("returns a NEW array — original messages are not mutated", () => {
     const old = "a".repeat(300);
-    const msgs = [{ role: "tool", content: old, toolCallId: "t1" }];
-    const result = pruneOldToolOutputs(msgs, { pruneProtectTokens: 10 });
+    const msgs = [
+      { role: "tool", content: old, toolCallId: "t1" },
+      { role: "tool", content: "recent result", toolCallId: "t2" },
+    ];
+    const result = pruneOldToolOutputs(msgs, { protectTokensOverride: 10 });
     expect(result.messages).not.toBe(msgs);
+    // Cleared messages are new objects; the input is never mutated.
     expect(result.messages[0]).not.toBe(msgs[0]);
+    expect(result.messages[0].content).toBe(TOOL_OUTPUT_CLEARED);
     expect(msgs[0].content).toBe(old);
+    // The newest tool output is protected and passes through by reference.
+    expect(result.messages[1]).toBe(msgs[1]);
   });
 });
 
@@ -313,8 +315,7 @@ describe("compactConversation — fallback local summary", () => {
     expect(out).toContain("git status");
   });
 
-  it("caps the fallback summary at ~20k chars (~5k tokens)", () => {
-    // Construct a giant history.
+  it("caps the fallback summary at half the input it replaces (no absolute cap)", () => {
     const msgs: HistoryMessage[] = [
       { role: "user", content: "Do a bunch of work" },
     ];
@@ -326,9 +327,25 @@ describe("compactConversation — fallback local summary", () => {
           "Some narration text. ".repeat(100),
       });
     }
+    const totalChars = msgs.reduce((s, m) => s + m.content.length, 0);
     const out = compactConversation(msgs);
-    expect(out.length).toBeLessThanOrEqual(20_000 + 1);
-    expect(out.endsWith("...") || out.length <= 20_000).toBe(true);
+    // Default cap: at most half the replaced characters (plus truncation marker).
+    expect(out.length).toBeLessThanOrEqual(Math.floor(totalChars * 0.5) + 80);
+    expect(out.length).toBeLessThan(totalChars);
+  });
+
+  it("honors an explicit budget-derived cap for the fallback summary", () => {
+    const msgs: HistoryMessage[] = [
+      { role: "user", content: "Do a bunch of work" },
+    ];
+    for (let i = 0; i < 150; i++) {
+      msgs.push({
+        role: "assistant",
+        content: `Assistant did step ${i}. ` + "Some narration text. ".repeat(100),
+      });
+    }
+    const out = compactConversation(msgs, 2_000);
+    expect(out.length).toBeLessThanOrEqual(2_000 + 80);
   });
 });
 
@@ -414,6 +431,28 @@ describe("truncateHistory — OpenCode-compatible mid-truncate", () => {
     }
   });
 
+  it("kept + inserted summary fits the usable budget (no overshoot)", () => {
+    // History well over budget forces middle drops + a fallback summary.
+    // The inserted summary must fit INSIDE the usable budget alongside the
+    // kept set — previously it was spliced on top of an already-full set.
+    const msgs: HistoryMessage[] = [];
+    for (let i = 0; i < 40; i++) {
+      msgs.push({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `message ${i} ` + "word ".repeat(400),
+      });
+    }
+    const contextWindow = 8192;
+    const r = truncateHistory(msgs, systemPrompt, {
+      contextWindow,
+      maxOutputTokens: 0,
+      tailTurns: 2,
+    });
+    expect(r.dropped).toBeGreaterThan(0);
+    const usable = resolveUsableInputTokens(contextWindow, 0) - estimateTokens(systemPrompt);
+    expect(r.keptTokens).toBeLessThanOrEqual(usable);
+  });
+
   it("never returns MORE messages than the input", () => {
     const msgs: HistoryMessage[] = [];
     for (let i = 0; i < 30; i++) {
@@ -427,11 +466,14 @@ describe("truncateHistory — OpenCode-compatible mid-truncate", () => {
   });
 
   it("drops messages from the middle (oldest-first), not from the end", () => {
+    // Middle contents are sized (~30 tokens each) so total history exceeds
+    // the ~83-token usable budget of a 100-token window (10% buffer + system).
+    const filler = "word ".repeat(30);
     const msgs: HistoryMessage[] = [
       { role: "user", content: "FIRST" },
-      { role: "assistant", content: "DROP_ME_1" },
-      { role: "user", content: "DROP_ME_2" },
-      { role: "assistant", content: "DROP_ME_3" },
+      { role: "assistant", content: `DROP_ME_1 ${filler}` },
+      { role: "user", content: `DROP_ME_2 ${filler}` },
+      { role: "assistant", content: `DROP_ME_3 ${filler}` },
       { role: "user", content: "KEEP_LAST" },
       { role: "assistant", content: "KEEP_LAST_RESPONSE" },
     ];
@@ -448,70 +490,6 @@ describe("truncateHistory — OpenCode-compatible mid-truncate", () => {
     expect(r.messages.some((m) => m.content === "KEEP_LAST_RESPONSE")).toBe(true);
     // Middle should be partially or fully dropped
     expect(r.dropped).toBeGreaterThan(0);
-  });
-});
-
-describe("pruneForOverflow — pre-flight compaction-API pruning", () => {
-  it("returns empty array for empty input", () => {
-    expect(pruneForOverflow([])).toEqual([]);
-  });
-
-  it("caps to MAX_COMPACTION_MESSAGES (40) while preserving the first user message (task anchor)", () => {
-    const msgs: HistoryMessage[] = [
-      { role: "user", content: "TASK_ANCHOR: Fix bug in context.ts" },
-    ];
-    for (let i = 1; i < 200; i++) {
-      msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: `msg ${i}` });
-    }
-    const result = pruneForOverflow(msgs);
-    expect(result.length).toBe(40);
-    // Index 0 must be the first user message (task anchor)
-    expect(result[0].content).toBe("TASK_ANCHOR: Fix bug in context.ts");
-    // Tail should be the most recent 39 messages
-    expect(result[39].content).toBe("msg 199");
-  });
-
-  it("does not mutate the original messages", () => {
-    const original = { role: "tool", content: "x".repeat(1000), toolCallId: "t1" };
-    const msgs = [original];
-    pruneForOverflow(msgs);
-    expect(msgs[0].content.length).toBe(1000);
-  });
-
-  it("truncates large tool outputs to COMPACTION_TOOL_OUTPUT_MAX_CHARS", () => {
-    const big = "X".repeat(20000);
-    const msgs: HistoryMessage[] = [
-      { role: "tool", content: big },
-    ];
-    const result = pruneForOverflow(msgs);
-    expect(result[0].content.length).toBeLessThan(big.length);
-    expect(result[0].content).toContain("truncated");
-  });
-
-  it("truncates large synthetic user content (with @ references)", () => {
-    const big = "X".repeat(20000);
-    const msgs: HistoryMessage[] = [
-      { role: "user", content: `@/some/file.ts\n\n${big}` },
-    ];
-    const result = pruneForOverflow(msgs);
-    expect(result[0].content.length).toBeLessThan(big.length);
-  });
-
-  it("leaves small messages untouched", () => {
-    const msgs: HistoryMessage[] = [
-      { role: "user", content: "short" },
-      { role: "assistant", content: "ok" },
-    ];
-    const result = pruneForOverflow(msgs);
-    expect(result[0].content).toBe("short");
-    expect(result[1].content).toBe("ok");
-  });
-
-  it("returns new objects (shallow copies), not the originals", () => {
-    const original = { role: "tool", content: "X".repeat(1000), toolCallId: "t1" };
-    const msgs = [original];
-    const result = pruneForOverflow(msgs);
-    expect(result[0]).not.toBe(original);
   });
 });
 
@@ -536,11 +514,11 @@ describe("compactConversation — fallback structured summary", () => {
 });
 
 describe("DEFAULT_CONTEXT_CONFIG", () => {
-  it("ships the documented enterprise defaults", () => {
+  it("expresses every retention knob as a percentage of the model window", () => {
     expect(DEFAULT_CONTEXT_CONFIG).toEqual({
-      pruneProtectTokens: 40_000,
-      compactionBuffer: 20_000,
-      outputTokenCap: 32_000,
+      pruneProtectPercent: 20,
+      compactionBufferPercent: 10,
+      outputTokenCapPercent: 15,
       tailTurns: 2,
     });
   });
@@ -576,6 +554,36 @@ describe("Token estimation parity and regex deduplication", () => {
 });
 
 describe("estimateMessageTokens & findCompactionCutIndex enterprise accuracy", () => {
+  it("charges wire framing + timestamp marker overhead, but nothing for empty messages", () => {
+    const base = estimateTokens("Hello world");
+    // No payload → no overhead (empty assistant turns are dropped on the wire).
+    expect(estimateMessageTokens({ role: "assistant", content: "" })).toBe(0);
+    // Unstamped user turn: content + 4 framing.
+    expect(estimateMessageTokens({ role: "user", content: "Hello world" })).toBe(base + 4);
+    // Stamped user/tool turns also pay the [YYYY-MM-DD HH:mm] marker (~9).
+    expect(
+      estimateMessageTokens({ role: "user", content: "Hello world", createdAt: new Date(2026, 0, 5, 9, 7) }),
+    ).toBe(base + 13);
+    expect(
+      estimateMessageTokens({ role: "tool", content: "Hello world", createdAt: Date.UTC(2026, 0, 5, 9, 7) }),
+    ).toBe(base + 13);
+    // Assistant turns never carry a marker.
+    expect(
+      estimateMessageTokens({ role: "assistant", content: "Hello world", createdAt: new Date(2026, 0, 5, 9, 7) }),
+    ).toBe(base + 4);
+  });
+
+  it("hashes token-cache keys without collapsing distinct texts", () => {
+    const sharedPrefix = "word ".repeat(500);
+    const a = estimateTokens(sharedPrefix + "alpha unique tail");
+    const b = estimateTokens(sharedPrefix + "beta different tail here");
+    expect(a).toBeGreaterThan(0);
+    expect(b).toBeGreaterThan(0);
+    expect(a).not.toBe(b);
+    // Repeat lookups hit the cache and return the identical count.
+    expect(estimateTokens(sharedPrefix + "alpha unique tail")).toBe(a);
+  });
+
   it("accurately estimates tokens for assistant messages with large toolCalls and empty content", () => {
     const emptyMsg = { role: "assistant", content: "" };
     const toolCallMsg = {
@@ -641,9 +649,19 @@ describe("selectCompactionTail — opencode-compatible preserved tail", () => {
         mk("assistant", `result ${n} ` + "x".repeat(200)),
       ]),
     ];
-    // Last 2 turns (index 5 and 7 start) are preserved; the anchor and the
-    // older turns form the compactable head.
-    expect(selectCompactionTail(messages, 100_000)).toBe(5);
+    // Budget covering exactly the last two turns (indices 5..8): whole turns
+    // are kept while they fit, so the preserved tail starts at index 5. The
+    // `tailTurns` minimum (2) is already satisfied, so the boundary turn is
+    // not split to fill leftover budget.
+    const lastTwoTurns = [5, 6, 7, 8].reduce(
+      (sum, i) => sum + estimateMessageTokens(messages[i]),
+      0,
+    );
+    expect(selectCompactionTail(messages, lastTwoTurns)).toBe(5);
+    // A budget covering the whole history preserves everything (cut at 0);
+    // callers treat that as "nothing to compact".
+    const everything = messages.reduce((sum, m) => sum + estimateMessageTokens(m), 0);
+    expect(selectCompactionTail(messages, everything)).toBe(0);
   });
 
   it("splits the boundary turn to fill the remaining budget", { timeout: 60_000 }, () => {
@@ -690,9 +708,15 @@ describe("selectCompactionTail — opencode-compatible preserved tail", () => {
       mk("user", "step three"),
       mk("assistant", "answer three"),
     ];
-    // Recent = last 2 real turns (step two / step three); the marker at index
-    // 1 is skipped, so the preserved tail starts at index 2, never at 1.
-    expect(selectCompactionTail(messages, 100_000)).toBe(2);
+    // Budget covering exactly the last two real turns (step two / step
+    // three): the marker at index 1 is skipped as a boundary, so the
+    // preserved tail starts at index 2, never at 1 — and never includes the
+    // anchor turn whose size exceeds the remaining budget.
+    const lastTwoTurns = [2, 3, 4, 5].reduce(
+      (sum, i) => sum + estimateMessageTokens(messages[i]),
+      0,
+    );
+    expect(selectCompactionTail(messages, lastTwoTurns)).toBe(2);
   });
 
   it("returns 0 when everything fits and null when nothing is preserveable", () => {
@@ -718,6 +742,13 @@ describe("isCompactionMarker & extractCompactionSummary", () => {
     expect(isCompactionMarker("Regular user message without tags")).toBe(false);
   });
 
+  it("does not treat a quoted marker mid-message as a compaction summary", () => {
+    const quoted = 'We saw: <context_summary compacted="true"> in the logs yesterday';
+    expect(isCompactionMarker(quoted)).toBe(false);
+    // Leading whitespace is still a marker message.
+    expect(isCompactionMarker('  <context_summary>indented</context_summary>')).toBe(true);
+  });
+
   it("extracts summary content cleanly without XML tags", () => {
     const raw = '<context_summary compacted="true">\nObjective:\nUser greeted.\n</context_summary>';
     expect(extractCompactionSummary(raw)).toBe("Objective:\nUser greeted.");
@@ -737,12 +768,43 @@ describe("pruneOldToolOutputs — small/local context window scaling", () => {
       { role: "tool", content: toolContent, toolCallId: "t4" },
       { role: "assistant", content: "working on latest step" },
     ];
-    // On an 8192 context window (~2867 token protect window), t1 & t2 must be pruned
-    // while recent tool outputs survive.
+    // On an 8192 context window the protect window is 20% (1638 tokens):
+    // t1–t3 are pruned while the newest output survives.
     const res = pruneOldToolOutputs(msgs, { contextWindow: 8192 });
     expect(res.tokensFreed).toBeGreaterThan(0);
     expect(res.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
     expect(res.messages[4].content).toBe(toolContent);
+  });
+
+  it("derives protection from history size when the window is unknown", () => {
+    const toolContent = "word ".repeat(900);
+    const msgs = [
+      { role: "user", content: "start" },
+      { role: "tool", content: toolContent, toolCallId: "t1" },
+      { role: "tool", content: toolContent, toolCallId: "t2" },
+      { role: "tool", content: toolContent, toolCallId: "t3" },
+      { role: "tool", content: toolContent, toolCallId: "t4" },
+      { role: "assistant", content: "working on latest step" },
+    ];
+    // Default 20% of total history tokens: only the newest output survives.
+    const res = pruneOldToolOutputs(msgs);
+    expect(res.tokensFreed).toBeGreaterThan(0);
+    expect(res.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
+    expect(res.messages[2].content).toBe(TOOL_OUTPUT_CLEARED);
+    expect(res.messages[4].content).toBe(toolContent);
+    // 90% of history: t2/t3/t4 survive, only t1 is cleared.
+    const wide = pruneOldToolOutputs(msgs, { pruneProtectPercent: 90 });
+    expect(wide.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
+    expect(wide.messages[2].content).toBe(toolContent);
+    expect(wide.messages[4].content).toBe(toolContent);
+  });
+
+  it("never prunes the newest tool output, even when it exceeds the protection window", () => {
+    const huge = "word ".repeat(5000);
+    const msgs = [{ role: "tool", content: huge, toolCallId: "only" }];
+    const res = pruneOldToolOutputs(msgs, { contextWindow: 8192, pruneProtectPercent: 5 });
+    expect(res.messages[0].content).toBe(huge);
+    expect(res.tokensFreed).toBe(0);
   });
 });
 
@@ -808,6 +870,10 @@ describe("planCompaction & fitCompactionPrompt", () => {
       { role: "user", content: '<context_summary compacted="true">\nPrior summary\n</context_summary>' },
       { role: "assistant", content: "step 1" },
       { role: "tool", content: "big output ".repeat(2000) },
+      // A newer tool result exists, so the big old one is prunable (the
+      // newest tool output is never pruned).
+      { role: "assistant", content: "step 1b" },
+      { role: "tool", content: "small recent result" },
       { role: "user", content: "turn 2" },
       { role: "assistant", content: "reply 2" },
       { role: "user", content: "turn 3" },
@@ -965,7 +1031,29 @@ describe("runStreamingCompaction", () => {
     });
     expect(huge.length).toBeGreaterThan(12_000);
     expect(res.summaryText.length).toBeLessThan(huge.length);
-    expect(res.summaryText).toContain("[summary truncated");
+    expect(res.summaryText).toContain("[summary middle truncated");
+    // Head and tail both survive: Objective at the top, final detail at the end.
+    expect(res.summaryText).toContain("detail-0");
+    expect(res.summaryText).toContain("detail-2599");
+  }, 20_000);
+
+  it("scales the summary cap down for small local windows", async () => {
+    const huge =
+      "## Objective\n- Big task\n" +
+      Array.from({ length: 2_600 }, (_, i) => `detail-${i}`).join(" ");
+    const res = await runStreamingCompaction({
+      via: "auto",
+      messages: [
+        { role: "user", content: "Big task" },
+        { role: "assistant", content: "Working" },
+      ],
+      // 4k-class local window: usable ~4k → summary capped at 30% ≈ 4800 chars.
+      maxPromptTokens: 4_000,
+      streamSummary: async () => huge,
+    });
+    expect(res.summaryText.length).toBeLessThanOrEqual(4_800 + 80);
+    expect(res.summaryText).toContain("[summary middle truncated");
+    expect(res.summaryText).toContain("detail-2599");
   }, 20_000);
 
   it("retries once with a template nudge when the summary ignores the headings", async () => {
@@ -1062,5 +1150,168 @@ describe("hasContextHeadroom — history is only trimmed under context pressure"
 
   it("falls back to the legacy pruning path when the window is unknown", () => {
     expect(hasContextHeadroom({ currentInputTokens: 100 })).toBe(false);
+  });
+});
+
+describe("percentage resolvers — the only place percents become tokens", () => {
+  it("percentOfWindow scales linearly and clamps to [0,100]", () => {
+    expect(percentOfWindow(20, 200_000)).toBe(40_000);
+    expect(percentOfWindow(10, 8_192)).toBe(819);
+    expect(percentOfWindow(150, 100_000)).toBe(100_000);
+    expect(percentOfWindow(-5, 100_000)).toBe(0);
+    expect(percentOfWindow(Number.NaN, 100_000)).toBe(0);
+    expect(percentOfWindow(20, 0)).toBe(0);
+  });
+
+  it("resolvePruneProtectTokens applies the percent with a 0.5%-of-window floor", () => {
+    expect(resolvePruneProtectTokens(200_000)).toBe(40_000);
+    expect(resolvePruneProtectTokens(200_000, { pruneProtectPercent: 5 })).toBe(10_000);
+    // 1% of 8k = 82 tokens, above the 0.5% floor (41) — the percent governs.
+    expect(resolvePruneProtectTokens(8_192, { pruneProtectPercent: 1 })).toBe(82);
+  });
+
+  it("resolvePruneProtectTokens returns 0 for unknown windows (derive from history)", () => {
+    expect(resolvePruneProtectTokens(undefined)).toBe(0);
+    expect(resolvePruneProtectTokens(0)).toBe(0);
+  });
+
+  it("resolveCompactionBufferTokens clamps to [1%, 50%] of the window", () => {
+    expect(resolveCompactionBufferTokens(100_000)).toBe(10_000);
+    expect(resolveCompactionBufferTokens(100_000, { compactionBufferPercent: 90 })).toBe(50_000);
+    expect(resolveCompactionBufferTokens(100_000, { compactionBufferPercent: 0 })).toBe(1_000);
+    expect(resolveCompactionBufferTokens(0)).toBe(0);
+  });
+
+  it("resolveOutputCapTokens is the configured percent at every window size", () => {
+    // No small-window special case: 15% of 8192, floored at 5% of the window.
+    expect(resolveOutputCapTokens(8_192)).toBe(Math.round(8_192 * 0.15));
+    expect(resolveOutputCapTokens(200_000)).toBe(30_000);
+    expect(resolveOutputCapTokens(200_000, { outputTokenCapPercent: 10 })).toBe(20_000);
+    expect(resolveOutputCapTokens(8_192, { outputTokenCapPercent: 1 })).toBe(Math.floor(8_192 * 0.05));
+    expect(resolveOutputCapTokens(0)).toBe(0);
+  });
+
+  it("resolveUsableInputTokens subtracts output reserve and buffer", () => {
+    // 100k window, 4k output (under the 15k cap), 10k buffer → 86k usable.
+    expect(resolveUsableInputTokens(100_000, 4_000)).toBe(86_000);
+    // Output request above the cap is clamped to 15k.
+    expect(resolveUsableInputTokens(100_000, 100_000)).toBe(75_000);
+    expect(resolveUsableInputTokens(0, 4_000)).toBe(0);
+  });
+
+  it("clamps output reserve to half the window so usable stays positive at extremes", () => {
+    const budget = computeContextBudget({
+      contextWindow: 100_000,
+      contextConfig: { outputTokenCapPercent: 100, compactionBufferPercent: 100 },
+    })!;
+    expect(budget.reservedOutput).toBeLessThanOrEqual(50_000);
+    expect(budget.usableInputBudget).toBeGreaterThan(0);
+    expect(
+      shouldTriggerCompaction({
+        currentInputTokens: budget.usableInputBudget + 1,
+        contextWindow: 100_000,
+        contextConfig: { outputTokenCapPercent: 100, compactionBufferPercent: 100 },
+      }).shouldCompact,
+    ).toBe(true);
+  });
+
+  it("resolveEffectiveMaxInputBudget always routes through computeContextBudget", () => {
+    // No config at all: same usable budget the executor triggers on
+    // (100k - 15k output reserve - 10k buffer), not a 90% shortcut.
+    expect(resolveEffectiveMaxInputBudget({ contextWindow: 100_000 })).toBe(75_000);
+  });
+
+  it("computeContextBudget honors custom percentages end-to-end", () => {
+    const budget = computeContextBudget({
+      contextWindow: 100_000,
+      maxOutputTokens: 100_000,
+      contextConfig: { outputTokenCapPercent: 10, compactionBufferPercent: 20 },
+    })!;
+    expect(budget.reservedOutput).toBe(10_000);
+    expect(budget.compactionBuffer).toBe(20_000);
+    expect(budget.usableInputBudget).toBe(70_000);
+  });
+});
+
+describe("buildCompactionPrompt — timeline, anchor, and manual focus", () => {
+  const now = new Date(2026, 11, 13, 14, 32);
+
+  it("requires a Timeline section in the summary template", () => {
+    const prompt = buildCompactionPrompt({ transcript: "[USER]: do x", now });
+    expect(prompt).toContain("## Timeline");
+    expect(prompt).toContain("YYYY-MM-DD HH:MM");
+    expect(prompt).toContain("Never invent timestamps");
+  });
+
+  it("anchors the current local time for relative-date resolution", () => {
+    const prompt = buildCompactionPrompt({ transcript: "history", now });
+    expect(prompt).toContain("Current local time:");
+    expect(prompt).toContain("2026");
+  });
+
+  it("threads manual /compact focus as retention priorities", () => {
+    const prompt = buildCompactionPrompt({
+      transcript: "history",
+      instructions: "keep the failing test output and the SQL migration verbatim",
+      now,
+    });
+    expect(prompt).toContain("Retention priorities for this compaction");
+    expect(prompt).toContain("failing test output");
+  });
+
+  it("omits the focus block for a plain /compact", () => {
+    const prompt = buildCompactionPrompt({ transcript: "history", now });
+    expect(prompt).not.toContain("Retention priorities");
+    const blank = buildCompactionPrompt({ transcript: "history", instructions: "   ", now });
+    expect(blank).not.toContain("Retention priorities");
+  });
+
+  it("anchors on the previous summary when one exists", () => {
+    const prompt = buildCompactionPrompt({
+      transcript: "new history",
+      previousSummary: "## Objective\n- Ship it",
+      now,
+    });
+    expect(prompt).toContain("<previous-summary>");
+    expect(prompt).toContain("Ship it");
+    expect(prompt).toContain("Update the anchored summary");
+  });
+});
+
+describe("time-aware compaction transcripts", () => {
+  it("stamps transcript lines with local message time", () => {
+    const when = new Date(2026, 0, 5, 9, 7);
+    const fitted = fitCompactionPrompt({
+      messages: [
+        { role: "user", content: "start the build", createdAt: when },
+        { role: "assistant", content: "running it", createdAt: when },
+      ],
+      maxPromptTokens: 64_000,
+    });
+    expect(fitted.transcript).toContain("[USER 2026-01-05 09:07]");
+    expect(fitted.transcript).toContain("[ASSISTANT 2026-01-05 09:07]");
+  });
+
+  it("fallback summary emits a Timeline section copied from createdAt", () => {
+    const when = new Date(2026, 0, 5, 9, 7);
+    const out = compactConversation([
+      { role: "user", content: "Fix the flaky test", createdAt: when },
+      {
+        role: "assistant",
+        content: '{"tool":"run_command","args":{"command":"npm test"}}',
+        createdAt: when,
+      },
+    ]);
+    expect(out).toContain("## Timeline");
+    expect(out).toContain("2026-01-05 09:07");
+    expect(out).toContain("npm test");
+  });
+
+  it("fallback summary uses (none) timeline when no timestamps exist", () => {
+    const out = compactConversation([
+      { role: "user", content: "No dates here" },
+      { role: "assistant", content: "ok" },
+    ]);
+    expect(out).toContain("## Timeline\n- (none)");
   });
 });

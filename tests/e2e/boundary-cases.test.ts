@@ -347,9 +347,7 @@ describe("Boundary Cases — E2E Boundaries & Edge Conditions", () => {
         { role: "tool", content: "RECENT OUTPUT KEEP ME", toolCallId: "call_2" },
       ];
 
-      const pruned = pruneOldToolOutputs(history, {
-        pruneProtectTokens: 50, // Low protection window: oldest tool output gets cleared
-      });
+      const pruned = pruneOldToolOutputs(history, { protectTokensOverride: 50 });
 
       expect(pruned.tokensFreed).toBeGreaterThan(0);
       expect(pruned.messages[2].content).toBe(TOOL_OUTPUT_CLEARED);

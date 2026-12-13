@@ -22,6 +22,7 @@ yarn-error.log*
 .env.*
 !.env.example
 .secret_key
+.secret_key.*
 .enc_key
 # prisma
 db/*.db

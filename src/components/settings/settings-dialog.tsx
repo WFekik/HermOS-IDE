@@ -24,6 +24,8 @@ import {
   Github,
   Search,
   X,
+  Download,
+  Database,
 } from "lucide-react";
 import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { LANGUAGES, tOr, type SupportedLanguage } from "@/lib/i18n";
@@ -63,7 +65,7 @@ import { useTheme } from "@/components/theme/theme-provider";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import type { AgentMode, ProviderId } from "@/lib/types";
-import { DEFAULT_CONTEXT_CONFIG } from "@/lib/ai/context-budget";
+import { DEFAULT_CONTEXT_CONFIG, CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
 import { openExternalUrl } from "@/lib/open-external";
 
 interface SettingsDialogProps {
@@ -1482,6 +1484,20 @@ function SecurityTab() {
           </Button>
         </div>
 
+        <div className="pt-2 border-t flex items-center justify-between">
+          <div>
+            <div className="text-xs font-medium flex items-center gap-1.5">
+              <Database className="size-3.5 text-muted-foreground" /> {t("database_backup_title")}
+            </div>
+            <div className="text-[11px] text-muted-foreground">{t("database_backup_desc")}</div>
+          </div>
+          <Button variant="outline" size="sm" className="h-7 text-xs gap-1" asChild>
+            <a href="/api/backup" download>
+              <Download className="size-3" /> {t("download_backup")}
+            </a>
+          </Button>
+        </div>
+
         {rotateOpen && (
           <div className="rounded-md border bg-muted/30 p-3 text-xs space-y-1.5">
             <p className="font-medium text-foreground">{t("server_key_rotation_instructions")}</p>
@@ -1919,23 +1935,23 @@ function ContextTab() {
         <div className="grid gap-2">
           <div className="flex items-center justify-between">
             <Label className="text-xs">{t("protection_window")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{draftCfg.pruneProtectTokens.toLocaleString()}</span>
+            <span className="text-xs font-mono text-muted-foreground">{draftCfg.pruneProtectPercent}%</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("protection_window_desc")}
           </p>
           <Slider
-            min={5000}
-            max={200000}
-            step={5000}
-            value={[draftCfg.pruneProtectTokens]}
-            onValueChange={(v) => scheduleSliderCommit({ pruneProtectTokens: v[0]! })}
-            onValueCommit={(v) => commitSliderNow({ pruneProtectTokens: v[0]! })}
+            min={CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.min}
+            max={CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.max}
+            step={1}
+            value={[draftCfg.pruneProtectPercent]}
+            onValueChange={(v) => scheduleSliderCommit({ pruneProtectPercent: v[0]! })}
+            onValueCommit={(v) => commitSliderNow({ pruneProtectPercent: v[0]! })}
           />
           <div className="flex justify-between text-[10px] text-muted-foreground">
-            <span>5K</span>
-            <span>{DEFAULT_CONTEXT_CONFIG.pruneProtectTokens.toLocaleString()} {t("default")}</span>
-            <span>200K</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.min}%</span>
+            <span>{DEFAULT_CONTEXT_CONFIG.pruneProtectPercent}% {t("default")}</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.max}%</span>
           </div>
         </div>
 
@@ -1944,23 +1960,23 @@ function ContextTab() {
         <div className="grid gap-2">
           <div className="flex items-center justify-between">
             <Label className="text-xs">{t("compaction_buffer")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{draftCfg.compactionBuffer.toLocaleString()}</span>
+            <span className="text-xs font-mono text-muted-foreground">{draftCfg.compactionBufferPercent}%</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("compaction_buffer_desc")}
           </p>
           <Slider
-            min={2000}
-            max={80000}
-            step={2000}
-            value={[draftCfg.compactionBuffer]}
-            onValueChange={(v) => scheduleSliderCommit({ compactionBuffer: v[0]! })}
-            onValueCommit={(v) => commitSliderNow({ compactionBuffer: v[0]! })}
+            min={CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.min}
+            max={CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.max}
+            step={1}
+            value={[draftCfg.compactionBufferPercent]}
+            onValueChange={(v) => scheduleSliderCommit({ compactionBufferPercent: v[0]! })}
+            onValueCommit={(v) => commitSliderNow({ compactionBufferPercent: v[0]! })}
           />
           <div className="flex justify-between text-[10px] text-muted-foreground">
-            <span>2K</span>
-            <span>{DEFAULT_CONTEXT_CONFIG.compactionBuffer.toLocaleString()} {t("default")}</span>
-            <span>80K</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.min}%</span>
+            <span>{DEFAULT_CONTEXT_CONFIG.compactionBufferPercent}% {t("default")}</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.max}%</span>
           </div>
         </div>
 
@@ -1975,17 +1991,17 @@ function ContextTab() {
             {t("tail_turns_desc")}
           </p>
           <Slider
-            min={1}
-            max={10}
+            min={CONTEXT_PERCENT_BOUNDS.tailTurns.min}
+            max={CONTEXT_PERCENT_BOUNDS.tailTurns.max}
             step={1}
             value={[draftCfg.tailTurns]}
             onValueChange={(v) => scheduleSliderCommit({ tailTurns: v[0]! })}
             onValueCommit={(v) => commitSliderNow({ tailTurns: v[0]! })}
           />
           <div className="flex justify-between text-[10px] text-muted-foreground">
-            <span>1</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.tailTurns.min}</span>
             <span>{DEFAULT_CONTEXT_CONFIG.tailTurns} {t("default")}</span>
-            <span>10</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.tailTurns.max}</span>
           </div>
         </div>
       </div>

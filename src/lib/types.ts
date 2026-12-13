@@ -1,6 +1,7 @@
 // Shared TypeScript contracts between frontend & backend.
 
 import type { ModelReasoningCapabilities, ThinkingLevel } from "@/lib/reasoning";
+import type { ContextConfig } from "@/lib/ai/context-budget";
 
 export type ProviderId =
   | "puter"
@@ -180,13 +181,8 @@ export interface ChatRequest {
    * decides first (see detectPromptLanguage).
    */
   uiLanguage?: string;
-  /** Context governance overrides from user settings (retention policies). */
-  contextConfig?: Partial<{
-    pruneProtectTokens: number;
-    compactionBuffer: number;
-    outputTokenCap: number;
-    tailTurns: number;
-  }>;
+  /** Context governance overrides from user settings (percentages of the model window). */
+  contextConfig?: Partial<ContextConfig>;
   editMessageId?: string;
   messageId?: string;
   /** Optional iteration cap for agent loop execution (default: uncapped). */
@@ -307,6 +303,8 @@ export type ChatStreamEvent =
   | { type: "command_output"; toolCallId: string; text: string; running: boolean }
   | { type: "stream_heartbeat"; ts: number }
   | { type: "done"; messageId: string; final?: boolean; preTurnCheckpointId?: string; queuedAnsweredIds?: string[] }
+  /** Queued user turns just entered the model call — clear their queued marks now. */
+  | { type: "queued_consumed"; ids: string[] }
   | { type: "error"; message: string; code?: string }
   | {
       type: "subagent_report";

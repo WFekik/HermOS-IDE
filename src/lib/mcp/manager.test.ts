@@ -12,31 +12,34 @@ const sseCtorMock = vi.fn();
 const stdioCtorMock = vi.fn();
 
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => ({
-  Client: vi.fn().mockImplementation(() => ({
-    connect: connectMock,
-    listTools: listToolsMock,
-    callTool: callToolMock,
-    close: closeMock,
-    onclose: undefined,
-  })),
+  // vitest 5: constructor mocks must be functions, not arrow functions.
+  Client: vi.fn().mockImplementation(function () {
+    return {
+      connect: connectMock,
+      listTools: listToolsMock,
+      callTool: callToolMock,
+      close: closeMock,
+      onclose: undefined,
+    };
+  }),
 }));
 
 vi.mock("@modelcontextprotocol/sdk/client/streamableHttp.js", () => ({
-  StreamableHTTPClientTransport: vi.fn().mockImplementation((url: URL, opts: unknown) => {
+  StreamableHTTPClientTransport: vi.fn().mockImplementation(function (url: URL, opts: unknown) {
     streamableCtorMock(url, opts);
     return { close: closeMock, onclose: undefined };
   }),
 }));
 
 vi.mock("@modelcontextprotocol/sdk/client/sse.js", () => ({
-  SSEClientTransport: vi.fn().mockImplementation((url: URL, opts: unknown) => {
+  SSEClientTransport: vi.fn().mockImplementation(function (url: URL, opts: unknown) {
     sseCtorMock(url, opts);
     return { close: closeMock, onclose: undefined };
   }),
 }));
 
 vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => ({
-  StdioClientTransport: vi.fn().mockImplementation((opts: unknown) => {
+  StdioClientTransport: vi.fn().mockImplementation(function (opts: unknown) {
     stdioCtorMock(opts);
     return { close: closeMock, onclose: undefined };
   }),

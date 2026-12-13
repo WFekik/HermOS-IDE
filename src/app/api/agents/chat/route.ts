@@ -113,10 +113,13 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   const abortController = new AbortController();
 
   // Rolling inactivity timeout: aborts ONLY if the provider goes completely silent for
-  // the inactivity window. Local offline servers get no deadline here: prompt
-  // prefill of a large context can be silent for a long time while the server is
-  // still working, and the stream reader already enforces an activity-based
-  // timeout once tokens start flowing.
+  // the inactivity window. `stream_heartbeat` (emitted by the executor every 5s
+  // for the whole run) counts as activity — long silent tool executions
+  // (subagents, builds, browser automation) must never be killed mid-work.
+  // Local offline servers get no deadline here: prompt prefill of a large
+  // context can be silent for a long time while the server is still working,
+  // and the stream reader already enforces an activity-based timeout once
+  // tokens start flowing.
   const isLocal = isLocalProvider(chatReq.provider);
   const inactivityTimeoutMs = isLocal ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -157,9 +160,7 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
       // flush first so their ordering is never interleaved with buffered text.
       const coalescer = new StreamCoalescer(writeEvent);
       const emit = (event: ChatStreamEvent) => {
-        if (event.type !== "stream_heartbeat") {
-          resetInactivityTimer();
-        }
+        resetInactivityTimer();
         if (coalescer.push(event)) return;
         coalescer.flush();
         writeEvent(event);

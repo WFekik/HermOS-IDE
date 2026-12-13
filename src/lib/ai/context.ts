@@ -7,15 +7,19 @@ export {
   type ContextConfig,
   type ContextBudget,
   type CompactionTriggerDecision,
+  type CompactionTriggerReason,
   DEFAULT_CONTEXT_CONFIG,
-  COMPACTION_BUFFER,
+  CONTEXT_PERCENT_BOUNDS,
   TOOL_OUTPUT_CLEARED,
   CONTEXT_WINDOW_INPUT_RATIO,
   COMPACTION_TRIGGER_RATIO,
   DEFAULT_TARGET_RATIO,
-  DEFAULT_PRESERVE_RECENT_TOKENS,
-  MIN_PRESERVE_RECENT_TOKENS,
-  MAX_PRESERVE_RECENT_TOKENS,
+  PRESERVE_RECENT_RATIO,
+  percentOfWindow,
+  resolveOutputCapTokens,
+  resolveCompactionBufferTokens,
+  resolvePruneProtectTokens,
+  resolveUsableInputTokens,
   resolvePreserveRecentBudget,
   resolveEffectiveMaxInputBudget,
   computeContextBudget,
@@ -29,7 +33,11 @@ import {
   type ContextBudget,
   DEFAULT_CONTEXT_CONFIG,
   TOOL_OUTPUT_CLEARED,
+  PRESERVE_RECENT_RATIO,
+  percentOfWindow,
   resolvePreserveRecentBudget,
+  resolvePruneProtectTokens,
+  resolveUsableInputTokens,
   computeContextBudget,
   isContextOverflow,
 } from "./context-budget";
@@ -40,7 +48,14 @@ export interface MessageTokenEstimateTarget {
   toolCalls?: Array<{ name?: string; arguments?: string; id?: string }> | string | null;
   thinking?: string | null;
   attachments?: Array<unknown> | string | null;
+  /** Wire timestamp anchor (main loop: Date; subagents: epoch ms). */
+  createdAt?: Date | number;
 }
+
+/** Chat framing overhead (role markers, separators) charged per non-empty message. */
+const MESSAGE_FRAMING_TOKENS = 4;
+/** `[YYYY-MM-DD HH:mm] ` marker the wire converters prepend to user/tool turns. */
+const TIME_MARKER_TOKENS = 9;
 
 export interface CompactionCutMessage extends MessageTokenEstimateTarget {
   role: string;
@@ -78,15 +93,31 @@ export function estimateMessageTokens(
       tokens += estimateTokens(JSON.stringify(m.attachments), model);
     }
   }
+  if (tokens === 0) return 0;
+  // Charge the wire framing the converters actually emit — role framing on
+  // every message, plus the timestamp marker on user/tool turns — so budget
+  // decisions see the same token count the provider will. The undercount is
+  // ~13 tokens per stamped message, which is material on small local windows
+  // with long tool histories.
+  tokens += MESSAGE_FRAMING_TOKENS;
+  if (
+    (m.role === "user" || m.role === "tool") &&
+    !isCompactionMarker(m.content ?? "") &&
+    formatMessageTime(m.createdAt instanceof Date ? m.createdAt : typeof m.createdAt === "number" ? new Date(m.createdAt) : undefined)
+  ) {
+    tokens += TIME_MARKER_TOKENS;
+  }
   return tokens;
 }
 
 /**
- * True when content contains a well-formed `<context_summary …>` opening tag.
- * Substring checks alone can false-positive on ordinary user/tool content.
+ * True when the message IS a compaction summary: the marker must anchor the
+ * content (modulo leading whitespace). A quoted marker mid-message (user
+ * pasting compaction code/logs) must never be treated as the summary —
+ * detection is anchored; `extractCompactionSummary` stays tolerant.
  */
 export function isCompactionMarker(content: string): boolean {
-  return /<context_summary(?:\s+[^>]*)?>/i.test(content);
+  return /^\s*<context_summary(?:\s+[^>]*)?>/i.test(content);
 }
 
 /** Extracts raw markdown content from within a `<context_summary>...</context_summary>` block. */
@@ -142,12 +173,16 @@ function splitTurn<T extends CompactionCutMessage>(
 }
 
 /**
- * OpenCode-compatible preserved-tail planning (opencode `select()`): keeps the
- * most recent `tailTurns` whole turns while they fit `preserveTokens`,
- * splitting the boundary turn to fill the remainder. Returns the index of the
- * first message to keep verbatim, `0` when the conversation fits the budget
- * entirely (nothing to compact), or `null` when even the most recent turn
- * alone exceeds it (caller decides: compact everything).
+ * OpenCode-compatible preserved-tail planning (opencode `select()`): keeps
+ * whole recent turns verbatim while they fit `preserveTokens`, splitting the
+ * oldest boundary turn to fill the remainder. `tailTurns` is a minimum
+ * guarantee, not a ceiling — a large model with a large preserve budget keeps
+ * many turns instead of summarizing everything down to two exchanges.
+ *
+ * Returns the index of the first message to keep verbatim, `0` when the
+ * conversation fits the budget entirely (nothing to compact), or `null` when
+ * even the most recent turn alone exceeds it (caller decides: compact
+ * everything).
  */
 export function selectCompactionTail<T extends CompactionCutMessage>(
   messages: T[],
@@ -170,11 +205,10 @@ export function selectCompactionTail<T extends CompactionCutMessage>(
   const tailTurns = Math.max(1, opts?.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns);
   const turns = groupTurns(messages);
   if (turns.length === 0) return null;
-  const recent = turns.slice(-tailTurns);
   let total = 0;
   let tailStart: number | null = null;
-  for (let i = recent.length - 1; i >= 0; i--) {
-    const turn = recent[i];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
     let size = 0;
     for (let idx = turn.start; idx < turn.end; idx++) size += estimateAt(idx);
     if (total + size <= preserveTokens) {
@@ -182,8 +216,12 @@ export function selectCompactionTail<T extends CompactionCutMessage>(
       tailStart = turn.start;
       continue;
     }
-    const split = splitTurn(messages, turn, preserveTokens - total, estimateAt);
-    if (split !== null) tailStart = split;
+    // This turn does not fit whole. Only split it when the minimum turn
+    // guarantee has not been met yet; otherwise the budget boundary is here.
+    if (turns.length - 1 - i < tailTurns) {
+      const split = splitTurn(messages, turn, preserveTokens - total, estimateAt);
+      if (split !== null) tailStart = split;
+    }
     break;
   }
   return tailStart;
@@ -250,6 +288,7 @@ import {
   TOOL_CALL_FENCE_RE,
   XML_TOOL_CALL_RE,
 } from "./tool-call-parser";
+import { formatCurrentTime, formatMessageTime } from "./message-time";
 import { isReadOnlyTool, isWriteTool } from "@/lib/permissions-core";
 
 type TiktokenModule = typeof import("js-tiktoken");
@@ -312,14 +351,32 @@ function getEncoderForModel(model?: string): Tiktoken | null {
  * Token estimator powered by js-tiktoken Byte Pair Encoding (BPE).
  * Resolves exact token counts dynamically for standard BPE models.
  */
+// Memory bound for the estimate cache (hashed keys, so entries are tiny).
 // Sized past typical message counts so a full compaction/truncation pass
-// (2000+ unique content strings) stays fully cached between calls.
+// stays fully cached between calls.
 const TOKEN_CACHE_MAX = 5000;
 const tokenCache = new Map<string, number>();
 
+/**
+ * Cache key without retaining the text itself: two independent 32-bit hashes
+ * plus length. Keying on the raw string kept every large tool output alive in
+ * the cache map; hashing bounds key size to ~30 bytes with negligible
+ * collision risk.
+ */
+function tokenCacheKey(text: string, model?: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 5381;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = (Math.imul(h2, 33) ^ code) | 0;
+  }
+  return `${model ?? ""}:${text.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 export function estimateTokens(text: string, model?: string): number {
   if (!text) return 0;
-  const cacheKey = model ? `${model}:${text}` : text;
+  const cacheKey = tokenCacheKey(text, model);
   const cached = tokenCache.get(cacheKey);
   if (cached !== undefined) {
     // Refresh recency: the cache evicts in insertion order, so a repeated
@@ -342,7 +399,8 @@ export function estimateTokens(text: string, model?: string): number {
 
   if (tokenCache.size >= TOKEN_CACHE_MAX) {
     const iter = tokenCache.keys();
-    for (let i = 0; i < 100; i++) {
+    const evictCount = Math.max(1, Math.floor(tokenCache.size * 0.02));
+    for (let i = 0; i < evictCount; i++) {
       const k = iter.next().value;
       if (k === undefined) break;
       tokenCache.delete(k);
@@ -370,35 +428,44 @@ export interface PruneResult<T extends PrunableMessage> {
  * Stage 1 — Prune old tool outputs.
  *
  * Walks backward through history tracking cumulative token count.
- * Tool outputs within the last config.pruneProtectTokens are kept untouched.
- * Older tool outputs beyond that window have their content replaced with
- * TOOL_OUTPUT_CLEARED, while tool call metadata (name/args on the
- * preceding assistant turn) is preserved unchanged.
+ * Tool outputs inside the configured protection window (a percentage of the
+ * model's context window) are kept untouched. Older tool outputs beyond that
+ * window have their content replaced with TOOL_OUTPUT_CLEARED, while tool call
+ * metadata (name/args on the preceding assistant turn) is preserved unchanged.
  *
  * This is a NON-DESTRUCTIVE in-memory transform — it returns new message
  * objects with content strings replaced. It does NOT delete messages from
  * storage. Only the representation sent to the model is pruned.
  *
- * Matches OpenCode: packages/opencode/src/session/compaction.ts
- *   PRUNE_PROTECT = 40_000
+ * Matches OpenCode: packages/opencode/src/session/compaction.ts (40k on a 200k
+ * window = the 20% default here).
  */
 export function pruneOldToolOutputs<T extends PrunableMessage>(
   history: T[],
-  config?: Partial<ContextConfig & { contextWindow?: number }>,
+  config?: Partial<ContextConfig & { contextWindow?: number }> & {
+    /** @internal Forces an absolute window (compaction pre-pruning), ignoring the percentage. */
+    protectTokensOverride?: number;
+  },
   estimateToken?: (m: T) => number,
 ): PruneResult<T> {
   if (history.length === 0) return { messages: history, tokensFreed: 0 };
 
-  const cw = config?.contextWindow;
-  const defaultProtect =
-    cw && cw > 0
-      ? cw <= 100_000
-        ? Math.max(Math.min(2_000, Math.floor(cw * 0.25)), Math.floor(cw * 0.35))
-        : Math.max(DEFAULT_CONTEXT_CONFIG.pruneProtectTokens, Math.floor(cw * 0.4))
-      : DEFAULT_CONTEXT_CONFIG.pruneProtectTokens;
-
-  const pruneProtectTokens = config?.pruneProtectTokens ?? defaultProtect;
   const tokenFor = (m: T): number => (estimateToken ? estimateToken(m) : estimateTokens(m.content));
+
+  // Protection derives from the model window when known; for unknown-window
+  // models it derives from the history itself (same configured percentage of
+  // the total history tokens), so no absolute fallback number is involved.
+  let pruneProtectTokens = config?.protectTokensOverride;
+  if (pruneProtectTokens === undefined) {
+    const fromWindow = resolvePruneProtectTokens(config?.contextWindow, config);
+    if (fromWindow > 0) {
+      pruneProtectTokens = fromWindow;
+    } else {
+      const cfg = { ...DEFAULT_CONTEXT_CONFIG, ...config };
+      const totalTokens = history.reduce((sum, m) => sum + tokenFor(m), 0);
+      pruneProtectTokens = percentOfWindow(cfg.pruneProtectPercent, totalTokens);
+    }
+  }
 
   // Walk backward, accumulating tokens, to identify the protection window.
   // Messages within the last pruneProtectTokens are protected.
@@ -417,6 +484,15 @@ export function pruneOldToolOutputs<T extends PrunableMessage>(
     } else if (history[i].role !== "tool") {
       // Outside protect window and not prunable: no need to tokenize again.
       continue;
+    }
+  }
+
+  // The newest tool output is the agent's current working result — it is
+  // never pruned, even when it alone exceeds the protection window.
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].role === "tool") {
+      protectedIndices.add(i);
+      break;
     }
   }
 
@@ -446,7 +522,7 @@ export function pruneOldToolOutputs<T extends PrunableMessage>(
  * Truncate conversation history to fit within the model's context window.
  *
  * Algorithm (OpenCode-compatible):
- *   1. budget = contextWindow - systemTokens - maxOutputTokens - COMPACTION_BUFFER
+ *   1. budget = usable input budget (window minus output cap and compaction buffer)
  *   2. Identify turns (user+assistant pairs). Preserve the last `tailTurns` turns.
  *   3. Always keep the first user message (task anchor).
  *   4. Drop middle messages oldest-first until the kept set fits the budget.
@@ -484,12 +560,10 @@ export function truncateHistory<T extends HistoryMessage>(
 
   const systemTokens = options.systemTokens ?? estimateTokens(systemPrompt);
   const maxOutputTokens = options.maxOutputTokens ?? 0;
-  const reservedOutput = Math.min(maxOutputTokens, cfg.outputTokenCap);
-  const effectiveBuffer =
-    contextWindow >= 1000 && options.contextConfig?.compactionBuffer === undefined
-      ? Math.min(cfg.compactionBuffer, Math.max(500, Math.round(contextWindow * 0.2)))
-      : cfg.compactionBuffer;
-  const usableBudget = Math.max(0, contextWindow - systemTokens - reservedOutput - effectiveBuffer);
+  const usableBudget = Math.max(
+    0,
+    resolveUsableInputTokens(contextWindow, maxOutputTokens, options.contextConfig) - systemTokens,
+  );
 
   // OpenCode: preserve tailTurns (default 2) of user+assistant pairs
   const tailTurns = Math.max(1, options.tailTurns ?? cfg.tailTurns);
@@ -571,29 +645,36 @@ export function truncateHistory<T extends HistoryMessage>(
   }
 
   let dropped = 0;
-  for (const chunk of middleChunks) {
-    if (currentTokens <= usableBudget) break;
-    for (const idx of chunk) {
-      if (currentTokens <= usableBudget) break;
-      if (keptIdx.delete(idx)) {
-        currentTokens -= tokenFor(idx);
-        dropped++;
-      }
-    }
-  }
-
-  // If still over budget, drop from front of tail (but never the first user message)
-  if (currentTokens > usableBudget && tailStartIdx < turnBoundaries.length) {
-    for (let t = tailStartIdx; t < turnBoundaries.length && currentTokens > usableBudget; t++) {
-      const turn = turnBoundaries[t];
-      for (let idx = turn.start; idx < turn.end && currentTokens > usableBudget; idx++) {
-        if (idx === firstUserIdx) continue;
+  const dropUntil = (target: number): void => {
+    for (const chunk of middleChunks) {
+      if (currentTokens <= target) break;
+      for (const idx of chunk) {
+        if (currentTokens <= target) break;
         if (keptIdx.delete(idx)) {
           currentTokens -= tokenFor(idx);
           dropped++;
         }
       }
     }
+    // If still over target, drop from front of tail (never the first user message)
+    if (currentTokens > target && tailStartIdx < turnBoundaries.length) {
+      for (let t = tailStartIdx; t < turnBoundaries.length && currentTokens > target; t++) {
+        const turn = turnBoundaries[t];
+        for (let idx = turn.start; idx < turn.end && currentTokens > target; idx++) {
+          if (idx === firstUserIdx) continue;
+          if (keptIdx.delete(idx)) {
+            currentTokens -= tokenFor(idx);
+            dropped++;
+          }
+        }
+      }
+    }
+  };
+  dropUntil(usableBudget);
+  // A fallback summary will be spliced into the kept set below — reserve its
+  // share (≈30% of usable) up front so kept + summary still fits the budget.
+  if (dropped > 0) {
+    dropUntil(Math.max(0, usableBudget - Math.floor(usableBudget * 0.3)));
   }
 
   // Last resort: keep the task anchor + the last message.
@@ -620,7 +701,12 @@ export function truncateHistory<T extends HistoryMessage>(
       ? Array.from({ length: messages.length }, (_, i) => i).filter((i) => !keptIdx.has(i))
       : [];
     const droppedMsgs = droppedIndices.map((idx) => messages[idx]);
-    const summary = buildStructuredSummary(droppedMsgs, "[Previous conversation — compacted]");
+    const summary = buildStructuredSummary(
+      droppedMsgs,
+      "[Previous conversation — compacted]",
+      // ~3 chars/token (code-heavy text) so the char cap bounds the token size.
+      usableBudget > 0 ? Math.floor(usableBudget * 3 * 0.3) : undefined,
+    );
     if (summary) {
       const summaryMsg: T = { role: "user", content: summary, createdAt: new Date() } as T;
       const firstUserOutIdx = out.findIndex((m) => m.role === "user");
@@ -702,27 +788,39 @@ function stripToolCallArtifacts(content: string): string {
     .trim();
 }
 
-function sanitizeGoal(content: string): string {
+function sanitizeGoal(content: string, maxLen = Math.max(1, Math.floor(content.length / 2))): string {
   const clean = content
     .replace(/--- FILE CONTENT START ---[\s\S]*?--- FILE CONTENT END ---/g, "")
     .replace(/\[File:\s*[^\]]+\][\s\S]*?(?=\n\n|\n[A-Z]|$)/g, "")
     .replace(/```[\s\S]*?```/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  if (!clean) return content.slice(0, 200).trim();
-  return clean.slice(0, 240).trim();
+  if (!clean) return content.slice(0, maxLen).trim();
+  return clean.slice(0, maxLen).trim();
 }
+
+/** System-role prompt for every compaction summary call (main + subagent, all providers). */
+export const COMPACTION_SYSTEM_PROMPT =
+  "You are a context-compression assistant. Produce structured summaries.";
 
 /**
  * Structured summary template for the compaction call. Aligned with opencode's
- * compaction template (packages/core/src/session/compaction.ts): continuation
- *-oriented sections the agent actually needs to resume work — what's done,
- * what's active, what's blocked, what to do next, which files matter.
+ * compaction template (packages/core/src/session/compaction.ts): continuation-
+ * oriented sections the agent actually needs to resume work — a chronological
+ * timeline, what's done, what's active, what's blocked, what to do next, which
+ * files matter.
+ *
+ * The Timeline section is what makes long-horizon history usable: without
+ * absolute timestamps a fresh agent cannot tell a five-second-old command from
+ * a five-hour-old one, which is exactly how "what did I already try" gets lost.
  */
 export const COMPACTION_SUMMARY_TEMPLATE = `Output exactly the Markdown structure shown below and keep the section order unchanged. Do not add or remove sections.
 
 ## Objective
 - [one or two brief sentences describing what the user is trying to accomplish]
+
+## Timeline
+- [YYYY-MM-DD HH:MM — what happened: user request, decision, command run, file changed, result. Oldest first. Copy timestamps from the transcript; "(none)" if unknown]
 
 ## Important Details
 - [constraints, preferences, decisions and why, key facts/assumptions, exact context needed to continue; "(none)" if none]
@@ -742,12 +840,14 @@ export const COMPACTION_SUMMARY_TEMPLATE = `Output exactly the Markdown structur
 2. [next action if known, or delete the line]
 
 ## Relevant Files
-- [file or directory path: why it matters, or "(none)"]
+- [file or directory path: why it matters and what changed; "(none)" if none]
 
 Rules:
 - Keep every section, even when empty.
 - Use terse bullets, not prose paragraphs.
 - Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers when known.
+- Keep still-relevant commands, error text, and code snippets verbatim instead of paraphrasing them.
+- Never invent timestamps; copy them from the transcript.
 - Do not mention the summary process or that context was compacted.`;
 
 /**
@@ -757,11 +857,18 @@ Rules:
  * incremental model: "update the anchored summary, keep still-true details,
  * drop stale ones" — so each compaction only folds in the delta since the
  * last one instead of re-summarizing the full history from scratch.
+ *
+ * `instructions` is free-form focus text from a manual `/compact <text>`; it is
+ * appended as retention priorities, never used to drop template sections.
  */
 export function buildCompactionPrompt(input: {
   transcript: string;
   /** Inline text of the most recent prior `<context_summary>` marker, if any. */
   previousSummary?: string;
+  /** Manual `/compact` focus, e.g. "keep the failing test output and the migration". */
+  instructions?: string;
+  /** Clock anchor for relative dates in the transcript. */
+  now?: Date;
 }): string {
   const preamble = input.previousSummary
     ? `You are a context-compression assistant for an AI coding IDE.
@@ -771,8 +878,13 @@ Preserve still-true details, remove stale details, and merge in the new facts.
 ${input.previousSummary}
 </previous-summary>`
     : "You are a context-compression assistant for an AI coding IDE. Create a new anchored summary from the conversation history.";
+  const focus = input.instructions?.trim()
+    ? `\nRetention priorities for this compaction (highest priority after the template):\n${input.instructions.trim()}\n`
+    : "";
   return `${preamble}
 
+Current local time: ${formatCurrentTime(input.now)}
+${focus}
 ${COMPACTION_SUMMARY_TEMPLATE}
 
 The following is the conversation history:
@@ -785,45 +897,100 @@ ${input.transcript}`;
  * Used as fallback when the model-based compact call fails.
  * No model call — pure regex/JSON extraction.
  * Sections match the OpenCode compaction template (see
- * {@link COMPACTION_SUMMARY_TEMPLATE}): Objective, Important Details,
- * Work State (Completed / Active / Blocked), Next Steps, Relevant Files.
+ * {@link COMPACTION_SUMMARY_TEMPLATE}): Objective, Timeline, Important
+ * Details, Work State (Completed / Active / Blocked), Next Steps, Relevant
+ * Files.
  */
-function buildStructuredSummary(msgs: HistoryMessage[], header: string): string {
+function buildStructuredSummary(msgs: HistoryMessage[], header: string, maxChars?: number): string {
   if (msgs.length === 0) return "";
+
+  // Every detail/extraction bound below derives from the summary budget and
+  // the message count — no absolute caps. Without an explicit budget the
+  // summary may use at most half the characters it replaces, but never less
+  // than its own section scaffolding (a tiny history's summary is mostly
+  // headings; truncating below that would mangle the structure).
+  const totalChars = msgs.reduce((sum, m) => sum + (m.content?.length ?? 0), 0);
+  const scaffoldChars = [
+    header,
+    "## Objective\n- (none)",
+    "## Timeline\n- (none)",
+    "## Important Details\n- (none)",
+    "## Work State\n### Completed\n- (none)\n\n### Active\n- (none)\n\n### Blocked\n- (none)",
+    "## Next Steps\n1. (none)",
+    "## Relevant Files\n- (none)",
+  ].join("\n\n").length;
+  // Explicit budgets always apply. Without one, the half-input cap only
+  // binds once the input is large enough that scaffolding is a small share —
+  // tiny histories keep their full structured summary untruncated.
+  const explicitCap =
+    typeof maxChars === "number" && Number.isFinite(maxChars) && maxChars > 0
+      ? Math.floor(maxChars)
+      : null;
+  const requestedCap =
+    explicitCap !== null
+      ? explicitCap
+      : totalChars > scaffoldChars * 4
+        ? Math.max(1, Math.floor(totalChars * 0.5))
+        : Number.POSITIVE_INFINITY;
+  const cap = Math.max(requestedCap, scaffoldChars);
+  // Per-item snippet budgets scale sublinearly with the effective budget.
+  const itemCapBase = Math.min(cap, Math.max(totalChars, scaffoldChars));
+  const itemCap = Math.max(1, Math.ceil(Math.sqrt(itemCapBase) * 2));
+  const goalCap = Math.max(itemCap, Math.floor(itemCapBase * 0.25));
+  const listCap = Math.max(1, msgs.length);
+  const tailCap = Math.max(1, Math.ceil(msgs.length / 2));
 
   const filesRead = new Set<string>();
   const filesModified = new Set<string>();
   const commandsRun: string[] = [];
   const errors: string[] = [];
   const decisions: string[] = [];
+  const timeline: string[] = [];
   let originalRequest = "";
   let lastAssistantText = "";
 
   for (const m of msgs) {
+    const stamp = formatMessageTime(m.createdAt);
     if (m.role === "user" && m.content.trim() && !originalRequest) {
-      originalRequest = sanitizeGoal(m.content);
+      originalRequest = sanitizeGoal(m.content, goalCap);
+    }
+    if (m.role === "user" && m.content.trim() && stamp && !isCompactionMarker(m.content)) {
+      timeline.push(`${stamp} — user: ${sanitizeGoal(m.content, itemCap)}`);
     }
     if (m.role === "assistant") {
       const calls = extractToolCalls(m.content);
       for (const c of calls) {
-        if (c.tool === "run_command") { const cmd = commandFromToolCall(c); if (cmd) commandsRun.push(cmd.slice(0, 120)); }
-        else if (isWriteTool(c.tool)) { const p = pathFromToolCall(c); if (p) filesModified.add(p); }
-        else if (isReadOnlyTool(c.tool)) { const p = pathFromToolCall(c); if (p) filesRead.add(p); }
+        if (c.tool === "run_command") {
+          const cmd = commandFromToolCall(c);
+          if (cmd) {
+            commandsRun.push(cmd.slice(0, itemCap));
+            if (stamp) timeline.push(`${stamp} — run_command: ${cmd.slice(0, itemCap)}`);
+          }
+        } else if (isWriteTool(c.tool)) {
+          const p = pathFromToolCall(c);
+          if (p) {
+            filesModified.add(p);
+            if (stamp) timeline.push(`${stamp} — ${c.tool}: ${p}`);
+          }
+        } else if (isReadOnlyTool(c.tool)) {
+          const p = pathFromToolCall(c);
+          if (p) filesRead.add(p);
+        }
       }
       const narration = stripToolCallArtifacts(m.content);
       if (narration) {
         const sentenceEnd = narration.search(/[.!?]\s/);
         const snippet = sentenceEnd > 0
-          ? narration.slice(0, Math.min(sentenceEnd + 1, 200))
-          : narration.slice(0, 200);
-        if (snippet.length > 15) decisions.push(snippet.trim());
-        lastAssistantText = narration.slice(0, 280);
+          ? narration.slice(0, Math.min(sentenceEnd + 1, itemCap))
+          : narration.slice(0, itemCap);
+        if (snippet.length > itemCap * 0.1) decisions.push(snippet.trim());
+        lastAssistantText = narration.slice(0, Math.floor(itemCap * 1.5));
       }
     }
     if (m.role === "tool") {
       const lower = m.content.toLowerCase();
       if (lower.includes("failed") || lower.includes("denied") || lower.includes("error") || lower.includes("exception")) {
-        const snippet = m.content.trim().slice(0, 200);
+        const snippet = m.content.trim().slice(0, itemCap);
         if (snippet) errors.push(snippet);
       }
     }
@@ -833,38 +1000,43 @@ function buildStructuredSummary(msgs: HistoryMessage[], header: string): string 
   const pureReadFiles = Array.from(filesRead).filter((f) => !filesModified.has(f));
 
   const relevant: string[] = [];
-  for (const f of pureReadFiles.slice(0, 15)) relevant.push(`- \`${f}\` (read)`);
-  for (const f of Array.from(filesModified).slice(0, 15)) relevant.push(`- \`${f}\` (modified)`);
+  for (const f of pureReadFiles.slice(0, listCap)) relevant.push(`- \`${f}\` (read)`);
+  for (const f of Array.from(filesModified).slice(0, listCap)) relevant.push(`- \`${f}\` (modified)`);
   const relevantText = relevant.length > 0 ? relevant.join("\n") : "- (none)";
 
   const completed: string[] = [];
-  for (const f of Array.from(filesModified).slice(0, 15)) completed.push(`${f} modified`);
-  for (const c of Array.from(new Set(commandsRun)).slice(0, 8)) completed.push(String(c));
+  for (const f of Array.from(filesModified).slice(0, listCap)) completed.push(`${f} modified`);
+  for (const c of Array.from(new Set(commandsRun)).slice(0, listCap)) completed.push(String(c));
   const completedText = completed.length > 0 ? completed.map((c) => `- ${c}`).join("\n") : "- (none)";
 
-  const activeText = lastAssistantText ? lastAssistantText.slice(0, 280) : "(none)";
+  const activeText = lastAssistantText ? lastAssistantText.slice(0, Math.floor(itemCap * 1.5)) : "(none)";
   const blockedText =
-    errors.length > 0 ? errors.slice(-3).map((e) => `- ${e}`).join("\n") : "- (none)";
+    errors.length > 0 ? errors.slice(-tailCap).map((e) => `- ${e}`).join("\n") : "- (none)";
 
   const lines: string[] = [header];
   if (originalRequest) lines.push(`## Objective\n- ${originalRequest}`);
-  const keyDetails = decisions.slice(-5).filter(Boolean);
+  const timelineText = timeline.length > 0 ? timeline.slice(-tailCap).map((t) => `- ${t}`).join("\n") : "- (none)";
+  lines.push(`## Timeline\n${timelineText}`);
+  const keyDetails = decisions.slice(-Math.max(1, Math.floor(msgs.length / 4))).filter(Boolean);
   lines.push(
     `## Important Details\n${keyDetails.length > 0 ? keyDetails.map((d) => `- ${d}`).join("\n") : "- (none)"}`,
   );
   lines.push(
     `## Work State\n### Completed\n${completedText}\n\n### Active\n- ${activeText}\n\n### Blocked\n${blockedText}`,
   );
-  lines.push(`## Next Steps\n1. ${activeText === "(none)" ? "(none)" : activeText.slice(0, 160)}`);
+  lines.push(`## Next Steps\n1. ${activeText === "(none)" ? "(none)" : activeText.slice(0, itemCap)}`);
   lines.push(`## Relevant Files\n${relevantText}`);
 
   let out = lines.join("\n\n");
-  // Cap the fallback summary so it never eats the budget it's saving: 20k
-  // chars ≈ 5k tokens (cl100k) — matches opencode's 4,096-token
-  // SUMMARY_OUTPUT_TOKENS with margin.
-  const MAX_FALLBACK_SUMMARY_CHARS = 20_000;
-  if (out.length > MAX_FALLBACK_SUMMARY_CHARS) {
-    out = out.slice(0, MAX_FALLBACK_SUMMARY_CHARS - 3) + "...";
+  if (out.length > cap) {
+    const marker = "\n\n…[summary middle truncated to fit the context budget]\n\n";
+    const bodyCap = Math.max(1, cap - marker.length);
+    const headChars = Math.floor(bodyCap * 0.7);
+    const tailChars = Math.max(0, bodyCap - headChars);
+    out =
+      out.slice(0, headChars) +
+      marker +
+      (tailChars > 0 ? out.slice(-tailChars) : "");
   }
   return out;
 }
@@ -875,105 +1047,89 @@ function buildStructuredSummary(msgs: HistoryMessage[], header: string): string 
  * Used as fallback by `/compact` and auto-compact when the AI model call fails.
  * Returns an empty string if `messages` is empty.
  */
-export function compactConversation(messages: HistoryMessage[]): string {
-  return buildStructuredSummary(messages, "[Conversation summary — full history compacted]");
-}
-
-/**
- * Max messages to send to the compaction model. Beyond this, older messages
- * are dropped to avoid overwhelming the compaction call with context that
- * would itself trigger a 413 overflow error.
- *
- * Aligned with opencode: compaction covers the whole window except the
- * verbatim recent tail (see `resolvePreserveRecentBudget`), so a cap on the
- * payload is what keeps the summarizer call from overflowing.
- */
-const MAX_COMPACTION_MESSAGES = 40;
-
-/**
- * Max chars for a completed tool output sent to the compaction model.
- * Large outputs (e.g., file reads, command results) are truncated to this
- * to keep the compaction payload small enough to not overflow.
- *
- * Matches opencode's `TOOL_OUTPUT_MAX_CHARS` (2_000).
- */
-const COMPACTION_TOOL_OUTPUT_MAX_CHARS = 2_000;
-
-/**
- * Max chars for a synthetic text part sent to the compaction model.
- * Synthetic parts are injected file contents from `@` references that
- * can be massive.
- */
-const COMPACTION_SYNTHETIC_MAX_CHARS = 2_000;
-
-/**
- * Pre-flight pruning of messages before sending to the compaction API call.
- *
- * When auto-compact triggers on overflow, the full oversized context would
- * be sent to the compaction LLM — which then ALSO fails with 413. This
- * function prunes aggressively BEFORE the compaction call so the compaction
- * payload itself fits.
- *
- * All modifications are on shallow copies — the caller's objects are never
- * mutated.
- *
- * Aligned with opencode's compaction serialization:
- *   1. Cap at MAX_COMPACTION_MESSAGES (40) — anchor + most recent 39.
- *   2. Truncate completed tool outputs to 2_000 chars.
- *   3. Truncate large synthetic text parts to 2_000 chars.
- */
-export function pruneForOverflow<T extends HistoryMessage>(messages: T[]): T[] {
-  if (messages.length === 0) return [];
-
-  // Step 1: Cap at MAX_COMPACTION_MESSAGES while preserving the first user message (task anchor)
-  let pruned: T[];
-  if (messages.length > MAX_COMPACTION_MESSAGES) {
-    const firstUserIdx = messages.findIndex((m) => m.role === "user");
-    if (firstUserIdx !== -1) {
-      const anchor = messages[firstUserIdx];
-      const recentCount = MAX_COMPACTION_MESSAGES - 1;
-      const recent = messages.slice(-recentCount).filter((_, i) => {
-        const actualIdx = messages.length - recentCount + i;
-        return actualIdx !== firstUserIdx;
-      });
-      pruned = [anchor, ...recent];
-    } else {
-      pruned = messages.slice(-MAX_COMPACTION_MESSAGES);
-    }
-  } else {
-    pruned = [...messages];
-  }
-
-  // Step 2 & 3: Truncate large content in-place on shallow copies
-  pruned = pruned.map((msg) => {
-    if (msg.role !== "tool" && msg.role !== "user") return msg;
-
-    let content = msg.content;
-
-    // Step 2: Truncate completed tool outputs to 500 chars
-    if (msg.role === "tool" && content.length > COMPACTION_TOOL_OUTPUT_MAX_CHARS) {
-      content = content.slice(0, COMPACTION_TOOL_OUTPUT_MAX_CHARS) +
-        `\n…[tool output truncated to ${COMPACTION_TOOL_OUTPUT_MAX_CHARS} chars for compaction]`;
-    }
-
-    // Step 3: Truncate large synthetic text parts — detect via synthetic markers
-    if (msg.role === "user") {
-      const isSynthetic = content.includes("[File:") || content.includes("--- FILE CONTENT START ---") ||
-        content.includes("@") && content.length > 2000;
-      if (isSynthetic && content.length > COMPACTION_SYNTHETIC_MAX_CHARS) {
-        content = content.slice(0, COMPACTION_SYNTHETIC_MAX_CHARS) +
-          `\n…[synthetic text truncated to ${COMPACTION_SYNTHETIC_MAX_CHARS} chars for compaction]`;
-      }
-    }
-
-    return { ...msg, content } as T;
-  });
-
-  return pruned;
+export function compactConversation(messages: HistoryMessage[], maxChars?: number): string {
+  return buildStructuredSummary(messages, "[Conversation summary — full history compacted]", maxChars);
 }
 
 export type CompactionVia = "command" | "auto" | "overflow";
 export type CompactionPhase = "pruning" | "summarizing";
+
+/**
+ * Identity of a summarized prefix: a held (precomputed) summary is reused
+ * only when it still covers the same head of history — boundary ids, cut
+ * index, dropped count, and a hash of the dropped ids (interior edits with
+ * stable ids must not collide).
+ */
+export function compactionPrefixKey(
+  window: Array<{ id: string }>,
+  cutIndex: number,
+): string {
+  let hash = 5381;
+  const mix = (s: string): void => {
+    for (let i = 0; i < s.length; i++) hash = (Math.imul(hash, 33) ^ s.charCodeAt(i)) | 0;
+  };
+  const droppedIds = window.slice(0, cutIndex).map((m) => m.id);
+  for (const id of droppedIds) mix(id);
+  return `${cutIndex}:${window[0]?.id ?? ""}:${window[cutIndex - 1]?.id ?? ""}:${window[cutIndex]?.id ?? ""}:${droppedIds.length}:${(hash >>> 0).toString(36)}`;
+}
+
+export interface CompactionCutPlan<T> {
+  cutIndex: number;
+  tailStart: number | null;
+  droppedMsgs: T[];
+  previousSummary?: string;
+  /** Non-marker window tokens (dropped + tail) — one accounting definition. */
+  tokensBefore: number;
+}
+
+/**
+ * Shared compaction planning for auto-compact, manual `/compact`, and
+ * `planCompaction`: preserved-tail selection over a window whose marker rows
+ * stay in place for sizing (only `droppedMsgs` filters them). Callers decide
+ * null-ness (dropped < 2 ⇒ nothing to compact).
+ */
+export function planCompactionCut<T extends CompactionCutMessage>(
+  window: T[],
+  preserveTokens: number,
+  opts: {
+    tailTurns: number;
+    estimate: (m: T) => number;
+  },
+): CompactionCutPlan<T> {
+  const tailStart = selectCompactionTail(window, preserveTokens, {
+    tailTurns: opts.tailTurns,
+    estimateMessageTokensFn: opts.estimate,
+  });
+  let cutIndex = tailStart ?? 0;
+  if (cutIndex <= 0) {
+    let lastTurnStart = -1;
+    for (let i = 0; i < window.length; i++) {
+      if (window[i].role === "user" && !isCompactionMarker(window[i].content)) {
+        lastTurnStart = i;
+      }
+    }
+    if (lastTurnStart > 0) {
+      cutIndex = lastTurnStart;
+    }
+  }
+  const droppedMsgs = window.slice(0, cutIndex).filter((m) => !isCompactionMarker(m.content));
+  // Incremental anchor: the latest marker in the window (post-window there is
+  // at most one; in a raw window take the most recent).
+  let previousSummary: string | undefined;
+  for (let i = window.length - 1; i >= 0; i--) {
+    if (window[i].role === "user" && isCompactionMarker(window[i].content)) {
+      const text = extractCompactionSummary(window[i].content);
+      if (text) {
+        previousSummary = text;
+        break;
+      }
+    }
+  }
+  const tokensBefore = window
+    .filter((m) => !isCompactionMarker(m.content))
+    .reduce((s, m) => s + opts.estimate(m), 0);
+  return { cutIndex, tailStart, droppedMsgs, previousSummary, tokensBefore };
+}
 
 export interface CompactionPlan<T extends CompactionCutMessage> {
   prunedMessages: T[];
@@ -1021,53 +1177,26 @@ export function planCompaction<T extends CompactionCutMessage>(opts: {
   const estimate = estimateMessageTokensFn ?? ((m: T) => estimateMessageTokens(m));
   const tokensBefore = prunedMessages.reduce((s, m) => s + estimate(m), 0);
 
-  const preserveRecentTokens =
-    budget?.preserveRecentTokens ?? resolvePreserveRecentBudget(opts.contextWindow ?? 0);
+  // Unknown window: preserve the same configured share of the history itself.
+  const preserveRecentTokens = budget
+    ? budget.preserveRecentTokens
+    : Math.round(tokensBefore * PRESERVE_RECENT_RATIO);
   const tailTurns = contextConfig?.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns;
 
-  const tailStart = selectCompactionTail(prunedMessages, preserveRecentTokens, {
+  const plan = planCompactionCut(prunedMessages, preserveRecentTokens, {
     tailTurns,
-    estimateMessageTokensFn: estimate,
+    estimate,
   });
-
-  let cutIndex = tailStart ?? 0;
-  if (cutIndex <= 0) {
-    let lastTurnStart = -1;
-    for (let i = 0; i < prunedMessages.length; i++) {
-      if (prunedMessages[i].role === "user" && !isCompactionMarker(prunedMessages[i].content)) {
-        lastTurnStart = i;
-      }
-    }
-    if (lastTurnStart > 0) {
-      cutIndex = lastTurnStart;
-    }
-  }
-  if (cutIndex <= 0) return null;
-
-  const droppedMessages = prunedMessages
-    .slice(0, cutIndex)
-    .filter((m) => !isCompactionMarker(m.content));
-  if (droppedMessages.length < 2) return null;
-
-  let previousSummary: string | undefined;
-  for (let i = prunedMessages.length - 1; i >= 0; i--) {
-    if (prunedMessages[i].role === "user" && isCompactionMarker(prunedMessages[i].content)) {
-      const text = extractCompactionSummary(prunedMessages[i].content);
-      if (text) {
-        previousSummary = text;
-        break;
-      }
-    }
-  }
+  if (plan.cutIndex <= 0 || plan.droppedMsgs.length < 2) return null;
 
   return {
     prunedMessages,
     pruneTokensFreed: pruneResult.tokensFreed,
-    cutIndex,
-    droppedMessages,
-    keptTailMessages: prunedMessages.slice(cutIndex),
-    previousSummary,
-    tokensBefore,
+    cutIndex: plan.cutIndex,
+    droppedMessages: plan.droppedMsgs,
+    keptTailMessages: prunedMessages.slice(plan.cutIndex),
+    previousSummary: plan.previousSummary,
+    tokensBefore: plan.tokensBefore,
     preserveRecentTokens,
     budget,
   };
@@ -1091,16 +1220,14 @@ export interface FittedCompactionPrompt {
   truncatedForBudget: boolean;
 }
 
-const DEFAULT_COMPACTION_TRANSCRIPT_TOKENS = 24_000;
-
-/** Characters kept, from both ends, when a transcript level shortens a value. */
-const TRANSCRIPT_CLIP_CHARS = 2_000;
+/** Fraction of the compaction prompt budget reserved for the summary output. */
+const SUMMARY_RESERVE_RATIO = 0.25;
 
 /** Cap one message's content for the compaction transcript (level 0 policy). */
 function capCompactionMessageContent(msg: HistoryMessage, perMsgCharCap: number): string {
   const content = msg.content ?? "";
   if (msg.role === "tool") {
-    const toolCap = Math.min(COMPACTION_TOOL_OUTPUT_MAX_CHARS, Math.max(240, Math.floor(perMsgCharCap * 0.6)));
+    const toolCap = Math.max(1, Math.floor(perMsgCharCap * 0.6));
     if (content.length > toolCap) {
       return content.slice(0, toolCap) + `\n…[tool output truncated to ${toolCap} chars for compaction]`;
     }
@@ -1110,8 +1237,8 @@ function capCompactionMessageContent(msg: HistoryMessage, perMsgCharCap: number)
     const isSynthetic =
       content.includes("[File:") ||
       content.includes("--- FILE CONTENT START ---") ||
-      (content.includes("@") && content.length > 2000);
-    const synthCap = Math.min(COMPACTION_SYNTHETIC_MAX_CHARS, Math.max(300, Math.floor(perMsgCharCap * 0.6)));
+      (content.includes("@") && content.length > perMsgCharCap);
+    const synthCap = Math.max(1, Math.floor(perMsgCharCap * 0.6));
     if (isSynthetic && content.length > synthCap) {
       return content.slice(0, synthCap) + `\n…[synthetic text truncated to ${synthCap} chars for compaction]`;
     }
@@ -1150,31 +1277,39 @@ function renderCompactionExchange(
   indices: number[],
   level: number,
   perMsgCharCap: number,
+  clipChars: number,
 ): string {
   if (level >= 4) return "";
   const lines: string[] = [];
+  const label = (msg: HistoryMessage): string => {
+    const stamp = formatMessageTime(msg.createdAt);
+    return `[${msg.role.toUpperCase()}${stamp ? ` ${stamp}` : ""}]`;
+  };
   for (const idx of indices) {
     const msg = messages[idx];
     const content = msg.content ?? "";
     if (level >= 3) {
       if (msg.role !== "user") continue;
-      lines.push(`[USER]: ${clipTranscriptText(content, TRANSCRIPT_CLIP_CHARS)}`);
+      lines.push(`${label(msg)}: ${clipTranscriptText(content, clipChars)}`);
       continue;
     }
     if (msg.role === "tool") {
-      lines.push(
+      // Level 1 clips tool outputs to clipChars (both ends); level ≥2 omits.
+      const toolBody =
         level >= 2
-          ? "[TOOL]: (tool output omitted)"
-          : `[TOOL]: ${capCompactionMessageContent(msg, perMsgCharCap)}`,
-      );
+          ? "(tool output omitted)"
+          : level === 1
+            ? clipTranscriptText(capCompactionMessageContent(msg, perMsgCharCap), clipChars)
+            : capCompactionMessageContent(msg, perMsgCharCap);
+      lines.push(`${label(msg)}: ${toolBody}`);
       continue;
     }
     const capped = capCompactionMessageContent(msg, perMsgCharCap);
     const body =
       level >= 2 && msg.role === "assistant"
-        ? clipTranscriptText(capped, TRANSCRIPT_CLIP_CHARS)
+        ? clipTranscriptText(capped, clipChars)
         : capped;
-    lines.push(`[${msg.role.toUpperCase()}]: ${body}`);
+    lines.push(`${label(msg)}: ${body}`);
   }
   return lines.join("\n");
 }
@@ -1207,20 +1342,28 @@ export function fitCompactionPrompt(
   }
 
   const hasBudget = typeof maxPromptTokens === "number" && Number.isFinite(maxPromptTokens) && maxPromptTokens > 0;
-  const summaryReserve = hasBudget
-    ? Math.min(4_096, Math.max(256, Math.floor(maxPromptTokens! * 0.25)))
-    : 0;
+  const summaryReserve = hasBudget ? Math.max(1, Math.floor(maxPromptTokens! * SUMMARY_RESERVE_RATIO)) : 0;
   const overheadPrompt = applyScrub(build(""));
   const overheadTokens = estimateTokens(overheadPrompt, model);
+  // Without a budget the transcript may use the whole input — the budget is
+  // the history itself, so nothing is dropped for an arbitrary constant.
+  const totalInputTokens = hasBudget
+    ? 0
+    : messages.reduce((sum, m) => sum + estimateTokens(m.content ?? "", model) + 4, 0);
+  const separatorSlack = hasBudget ? Math.max(1, Math.floor(maxPromptTokens! * 0.01)) : 0;
   const transcriptBudget = hasBudget
-    ? Math.max(128, maxPromptTokens! - overheadTokens - summaryReserve - 64)
-    : DEFAULT_COMPACTION_TRANSCRIPT_TOKENS;
+    ? Math.max(
+        Math.max(1, Math.floor(maxPromptTokens! * 0.05)),
+        maxPromptTokens! - overheadTokens - summaryReserve - separatorSlack,
+      )
+    : totalInputTokens;
 
-  const perMsgCharCap = Math.min(3_000, Math.max(300, Math.floor(transcriptBudget * 2)));
+  const perMsgCharCap = Math.max(1, Math.floor(transcriptBudget * 2));
+  const clipChars = Math.max(1, Math.floor(perMsgCharCap * 0.25));
   const exchanges = groupCompactionExchanges(messages);
   const LEVELS = [0, 1, 2, 3, 4];
   const renders = exchanges.map((indices) =>
-    LEVELS.map((level) => renderCompactionExchange(messages, indices, level, perMsgCharCap)),
+    LEVELS.map((level) => renderCompactionExchange(messages, indices, level, perMsgCharCap, clipChars)),
   );
   const sizeMemo = new Map<string, number>();
   const sizeOf = (exchange: number, level: number): number => {
@@ -1277,7 +1420,7 @@ export function fitCompactionPrompt(
       firstUserExchange >= 0 ? exchanges[firstUserExchange][0] : messages.length - 1;
     transcript = capCompactionMessageContent(messages[fallbackIdx], perMsgCharCap).slice(
       0,
-      Math.max(256, transcriptBudget * 3),
+      Math.max(1, transcriptBudget * 4),
     );
     includedMessages = 1;
     truncatedForBudget = true;
@@ -1287,10 +1430,13 @@ export function fitCompactionPrompt(
   let estimatedTokens = estimateTokens(prompt, model);
 
   // Final safety pass in case scrubPrompt or separators pushed tokens slightly past limit.
-  if (hasBudget && estimatedTokens > maxPromptTokens! - summaryReserve && transcript.length > 256) {
-    const allowedPrompt = Math.max(overheadTokens + 128, maxPromptTokens! - summaryReserve);
+  if (hasBudget && estimatedTokens > maxPromptTokens! - summaryReserve && transcript.length > separatorSlack) {
+    const allowedPrompt = Math.max(
+      overheadTokens + Math.max(1, Math.floor(maxPromptTokens! * 0.05)),
+      maxPromptTokens! - summaryReserve,
+    );
     const ratio = Math.max(0.1, (allowedPrompt - overheadTokens) / Math.max(1, estimatedTokens - overheadTokens));
-    const targetChars = Math.max(200, Math.floor(transcript.length * ratio * 0.9));
+    const targetChars = Math.max(1, Math.floor(transcript.length * ratio * 0.9));
     transcript = transcript.slice(0, targetChars) + "\n…[transcript trimmed to fit compaction budget]";
     prompt = applyScrub(build(transcript));
     estimatedTokens = estimateTokens(prompt, model);
@@ -1359,6 +1505,8 @@ export interface StreamingCompactionOptions {
   scrubPrompt?: (prompt: string) => string;
   callbacks?: CompactionStreamCallbacks;
   signal?: AbortSignal;
+  /** Caller context-governance settings — honored by the pre-summary prune. */
+  contextConfig?: Partial<ContextConfig>;
   streamSummary: (prompt: string, onDelta: (chunk: string) => void) => Promise<string>;
 }
 
@@ -1371,15 +1519,28 @@ export interface StreamingCompactionResult {
   promptInfo: FittedCompactionPrompt;
 }
 
-const MAX_COMPACTION_SUMMARY_CHARS = 12_000;
-
-/** Bound a generated summary so it cannot re-overflow the context budget. */
-function capCompactionSummary(text: string): string {
+/**
+ * Bound a generated summary so it cannot re-overflow the context it shrinks.
+ * The cap is 30% of the compaction budget (~4 chars/token) — derived from the
+ * model window via the caller, never a fixed ceiling. Truncation keeps the
+ * head (Objective/Timeline) and the tail (Next Steps/Relevant Files) — a
+ * pure head-slice would silently drop the actionable final sections.
+ */
+function capCompactionSummary(text: string, budgetTokens?: number): string {
   const trimmed = text.trim();
-  if (trimmed.length <= MAX_COMPACTION_SUMMARY_CHARS) return trimmed;
+  if (!(typeof budgetTokens === "number" && Number.isFinite(budgetTokens) && budgetTokens > 0)) {
+    return trimmed;
+  }
+  const charCap = Math.max(1, Math.floor(budgetTokens * 0.3) * 4);
+  if (trimmed.length <= charCap) return trimmed;
+  const marker = "\n\n…[summary middle truncated to fit the context budget]\n\n";
+  const bodyCap = Math.max(1, charCap - marker.length);
+  const headChars = Math.floor(bodyCap * 0.7);
+  const tailChars = Math.max(0, bodyCap - headChars);
   return (
-    trimmed.slice(0, MAX_COMPACTION_SUMMARY_CHARS) +
-    "\n\n…[summary truncated to fit the context budget]"
+    trimmed.slice(0, headChars) +
+    marker +
+    (tailChars > 0 ? trimmed.slice(-tailChars) : "")
   );
 }
 
@@ -1428,7 +1589,7 @@ export async function runStreamingCompaction(
     phase: "pruning",
   });
 
-  const pruned = pruneOldToolOutputs(opts.messages, { pruneProtectTokens: 1_000 });
+  const pruned = pruneOldToolOutputs(opts.messages, { ...opts.contextConfig });
   const promptInfo = fitCompactionPrompt({
     messages: pruned.messages,
     previousSummary: opts.previousSummary,
@@ -1490,7 +1651,11 @@ export async function runStreamingCompaction(
 
   if (!summaryText && !opts.signal?.aborted) {
     usedFallback = true;
-    const rawFallback = compactConversation(opts.messages);
+    const fallbackBudget = opts.maxPromptTokens ?? tokensBefore;
+    const rawFallback = compactConversation(
+      opts.messages,
+      fallbackBudget > 0 ? Math.floor(fallbackBudget * 0.3) * 4 : undefined,
+    );
     summaryText = opts.scrubPrompt ? opts.scrubPrompt(rawFallback) : rawFallback;
     if (summaryText && streamedBuf.length === 0) {
       opts.callbacks?.onDelta?.({
@@ -1502,7 +1667,7 @@ export async function runStreamingCompaction(
   }
 
   // A runaway summary must not re-overflow the context it was meant to shrink.
-  summaryText = capCompactionSummary(summaryText);
+  summaryText = capCompactionSummary(summaryText, opts.maxPromptTokens ?? tokensBefore);
 
   const tokensAfter = estimateTokens(summaryText, opts.model);
   opts.callbacks?.onDone?.({

@@ -1,7 +1,6 @@
-// TODO(experimental/unwired): Kept intentionally for roadmap — database backup
-// streaming endpoint is authenticated + rate-limited and not yet surfaced in the
-// UI. Retained as a tested, working recovery path for power users / future
-// settings panel. Safe to keep; do not delete without product decision.
+// Database backup streaming endpoint — authenticated + rate-limited, surfaced
+// in Settings → Security ("Database backup" download). Streams a consistent
+// SQLite copy for manual recovery.
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";

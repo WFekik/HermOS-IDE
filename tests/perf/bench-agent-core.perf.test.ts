@@ -3,7 +3,6 @@ import {
   estimateMessageTokens,
   findCompactionCutIndex,
   truncateHistory,
-  pruneForOverflow,
   pruneOldToolOutputs,
   compactConversation,
   buildCompactionPrompt,
@@ -138,13 +137,13 @@ describe("perf: agent core — truncation & pruning", () => {
     rows.record("truncation", "truncateHistory scaling cold (~1k vs ~2k msgs)", { min: msLarge, p50: msLarge, max: msLarge, runs: 3 });
   });
 
-  it("pruneForOverflow on a ~2800-message history", () => {
+  it("pruneOldToolOutputs on a ~2800-message history", () => {
     const sample = measure(() => {
-      const out = pruneForOverflow(huge);
-      if (!out || out.length === 0) throw new Error("prune returned nothing");
+      const out = pruneOldToolOutputs(huge, { contextWindow: 128_000 });
+      if (!out.messages || out.messages.length === 0) throw new Error("prune returned nothing");
     });
-    assertFast(sample, 2500, "pruneForOverflow");
-    rows.record("truncation", "pruneForOverflow ~2800 msgs", sample, 2500);
+    assertFast(sample, 2500, "pruneOldToolOutputs");
+    rows.record("truncation", "pruneOldToolOutputs ~2800 msgs", sample, 2500);
   });
 
   it("pruneOldToolOutputs scales linearly with history size", () => {

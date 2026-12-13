@@ -1,5 +1,6 @@
 import type { ChatStreamEvent } from "@/lib/types";
 import type { WorkspaceInfo } from "@/lib/workspace";
+import type { ContextConfig } from "@/lib/ai/context-budget";
 
 /**
  * Shared tool types (import type only — erased at runtime, never part of the
@@ -37,6 +38,10 @@ export type ToolCtx = {
   agentMode?: "agent" | "chat" | "architect";
   /** UI language of the invoking agent for subagent localized thinking and reporting. */
   uiLanguage?: string;
+  /** Context-governance settings of the invoking agent, inherited by spawned subagents. */
+  contextConfig?: Partial<ContextConfig>;
+  /** MCP server allowlist of the invoking agent, inherited by spawned subagents. */
+  allowedMcpServerIds?: string[];
   /** Optional isolated browser session key scope (e.g. `conv:<id>` or `sa:<subagentId>`). */
   browserSessionKey?: string;
 };

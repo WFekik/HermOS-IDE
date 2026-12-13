@@ -43,6 +43,7 @@ describe("Subagent Session", () => {
     provider: string;
     model: string;
     checkpointId?: string;
+    contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
   }): SubagentSession {
     const session = createSession(userId, conversationId, opts);
     createdSessions.push(session.id);
@@ -67,6 +68,19 @@ describe("Subagent Session", () => {
       expect(session.name).toBe("test-agent");
       expect(session.task).toBe("refactor the code");
       expect(session.allowedTools).toEqual(["read_file", "write_file", "edit_file"]);
+    });
+
+    it("inherits the parent run's context-governance settings at spawn", () => {
+      const session = createTrackedSession({
+        name: "governed-agent",
+        task: "audit",
+        systemPrompt: "You audit.",
+        allowedTools: ["read_file"],
+        provider: "openai",
+        model: "gpt-4",
+        contextConfig: { pruneProtectPercent: 35, tailTurns: 4 },
+      });
+      expect(session.contextConfig).toEqual({ pruneProtectPercent: 35, tailTurns: 4 });
       expect(session.status).toBe("pending");
       expect(session.messages).toEqual([]);
       expect(session.progressLog).toEqual([]);
@@ -243,6 +257,10 @@ describe("Subagent Session", () => {
       expect(s!.messages[0].content).toBe("hello");
       expect(s!.messages[1].role).toBe("assistant");
       expect(s!.messages[1].thinking).toBe("thinking...");
+      // Central stamp: every appended message carries an epoch-ms createdAt.
+      expect(typeof s!.messages[0].createdAt).toBe("number");
+      expect(s!.messages[0].createdAt).toBeGreaterThan(0);
+      expect(s!.messages[1].createdAt).toBeGreaterThanOrEqual(s!.messages[0].createdAt!);
     });
 
     it("should silently do nothing for non-existent session on append", () => {
@@ -561,7 +579,7 @@ describe("Subagent Session", () => {
         { role: "tool", content: "recent tool result", toolCallId: "t3" },
       ];
 
-      const pruned = pruneOldToolOutputs(msgs, { pruneProtectTokens: 50 });
+      const pruned = pruneOldToolOutputs(msgs, { protectTokensOverride: 50 });
       expect(pruned.messages[2].content).toBe(TOOL_OUTPUT_CLEARED);
       expect(pruned.messages[6].content).toBe("recent tool result");
       expect(pruned.tokensFreed).toBeGreaterThan(0);

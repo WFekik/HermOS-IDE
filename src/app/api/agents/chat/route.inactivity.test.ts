@@ -60,7 +60,7 @@ async function drainSseEvents(res: Response): Promise<Array<Record<string, unkno
   return events;
 }
 
-describe("SSE inactivity timeout ignores stream_heartbeat", () => {
+describe("SSE inactivity timeout counts stream_heartbeat as activity", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
@@ -70,16 +70,20 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
     vi.useRealTimers();
   });
 
-  it("aborts /api/agents/chat with PROVIDER_TIMEOUT when only stream_heartbeat events fire for 5 minutes", async () => {
-    vi.mocked(executeChat).mockImplementation(async ({ emit, signal }) => {
-      const hb = setInterval(() => {
-        emit({ type: "stream_heartbeat", ts: Date.now() });
-      }, 5_000);
-      await new Promise<void>((_, reject) => {
-        signal?.addEventListener("abort", () => {
+  it("keeps /api/agents/chat alive when only stream_heartbeat events fire for well over 5 minutes (silent tool work)", async () => {
+    vi.mocked(executeChat).mockImplementation(async ({ emit }) => {
+      // Heartbeats only (a long silent tool run) far past the old 5-minute
+      // kill window, then the run completes normally. executeChat must stay
+      // pending until done — resolving early would close the SSE stream.
+      await new Promise<void>((resolve) => {
+        const hb = setInterval(() => {
+          emit({ type: "stream_heartbeat", ts: Date.now() });
+        }, 5_000);
+        setTimeout(() => {
           clearInterval(hb);
-          reject(new Error("aborted"));
-        });
+          emit({ type: "done", messageId: "msg-hb-1", final: true });
+          resolve();
+        }, 600_000);
       });
     });
 
@@ -88,6 +92,34 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
       headers: { "Content-Type": "application/json", host: "127.0.0.1:3000" },
       body: JSON.stringify({
         conversationId: "conv-hb-1",
+        message: "hello",
+        provider: "openai",
+        model: "gpt-4o",
+      }),
+    });
+
+    const res = await chatPost(req);
+    const eventsPromise = drainSseEvents(res);
+
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    const events = await eventsPromise;
+
+    expect(events.some((e) => e.type === "done" && e.final === true)).toBe(true);
+    expect(events.some((e) => e.code === "PROVIDER_TIMEOUT")).toBe(false);
+  });
+
+  it("aborts /api/agents/chat with PROVIDER_TIMEOUT when the provider is truly silent (no events at all)", async () => {
+    vi.mocked(executeChat).mockImplementation(async ({ signal }) => {
+      await new Promise<void>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    });
+
+    const req = new NextRequest("http://127.0.0.1:3000/api/agents/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", host: "127.0.0.1:3000" },
+      body: JSON.stringify({
+        conversationId: "conv-hb-silent",
         message: "hello",
         provider: "openai",
         model: "gpt-4o",
@@ -140,7 +172,7 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
     expect(events.some((e) => e.code === "PROVIDER_TIMEOUT")).toBe(false);
   });
 
-  it("aborts /api/conversations/[id]/regenerate with PROVIDER_TIMEOUT when only stream_heartbeat events fire", async () => {
+  it("keeps /api/conversations/[id]/regenerate alive when only stream_heartbeat events fire (silent tool work)", async () => {
     vi.spyOn(db.conversation, "findUnique").mockResolvedValue({
       id: "conv-regen-1",
       userId: "user-1",
@@ -164,15 +196,18 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
     } as any);
     vi.spyOn(db, "$transaction").mockResolvedValue([] as any);
 
-    vi.mocked(executeChat).mockImplementation(async ({ emit, signal }) => {
-      const hb = setInterval(() => {
-        emit({ type: "stream_heartbeat", ts: Date.now() });
-      }, 5_000);
-      await new Promise<void>((_, reject) => {
-        signal?.addEventListener("abort", () => {
+    vi.mocked(executeChat).mockImplementation(async ({ emit }) => {
+      // Same contract as the chat test: stay pending until done so the SSE
+      // stream remains open across the heartbeat-only window.
+      await new Promise<void>((resolve) => {
+        const hb = setInterval(() => {
+          emit({ type: "stream_heartbeat", ts: Date.now() });
+        }, 5_000);
+        setTimeout(() => {
           clearInterval(hb);
-          reject(new Error("aborted"));
-        });
+          emit({ type: "done", messageId: "msg-hb-regen", final: true });
+          resolve();
+        }, 600_000);
       });
     });
 
@@ -185,10 +220,11 @@ describe("SSE inactivity timeout ignores stream_heartbeat", () => {
     const res = await regeneratePost(req, { params: Promise.resolve({ id: "conv-regen-1" }) });
     const eventsPromise = drainSseEvents(res);
 
-    await vi.advanceTimersByTimeAsync(305_000);
+    await vi.advanceTimersByTimeAsync(1_200_000);
     const events = await eventsPromise;
 
-    expect(events.some((e) => e.type === "error" && e.code === "PROVIDER_TIMEOUT")).toBe(true);
+    expect(events.some((e) => e.type === "done" && e.final === true)).toBe(true);
+    expect(events.some((e) => e.code === "PROVIDER_TIMEOUT")).toBe(false);
   });
 
   it("imposes no inactivity deadline on local providers during long prompt prefill", async () => {

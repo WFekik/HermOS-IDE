@@ -1,8 +1,6 @@
 import type { NextConfig } from "next";
 import { PROXY_CSP } from "./src/lib/csp";
 
-const isProd = process.env.NODE_ENV === "production";
-
 const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
@@ -94,61 +92,16 @@ const nextConfig: NextConfig = {
         ],
       },
       {
-        // Strict IDE CSP for all routes. Next.js `headers()` `source` uses
-        // path-to-regexp syntax and does NOT support JS negative lookahead
-        // (e.g. "/((?!api/browser/proxy).*)" never matches as intended).
-        // The proxy route below + the route handler's own
-        // `headers.set("Content-Security-Policy", PROXY_CSP)` override this
-        // for `/api/browser/proxy` (response headers win over config).
+        // Document CSP + HSTS are set per-request by src/proxy.ts (nonce-based,
+        // see that file). This block carries only the static hardening headers
+        // that apply to every response including API/static routes.
         source: "/:path*",
         headers: [
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
           { key: "X-DNS-Prefetch-Control", value: "off" },
-          { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
           { key: "X-Frame-Options", value: "SAMEORIGIN" },
-          {
-            key: "Content-Security-Policy",
-            value: [
-              "default-src 'self'",
-              "frame-ancestors 'self'",
-              "frame-src 'self' http://localhost:* http://127.0.0.1:* http://[::1]:*",
-              "base-uri 'self'",
-              "form-action 'self'",
-              // Local-first IDE note: the app is served over loopback HTTP and
-              // the CSP must keep working inside the Tauri WebView
-              // (http://tauri.localhost / tauri://localhost) as well as a
-              // plain browser tab. `upgrade-insecure-requests` is omitted so
-              // loopback HTTP dev servers are never rewritten to broken HTTPS.
-              // blob: required for Monaco editor and local resource previews
-              isProd ? "img-src 'self' data: blob:" : "img-src 'self' data: blob: https:",
-              // prod: providers are only ever called from the server (API
-              // routes), so the page needs nothing beyond same-origin + ws
-              // (SSE streams). dev: Next.js hot-reload + Monaco workers talk
-              // to the loopback dev server and local AI servers (Ollama etc.),
-              // so allow ws/http on loopback only — no arbitrary https:.
-              isProd
-                ? "connect-src 'self' ws: wss:"
-                : "connect-src 'self' ws://localhost:* ws://127.0.0.1:* ws://[::1]:* http://localhost:* http://127.0.0.1:* http://[::1]:*",
-              "font-src 'self' data:",
-              // SSR'd components emit inline styles (resizable panels, framer-motion)
-              "style-src 'self' 'unsafe-inline'",
-              // script-src: `'unsafe-inline'` is REQUIRED — Next.js injects an
-              // inline bootstrap script (RSC payload) and Monaco's Web Worker
-              // is loaded from a blob: URL, so a hash/nonce-only policy is not
-              // achievable without forking Next's rendering pipeline.
-              // `wasm-unsafe-eval` (prod) / `unsafe-eval` (dev) are needed for
-              // the Monaco editor's WebAssembly + language-service eval.
-              // This is a documented residual risk for a local-first IDE; the
-              // app's attack surface is reduced elsewhere (Host/Origin checks,
-              // SSRF policy, CSP frame/connect restrictions).
-              isProd
-                ? "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'"
-                : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-              "worker-src 'self' blob:",
-            ].join("; "),
-          },
         ],
       },
       {

@@ -1,7 +1,14 @@
 /**
- * In-memory token-bucket rate limiter for the local-only app.
+ * Token-bucket rate limiter for the local-only app.
  * Buckets are keyed by IP or userId and never throw on backend failures.
+ * State persists to `<APP_DATA_DIR>/rate-limits.json` (debounced atomic
+ * writes) so limits survive restarts in production; persistence is disabled
+ * under NODE_ENV=test unless HERMOS_RATE_LIMIT_FILE is set explicitly
+ * ("off" disables it outright).
  */
+import fs from "fs";
+import path from "path";
+import { APP_DATA_DIR } from "@/lib/paths";
 
 export interface RateBucket {
   capacity: number;
@@ -45,8 +52,95 @@ function nowSec(): number {
   return Date.now() / 1000;
 }
 
-/** In-memory token bucket. */
+// -- Persistence (survives restart; best-effort, never throws) ---------------
+
+function persistenceFilePath(): string | null {
+  const explicit = process.env.HERMOS_RATE_LIMIT_FILE;
+  if (explicit) return explicit === "off" ? null : explicit;
+  if (process.env.NODE_ENV === "test") return null;
+  if (process.env.HERMOS_RATE_LIMIT_PERSIST === "false") return null;
+  return path.join(APP_DATA_DIR, "rate-limits.json");
+}
+
+let persistenceLoaded = false;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function ensurePersistenceLoaded(): void {
+  if (persistenceLoaded) return;
+  persistenceLoaded = true;
+  const file = persistenceFilePath();
+  if (!file) return;
+  try {
+    const raw = fs.readFileSync(file, "utf8");
+    const parsed = JSON.parse(raw) as { buckets?: Array<[string, RateBucket]> };
+    if (!Array.isArray(parsed?.buckets)) return;
+    const t = nowSec();
+    // Clamp persisted values: the file is operator-writable state, so never
+    // trust unbounded counts/rates from disk.
+    for (const [key, bucket] of parsed.buckets.slice(0, 1200)) {
+      if (
+        typeof key !== "string" ||
+        !bucket ||
+        !Number.isFinite(bucket.capacity) ||
+        !Number.isFinite(bucket.refillPerSec) ||
+        !Number.isFinite(bucket.tokens) ||
+        !Number.isFinite(bucket.lastRefill) ||
+        t - bucket.lastRefill > BUCKET_TTL_SEC
+      ) {
+        continue;
+      }
+      const capacity = Math.min(1_000_000, Math.max(0, bucket.capacity));
+      buckets.set(key, {
+        capacity,
+        refillPerSec: Math.min(1_000_000, Math.max(0, bucket.refillPerSec)),
+        tokens: Math.min(capacity, Math.max(0, bucket.tokens)),
+        lastRefill: bucket.lastRefill,
+      });
+    }
+  } catch {
+    /* missing/corrupt state file — start fresh */
+  }
+}
+
+/** Flush pending bucket state to disk (also used by tests/shutdown hooks). */
+export function flushRateLimitPersistence(): void {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  const file = persistenceFilePath();
+  if (!file) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, savedAt: Date.now(), buckets: [...buckets.entries()] }), "utf8");
+    fs.renameSync(tmp, file);
+  } catch {
+    /* persistence is best-effort */
+  }
+}
+
+function schedulePersistenceSave(): void {
+  if (saveTimer || !persistenceFilePath()) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushRateLimitPersistence();
+  }, 1000);
+  saveTimer.unref?.();
+}
+
+// Flush on graceful shutdown so the debounce window can't lose the last
+// second of spends on redeploy/restart. Registered once, only when a
+// persistence file is actually configured.
+if (typeof process !== "undefined" && persistenceFilePath()) {
+  const flushOnSignal = (): void => flushRateLimitPersistence();
+  process.once("SIGTERM", flushOnSignal);
+  process.once("SIGINT", flushOnSignal);
+}
+
+/** Token bucket (in-memory fast path, file-persisted across restarts). */
 function memoryRateLimit(key: string, opts: RateLimitOptions): RateLimitResult {
+  ensurePersistenceLoaded();
   if (buckets.size > 1000) {
     evictExpiredBuckets();
   }
@@ -75,6 +169,12 @@ function memoryRateLimit(key: string, opts: RateLimitOptions): RateLimitResult {
       lastRefill: nowSec(),
     };
     buckets.set(key, bucket);
+  } else {
+    // Current policy wins over persisted state (tightened limits apply
+    // immediately after deploy, not after bucket expiry).
+    bucket.capacity = opts.capacity;
+    bucket.refillPerSec = opts.refillPerSec;
+    bucket.tokens = Math.min(bucket.tokens, opts.capacity);
   }
 
   const t = nowSec();
@@ -89,6 +189,7 @@ function memoryRateLimit(key: string, opts: RateLimitOptions): RateLimitResult {
 
   if (bucket.tokens >= 1) {
     bucket.tokens -= 1;
+    schedulePersistenceSave();
     return { ok: true, remaining: Math.floor(bucket.tokens), retryAfter: 0 };
   }
 

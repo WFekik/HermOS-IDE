@@ -1,4 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import {
   rateLimit,
   getClientIp,
@@ -204,6 +207,50 @@ describe("Rate Limiter", () => {
       process.env.TRUST_PROXY = "true";
       const req = mockRequest({ "x-forwarded-for": "::1" });
       expect(getClientIp(req)).toBe("::1");
+    });
+  });
+
+  describe("persistence across restarts", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    });
+
+    it("restores exhausted buckets from the configured file after a module reload", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermos-rl-"));
+      const file = path.join(dir, "rate-limits.json");
+      vi.stubEnv("HERMOS_RATE_LIMIT_FILE", file);
+      try {
+        vi.resetModules();
+        const fresh = await import("./rate-limit");
+        const key = `persist-${Date.now()}`;
+        expect((await fresh.rateLimit(key, { capacity: 1, refillPerSec: 0.001 })).ok).toBe(true);
+        fresh.flushRateLimitPersistence();
+        expect(fs.existsSync(file)).toBe(true);
+
+        // Simulate a process restart: brand-new module state, same file.
+        vi.resetModules();
+        const reloaded = await import("./rate-limit");
+        expect((await reloaded.rateLimit(key, { capacity: 1, refillPerSec: 0.001 })).ok).toBe(false);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("auto-saves via the debounce timer without an explicit flush", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hermos-rl-"));
+      const file = path.join(dir, "rate-limits.json");
+      vi.stubEnv("HERMOS_RATE_LIMIT_FILE", file);
+      try {
+        vi.resetModules();
+        const fresh = await import("./rate-limit");
+        await fresh.rateLimit(`auto-${Date.now()}`, { capacity: 5, refillPerSec: 1 });
+        expect(fs.existsSync(file)).toBe(false);
+        await new Promise((r) => setTimeout(r, 1300));
+        expect(fs.existsSync(file)).toBe(true);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 

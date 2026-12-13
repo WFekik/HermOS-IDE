@@ -9,7 +9,7 @@ import {
 } from "@/stores/app-store";
 import { apiStream, apiPost, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
-import { t } from "@/lib/i18n";
+import { t, tOr } from "@/lib/i18n";
 import { sanitizeStreamingDelta } from "@/lib/sanitize-content";
 import { parsePermissionPromptEvent } from "@/lib/permission-prompt-events";
 import {
@@ -18,6 +18,7 @@ import {
   isComposerInputFocused,
   shouldAutoFocusBrowserTab,
 } from "@/lib/dock-tabs";
+import { probeServerRun, pollBackgroundRun, type RunReattachHandle } from "@/lib/run-reattach";
 import type { AttachmentDTO, ChatRequest, ChatStreamEvent, MessageDTO } from "@/lib/types";
 
 interface UseChatStreamActionsReturn {
@@ -58,6 +59,9 @@ function isValidOfficePath(value: unknown): value is string {
  */
 export const activeStreamControllers: Map<string, AbortController> = new Map();
 const stopRefreshTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+// Background reattach polls for conversations whose SSE connection dropped
+// while the server-side executor kept running (see scheduleRunReattach).
+const reattachHandles: Map<string, RunReattachHandle> = new Map();
 
 function cancelStopRefreshTimer(conversationId: string): void {
   const timer = stopRefreshTimers.get(conversationId);
@@ -65,6 +69,129 @@ function cancelStopRefreshTimer(conversationId: string): void {
     clearTimeout(timer);
     stopRefreshTimers.delete(conversationId);
   }
+}
+
+/**
+ * Reattach to a server run whose SSE connection dropped (sleep/resume,
+ * WebView2 throttling of a hidden window, network blip). The chat routes
+ * deliberately do NOT abort on client disconnect, so the executor is still
+ * working: keep permission/question cards recovered while it runs, and
+ * reconcile the transcript + streaming state once it settles.
+ */
+function scheduleRunReattach(convId: string): void {
+  reattachHandles.get(convId)?.stop();
+  let handle: RunReattachHandle | null = null;
+  const isCurrent = (): boolean => reattachHandles.get(convId) === handle;
+
+  // Consumed-but-unanswered queued turns: mark answered when a real assistant
+  // reply follows them in the refreshed transcript, otherwise restore them
+  // to the pending queue so the fallback re-sender can answer them.
+  const reconcileConsumedQueue = (): void => {
+    const st = useAppStore.getState();
+    const consumed = st.queuedConsumedByConversation[convId] ?? [];
+    if (consumed.length === 0) return;
+    const msgs =
+      st.messagesByConversation[convId] ??
+      (st.activeConversationId === convId ? st.messages : []);
+    const answeredIds: string[] = [];
+    for (const item of consumed) {
+      const idx = msgs.findIndex((m) => m.id === item.id);
+      const answered =
+        idx >= 0 &&
+        msgs.slice(idx + 1).some((m) => m.role === "assistant" && (m.content ?? "").trim().length > 0);
+      if (answered) answeredIds.push(item.id);
+    }
+    if (answeredIds.length > 0) st.markQueuedAnswered(convId, answeredIds);
+    st.restoreQueuedConsumed(convId);
+  };
+
+  const finalize = async (): Promise<void> => {
+    reattachHandles.delete(convId);
+    if (activeStreamControllers.has(convId)) return;
+    const st = useAppStore.getState();
+    try {
+      await st.refreshCheckpoints(convId);
+    } catch { /* best effort */ }
+    if (!isCurrent()) return;
+    // Refresh BEFORE clearing streaming: flipping streaming off first would
+    // trigger ChatView's queued-fallback on a stale transcript and could
+    // double-send a turn the server already answered.
+    try {
+      await st.refreshMessages(convId);
+    } catch { /* best effort */ }
+    if (!isCurrent()) return;
+    reconcileConsumedQueue();
+    const st2 = useAppStore.getState();
+    st2.setStreaming(false, convId);
+    st2.setStreamingMessageId(null, convId);
+    // A run that settled in the background still needs its title; otherwise
+    // the conversation stays "New conversation" until the next send.
+    try {
+      const conv =
+        useAppStore.getState().conversations.find((c) => c.id === convId) ??
+        useAppStore.getState().pendingConversations.find((p) => p.id === convId);
+      if (
+        !isPendingConversationId(convId) &&
+        (!conv || !conv.title || conv.title.trim().toLowerCase() === "new conversation")
+      ) {
+        await useAppStore.getState().generateConversationTitle(convId);
+      }
+    } catch { /* best effort */ }
+    if (!isCurrent()) return;
+    try {
+      await useAppStore.getState().refreshConversations();
+    } catch { /* best effort */ }
+  };
+  handle = pollBackgroundRun(convId, {
+    intervalMs: 5_000,
+    onTick: () => {
+      const st = useAppStore.getState();
+      // ChatView's effect already recovers prompts for the ACTIVE conversation
+      // on the same cadence — only recover here for background conversations.
+      if (st.activeConversationId === convId) return;
+      void st.recoverQuestionPrompt(convId);
+      void st.recoverPermissionPrompt(convId);
+    },
+    onSettled: () => {
+      void finalize();
+    },
+    onTimeout: () => {
+      // Absolute cap hit while the server still reports running: never
+      // masquerade as settled — keep streaming state, tell the user, and
+      // keep polling in a fresh window.
+      reattachHandles.delete(convId);
+      toast.error(
+        tOr(
+          "agent_still_running_toast",
+          "The agent is still running in the background. Keeping the connection alive…",
+          useAppStore.getState().language,
+        ),
+      );
+      if (!activeStreamControllers.has(convId)) scheduleRunReattach(convId);
+    },
+    onLost: () => {
+      reattachHandles.delete(convId);
+      void (async () => {
+        const st = useAppStore.getState();
+        try {
+          await st.refreshMessages(convId);
+        } catch { /* best effort */ }
+        if (!isCurrent()) return;
+        reconcileConsumedQueue();
+        const st2 = useAppStore.getState();
+        st2.setStreaming(false, convId);
+        st2.setStreamingMessageId(null, convId);
+        toast.error(
+          tOr(
+            "lost_connection_toast",
+            "Lost connection to the agent run. Refresh the conversation to see its result.",
+            useAppStore.getState().language,
+          ),
+        );
+      })();
+    },
+  });
+  reattachHandles.set(convId, handle);
 }
 
 // High-performance streaming batch buffers (single-rAF throttled to 60fps
@@ -294,6 +421,8 @@ function stopChatStream(conversationId?: string): void {
       })
       .catch(() => {});
     cancelStopRefreshTimer(conversationId);
+    reattachHandles.get(conversationId)?.stop();
+    reattachHandles.delete(conversationId);
     const timer = setTimeout(() => {
       stopRefreshTimers.delete(conversationId);
       if (!activeStreamControllers.has(conversationId)) {
@@ -338,6 +467,8 @@ function stopChatStream(conversationId?: string): void {
   }
   const stoppedIds = [...activeStreamControllers.keys()];
   activeStreamControllers.clear();
+  for (const handle of reattachHandles.values()) handle.stop();
+  reattachHandles.clear();
 
   const activeId = store.activeConversationId;
   if (activeId && store.isStreaming) {
@@ -804,6 +935,15 @@ function useChatStreamActionsInternal(
         }
         break;
       }
+      case "queued_consumed": {
+        // The model is reading these queued turns in the current call —
+        // clear their queued marks now, but keep them restorable until a
+        // finished answer confirms them (consumed ≠ answered).
+        if (evt.ids && evt.ids.length > 0) {
+          store.markQueuedConsumed(convId, evt.ids);
+        }
+        break;
+      }
       case "done": {
         flushPending();
         store.setRateLimitRetry(null);
@@ -1009,6 +1149,9 @@ function useChatStreamActionsInternal(
       }
       case "error": {
         flushPending();
+        // Consumed-but-unanswered queued turns go back to pending so the
+        // fallback re-sender can answer them in a fresh run.
+        store.restoreQueuedConsumed(convId);
         store.clearCompaction(convId);
         store.setRateLimitRetry(null);
         clearBrowserActivityForConversation(convId);
@@ -1049,6 +1192,8 @@ function useChatStreamActionsInternal(
     // Allow parallel streams for different conversations
     if (activeStreamControllers.has(convId)) return;
     cancelStopRefreshTimer(convId);
+    reattachHandles.get(convId)?.stop();
+    reattachHandles.delete(convId);
 
     const store = useAppStore.getState();
     onErrorRef.current?.(null);
@@ -1087,6 +1232,9 @@ function useChatStreamActionsInternal(
 
     let streamCompleted = false;
     let rateLimited = false;
+    // True when the SSE socket dropped but the server run is still alive and
+    // a background reattach poll took over reconciliation.
+    let reattached = false;
 
     // Populate capabilities once (needed by executor to describe runtime).
     if (!req.capabilities) {
@@ -1143,11 +1291,23 @@ function useChatStreamActionsInternal(
         onErrorRef.current?.(msg);
         toast.error(`Rate limit exceeded — retry in ${Math.ceil(retryAfterMs / 1000)}s`);
       } else {
-        const id = fallback.id;
-        if (id) st.appendAssistantError(id, msg, convId);
-        onErrorRef.current?.(msg);
-        toast.error(`Agent error: ${msg}`);
-        st.setRateLimitRetry(null);
+        // The SSE connection itself dropped — check whether the server-side
+        // executor is still running before declaring failure. Sleep/resume,
+        // window throttling, and network blips kill the socket but NOT the
+        // run (chat routes never abort on client disconnect).
+        const serverState = await probeServerRun(convId);
+        // User pressed Stop during the probe: the server may still report
+        // running (stop not yet processed) — never resurrect a poll/prompts.
+        if (serverState === "running" && !controller.signal.aborted) {
+          reattached = true;
+          scheduleRunReattach(convId);
+        } else if (!controller.signal.aborted) {
+          const id = fallback.id;
+          if (id) st.appendAssistantError(id, msg, convId);
+          onErrorRef.current?.(msg);
+          toast.error(`Agent error: ${msg}`);
+          st.setRateLimitRetry(null);
+        }
       }
     } finally {
       activeStreamControllers.delete(convId);
@@ -1158,6 +1318,14 @@ function useChatStreamActionsInternal(
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, convId);
       }
+    }
+
+    if (reattached) {
+      // The server run is still executing under a background reattach poll:
+      // keep the streaming indicator up (the run settles via onSettled) and
+      // only clear the live-message pointer so the recovery effect can run.
+      useAppStore.getState().setStreamingMessageId(null, convId);
+      return;
     }
 
     // Refresh checkpoints BEFORE setting streaming=false so the undo
@@ -1199,6 +1367,8 @@ function useChatStreamActionsInternal(
     async (conversationId: string, messageId: string): Promise<void> => {
       if (activeStreamControllers.has(conversationId)) return;
       cancelStopRefreshTimer(conversationId);
+      reattachHandles.get(conversationId)?.stop();
+      reattachHandles.delete(conversationId);
       onErrorRef.current?.(null);
       const store = useAppStore.getState();
       store.setStreamError(null);
@@ -1210,6 +1380,7 @@ function useChatStreamActionsInternal(
 
       const fallback = { id: crypto.randomUUID() };
       let rateLimited = false;
+      let reattached = false;
 
       try {
         const tl = store.thinkingLevel;
@@ -1244,8 +1415,14 @@ function useChatStreamActionsInternal(
           onErrorRef.current?.(msg);
           toast.error(`Rate limit exceeded — retry in ${Math.ceil(retryAfterMs / 1000)}s`);
         } else {
-          onErrorRef.current?.(msg);
-          toast.error(msg);
+          const serverState = await probeServerRun(conversationId);
+          if (serverState === "running" && !controller.signal.aborted) {
+            reattached = true;
+            scheduleRunReattach(conversationId);
+          } else if (!controller.signal.aborted) {
+            onErrorRef.current?.(msg);
+            toast.error(msg);
+          }
         }
       } finally {
         activeStreamControllers.delete(conversationId);
@@ -1253,7 +1430,7 @@ function useChatStreamActionsInternal(
         const st = useAppStore.getState();
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, conversationId);
-        st.setStreaming(false, conversationId);
+        if (!reattached) st.setStreaming(false, conversationId);
         st.setStreamingMessageId(null, conversationId);
         if (!rateLimited) st.setRateLimitRetry(null);
         try { await st.refreshConversations(); } catch { /* ignore */ }

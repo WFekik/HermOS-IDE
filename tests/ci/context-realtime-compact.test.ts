@@ -46,7 +46,7 @@ describe("Realtime auto-compact trigger integrity", () => {
     const triggerIdx = executorSrc.indexOf("auto-compact precompute started post-response");
     expect(triggerIdx).toBeGreaterThan(0);
     const after = executorSrc.slice(triggerIdx, triggerIdx + 500);
-    expect(after).toContain("startCompactionPrecompute(effectiveInputBudget)");
+    expect(after).toContain("startCompactionPrecompute(effectiveInputBudget");
     // The next pre-call check swaps the summary in and rebuilds history.
     const compactIdx = executorSrc.indexOf("const compactContextNow = async (");
     const compactBody = executorSrc.slice(compactIdx, compactIdx + 4000);

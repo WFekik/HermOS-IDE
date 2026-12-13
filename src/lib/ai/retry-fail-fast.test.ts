@@ -4,6 +4,10 @@ import {
   isNetworkError,
   isConnectionRefusedError,
   isPermanentDnsError,
+  isOverloadedError,
+  isRateLimitedError,
+  normalizeFinishReason,
+  retryDelayWithinBudget,
   getErrorStatusCode,
   parseRetryHeader,
   stripHtml,
@@ -14,10 +18,11 @@ import {
 
 describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () => {
   describe("shared agent retry ladder", () => {
-    test("gives 429s 15 attempts, network errors 10 attempts, and other transients 3", () => {
+    test("gives 429s and overloaded providers 15 attempts, network errors 10, other transients 6", () => {
       expect(retryAttemptLimit(true)).toBe(15);
+      expect(retryAttemptLimit(false, false, false, false, true)).toBe(15);
       expect(retryAttemptLimit(false, true)).toBe(10);
-      expect(retryAttemptLimit(false, false)).toBe(3);
+      expect(retryAttemptLimit(false, false)).toBe(6);
     });
 
     test("a permanently unresolvable host aborts the agent retry ladder early", () => {
@@ -45,14 +50,14 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
       expect(retryBackoffMs(6, false, null)).toBe(30_000);
     });
 
-    test("429 backoff honors Retry-After capped at two minutes", () => {
+    test("429 backoff honors Retry-After capped at five minutes", () => {
       expect(retryBackoffMs(0, true, 5000)).toBe(5000);
-      expect(retryBackoffMs(0, true, 999_999)).toBe(120_000);
+      expect(retryBackoffMs(0, true, 999_999)).toBe(300_000);
     });
 
-    test("429 backoff without Retry-After header is capped at two minutes across late attempts", () => {
-      expect(retryBackoffMs(14, true, null)).toBe(120_000);
-      expect(retryBackoffMs(8, true, null)).toBe(120_000);
+    test("429 backoff without Retry-After header is capped at three minutes across late attempts", () => {
+      expect(retryBackoffMs(14, true, null)).toBe(180_000);
+      expect(retryBackoffMs(8, true, null)).toBe(180_000);
     });
 
     test("transient backoff grows exponentially with jitter", () => {
@@ -198,7 +203,7 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
       expect(attempts).toBe(1);
     });
 
-    test("caps retries to max 2 retries (3 attempts total) on transient 500 error", async () => {
+    test("rides the full ladder (6 attempts) on transient 500 error", async () => {
       let attempts = 0;
       const fn = vi.fn().mockImplementation(async () => {
         attempts++;
@@ -208,10 +213,10 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
       });
 
       await expect(withRetry(fn, { baseDelayMs: 1 })).rejects.toThrow("500");
-      expect(attempts).toBe(3); // 1 initial + 2 retries = 3 attempts total
+      expect(attempts).toBe(6);
     });
 
-    test("caps retries to max 2 retries (3 attempts total) on transient 429 rate limit error", async () => {
+    test("rides the full ladder (15 attempts) on transient 429 rate limit error", async () => {
       let attempts = 0;
       const fn = vi.fn().mockImplementation(async () => {
         attempts++;
@@ -222,7 +227,84 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
       });
 
       await expect(withRetry(fn, { baseDelayMs: 1 })).rejects.toThrow("429");
-      expect(attempts).toBe(3); // 1 initial + 2 retries = 3 attempts total
+      expect(attempts).toBe(15);
+    });
+
+    test("respects an explicit maxRetries cap below the ladder", async () => {
+      let attempts = 0;
+      const fn = vi.fn().mockImplementation(async () => {
+        attempts++;
+        const err = new Error("Provider returned 429: Rate Limit Exceeded");
+        (err as any).status = 429;
+        (err as any).retryAfterMs = 1;
+        throw err;
+      });
+
+      await expect(withRetry(fn, { maxRetries: 3, baseDelayMs: 1 })).rejects.toThrow("429");
+      expect(attempts).toBe(3);
+    });
+
+    test("aborts promptly during a long Retry-After backoff", async () => {
+      const controller = new AbortController();
+      const fn = vi.fn().mockImplementation(async () => {
+        const err = new Error("Provider returned 429: Rate Limit Exceeded");
+        (err as any).status = 429;
+        (err as any).retryAfterMs = 300_000;
+        throw err;
+      });
+
+      const started = Date.now();
+      const promise = withRetry(fn, { signal: controller.signal });
+      setTimeout(() => controller.abort(), 30);
+      await expect(promise).rejects.toThrow("Aborted");
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(fn).toHaveBeenCalledTimes(1);
+    });
+
+    test("spaced quota phrasing is permanent, not hot-retryable", () => {
+      expect(isTransientStreamError(new Error("Provider returned 429: quota exceeded for this account"))).toBe(false);
+      expect(isTransientStreamError(new Error("insufficient quota remaining"))).toBe(false);
+      expect(isRateLimitedError(new Error("Provider returned 429: rate limit exceeded"))).toBe(true);
+    });
+
+    test("cumulative retry budget caps total backoff", () => {
+      expect(retryDelayWithinBudget(0, 5_000)).toBe(5_000);
+      expect(retryDelayWithinBudget(599_000, 5_000)).toBeNull();
+      expect(retryDelayWithinBudget(595_000, 5_000)).toBe(5_000);
+    });
+
+    test("withRetry stops when the cumulative wait budget would be exceeded", async () => {
+      let attempts = 0;
+      const fn = vi.fn().mockImplementation(async () => {
+        attempts++;
+        const err = new Error("Provider returned 429: Rate Limit Exceeded");
+        (err as any).status = 429;
+        (err as any).retryAfterMs = 50;
+        throw err;
+      });
+      await expect(withRetry(fn, { maxTotalWaitMs: 120 })).rejects.toThrow("429");
+      // 50ms waits fit twice (100ms), the third would exceed 120ms total.
+      expect(attempts).toBe(3);
+    });
+
+    test("normalizes finish-reason spellings to length", () => {
+      expect(normalizeFinishReason("length")).toBe("length");
+      expect(normalizeFinishReason("MAX_TOKENS")).toBe("length");
+      expect(normalizeFinishReason("max_output_tokens")).toBe("length");
+      expect(normalizeFinishReason("stop")).toBe("stop");
+      expect(normalizeFinishReason(undefined)).toBeUndefined();
+    });
+
+    test("classifies overloaded providers and 408s as retryable hot errors", () => {
+      expect(isOverloadedError({ status: 503 })).toBe(true);
+      expect(isOverloadedError({ status: 529 })).toBe(true);
+      expect(isOverloadedError(new Error("Anthropic error: overloaded_error"))).toBe(true);
+      expect(isOverloadedError(new Error("503 Service Unavailable - try again"))).toBe(true);
+      expect(isOverloadedError(new Error("Provider returned 400: bad request"))).toBe(false);
+      expect(isRateLimitedError({ status: 429 })).toBe(true);
+      expect(isRateLimitedError(new Error("Rate limit exceeded for TPM"))).toBe(true);
+      expect(isTransientStreamError({ status: 408 })).toBe(true);
+      expect(isTransientStreamError(new Error("Request Timeout"))).toBe(true);
     });
 
     test("succeeds on 2nd attempt if transient error resolves", async () => {

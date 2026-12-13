@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isValidRedactionRegex } from "@/lib/security-types";
+import { CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
 
 /**
  * Settings manifest — validation only, never silent coercion.
@@ -20,10 +21,26 @@ export function isValidFontSize(n: unknown): n is number {
 }
 
 export const contextConfigSchema = z.object({
-  pruneProtectTokens: z.number().int().min(1000).max(500000),
-  compactionBuffer: z.number().int().min(1000).max(200000),
-  outputTokenCap: z.number().int().min(1000).max(500000),
-  tailTurns: z.number().int().min(1).max(10),
+  pruneProtectPercent: z
+    .number()
+    .int()
+    .min(CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.min)
+    .max(CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.max),
+  compactionBufferPercent: z
+    .number()
+    .int()
+    .min(CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.min)
+    .max(CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.max),
+  outputTokenCapPercent: z
+    .number()
+    .int()
+    .min(CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.min)
+    .max(CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.max),
+  tailTurns: z
+    .number()
+    .int()
+    .min(CONTEXT_PERCENT_BOUNDS.tailTurns.min)
+    .max(CONTEXT_PERCENT_BOUNDS.tailTurns.max),
 });
 
 export type ContextConfig = z.infer<typeof contextConfigSchema>;

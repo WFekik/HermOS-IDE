@@ -34,6 +34,12 @@ export interface SubagentSessionMessage {
   content: string;
   thinking?: string;
   toolCallId?: string;
+  /**
+   * Epoch-ms append time, stamped centrally by appendMessage. Rendered as a
+   * `[YYYY-MM-DD HH:mm]` marker on user/tool turns (wire + compaction
+   * transcripts) so long-running workers keep a sense of elapsed time.
+   */
+  createdAt?: number;
   toolCalls?: Array<{ id: string; name: string; arguments: string }>;
   /**
    * Provider-measured token usage for the turn that produced this message
@@ -105,6 +111,10 @@ export interface SubagentSession {
   };
   /** Model context window resolved for this run (drives the context ring). */
   contextWindow?: number;
+  /** Parent run's context-governance settings, inherited at spawn. */
+  contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
+  /** MCP server allowlist inherited from the parent run (undefined = all connected). */
+  allowedMcpServerIds?: string[];
   /** Effective input budget after output/compaction reserves. */
   maxInputTokens?: number;
   /** Prompt tokens of the most recent model request (measured when reported). */
@@ -199,6 +209,8 @@ export function createSession(
     agentMode?: AgentMode;
     maxIterations?: number;
     uiLanguage?: string;
+    contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
+    allowedMcpServerIds?: string[];
   },
 ): SubagentSession {
   const existing = listSessionsByConversation(conversationId);
@@ -249,6 +261,13 @@ export function createSession(
     maxIterations: opts.maxIterations,
     agentMode: opts.agentMode ?? "agent",
     uiLanguage: opts.uiLanguage,
+    // Strip explicit undefineds so spread-merges into defaults stay honest.
+    contextConfig: opts.contextConfig
+      ? (Object.fromEntries(
+          Object.entries(opts.contextConfig).filter(([, v]) => v !== undefined),
+        ) as SubagentSession["contextConfig"])
+      : undefined,
+    allowedMcpServerIds: opts.allowedMcpServerIds,
   };
   registry.set(session.id, session);
   return session;
@@ -369,6 +388,7 @@ export function appendProgress(id: string, entry: string): void {
 export function appendMessage(id: string, msg: SubagentSessionMessage): void {
   const s = registry.get(id);
   if (!s) return;
+  msg.createdAt ??= Date.now();
   s.messages.push(msg);
   publish(id, s.userId, s.parentConversationId);
 }

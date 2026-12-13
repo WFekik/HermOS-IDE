@@ -1,3 +1,99 @@
+/**
+ * The agent orchestration loop (executeChat). Cohesive subsystems —
+ * attachments, tool-call parsing, stream plumbing, model capability
+ * resolution, and mention expansion — live in ./executor/* and are
+ * re-exported so existing imports from "@/lib/ai/executor" keep working.
+ */
+
+
+import {
+  ResolvedAttachment,
+  resolveAttachments,
+  getAttachmentBufferAsync,
+  getAttachmentBuffer,
+  MAX_ATTACHMENT_PREVIEW_CHARS,
+  ResolvedImageData,
+  resolveHistoryImages,
+  formatAttachmentPreview,
+  extractAttachmentPreview,
+  extractAttachmentPreviewAsync,
+  formatBytes,
+  collapseDuplicateLines,
+} from "./executor/attachments";
+import {
+  TOOL_CALL_FENCE_RE,
+  TOOL_CALL_JSON_RE,
+  ANY_FENCE_RE,
+  LEADING_TOOL_COMMENT_RE,
+  XML_TOOL_CALL_RE,
+  XML_TAG_TOOL_RE,
+  D,
+  DSML_TOOL_CALL_RE,
+  DSML_INVOKE_RE,
+  DSML_PARAM_RE,
+  DSML_INVOKE_UNCLOSED_RE,
+  XML_TOOL_CALL_UNCLOSED_RE,
+  THINK_TAGS_RE,
+  THINK_UNCLOSED_RE,
+  THINK_STANDALONE_CLOSE_RE,
+  THINK_MALFORMED_OPEN_RE,
+  MODEL_SELF_INSTRUCTIONS_RE,
+  TOOL_RESULT_ECHO_RE,
+  TOOL_RESULT_XML_ECHO_RE,
+  TOOL_RESULT_XML_UNCLOSED_ECHO_RE,
+  TOOL_RESULT_FENCE_ECHO_RE,
+  TOOL_RESULT_FENCE_UNCLOSED_ECHO_RE,
+  TOOL_RESULT_PREFIX_ECHO_RE,
+  stripToolResultEchoesSafe,
+  stripToolResultEchoesFinal,
+  KNOWN_TOOL_NAMES,
+  ParsedToolCall,
+  tryJson,
+  parseKeyValueArgs,
+  parseToolCalls,
+  stripToolCallBlocks,
+  escapeRegex,
+  detectToolAttempt,
+  TOOL_NUDGE_MESSAGE,
+} from "./executor/tool-parsing";
+import {
+  NativeToolCall,
+  StreamChunk,
+  OpenAIContentBlock,
+  OpenAIMessage,
+  AnthropicContentBlock,
+  AnthropicMessage,
+  buildOpenAITools,
+  buildAnthropicTools,
+  STREAM_BUFFER_HOLD_LIMIT,
+  STREAM_HOLD_PREFIXES,
+  trailingPartialStarterLen,
+  ActiveToolHold,
+  BufferedToolCallStream,
+  THINK_OPEN_NAMES,
+  ThinkTagStreamSplitter,
+  StreamingDeltaSanitizer,
+} from "./executor/streaming";
+import {
+  getModelReasoningState,
+  ResolvedModelContextInfo,
+  resolveModelContextInfo,
+  getModelContextWindow,
+  learnContextWindow,
+  parseProviderContextLimit,
+} from "./executor/model-context";
+import {
+  capMentionContext,
+  buildMentionContext,
+  loadWorkspaceRules,
+} from "./executor/mentions";
+
+export * from "./executor/attachments";
+export * from "./executor/tool-parsing";
+export * from "./executor/streaming";
+export * from "./executor/model-context";
+export * from "./executor/mentions";
+
 import { db } from "@/lib/db";
 import { readFileSync, existsSync, promises as fsPromises } from "fs";
 import * as path from "path";
@@ -5,12 +101,13 @@ import {
   pruneOldToolOutputs,
   isContextOverflow,
   truncateHistory,
-  pruneForOverflow,
   estimateTokens,
   estimateMessageTokens,
   resolveEffectiveMaxInputBudget,
   selectCompactionTail,
   COMPACTION_TRIGGER_RATIO,
+  PRESERVE_RECENT_RATIO,
+  resolveOutputCapTokens,
   resolvePreserveRecentBudget,
   buildCompactionPrompt,
   DEFAULT_CONTEXT_CONFIG,
@@ -21,9 +118,13 @@ import {
   runStreamingCompaction,
   CompactionIncompleteError,
   COMPACTION_SUMMARY_TEMPLATE,
+  COMPACTION_SYSTEM_PROMPT,
+  planCompactionCut,
+  compactionPrefixKey,
   type ContextConfig,
   type CompactionVia,
 } from "./context";
+import { formatCurrentTime, withTimeMarker } from "./message-time";
 import { wrapMentionContext } from "./mention-context";
 import { fitPayloadToBudget, recoverGroqTpmRateLimit } from "./token-budget";
 import { buildDiscoveryBlock } from "./discovery";
@@ -175,8 +276,13 @@ import {
   isConnectionRefusedError,
   isPermanentDnsError,
   isTransientStreamError,
+  isOverloadedError,
+  isRateLimitedError,
   retryAttemptLimit,
   retryBackoffMs,
+  retryDelayWithinBudget,
+  normalizeFinishReason,
+  withRetry,
 } from "@/lib/ai/retry-utils";
 import {
   detectPromptLanguage,
@@ -253,7 +359,7 @@ interface HeldCompaction {
   promise: Promise<string>;
   abort: AbortController;
 }
-const heldCompactions = new Map<string, HeldCompaction>();
+export const heldCompactions = new Map<string, HeldCompaction>();
 
 // Fallback max_tokens only where a provider API REQUIRES the field.
 // See ANTHROPIC_SDK_DEFAULT_MAX_TOKENS in provider-payloads.ts.
@@ -273,175 +379,6 @@ export function clearConversationCache(conversationId: string): void {
   clearToolsRejectedCache(conversationId);
   sessionReadTracker.delete(conversationId);
   clearBrowserUseSessionForConversation(conversationId);
-}
-
-/** Helper: resolve attachment IDs from the DB and return file info + bytes. */
-interface ResolvedAttachment {
-  id: string;
-  name: string;
-  type: string;
-  size: number;
-  /** Full file path on disk. */
-  path: string;
-  /** File bytes (lazily loaded on first access via getBytes()). */
-  _buffer?: Buffer;
-}
-
-export async function resolveAttachments(
-  ids: string[],
-  userId: string,
-  conversationId: string,
-): Promise<ResolvedAttachment[]> {
-  if (!ids || ids.length === 0) return [];
-  const rows = await db.attachment.findMany({
-    where: { id: { in: ids }, conversationId, userId },
-  });
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    type: r.type,
-    size: r.size,
-    path: r.path,
-  }));
-}
-
-async function getAttachmentBufferAsync(a: ResolvedAttachment): Promise<Buffer | null> {
-  try {
-    return await fsPromises.readFile(a.path);
-  } catch {
-    return null;
-  }
-}
-
-function getAttachmentBuffer(a: ResolvedAttachment): Buffer | null {
-  try {
-    if (existsSync(a.path)) {
-      return readFileSync(a.path);
-    }
-  } catch {
-    /* disk read failure — attachment unavailable */
-  }
-  return null;
-}
-
-/** Reasonable limit for inlined preview text extracted from text-like attachments. */
-const MAX_ATTACHMENT_PREVIEW_CHARS = 50000;
-
-/**
- * Resolve image attachments from LoadedMessage[] into a map of
- * attachment ID → { mediaType, base64 } so message builders can
- * inject actual image content blocks for vision-capable models.
- */
-type ResolvedImageData = Map<string, { mediaType: string; base64: string }>;
-
-async function resolveHistoryImages(
-  history: LoadedMessage[],
-  userId: string,
-  conversationId: string,
-): Promise<ResolvedImageData> {
-  const imageMap: ResolvedImageData = new Map();
-  const allIds = new Set<string>();
-
-  // Only inspect recent user messages (last 2 user turns) to avoid blowing up TPM limits
-  // and re-transmitting megabytes of historical images on every single tool iteration.
-  const userMessages = history.filter((m) => m.role === "user" && m.attachments);
-  const recentUserMessages = userMessages.slice(-2);
-
-  for (const m of recentUserMessages) {
-    try {
-      if (typeof m.attachments !== "string" || m.attachments.length === 0) continue;
-      const parsed: unknown = JSON.parse(m.attachments);
-      if (!Array.isArray(parsed)) continue;
-      for (const a of parsed) {
-        if (
-          a !== null &&
-          typeof a === "object" &&
-          typeof (a as { id?: unknown }).id === "string" &&
-          typeof (a as { type?: unknown }).type === "string" &&
-          (a as { type: string }).type.startsWith("image/")
-        ) {
-          allIds.add((a as { id: string }).id);
-        }
-      }
-    } catch { /* ignore malformed JSON */ }
-  }
-  if (allIds.size === 0) return imageMap;
-  // Deterministic newest-first order so the 5 MB budget keeps the most
-  // recent images regardless of DB return order.
-  const rows = await db.attachment.findMany({
-    where: { id: { in: Array.from(allIds) }, conversationId, userId },
-    orderBy: { createdAt: "desc" },
-  });
-
-  let totalBase64Bytes = 0;
-  const MAX_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB image budget per request
-
-  for (const row of rows) {
-    if (!row.type.startsWith("image/")) continue;
-    try {
-      if (row.size > MAX_TOTAL_IMAGE_BYTES) continue;
-      // Async read — never block the event loop on image I/O.
-      const buf = await fsPromises.readFile(row.path);
-      if (totalBase64Bytes + buf.length > MAX_TOTAL_IMAGE_BYTES) break;
-      totalBase64Bytes += buf.length;
-      imageMap.set(row.id, { mediaType: row.type, base64: buf.toString("base64") });
-    } catch { /* file not found */ }
-  }
-  return imageMap;
-}
-
-function formatAttachmentPreview(a: ResolvedAttachment, buf: Buffer | null): string {
-  if (!buf) return `[Attachment "${a.name}" — ${formatBytes(a.size)} — could not be read]`;
-  const type = a.type.toLowerCase();
-  if (type.startsWith("image/")) {
-    return `[Image: "${a.name}" (${a.type}, ${formatBytes(a.size)}) — described inline below if the model supports vision, otherwise omitted]`;
-  }
-  if (type.startsWith("text/") || type.includes("json") || type.includes("xml") || type.includes("yaml") || type.includes("javascript") || type.includes("typescript")) {
-    const text = buf.toString("utf-8").slice(0, MAX_ATTACHMENT_PREVIEW_CHARS);
-    return `[File: "${a.name}" (${formatBytes(a.size)})\n\`\`\`\n${text}\n\`\`\`${buf.length > MAX_ATTACHMENT_PREVIEW_CHARS ? "\n...[truncated]" : ""}]`;
-  }
-  return `[Attachment: "${a.name}" (${a.type}, ${formatBytes(a.size)})]`;
-}
-
-/** Extract text preview from attachment for non-multimodal model representations. */
-export function extractAttachmentPreview(a: ResolvedAttachment): string {
-  return formatAttachmentPreview(a, getAttachmentBuffer(a));
-}
-
-async function extractAttachmentPreviewAsync(a: ResolvedAttachment): Promise<string> {
-  return formatAttachmentPreview(a, await getAttachmentBufferAsync(a));
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return bytes + " B";
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
-}
-
-// Some models occasionally repeat the same prose line
-// ("Now let me enhance …") 4-6 times word-for-word before emitting a
-// tool call. This helper collapses runs of identical trimmed lines.
-function collapseDuplicateLines(text: string): string {
-  if (!text || text.length < 2) return text;
-  let prevTrimmed: string | null = null;
-  let start = 0;
-  // Single pass: build output, collapsing consecutive duplicate trimmed lines.
-  // Avoids allocating the full split array — pushes directly to out[].
-  const out: string[] = [];
-  for (let i = 0; i <= text.length; i++) {
-    if (i === text.length || text[i] === "\n") {
-      const line = text.slice(start, i);
-      const trimmed = line.trim();
-      if (!(trimmed && trimmed === prevTrimmed)) {
-        out.push(line);
-      }
-      prevTrimmed = trimmed || null;
-      start = i + 1;
-    }
-  }
-  // If no duplicates were found, out.length will equal the line count.
-  // Inlining the common case (no duplicates) here instead of branching:
-  return out.join("\n");
 }
 
 /** Conversation session read tracker to catch repeated reads of identical line ranges. */
@@ -514,7 +451,7 @@ export interface ExecuteOptions {
   signal?: AbortSignal;
 }
 
-interface LoadedMessage {
+export interface LoadedMessage {
   role: "user" | "assistant" | "tool" | "system";
   content: string;
   toolCallId?: string;
@@ -729,7 +666,7 @@ function toOpenAIMessagesWithTools(
 
       out.push({
         role: "tool",
-        content: m.content,
+        content: withTimeMarker(m.content, m.createdAt),
         tool_call_id: m.toolCallId ?? "",
       });
       if (supportsVision && toolImages && m.toolCallId) {
@@ -829,7 +766,7 @@ function toOpenAIMessagesWithTools(
         if (imgAtts.length > 0) {
           const blocks: OpenAIContentBlock[] = [];
           if (m.content?.trim()) {
-            blocks.push({ type: "text", text: m.content });
+            blocks.push({ type: "text", text: withTimeMarker(m.content, m.createdAt) });
           }
           for (const ia of imgAtts) {
             const img = imageData.get(ia.id);
@@ -844,7 +781,7 @@ function toOpenAIMessagesWithTools(
         }
       } catch { /* fall through to plain text push */ }
     }
-    out.push({ role: m.role as OpenAIMessage["role"], content: m.content });
+    out.push({ role: m.role as OpenAIMessage["role"], content: withTimeMarker(m.content, m.createdAt) });
   }
 
   flushToolImages();
@@ -859,1229 +796,6 @@ function toOpenAIMessagesWithTools(
   }
 
   return out;
-}
-
-const TOOL_CALL_FENCE_RE = /```tool_call\s*([\s\S]*?)```/gi;
-const TOOL_CALL_JSON_RE = /\{"tool"\s*:\s*"([^"]+)"\s*,\s*"args"\s*:\s*(\{[\s\S]*?\})\}/g;
-// Any fenced block (with any/no language tag).
-const ANY_FENCE_RE = /```([a-zA-Z0-9_+-]*)\s*\n([\s\S]*?)```/g;
-// A leading comment like `// edit_file` or `# run_command` naming a tool.
-const LEADING_TOOL_COMMENT_RE = /^(?:\/\/|#)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\n([\s\S]*)$/;
-// XML-style tool calls: <tool_call>{"tool":"name","args":{...}}</tool_call>
-// Also matches <tool_code>...</tool_code> (some models use this variant)
-const XML_TOOL_CALL_RE = /<(?:tool_call|tool_code)>\s*([\s\S]*?)<\/(?:tool_call|tool_code)>/gi;
-// XML-style tool calls with tag name: <list_directory><path>.</path></list_directory>
-const XML_TAG_TOOL_RE = /<([a-zA-Z_][a-zA-Z0-9_]*)>([\s\S]*?)<\/\1>/gi;
-// DSML format: <｜DSML｜tool_calls><｜DSML｜invoke name="tool_name"><｜DSML｜parameter name="url" string="true">value</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>
-const D = "(?:\\s*[｜|]\\s*)";
-const DSML_TOOL_CALL_RE = new RegExp(`<\\s*${D}?DSML${D}tool_calls\\s*>([\\s\\S]*?)<\\/\\s*${D}?DSML${D}tool_calls\\s*>`, "gi");
-const DSML_INVOKE_RE = new RegExp(`<\\s*${D}?DSML${D}invoke\\s+name="([a-zA-Z_][a-zA-Z0-9_]*)"\\s*>([\\s\\S]*?)<\\/\\s*${D}?DSML${D}invoke\\s*>`, "gi");
-const DSML_PARAM_RE = new RegExp(`<\\s*${D}?DSML${D}parameter\\s+name="([^"]+)"(?:\\s+(string|number|boolean)="true")?\\s*>([\\s\\S]*?)<\\/\\s*${D}?DSML${D}parameter\\s*>`, "gi");
-// Unclosed DSML invoke (model started but didn't close):
-const DSML_INVOKE_UNCLOSED_RE = new RegExp(`<\\s*${D}?DSML${D}invoke\\s+name="([a-zA-Z_][a-zA-Z0-9_]*)"\\s*>([\\s\\S]*?)$`, "gi");
-// Unclosed XML tool call: <tool_call>list_directory  or  <tool_code>read_file path="..."
-// (many models emit <tool_call>/<tool_code> without a closing tag)
-const XML_TOOL_CALL_UNCLOSED_RE = /<(?:tool_call|tool_code)>\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\n([\s\S]*?))?$/gi;
-// Strip think tags that some models emit (they're internal reasoning, not tool calls)
-const THINK_TAGS_RE = /<(?:think|thinking|thought|reasoning|cot|details)>[\s\S]*?<\/(?:think|thinking|thought|reasoning|cot|details)>/gi;
-// Also strip unclosed think tags (model starts thinking but never closes)
-const THINK_UNCLOSED_RE = /<(?:think|thinking|thought|reasoning|cot|details)>[\s\S]*$/gi;
-// Strip standalone closing think tags (model sends closing tag without opening tag)
-const THINK_STANDALONE_CLOSE_RE = /<\/(?:think|thinking|thought|reasoning|cot|details)>/gi;
-// Strip malformed opening think tags without a closing `>` (e.g. `<think` at line start or `<thinkI`)
-// Some models output `<think\n\nHello` or `<thinkI have started` instead of `<think>Hello</think>`.
-const THINK_MALFORMED_OPEN_RE = /^\s*<(?:think|thinking|thought|reasoning|cot|details)[a-zA-Z0-9_-]*>?\s*/gim;
-// Strip model self-instructions like "[Response interrupted by...]" and "[Only one tool...]"
-const MODEL_SELF_INSTRUCTIONS_RE = /\[Response interrupted[^\]]*\]|\[Only one tool[^\]]*\]/gi;
-// Strip tool result echoes — the model sometimes copies the tool result text
-// from its history into the response. The persisted tool-result format is
-// `<tool_result tool="..." ok="...">...</tool_result>` (XML, deliberately
-// non-natural so the model is unlikely to echo it), but historically we also
-// persisted `Tool "..." succeeded: ...` / `Tool "..." result (ok=true): ...`
-// shapes. This single regex catches ALL of them:
-//   - `Tool "..." result (ok=true): ...`
-//   - `Tool "..." result(ok=...): ...`
-//   - `Tool "..." result: ...`
-//   - `Tool "..." succeeded: ...`
-//   - `Tool "..." failed: ...`
-const TOOL_RESULT_ECHO_RE =
-  /^Tool\s+"[^"]+"\s+(?:result(?:\s*\(ok=[^)]*\))?\s*:|succeeded\s*:|failed\s*:).*$/gmi;
-// Also strip the XML form if the model echoes it back verbatim (closed tag).
-const TOOL_RESULT_XML_ECHO_RE = /<tool_result[^>]*>[\s\S]*?<\/tool_result>/gi;
-// Task 45 (Bug 4): Also catch UNCLOSED `<tool_result>` (model started but
-// never closed the tag — happens when the response is cut mid-echo, or when
-// the model just emits the opening tag as a "I'm about to write the tool
-// result" prefix). Applied ONLY to the final iterContent (stripToolCallBlocks
-// + parseToolCalls), NOT per-delta — otherwise a partial `<tool_result>` in
-// one delta would strip everything that follows it.
-const TOOL_RESULT_XML_UNCLOSED_ECHO_RE = /<tool_result[^>]*>[\s\S]*$/gi;
-// Task 45 (Bug 4): Fenced code blocks whose language tag is `tool_result`
-// (the model sometimes wraps the echoed tool result in a code fence).
-// Closed and unclosed variants — unclosed is final-iterContent only.
-const TOOL_RESULT_FENCE_ECHO_RE = /```tool_result\s*[\s\S]*?```/gi;
-const TOOL_RESULT_FENCE_UNCLOSED_ECHO_RE = /```tool_result\s*[\s\S]*$/gi;
-// Bare `tool_result:` prefix (another echo variant).
-const TOOL_RESULT_PREFIX_ECHO_RE = /^tool_result\s*:.*$/gmi;
-
-/** Strips safe (closed/line-anchored) tool-result echo patterns per streaming delta. */
-function stripToolResultEchoesSafe(text: string): string {
-  return text
-    .replace(TOOL_RESULT_ECHO_RE, "")
-    .replace(TOOL_RESULT_PREFIX_ECHO_RE, "")
-    .replace(TOOL_RESULT_FENCE_ECHO_RE, "")
-    .replace(TOOL_RESULT_XML_ECHO_RE, "");
-}
-
-/** Strips all tool-result echo patterns (including unclosed blocks) on completed iteration content. */
-function stripToolResultEchoesFinal(text: string): string {
-  return text
-    .replace(TOOL_RESULT_ECHO_RE, "")
-    .replace(TOOL_RESULT_PREFIX_ECHO_RE, "")
-    .replace(TOOL_RESULT_FENCE_ECHO_RE, "")
-    .replace(TOOL_RESULT_FENCE_UNCLOSED_ECHO_RE, "")
-    .replace(TOOL_RESULT_XML_ECHO_RE, "")
-    .replace(TOOL_RESULT_XML_UNCLOSED_ECHO_RE, "");
-}
-
-// Derive KNOWN_TOOL_NAMES dynamically from PUBLIC_BUILTIN_TOOLS so this list never
-// goes stale when new tools are added to tools.ts. (Previously this was a
-// hardcoded Set that had to be manually kept in sync — see Task 38-E.)
-const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set(
-  PUBLIC_BUILTIN_TOOLS.map((t) => t.name),
-);
-
-interface ParsedToolCall {
-  toolName: string;
-  args: Record<string, unknown>;
-  raw: string;
-  startIndex: number;
-  endIndex: number;
-  thought_signature?: string;
-  thoughtSignature?: string;
-}
-
-function tryJson(s: string): Record<string, unknown> | null {
-  try {
-    let clean = (s || "").trim();
-    if (clean.startsWith("```json")) {
-      clean = clean.replace(/^```json\s*/, "").replace(/\s*```$/, "").trim();
-    } else if (clean.startsWith("```")) {
-      clean = clean.replace(/^```\s*/, "").replace(/\s*```$/, "").trim();
-    }
-    const v = JSON.parse(clean);
-    return v && typeof v === "object" && !Array.isArray(v)
-      ? (v as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Parse `key="value" key2="value2"` (or unquoted) into an args object. */
-function parseKeyValueArgs(s: string): Record<string, unknown> | null {
-  const out: Record<string, unknown> = {};
-  // Quoted values first.
-  const quoted = /(\w+)\s*=\s*"([^"]*)"/g;
-  let m: RegExpExecArray | null;
-  let matched = false;
-  while ((m = quoted.exec(s)) !== null) {
-    out[m[1]] = m[2];
-    matched = true;
-  }
-  // Single-quoted values.
-  const single = /(\w+)\s*=\s*'([^']*)'/g;
-  while ((m = single.exec(s)) !== null) {
-    if (!(m[1] in out)) out[m[1]] = m[2];
-    matched = true;
-  }
-  // Unquoted values (only for keys not already seen).
-  const unquoted = /(\w+)\s*=\s*(\S+)/g;
-  while ((m = unquoted.exec(s)) !== null) {
-    if (!(m[1] in out)) {
-      out[m[1]] = m[2];
-      matched = true;
-    }
-  }
-  return matched ? out : null;
-}
-
-function parseToolCalls(content: string): ParsedToolCall[] {
-  // Strip <think>...</think> tags (and unclosed <think> tags) before parsing.
-  // These are internal reasoning that some models emit — they interfere with
-  // tool-call parsing.
-  let cleanContent = content.replace(THINK_TAGS_RE, "");
-  cleanContent = cleanContent.replace(THINK_UNCLOSED_RE, "");
-  cleanContent = cleanContent.replace(THINK_MALFORMED_OPEN_RE, "");
-  cleanContent = cleanContent.replace(THINK_STANDALONE_CLOSE_RE, "");
-  cleanContent = cleanContent.replace(MODEL_SELF_INSTRUCTIONS_RE, "");
-  // Strip tool result echoes (final pass — includes unclosed variants since
-  // we have the full iterContent here).
-  cleanContent = stripToolResultEchoesFinal(cleanContent);
-
-  const results: ParsedToolCall[] = [];
-  const taken: Array<[number, number]> = [];
-
-  const overlaps = (start: number, end: number) =>
-    taken.some(([s, e]) => start < e && end > s);
-
-  // 1. Canonical: fenced ```tool_call blocks containing {"tool":...,"args":{...}}
-  const fenceMatches: Array<{ json: string; start: number; end: number }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = TOOL_CALL_FENCE_RE.exec(cleanContent)) !== null) {
-    fenceMatches.push({ json: m[1].trim(), start: m.index, end: m.index + m[0].length });
-  }
-  for (const fm of fenceMatches) {
-    const parsed = tryJson(fm.json);
-    if (parsed && typeof parsed.tool === "string") {
-      const args =
-        parsed.args && typeof parsed.args === "object"
-          ? (parsed.args as Record<string, unknown>)
-          : {};
-      results.push({
-        toolName: parsed.tool,
-        args,
-        raw: content.slice(fm.start, fm.end),
-        startIndex: fm.start,
-        endIndex: fm.end,
-      });
-      taken.push([fm.start, fm.end]);
-    }
-  }
-
-  // 2. Bare JSON {"tool":"...","args":{...}} anywhere in text.
-  TOOL_CALL_JSON_RE.lastIndex = 0;
-  while ((m = TOOL_CALL_JSON_RE.exec(cleanContent)) !== null) {
-    if (overlaps(m.index, m.index + m[0].length)) continue;
-    const args = tryJson(m[2]);
-    if (args) {
-      results.push({
-        toolName: m[1],
-        args,
-        raw: m[0],
-        startIndex: m.index,
-        endIndex: m.index + m[0].length,
-      });
-      taken.push([m.index, m.index + m[0].length]);
-    }
-  }
-
-  // 2b. XML-style: <tool_call>{"tool":"name","args":{...}}</tool_call>
-  XML_TOOL_CALL_RE.lastIndex = 0;
-  while ((m = XML_TOOL_CALL_RE.exec(cleanContent)) !== null) {
-    if (overlaps(m.index, m.index + m[0].length)) continue;
-    const parsed = tryJson(m[1].trim());
-    if (parsed && typeof parsed.tool === "string") {
-      const args =
-        parsed.args && typeof parsed.args === "object"
-          ? (parsed.args as Record<string, unknown>)
-          : {};
-      results.push({
-        toolName: parsed.tool,
-        args,
-        raw: m[0],
-        startIndex: m.index,
-        endIndex: m.index + m[0].length,
-      });
-      taken.push([m.index, m.index + m[0].length]);
-    }
-  }
-
-  // 2c. XML-tag-style: <list_directory><path>.</path></list_directory> or <read_file><path>src/math.ts</path></read_file>
-  //     The tag name IS the tool name. Child tags are the args.
-  XML_TAG_TOOL_RE.lastIndex = 0;
-  while ((m = XML_TAG_TOOL_RE.exec(cleanContent)) !== null) {
-    if (overlaps(m.index, m.index + m[0].length)) continue;
-    const tagName = m[1];
-    if (!KNOWN_TOOL_NAMES.has(tagName)) continue;
-    const inner = m[2];
-    // Parse child XML tags as args: <path>src/math.ts</path> → { path: "src/math.ts" }
-    const args: Record<string, unknown> = {};
-    const childTagRe = /<(\w+)>([\s\S]*?)<\/\1>/gi;
-    let cm: RegExpExecArray | null;
-    while ((cm = childTagRe.exec(inner)) !== null) {
-      const key = cm[1];
-      const val = cm[2].trim();
-      // Try parsing as JSON first (for complex values), otherwise use as string.
-      try {
-        args[key] = JSON.parse(val);
-      } catch {
-        args[key] = val;
-      }
-    }
-    // If no child tags found, try parsing the inner content as JSON.
-    if (Object.keys(args).length === 0) {
-      const innerJson = tryJson(inner.trim());
-      if (innerJson) {
-        Object.assign(args, innerJson);
-      }
-    }
-    if (Object.keys(args).length > 0) {
-      results.push({
-        toolName: tagName,
-        args,
-        raw: m[0],
-        startIndex: m.index,
-        endIndex: m.index + m[0].length,
-      });
-      taken.push([m.index, m.index + m[0].length]);
-    }
-  }
-
-  // 2c.1 Self-closing XML tags: <list_directory path="./"/>
-  //     Some models (e.g. DeepSeek) use this format.
-  const SELF_CLOSE_XML_RE = /<([a-zA-Z_][a-zA-Z0-9_]*)\s+([^>]*?)\s*\/>/g;
-  SELF_CLOSE_XML_RE.lastIndex = 0;
-  while ((m = SELF_CLOSE_XML_RE.exec(cleanContent)) !== null) {
-    if (overlaps(m.index, m.index + m[0].length)) continue;
-    const tagName = m[1];
-    if (!KNOWN_TOOL_NAMES.has(tagName)) continue;
-    const inner = m[2].trim();
-    const args: Record<string, unknown> = {};
-    if (inner) {
-      const kvArgs = parseKeyValueArgs(inner);
-      if (kvArgs) Object.assign(args, kvArgs);
-    }
-    results.push({
-      toolName: tagName,
-      args,
-      raw: m[0],
-      startIndex: m.index,
-      endIndex: m.index + m[0].length,
-    });
-    taken.push([m.index, m.index + m[0].length]);
-  }
-
-  // 2d. Unclosed XML: <tool_call>list_directory  or  <tool_call>read_file path="..."
-  //     Many models emit <tool_call> without a closing </tool_call> tag.
-  XML_TOOL_CALL_UNCLOSED_RE.lastIndex = 0;
-  while ((m = XML_TOOL_CALL_UNCLOSED_RE.exec(cleanContent)) !== null) {
-    if (overlaps(m.index, m.index + m[0].length)) continue;
-    const toolName = m[1];
-    if (!KNOWN_TOOL_NAMES.has(toolName)) continue;
-    const restArgs = m[2]?.trim() ?? "";
-    let args: Record<string, unknown> = {};
-    // Try JSON first
-    if (restArgs) {
-      const jsonArgs = tryJson(restArgs);
-      if (jsonArgs) {
-        args = jsonArgs;
-      } else {
-        // Try key="value" pairs
-        const kvArgs = parseKeyValueArgs(restArgs);
-        if (kvArgs) args = kvArgs;
-      }
-    }
-    results.push({
-      toolName,
-      args,
-      raw: m[0],
-      startIndex: m.index,
-      endIndex: m.index + m[0].length,
-    });
-    taken.push([m.index, m.index + m[0].length]);
-  }
-
-  // 2e. DSML format: <｜DSML｜tool_calls><｜DSML｜invoke name="tool_name"><｜DSML｜parameter name="x" string="true">val</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>
-  DSML_TOOL_CALL_RE.lastIndex = 0;
-  while ((m = DSML_TOOL_CALL_RE.exec(cleanContent)) !== null) {
-    const toolCallsBlock = m[1] ?? "";
-    const blockStart = m.index;
-    const blockEnd = m.index + m[0].length;
-    if (overlaps(blockStart, blockEnd)) continue;
-
-    let im: RegExpExecArray | null;
-    DSML_INVOKE_RE.lastIndex = 0;
-    while ((im = DSML_INVOKE_RE.exec(toolCallsBlock)) !== null) {
-      const dsmlToolName = im[1];
-      const paramsBlock = im[2] ?? "";
-      const invokeStart = blockStart + im.index;
-      const invokeEnd = blockStart + im.index + im[0].length;
-      if (overlaps(invokeStart, invokeEnd)) continue;
-      if (!KNOWN_TOOL_NAMES.has(dsmlToolName)) continue;
-
-      const args: Record<string, unknown> = {};
-      let pm: RegExpExecArray | null;
-      DSML_PARAM_RE.lastIndex = 0;
-      while ((pm = DSML_PARAM_RE.exec(paramsBlock)) !== null) {
-        const pName = pm[1];
-        const pType = pm[2] ?? "";
-        const pRawValue = pm[3] ?? "";
-        // Try to parse value appropriately based on type hint
-        if (pType === "number") {
-          const num = Number(pRawValue);
-          args[pName] = isNaN(num) ? pRawValue : num;
-        } else if (pType === "boolean") {
-          args[pName] = pRawValue === "true" || pRawValue === "1";
-        } else if (pType === "string" || pRawValue === "") {
-          args[pName] = pRawValue;
-        } else {
-          // No type hint — try JSON.parse, fall back to string
-          const parsed = tryJson(pRawValue);
-          args[pName] = parsed ?? pRawValue;
-        }
-      }
-
-      results.push({
-        toolName: dsmlToolName,
-        args,
-        raw: cleanContent.slice(invokeStart, invokeEnd),
-        startIndex: invokeStart,
-        endIndex: invokeEnd,
-      });
-      taken.push([invokeStart, invokeEnd]);
-    }
-    // Mark entire block as taken to prevent inner content from being parsed again
-    taken.push([blockStart, blockEnd]);
-  }
-
-  // 3. Lenient: any fenced code block whose language tag is a known tool name,
-  //    OR whose body begins with `// <tool_name>` / `# <tool_name>` followed by
-  //    a JSON object, OR whose body's first token is a known tool name followed
-  //    by `key="value"` pairs. This catches the real-world model output where
-  //    the model writes ```typescript\n// edit_file\n{...}```, ```bash\nrun_command command="..."\n```,
-  //    etc., instead of the canonical ```tool_call format.
-  ANY_FENCE_RE.lastIndex = 0;
-  while ((m = ANY_FENCE_RE.exec(cleanContent)) !== null) {
-    const lang = (m[1] || "").trim();
-    const body = (m[2] || "").trim();
-    const start = m.index;
-    const end = m.index + m[0].length;
-    if (overlaps(start, end)) continue;
-
-    let toolName: string | null = null;
-    let argsRaw = body;
-
-    // 3a. Language tag is a known tool name.
-    if (KNOWN_TOOL_NAMES.has(lang)) {
-      toolName = lang;
-    } else {
-      // 3b. Leading comment names a known tool.
-      const cm = LEADING_TOOL_COMMENT_RE.exec(body);
-      if (cm && KNOWN_TOOL_NAMES.has(cm[1])) {
-        toolName = cm[1];
-        argsRaw = cm[2].trim();
-      } else {
-        // 3c. The body LEADS with a known tool name (e.g.
-        //     `edit_file path="..."`, `edit_file(\n  path="..."\n)`,
-        //     `run_command(command="...")`). Match the leading identifier only
-        //     so trailing "(" or args don't disqualify it.
-        const leadMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)/.exec(body);
-        if (leadMatch && KNOWN_TOOL_NAMES.has(leadMatch[1])) {
-          toolName = leadMatch[1];
-          argsRaw = body.slice(leadMatch[0].length).trim();
-        }
-      }
-    }
-    if (!toolName) {
-      // 3d. JSON with a "command" OR "tool" field naming a tool, with flat args
-      //     (e.g. {"tool":"edit_file","path":"...","find":"...","replace":"..."}).
-      //     The model sometimes puts args at the top level instead of in "args".
-      const asJson = tryJson(body);
-      if (asJson && typeof asJson === "object" && !Array.isArray(asJson)) {
-        const toolFieldEntries: [string, unknown][] = [
-          ["tool", asJson.tool],
-          ["name", asJson.name],
-          ["tool_name", asJson.tool_name],
-          ["toolName", asJson.toolName],
-          ["action", asJson.action],
-          ["function", asJson.function],
-          ["command", asJson.command],
-        ];
-        const foundEntry = toolFieldEntries.find(
-          (entry): entry is [string, string] => typeof entry[1] === "string" && KNOWN_TOOL_NAMES.has(entry[1]),
-        );
-        if (foundEntry) {
-          const [fieldName] = foundEntry;
-          toolName = foundEntry[1];
-          let extractedArgs: Record<string, unknown>;
-          if (asJson.args && typeof asJson.args === "object" && !Array.isArray(asJson.args)) {
-            extractedArgs = asJson.args as Record<string, unknown>;
-          } else if (asJson.arguments && typeof asJson.arguments === "object" && !Array.isArray(asJson.arguments)) {
-            extractedArgs = asJson.arguments as Record<string, unknown>;
-          } else {
-            const { [fieldName]: _identified, ...rest } = asJson as Record<string, unknown>;
-            if ("command" in rest && rest.command === toolName) {
-              const { command: _cmd, ...rest2 } = rest;
-              extractedArgs = rest2;
-            } else {
-              extractedArgs = rest;
-            }
-          }
-          results.push({
-            toolName,
-            args: extractedArgs,
-            raw: cleanContent.slice(start, end),
-            startIndex: start,
-            endIndex: end,
-          });
-          taken.push([start, end]);
-          continue;
-        }
-      }
-    }
-    if (!toolName) continue;
-
-    // Parse args: try JSON first, then key="value" / key=value pairs.
-    const cleaned = argsRaw.replace(/,\s*$/, "");
-    let args = tryJson(cleaned);
-    if (!args) {
-      args = parseKeyValueArgs(argsRaw);
-    }
-    if (!args) continue;
-
-    results.push({
-      toolName,
-      args,
-      raw: content.slice(start, end),
-      startIndex: start,
-      endIndex: end,
-    });
-    taken.push([start, end]);
-  }
-
-  results.sort((a, b) => a.startIndex - b.startIndex);
-  return results;
-}
-
-function stripToolCallBlocks(content: string): string {
-  let out = content.replace(THINK_TAGS_RE, "");
-  out = out.replace(THINK_UNCLOSED_RE, "");
-  out = out.replace(THINK_MALFORMED_OPEN_RE, "");
-  out = out.replace(THINK_STANDALONE_CLOSE_RE, "");
-  out = out.replace(MODEL_SELF_INSTRUCTIONS_RE, "");
-  // Strip tool result echoes (final pass — includes unclosed variants since
-  // we have the full iterContent here).
-  out = stripToolResultEchoesFinal(out);
-  out = out.replace(TOOL_CALL_FENCE_RE, "");
-  out = out.replace(TOOL_CALL_JSON_RE, "");
-  out = out.replace(XML_TOOL_CALL_RE, "");
-  out = out.replace(XML_TAG_TOOL_RE, (full, tagName: string) => {
-    if (KNOWN_TOOL_NAMES.has(tagName)) return "";
-    return full;
-  });
-  out = out.replace(XML_TOOL_CALL_UNCLOSED_RE, "");
-  // Strip self-closing XML tool calls: <list_directory path="./"/>
-  out = out.replace(/<([a-zA-Z_][a-zA-Z0-9_]*)\s+[^>]*?\/>/g, (full, tagName: string) => {
-    if (KNOWN_TOOL_NAMES.has(tagName)) return "";
-    return full;
-  });
-  out = out.replace(DSML_TOOL_CALL_RE, "");
-  // Strip lenient fenced tool blocks (language = tool name, leading tool
-  // comment, first token = tool name, or JSON with "command" field).
-  out = out.replace(ANY_FENCE_RE, (full, lang: string, body: string) => {
-    const l = (lang || "").trim();
-    if (KNOWN_TOOL_NAMES.has(l)) return "";
-    const b = (body || "").trim();
-    const cm = LEADING_TOOL_COMMENT_RE.exec(b);
-    if (cm && KNOWN_TOOL_NAMES.has(cm[1])) return "";
-    const leadMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)/.exec(b);
-    if (leadMatch && KNOWN_TOOL_NAMES.has(leadMatch[1])) return "";
-    // JSON with a field naming a tool
-    const asJson = tryJson(b);
-    if (asJson && typeof asJson === "object") {
-      const possibleToolFields = [asJson.tool, asJson.name, asJson.tool_name, asJson.toolName, asJson.action, asJson.function, asJson.command];
-      if (possibleToolFields.some((f) => typeof f === "string" && KNOWN_TOOL_NAMES.has(f as string))) return "";
-    }
-    return full;
-  });
-  return out.replace(/\n{3,}/g, "\n\n").trim();
-}
-
-// The free-tier model sometimes narrates a tool call instead of emitting
-// it in the parseable ```tool_call fenced format. detectToolAttempt() looks
-// for tell-tale signs — a known tool name followed by `(` or `{`, or a
-// fenced code block whose language tag or body leads with a known tool
-// name — and the agent loop uses it to give the model ONE chance to retry
-// with the correct format (only on iter 0, only once per executeChat run).
-
-const escapeRegex = (s: string): string =>
-  s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-function detectToolAttempt(content: string): boolean {
-  if (!content) return false;
-  const clean = content.replace(THINK_TAGS_RE, "").replace(THINK_UNCLOSED_RE, "").replace(THINK_STANDALONE_CLOSE_RE, "").replace(THINK_MALFORMED_OPEN_RE, "");
-  // Pattern 1 & 2: a known tool name followed by `(` or `{` (with optional
-  // whitespace) anywhere in the response. Catches both `edit_file(\n  ...`
-  // and `edit_file { ... }` styles.
-  for (const name of KNOWN_TOOL_NAMES) {
-    const re = new RegExp(`\\b${escapeRegex(name)}\\s*[\\(\\{]`);
-    if (re.test(clean)) return true;
-  }
-  // Pattern 3: a fenced code block whose language tag is a known tool name.
-  ANY_FENCE_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = ANY_FENCE_RE.exec(clean)) !== null) {
-    const lang = (m[1] || "").trim();
-    if (KNOWN_TOOL_NAMES.has(lang)) return true;
-  }
-  // Pattern 4: Narration of unexecuted action intent (e.g. "I'll start by creating", "currently executing the refactor", "I will create")
-  const narrationRegex = /(?:currently executing|start by creating|will create|going to edit|will refactor|will update you as soon as|start by refactoring|creating the directory|executing the refactor)/i;
-  if (narrationRegex.test(clean)) return true;
-
-  return false;
-}
-
-const TOOL_NUDGE_MESSAGE = `Note: Your previous response did not use the required tool_call format. To call a tool, emit a fenced block EXACTLY in this format:
-
-\`\`\`tool_call
-{"tool":"<name>","args":{...}}
-\`\`\`
-
-Please retry your last action using the correct format.`;
-
-/** Native tool call accumulated from streamed OpenAI function deltas. */
-export interface NativeToolCall {
-  id: string;
-  name: string;
-  arguments: string;
-  thought_signature?: string;
-  thoughtSignature?: string;
-}
-
-type StreamChunk =
-  | { type: "content"; text: string }
-  | { type: "thinking"; text: string }
-  | { type: "signature"; signature: string }
-  | { type: "tool_calls"; calls: NativeToolCall[] }
-  | { type: "finish"; reason: string }
-  | { type: "tools_rejected" }
-  | { type: "native_compaction"; text: string }
-  | { type: "usage"; usage: MeasuredUsage };
-
-export type OpenAIContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } };
-
-/** OpenAI-format message with tool_calls and tool_call_id for conversation history. */
-export interface OpenAIMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string | null | OpenAIContentBlock[];
-  tool_calls?: Array<{
-    id: string;
-    type: "function";
-    function: { name: string; arguments: string };
-  }>;
-  tool_call_id?: string;
-  cache_control?: { type: "ephemeral" };
-  /** Verbatim thinking text echoed on assistant turns (required by DeepSeek/Puter APIs). */
-  reasoning_content?: string;
-}
-
-/** Anthropic-format content block supporting text, image, tool_use, and tool_result. */
-export type AnthropicContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
-  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | {
-      type: "tool_result";
-      tool_use_id: string;
-      content:
-        | string
-        | Array<
-            | { type: "text"; text: string }
-            | { type: "image"; source: { type: "base64"; media_type: string; data: string } }
-          >;
-      is_error?: boolean;
-    };
-
-export interface AnthropicMessage {
-  role: "user" | "assistant";
-  content: string | AnthropicContentBlock[];
-}
-
-/** Builds OpenAI function-calling tools schema array. */
-function buildOpenAITools(
-  enabledToolNames: string[],
-): Array<{ type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }> {
-  return PUBLIC_BUILTIN_TOOLS.filter((t) => enabledToolNames.includes(t.name)).map(
-    (t) => ({
-      type: "function",
-      function: {
-        name: t.name,
-        description: t.description,
-        parameters: t.inputSchema,
-      },
-    }),
-  );
-}
-
-/** Builds Anthropic tools schema array. */
-function buildAnthropicTools(
-  enabledToolNames: string[],
-): Array<{ name: string; description: string; input_schema: Record<string, unknown> }> {
-  return PUBLIC_BUILTIN_TOOLS.filter((t) => enabledToolNames.includes(t.name)).map(
-    (t) => ({
-      name: t.name,
-      description: t.description,
-      input_schema: t.inputSchema,
-    }),
-  );
-}
-
-/** Max chars the BufferedToolCallStream will hold back while waiting for a
- *  tool-call closing fence. Configurable via HERMOS_STREAM_BUFFER_LIMIT.
- *  Default: 100_000 (≈100KB — sufficient for any realistic tool payload
- *  while preventing multi-second UI stalls on very large writes). */
-const STREAM_BUFFER_HOLD_LIMIT: number = (() => {
-  const raw = process.env.HERMOS_STREAM_BUFFER_LIMIT;
-  if (!raw) return 100_000;
-  const n = parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : 100_000;
-})();
-
-const STREAM_HOLD_PREFIXES = [
-  "```tool_call",
-  "<tool_call>",
-  "<tool_code>",
-  '{"tool":',
-  "<dsml",
-];
-
-function trailingPartialStarterLen(tail: string): number {
-  const maxCheck = Math.min(tail.length, 32);
-  const slice = tail.slice(tail.length - maxCheck);
-  for (let i = slice.length - 1; i >= 0; i--) {
-    const ch = slice[i];
-    if (ch !== "<" && ch !== "`" && ch !== "{") continue;
-    const candidate = slice.slice(i);
-    const lower = candidate.toLowerCase();
-    if (STREAM_HOLD_PREFIXES.some((p) => p.startsWith(lower))) {
-      return candidate.length;
-    }
-    if (ch === "<") {
-      const m = /^<([a-zA-Z_][a-zA-Z0-9_]*)$/.exec(candidate);
-      if (m) {
-        const tagLower = m[1].toLowerCase();
-        for (const name of KNOWN_TOOL_NAMES) {
-          if (name.toLowerCase().startsWith(tagLower)) {
-            return candidate.length;
-          }
-        }
-      }
-      if (/^<\s*[｜|]?\s*(?:dsml(?:\s*[｜|]\s*(?:tool_calls|invoke)?)?)?$/i.test(candidate)) {
-        return candidate.length;
-      }
-    }
-    if (ch === "{" && /^\{\s*"(?:t(?:o(?:o(?:l(?:"(?:\s*(?::(?:\s*")?)?)?)?)?)?)?)?$/i.test(candidate)) {
-      return candidate.length;
-    }
-  }
-  return 0;
-}
-
-type ActiveToolHold =
-  | { kind: "fence"; openerLen: number; scanPos: number }
-  | { kind: "xml_tool"; closeTag: string; openerLen: number; scanPos: number }
-  | { kind: "json"; scanPos: number; depth: number; inStr: boolean; esc: boolean }
-  | { kind: "dsml"; closeRe: RegExp; scanPos: number }
-  | { kind: "known_tag"; tagName: string; openerEnd: number; scanPos: number; inTagHeader: boolean };
-
-/** Buffers partial streaming output to hide incomplete tool-call syntax before emitting to the client. */
-export class BufferedToolCallStream {
-  private fullText = "";
-  private emittedUpTo = 0;
-  private activeHold: ActiveToolHold | null = null;
-  private readonly enabled: boolean;
-
-  constructor(enabled = true) {
-    this.enabled = enabled;
-  }
-
-  /** Push a delta. Returns the portion that is safe to emit to the frontend now. */
-  push(delta: string): string {
-    if (!delta) return "";
-    this.fullText += delta;
-    if (!this.enabled) {
-      this.emittedUpTo = this.fullText.length;
-      return delta;
-    }
-    return this.drainTail();
-  }
-
-  private findEarliestStarter(tail: string): { idx: number; hold: ActiveToolHold } | null {
-    const starterRe =
-      /```tool_call|<tool_call>|<tool_code>|\{"tool"\s*:\s*"|<\s*[｜|]?\s*DSML\s*[｜|]\s*(?:tool_calls|invoke)|<([a-zA-Z_][a-zA-Z0-9_]*)(?=[\s>/])/gi;
-    let m: RegExpExecArray | null;
-    while ((m = starterRe.exec(tail)) !== null) {
-      const match = m[0];
-      const idx = m.index;
-      if (m[1]) {
-        const tag = m[1];
-        if (!KNOWN_TOOL_NAMES.has(tag)) {
-          continue; // Never buffer ordinary HTML/JSX/XML/TS generic tags like <div> or <T>
-        }
-        return {
-          idx,
-          hold: {
-            kind: "known_tag",
-            tagName: tag,
-            openerEnd: this.emittedUpTo + idx + match.length,
-            scanPos: this.emittedUpTo + idx + match.length,
-            inTagHeader: true,
-          },
-        };
-      }
-      const lower = match.toLowerCase();
-      if (lower.startsWith("```tool_call")) {
-        return {
-          idx,
-          hold: { kind: "fence", openerLen: match.length, scanPos: this.emittedUpTo + idx + match.length },
-        };
-      }
-      if (lower === "<tool_call>" || lower === "<tool_code>") {
-        return {
-          idx,
-          hold: {
-            kind: "xml_tool",
-            closeTag: lower === "<tool_call>" ? "</tool_call>" : "</tool_code>",
-            openerLen: match.length,
-            scanPos: this.emittedUpTo + idx + match.length,
-          },
-        };
-      }
-      if (lower.startsWith("{")) {
-        return {
-          idx,
-          hold: {
-            kind: "json",
-            scanPos: this.emittedUpTo + idx + 1,
-            depth: 1,
-            inStr: false,
-            esc: false,
-          },
-        };
-      }
-      const closeRe = /<\/\s*[｜|]?\s*DSML\s*[｜|]\s*(?:tool_calls|invoke)\s*>/i;
-      return {
-        idx,
-        hold: { kind: "dsml", closeRe, scanPos: this.emittedUpTo + idx + match.length },
-      };
-    }
-    return null;
-  }
-
-  private tryCompleteHold(): number | null {
-    const hold = this.activeHold;
-    if (!hold) return null;
-    const text = this.fullText;
-    switch (hold.kind) {
-      case "fence": {
-        const closeIdx = text.indexOf("```", Math.max(hold.scanPos, this.emittedUpTo + hold.openerLen));
-        if (closeIdx !== -1) return closeIdx + 3;
-        hold.scanPos = Math.max(hold.scanPos, text.length - 2);
-        return null;
-      }
-      case "xml_tool": {
-        const searchFrom = Math.max(hold.scanPos, this.emittedUpTo + hold.openerLen);
-        const closeIdx = text.slice(searchFrom).toLowerCase().indexOf(hold.closeTag);
-        if (closeIdx !== -1) return searchFrom + closeIdx + hold.closeTag.length;
-        hold.scanPos = Math.max(searchFrom, text.length - hold.closeTag.length);
-        return null;
-      }
-      case "json": {
-        for (let i = hold.scanPos; i < text.length; i++) {
-          const ch = text[i];
-          if (hold.inStr) {
-            if (hold.esc) { hold.esc = false; continue; }
-            if (ch === "\\") { hold.esc = true; continue; }
-            if (ch === '"') hold.inStr = false;
-            continue;
-          }
-          if (ch === '"') { hold.inStr = true; continue; }
-          if (ch === "{") hold.depth++;
-          else if (ch === "}") {
-            hold.depth--;
-            if (hold.depth === 0) {
-              hold.scanPos = i + 1;
-              return i + 1;
-            }
-          }
-        }
-        hold.scanPos = text.length;
-        return null;
-      }
-      case "dsml": {
-        const slice = text.slice(hold.scanPos);
-        const m = hold.closeRe.exec(slice);
-        if (m) return hold.scanPos + m.index + m[0].length;
-        hold.scanPos = Math.max(hold.scanPos, text.length - 32);
-        return null;
-      }
-      case "known_tag": {
-        if (hold.inTagHeader) {
-          for (let i = hold.scanPos; i < text.length; i++) {
-            const ch = text[i];
-            if (ch === "/" && text[i + 1] === ">") {
-              return i + 2;
-            }
-            if (ch === ">") {
-              hold.inTagHeader = false;
-              hold.scanPos = i + 1;
-              break;
-            }
-          }
-          if (hold.inTagHeader) {
-            hold.scanPos = text.length;
-            return null;
-          }
-        }
-        const closeTag = `</${hold.tagName}>`.toLowerCase();
-        const closeIdx = text.slice(hold.scanPos).toLowerCase().indexOf(closeTag);
-        if (closeIdx !== -1) return hold.scanPos + closeIdx + closeTag.length;
-        hold.scanPos = Math.max(hold.scanPos, text.length - closeTag.length);
-        return null;
-      }
-    }
-  }
-
-  /** Walk the unemitted tail and emit completed prose outside tool-call blocks. */
-  private drainTail(): string {
-    let out = "";
-    while (true) {
-      if (this.activeHold) {
-        const endPos = this.tryCompleteHold();
-        if (endPos !== null) {
-          this.emittedUpTo = endPos;
-          this.activeHold = null;
-          continue;
-        }
-        if (this.fullText.length - this.emittedUpTo > STREAM_BUFFER_HOLD_LIMIT) {
-          out += this.fullText.slice(this.emittedUpTo);
-          this.emittedUpTo = this.fullText.length;
-          this.activeHold = null;
-        }
-        return out;
-      }
-
-      const tail = this.fullText.slice(this.emittedUpTo);
-      if (!tail) return out;
-
-      const starter = this.findEarliestStarter(tail);
-      if (!starter) {
-        const holdBack = trailingPartialStarterLen(tail);
-        const safeLen = tail.length - holdBack;
-        if (safeLen > 0) {
-          out += tail.slice(0, safeLen);
-          this.emittedUpTo += safeLen;
-        }
-        return out;
-      }
-
-      if (starter.idx > 0) {
-        out += tail.slice(0, starter.idx);
-        this.emittedUpTo += starter.idx;
-      }
-      this.activeHold = starter.hold;
-    }
-  }
-
-  /**
-   * Flush at end-of-stream. If a tool-call block was started but never
-   * closed, emit it as plain content (so the user sees what the model
-   * actually produced rather than a silent drop).
-   */
-  flush(): string {
-    this.activeHold = null;
-    const remaining = this.fullText.slice(this.emittedUpTo);
-    this.emittedUpTo = this.fullText.length;
-    return remaining;
-  }
-
-  /** The full accumulated text (including tool-call blocks). */
-  getFullText(): string {
-    return this.fullText;
-  }
-}
-
-const THINK_OPEN_NAMES = ["think", "thinking", "thought", "reasoning", "cot", "details"] as const;
-
-/**
- * Incremental O(delta.length) streaming splitter for inline `<think>...</think>` blocks.
- * Handles tags split across arbitrary token boundaries without holding back normal prose.
- */
-class ThinkTagStreamSplitter {
-  private pending = "";
-  private inThink = false;
-
-  private matchTagAt(str: string, idx: number, closing: boolean): { len: number } | null {
-    if (str[idx] !== "<") return null;
-    let pos = idx + 1;
-    if (closing) {
-      if (str[pos] !== "/") return null;
-      pos++;
-    }
-    const lower = str.slice(pos, pos + 12).toLowerCase();
-    for (const name of THINK_OPEN_NAMES) {
-      if (lower.startsWith(name + ">")) {
-        return { len: (closing ? 2 : 1) + name.length + 1 };
-      }
-    }
-    return null;
-  }
-
-  private trailingPartialThinkTagLen(str: string, closing: boolean): number {
-    const start = Math.max(0, str.length - 14);
-    const lt = str.lastIndexOf("<");
-    if (lt < start) return 0;
-    const tail = str.slice(lt).toLowerCase();
-    const prefix = closing ? "</" : "<";
-    if (!tail.startsWith(prefix)) {
-      if (closing && tail === "<") return 1;
-      return 0;
-    }
-    const afterPrefix = tail.slice(prefix.length);
-    for (const name of THINK_OPEN_NAMES) {
-      if ((name + ">").startsWith(afterPrefix)) {
-        return tail.length;
-      }
-    }
-    return 0;
-  }
-
-  push(chunk: string): Array<{ kind: "thinking" | "content"; text: string }> {
-    if (!chunk) return [];
-    this.pending += chunk;
-    const out: Array<{ kind: "thinking" | "content"; text: string }> = [];
-
-    while (this.pending.length > 0) {
-      const lt = this.pending.indexOf("<");
-      if (lt === -1) {
-        out.push({ kind: this.inThink ? "thinking" : "content", text: this.pending });
-        this.pending = "";
-        break;
-      }
-      if (lt > 0) {
-        out.push({ kind: this.inThink ? "thinking" : "content", text: this.pending.slice(0, lt) });
-        this.pending = this.pending.slice(lt);
-      }
-      // Now pending starts with "<". Check if it's the target tag (</...> when inThink, <...> when !inThink)
-      const tagMatch = this.matchTagAt(this.pending, 0, this.inThink);
-      if (tagMatch) {
-        this.pending = this.pending.slice(tagMatch.len);
-        this.inThink = !this.inThink;
-        continue;
-      }
-      // Also handle standalone </think> when not inThink
-      if (!this.inThink) {
-        const closeMatch = this.matchTagAt(this.pending, 0, true);
-        if (closeMatch) {
-          this.pending = this.pending.slice(closeMatch.len);
-          continue;
-        }
-      }
-      const partialLen = Math.max(
-        this.trailingPartialThinkTagLen(this.pending, this.inThink),
-        !this.inThink ? this.trailingPartialThinkTagLen(this.pending, true) : 0,
-      );
-      if (partialLen === this.pending.length) {
-        break; // wait for next chunk to complete the tag
-      }
-      // Not a think tag — emit "<" and continue scanning
-      const nextLt = this.pending.indexOf("<", 1);
-      const emitEnd = nextLt === -1 ? this.pending.length : nextLt;
-      out.push({ kind: this.inThink ? "thinking" : "content", text: this.pending.slice(0, emitEnd) });
-      this.pending = this.pending.slice(emitEnd);
-    }
-    return out;
-  }
-
-  flush(): Array<{ kind: "thinking" | "content"; text: string }> {
-    if (!this.pending) return [];
-    const text = this.pending;
-    this.pending = "";
-    return [{ kind: this.inThink ? "thinking" : "content", text }];
-  }
-}
-
-/**
- * Incremental O(delta.length) streaming prose sanitizer.
- * Strips think-tag remnants, model self-instructions, and echoed tool results
- * without re-scanning the entire accumulated response on every token.
- */
-class StreamingDeltaSanitizer {
-  private pending = "";
-  private activeBlock: "think" | "tool_result_xml" | "tool_result_fence" | "eol_echo" | null = null;
-  private lineBuf = "";
-  private prevTrimmedLine: string | null = null;
-
-  private emitCleanedSegment(segment: string): string {
-    if (!segment) return "";
-    let out = "";
-    for (let i = 0; i < segment.length; i++) {
-      const ch = segment[i];
-      this.lineBuf += ch;
-      if (ch === "\n") {
-        const lineContent = this.lineBuf.slice(0, -1);
-        const trimmed = lineContent.trim();
-        if (!(trimmed && trimmed === this.prevTrimmedLine)) {
-          out += this.lineBuf;
-        }
-        this.prevTrimmedLine = trimmed || null;
-        this.lineBuf = "";
-      }
-    }
-    // Emit partial non-newline text immediately unless it might match a duplicate line?
-    // Actually emit partial line right away so streaming is strictly real-time!
-    if (this.lineBuf) {
-      out += this.lineBuf;
-      // Keep prevTrimmedLine updated only on completed lines; don't re-emit lineBuf
-      this.lineBuf = "";
-    }
-    return out;
-  }
-
-  push(delta: string): string {
-    if (!delta) return "";
-    this.pending += delta;
-    let out = "";
-
-    while (this.pending.length > 0) {
-      if (this.activeBlock === "think") {
-        const closeMatch = /<\/(?:think|thinking|thought|reasoning|cot|details)>/i.exec(this.pending);
-        if (!closeMatch) {
-          this.pending = this.pending.length > 20 ? this.pending.slice(-20) : this.pending;
-          break;
-        }
-        this.pending = this.pending.slice(closeMatch.index + closeMatch[0].length);
-        this.activeBlock = null;
-        continue;
-      }
-      if (this.activeBlock === "tool_result_xml") {
-        const closeMatch = /<\/tool_result>/i.exec(this.pending);
-        if (!closeMatch) {
-          this.pending = this.pending.length > 20 ? this.pending.slice(-20) : this.pending;
-          break;
-        }
-        this.pending = this.pending.slice(closeMatch.index + closeMatch[0].length);
-        this.activeBlock = null;
-        continue;
-      }
-      if (this.activeBlock === "tool_result_fence") {
-        const closeIdx = this.pending.indexOf("```");
-        if (closeIdx === -1) {
-          this.pending = this.pending.length > 4 ? this.pending.slice(-4) : this.pending;
-          break;
-        }
-        this.pending = this.pending.slice(closeIdx + 3);
-        this.activeBlock = null;
-        continue;
-      }
-      if (this.activeBlock === "eol_echo") {
-        const nl = this.pending.indexOf("\n");
-        if (nl === -1) {
-          this.pending = "";
-          break;
-        }
-        this.pending = this.pending.slice(nl); // keep "\n" for line tracking
-        this.activeBlock = null;
-        continue;
-      }
-
-      // Scan for any potential suppressible starter
-      const triggerRe = /<|```tool_result|\[(?:Response interrupted|Only one tool)|(?:^|\n)(?:Tool\s+"|tool_result\s*:)/i;
-      const m = triggerRe.exec(this.pending);
-      if (!m) {
-        // Hold back a tiny trailing prefix if it could start one of our patterns
-        const tailMatch = /(?:<[^>]{0,24}|`{1,3}[a-z_]{0,12}|\[[a-z ]{0,24}|(?:^|\n)\s*(?:Tool(?:\s+"[^"]*"?)?|tool_result\s*:?))$/i.exec(this.pending);
-        if (tailMatch && tailMatch[0].length < 40) {
-          const safeLen = this.pending.length - tailMatch[0].length;
-          if (safeLen > 0) {
-            out += this.emitCleanedSegment(this.pending.slice(0, safeLen));
-            this.pending = this.pending.slice(safeLen);
-          }
-          break;
-        }
-        out += this.emitCleanedSegment(this.pending);
-        this.pending = "";
-        break;
-      }
-
-      const idx = m.index + (m[0].startsWith("\n") ? 1 : 0);
-      if (idx > 0) {
-        out += this.emitCleanedSegment(this.pending.slice(0, idx));
-        this.pending = this.pending.slice(idx);
-      }
-
-      const head = this.pending;
-      if (head.startsWith("<")) {
-        const thinkOpen = /^<(?:think|thinking|thought|reasoning|cot|details)>/i.exec(head);
-        if (thinkOpen) {
-          this.pending = head.slice(thinkOpen[0].length);
-          this.activeBlock = "think";
-          continue;
-        }
-        const thinkClose = /^<\/(?:think|thinking|thought|reasoning|cot|details)>/i.exec(head);
-        if (thinkClose) {
-          this.pending = head.slice(thinkClose[0].length);
-          continue;
-        }
-        const trOpen = /^<tool_result[^>]*>/i.exec(head);
-        if (trOpen) {
-          this.pending = head.slice(trOpen[0].length);
-          this.activeBlock = "tool_result_xml";
-          continue;
-        }
-        // Incomplete tag prefix at EOF? Wait for ">" up to 32 chars
-        if (head.length < 32 && !head.includes(">") && /^<\/?(?:think|thinking|thought|reasoning|cot|details|tool_result)/i.test(head)) {
-          break;
-        }
-        // Normal HTML/JSX/code "<" — emit "<" and continue
-        out += this.emitCleanedSegment("<");
-        this.pending = head.slice(1);
-        continue;
-      }
-
-      if (head.toLowerCase().startsWith("```tool_result")) {
-        this.pending = head.slice("```tool_result".length);
-        this.activeBlock = "tool_result_fence";
-        continue;
-      }
-
-      if (head.startsWith("[")) {
-        const selfInstr = /^\[(?:Response interrupted[^\]]*\]|Only one tool[^\]]*\])/i.exec(head);
-        if (selfInstr) {
-          this.pending = head.slice(selfInstr[0].length);
-          continue;
-        }
-        if (head.length < 80 && !head.includes("]") && /^\[(?:Response interrupted|Only one tool)/i.test(head)) {
-          break;
-        }
-        out += this.emitCleanedSegment("[");
-        this.pending = head.slice(1);
-        continue;
-      }
-
-      // Line-anchored Tool "..." or tool_result:
-      const echoLine = /^(?:Tool\s+"[^"]+"\s+(?:result(?:\s*\(ok=[^)]*\))?\s*:|succeeded\s*:|failed\s*:)|tool_result\s*:)/i.exec(head);
-      if (echoLine) {
-        this.pending = head.slice(echoLine[0].length);
-        this.activeBlock = "eol_echo";
-        continue;
-      }
-      if (head.length < 64 && !head.includes("\n") && /^(?:Tool\s+"[^"]*"?|tool_result\s*)/i.test(head)) {
-        break;
-      }
-      out += this.emitCleanedSegment(head[0]);
-      this.pending = head.slice(1);
-    }
-
-    return out;
-  }
-
-  flush(): string {
-    if (this.activeBlock) {
-      this.pending = "";
-      this.activeBlock = null;
-      return "";
-    }
-    const rest = this.pending
-      .replace(THINK_TAGS_RE, "")
-      .replace(THINK_UNCLOSED_RE, "")
-      .replace(THINK_STANDALONE_CLOSE_RE, "")
-      .replace(MODEL_SELF_INSTRUCTIONS_RE, "");
-    this.pending = "";
-    return this.emitCleanedSegment(rest);
-  }
 }
 
 /**
@@ -2144,8 +858,15 @@ export async function* streamOpenAICompatible(
   maxTokens?: number,
   providerId?: string,
   sessionId?: string,
-  opts?: { initiator?: "user" | "agent"; hasVision?: boolean; numCtx?: number },
+  opts?: { initiator?: "user" | "agent"; hasVision?: boolean; numCtx?: number; userId?: string },
 ): AsyncGenerator<StreamChunk> {
+  // Self-heal unknown windows: persist provider-reported limits so later runs
+  // compact against the real cap instead of failing at the same wall forever.
+  const learnLimit = (limit: number): void => {
+    if (opts?.userId && providerId) {
+      void learnContextWindow(opts.userId, providerId as ProviderId, model, limit);
+    }
+  };
   const useResponses = isResponsesRequired(providerId, baseUrl, model);
   const { completionsUrl, responsesUrl } = resolveProviderUrls(baseUrl);
   let url = useResponses ? responsesUrl : completionsUrl;
@@ -2352,6 +1073,7 @@ export async function* streamOpenAICompatible(
           }
         } else if (contextLimitMatch) {
           const limit = parseInt(contextLimitMatch[1], 10);
+          learnLimit(limit);
           const textInput = parseInt(contextLimitMatch[3], 10);
           const toolInput = contextLimitMatch[4] ? parseInt(contextLimitMatch[4], 10) : 0;
           const totalInput = textInput + toolInput;
@@ -2398,6 +1120,7 @@ export async function* streamOpenAICompatible(
         const groqLimitMatch = text.match(/maximum context length is (\d+) tokens.*?requested (\d+) tokens \((\d+) in the messages, (\d+) in the completion_length\)/i);
         if (groqLimitMatch) {
           const limit = parseInt(groqLimitMatch[1], 10);
+          learnLimit(limit);
           const promptTokens = parseInt(groqLimitMatch[3], 10);
           const allowedOutput = Math.max(1, limit - promptTokens);
           const currentMax = getBodyMaxTokens(body) ?? allowedOutput;
@@ -2425,6 +1148,7 @@ export async function* streamOpenAICompatible(
     const standardContextMatch = text.match(/maximum context length is (\d+).*?requested (\d+) output tokens.*?prompt contains (?:at least )?(\d+)\s+(?:input tokens|characters)/i);
     if (standardContextMatch && (resp.status === 400 || resp.status === 422)) {
       const limit = parseInt(standardContextMatch[1], 10);
+      learnLimit(limit);
       const promptTokens = parseInt(standardContextMatch[3], 10);
       const allowedOutput = Math.max(1, limit - promptTokens);
       const currentMax = getBodyMaxTokens(body) ?? allowedOutput;
@@ -2459,6 +1183,8 @@ export async function* streamOpenAICompatible(
   }
 
   if (!resp.ok || !resp.body) {
+      const learnedLimit = parseProviderContextLimit(text);
+      if (learnedLimit) learnLimit(learnedLimit);
       const detail = describeProviderError(resp.status, text, providerId);
       const reason = detail.message || stripHtml(text.slice(0, 500)) || resp.statusText;
       const err = new Error(`Provider returned ${resp.status}: ${reason}`);
@@ -2616,8 +1342,18 @@ export async function* streamOpenAICompatible(
       if (json.type === "response.failed") {
         throw new Error(`Provider error: ${extractUpstreamError(json.error ?? json.response?.error)}`);
       }
-      if (json.type === "response.completed" || json.type === "response.done") {
-        finishReason = json.response?.status === "completed" ? "stop" : (json.response?.status ?? "stop");
+      if (
+        json.type === "response.completed" ||
+        json.type === "response.done" ||
+        json.type === "response.incomplete"
+      ) {
+        const respStatus = json.response?.status as string | undefined;
+        finishReason =
+          respStatus === "completed"
+            ? "stop"
+            : respStatus === "incomplete" && json.response?.incomplete_details?.reason === "max_output_tokens"
+              ? "length"
+              : (respStatus ?? "stop");
         if (json.response?.usage) {
           const usage = extractOpenAIUsage(json.response.usage);
           if (usage) openaiUsage = usage;
@@ -3140,13 +1876,13 @@ function toAnthropicMessages(
             content:
               shots && shots.length > 0
                 ? [
-                    { type: "text", text: m.content },
+                    { type: "text", text: withTimeMarker(m.content, m.createdAt) },
                     ...shots.map((shot) => ({
                       type: "image" as const,
                       source: { type: "base64" as const, media_type: shot.mediaType, data: shot.base64 },
                     })),
                   ]
-                : m.content,
+                : withTimeMarker(m.content, m.createdAt),
           },
         ],
       });
@@ -3202,7 +1938,7 @@ function toAnthropicMessages(
           if (imgAtts.length > 0) {
             blocks = [];
             if (m.content?.trim()) {
-              blocks.push({ type: "text", text: m.content });
+              blocks.push({ type: "text", text: withTimeMarker(m.content, m.createdAt) });
             }
             for (const ia of imgAtts) {
               const img = imageData.get(ia.id);
@@ -3230,17 +1966,44 @@ function toAnthropicMessages(
         }
       } else {
         // Merge consecutive same-role text messages
+        const userText = withTimeMarker(m.content, m.createdAt);
         const prev = out[out.length - 1];
         if (prev && prev.role === "user") {
           if (typeof prev.content === "string") {
-            prev.content = prev.content + "\n\n" + m.content;
+            prev.content = prev.content + "\n\n" + userText;
           } else if (Array.isArray(prev.content)) {
-            prev.content.push({ type: "text", text: m.content });
+            prev.content.push({ type: "text", text: userText });
           }
         } else {
-          out.push({ role: "user", content: m.content });
+          out.push({ role: "user", content: userText });
         }
       }
+    }
+  }
+
+  // Prefix caching: mark the final block ephemeral so the whole conversation
+  // prefix is cached for the next iteration (system + tools already carry
+  // breakpoints; Anthropic allows four). This is the dominant input-cost and
+  // time-to-first-token factor on long BYOK Anthropic histories.
+  const lastMsg = out[out.length - 1];
+  if (lastMsg) {
+    if (Array.isArray(lastMsg.content) && lastMsg.content.length > 0) {
+      const lastBlock = lastMsg.content[lastMsg.content.length - 1] as {
+        type?: string;
+        cache_control?: unknown;
+      };
+      if (
+        lastBlock &&
+        typeof lastBlock === "object" &&
+        (lastBlock.type === "text" || lastBlock.type === "image" || lastBlock.type === "tool_result") &&
+        !lastBlock.cache_control
+      ) {
+        lastBlock.cache_control = { type: "ephemeral" };
+      }
+    } else if (typeof lastMsg.content === "string" && lastMsg.content) {
+      lastMsg.content = [
+        { type: "text", text: lastMsg.content, cache_control: { type: "ephemeral" } },
+      ] as unknown as AnthropicMessage["content"];
     }
   }
   return out;
@@ -3416,6 +2179,8 @@ export async function* streamAnthropic(  baseUrl: string,
       `Anthropic returned ${resp.status}: ${stripHtml(text.slice(0, 500)) || resp.statusText}`,
     );
     (err as Error & { status?: number }).status = resp.status;
+    const contextLimit = parseProviderContextLimit(text);
+    if (contextLimit) (err as Error & { contextWindowLimit?: number }).contextWindowLimit = contextLimit;
     const retryHeader =
       resp.headers.get("retry-after") ||
       resp.headers.get("x-ratelimit-reset") ||
@@ -3449,6 +2214,8 @@ export async function* streamAnthropic(  baseUrl: string,
   // cumulative output count on `message_delta` (per the Anthropic streaming
   // spec). Merged and yielded once at stream end.
   let anthropicUsage: MeasuredUsage | undefined;
+  let stopReason: string | undefined;
+  let streamError: (Error & { status?: number; statuslessUpstream?: boolean }) | null = null;
 
   while (true) {
     const { value, done } = await readChunkWithIdleTimeout(reader, EXECUTOR_READ_TIMEOUT_MS, signal);
@@ -3462,13 +2229,37 @@ export async function* streamAnthropic(  baseUrl: string,
       const payload = trimmed.slice(5).trim();
       try {
         const json = JSON.parse(payload);
+        if (json.type === "error") {
+          // Mid-stream error frame (overloaded/rate-limit): record and throw
+          // after the loop so the retry ladder sees the real status instead
+          // of an empty response. (Thrown inside this try it would be swallowed.)
+          const err = new Error(`Anthropic error: ${extractUpstreamError(json.error ?? json)}`) as Error & {
+            status?: number;
+            statuslessUpstream?: boolean;
+          };
+          if (typeof json.error?.status === "number") err.status = json.error.status;
+          else if (json.error?.type === "overloaded_error") err.status = 529;
+          else if (json.error?.type === "rate_limit_error") err.status = 429;
+          else err.statuslessUpstream = true;
+          streamError = err;
+          break;
+        }
         if (json.type === "message_start" && json.message?.usage) {
           const usage = extractAnthropicUsage(json.message.usage);
           if (usage) anthropicUsage = { ...anthropicUsage, ...usage };
-        } else if (json.type === "message_delta" && json.usage) {
-          const usage = extractAnthropicUsage(json.usage);
-          if (usage?.completionTokens !== undefined) {
-            anthropicUsage = { ...anthropicUsage, completionTokens: usage.completionTokens };
+        } else if (json.type === "message_delta") {
+          // stop_reason drives length-continuation upstream ("max_tokens" →
+          // "length"); without it truncated Anthropic replies look complete.
+          if (json.delta?.stop_reason === "max_tokens") {
+            stopReason = "length";
+          } else if (typeof json.delta?.stop_reason === "string") {
+            stopReason = json.delta.stop_reason;
+          }
+          if (json.usage) {
+            const usage = extractAnthropicUsage(json.usage);
+            if (usage?.completionTokens !== undefined) {
+              anthropicUsage = { ...anthropicUsage, completionTokens: usage.completionTokens };
+            }
           }
         } else if (json.type === "content_block_start" && json.content_block?.type === "tool_use") {
           pendingTools.set(json.index, {
@@ -3524,6 +2315,11 @@ export async function* streamAnthropic(  baseUrl: string,
         /* ignore */
       }
     }
+    if (streamError) break;
+  }
+  if (streamError) throw streamError;
+  if (stopReason) {
+    yield { type: "finish", reason: stopReason };
   }
   if (completedTools.length > 0) {
     yield { type: "tool_calls", calls: completedTools };
@@ -3536,403 +2332,8 @@ export async function* streamAnthropic(  baseUrl: string,
 // Credentials resolve through resolveProviderAuth() in provider-auth.ts.
 
 /** Reads user per-model thinking-level config and reasoning capabilities. */
-async function getModelReasoningState(
-  userId: string,
-  provider: ProviderId,
-  model: string,
-): Promise<{ userLevel: ThinkingLevel; caps?: ModelReasoningCapabilities }> {
-  try {
-    const row = await db.providerKey.findUnique({
-      where: { userId_provider: { userId, provider } },
-    });
-    if (!row?.models) return { userLevel: "default" };
-    const parsed = JSON.parse(row.models);
-    if (!Array.isArray(parsed)) return { userLevel: "default" };
-    const entry = parsed.find(
-      (m: unknown) =>
-        m && typeof m === "object" && "id" in m && (m as { id: string }).id === model,
-    );
-    if (!entry || typeof entry !== "object") return { userLevel: "default" };
-    const userLevel = normalizeThinkingLevel((entry as { thinkingLevel?: unknown }).thinkingLevel);
-    const persistedCaps = parseModelReasoningCapabilities((entry as { reasoning?: unknown }).reasoning);
-    // Rows fetched before per-model reasoning flags existed (or flagged
-    // unknown) carry no caps. Self-heal from the models.dev registry:
-    //  - `reasoning: false` → explicit `{ scheme: "none" }` (selector hides,
-    //    no reasoning params ever sent);
-    //  - `reasoning_options` effort values → `supportedEfforts` (the
-    //    documented per-model effort vocabulary, e.g. Inkling's
-    //    none|minimal|low|medium|high|xhigh);
-    //  - `interleaved.field` → `interleavedField` (eager reasoning echo).
-    // Registry "true"/unknown leaves the provider's documented scheme in
-    // charge.
-    const registryEntry = await peekModelInRegistry(model, provider);
-    const caps = mergeReasoningCapability(undefined, persistedCaps, registryEntry);
-    // Gateway providers scoped like `custom` (nvidia/zen) must never inherit
-    // a stale interleaved echo persisted from a prior registry-scoped refresh.
-    if (provider === "nvidia" || provider === "zen" || provider === "zen-go") {
-      if (caps?.interleavedField) {
-        const noEcho = { ...caps };
-        delete (noEcho as { interleavedField?: unknown }).interleavedField;
-        return { userLevel, caps: noEcho };
-      }
-    }
-    return { userLevel, caps };
-  } catch {
-    return { userLevel: "default" };
-  }
-}
-
-interface ResolvedModelContextInfo {
-  contextWindow?: number;
-  /** True when explicitly configured by the user or confirmed live-loaded by the local runtime. */
-  isRuntimeOrUserPinned?: boolean;
-}
-
-async function resolveModelContextInfo(
-  userId: string,
-  provider: ProviderId,
-  model: string,
-): Promise<ResolvedModelContextInfo> {
-  let storedEntry: {
-    contextWindow?: number;
-    serverContextWindow?: number;
-    contextWindowSource?: string;
-  } | undefined;
-  let modelsList: Array<Record<string, unknown>> = [];
-  let row: { id: string; models: string | null; baseUrl: string | null } | null = null;
-
-  try {
-    row = await db.providerKey.findUnique({
-      where: { userId_provider: { userId, provider } },
-      select: { id: true, models: true, baseUrl: true },
-    });
-    if (row?.models) {
-      const parsed = JSON.parse(row.models);
-      if (Array.isArray(parsed)) {
-        modelsList = parsed as Array<Record<string, unknown>>;
-        const found = modelsList.find(
-          (m: unknown) =>
-            m && typeof m === "object" && "id" in m && (m as { id: string }).id === model,
-        );
-        if (found && typeof found === "object") {
-          storedEntry = found as {
-            contextWindow?: number;
-            serverContextWindow?: number;
-            contextWindowSource?: string;
-          };
-        }
-      }
-    }
-  } catch {}
-
-  let serverCap =
-    typeof storedEntry?.serverContextWindow === "number" && storedEntry.serverContextWindow > 0
-      ? storedEntry.serverContextWindow
-      : undefined;
-  let isLiveLoaded = false;
-
-  const isLocal = isLocalProvider(provider, row?.baseUrl);
-  // Probe local runtimes (Ollama /api/ps + /api/show, LM Studio /api/v0/models,
-  // llama.cpp /props, vLLM /v1/models) when server context is missing or when a
-  // local server may have reloaded the model with a different runtime window.
-  if (isLocal && (!serverCap || serverCap <= 0 || provider === "ollama" || provider === "lmstudio")) {
-    try {
-      const baseUrl = resolveProviderBaseUrl(provider, row?.baseUrl);
-      let probedWin: number | undefined;
-      if (baseUrl) {
-        const probed = await probeLocalModelContextWindow({ provider, baseUrl, modelId: model });
-        if (probed?.contextWindow && probed.contextWindow > 0) {
-          probedWin = probed.contextWindow;
-          isLiveLoaded = Boolean(probed.isLoaded || probed.source === "ollama_ps" || probed.source === "lmstudio_v0" || probed.source === "llamacpp_props");
-        } else if (provider === "ollama" && (!serverCap || serverCap <= 0)) {
-          const ollamaMap = await resolveOllamaContextWindows(baseUrl, [model]);
-          const fallbackWin = ollamaMap.get(model);
-          if (fallbackWin && fallbackWin > 0) probedWin = fallbackWin;
-        }
-      }
-      if (probedWin && probedWin > 0 && probedWin !== serverCap) {
-        serverCap = probedWin;
-        if (row) {
-          const existingIdx = modelsList.findIndex((m) => m && typeof m === "object" && m.id === model);
-          const next = modelsList.map((m) => ({ ...m }));
-          if (existingIdx >= 0) {
-            const entry = next[existingIdx];
-            entry.serverContextWindow = probedWin;
-            entry.contextWindow =
-              typeof entry.contextWindow === "number" ? Math.min(entry.contextWindow, probedWin) : probedWin;
-          } else {
-            next.push({
-              id: model,
-              enabled: true,
-              thinkingLevel: "default",
-              contextWindow: probedWin,
-              serverContextWindow: probedWin,
-            });
-          }
-          try {
-            await db.providerKey.updateMany({
-              where: { id: row.id, models: row.models },
-              data: { models: JSON.stringify(next) },
-            });
-          } catch {
-            /* concurrent save won — keep the probed cap for this run */
-          }
-        }
-      }
-    } catch {}
-  }
-
-  // If server context is defined, it is prioritized and is the default one,
-  // and acts as the strict maximum cap for any user UI configuration.
-  if (typeof serverCap === "number" && serverCap > 0) {
-    if (storedEntry?.contextWindowSource === "user" && typeof storedEntry.contextWindow === "number" && storedEntry.contextWindow > 0) {
-      return {
-        contextWindow: Math.min(storedEntry.contextWindow, serverCap),
-        isRuntimeOrUserPinned: true,
-      };
-    }
-    return { contextWindow: serverCap, isRuntimeOrUserPinned: isLiveLoaded };
-  }
-
-  if (typeof storedEntry?.contextWindow === "number" && storedEntry.contextWindow > 0) {
-    return {
-      contextWindow: storedEntry.contextWindow,
-      isRuntimeOrUserPinned: storedEntry.contextWindowSource === "user",
-    };
-  }
-
-  // Static catalog context window (for models that haven't been customized)
-  const staticWindow = (getProvider(provider) ?? PROVIDERS[provider])?.models.find((m) => m.id === model)?.contextWindow;
-  if (typeof staticWindow === "number" && staticWindow > 0) return { contextWindow: staticWindow };
-
-  // Registry consult
-  const reg = await peekModelInRegistry(model, provider, { core: true });
-  if (typeof reg?.contextWindow === "number" && reg.contextWindow > 0) return { contextWindow: reg.contextWindow };
-
-  // Embedded suffix heuristic (e.g. "llama-3-70b-8k" -> 8000)
-  const suffix = lookupContextWindow(model);
-  if (typeof suffix === "number" && suffix > 0) return { contextWindow: suffix };
-
-  return {};
-}
-
-export async function getModelContextWindow(
-  userId: string,
-  provider: ProviderId,
-  model: string,
-): Promise<number | undefined> {
-  const info = await resolveModelContextInfo(userId, provider, model);
-  return info.contextWindow;
-}
 
 // Sequential tool execution per iteration with per-resource locks across concurrent loops.
-
-/** Bound mention-expanded context so a huge folder/git/terminal block can't flood the prompt. */
-function capMentionContext(text: string, max = 6000): string {
-  return text.length > max ? `${text.slice(0, max)}\n…[truncated]` : text;
-}
-
-export async function buildMentionContext(
-  userId: string,
-  mentions: ParsedMention[],
-  conversationId?: string,
-): Promise<{ contextBlock: string; systemPromptOverride?: string; temperatureOverride?: number }> {
-  if (!mentions.length) return { contextBlock: "" };
-  const parts: string[] = [];
-  let systemPromptOverride: string | undefined;
-  let temperatureOverride: number | undefined;
-
-  let ws = await getActiveWorkspace(userId);
-  if (!ws) {
-    try {
-      ws = await ensureDefaultWorkspace(userId);
-    } catch {
-      /* no workspace available */
-    }
-  }
-  const wsName = ws?.name ?? null;
-  const rootDir = ws?.rootDir;
-
-  for (const m of mentions) {
-    if (m.type === "file") {
-      if (!wsName) {
-        parts.push(`[Referenced file: ${m.id} — no workspace]`);
-        continue;
-      }
-      try {
-        const r = await readFileWs(userId, wsName, m.id, undefined, rootDir);
-        const content = r.content;
-        parts.push(
-          `[Referenced file: ${m.id}]\n\`\`\`\n${content}\n\`\`\``,
-        );
-      } catch {
-        parts.push(`[Referenced file: ${m.id} — not found]`);
-      }
-    } else if (m.type === "skill") {
-      try {
-        const cleanSkill = m.id.replace(/^["']|["']$/g, "").trim().toLowerCase();
-        const { loadPluginTools } = await import("@/lib/plugins/plugin-runtime");
-        const pluginTools = await loadPluginTools(userId);
-        
-        const dbSkill = await db.plugin.findFirst({
-          where: {
-            name: { contains: cleanSkill },
-            enabled: true,
-            OR: [{ userId }, { user: { role: "system" } }],
-          },
-        });
-
-        const matchTools = pluginTools.filter(
-          (t) =>
-            t.pluginName?.toLowerCase().includes(cleanSkill) ||
-            t.name?.toLowerCase().includes(cleanSkill)
-        );
-
-        if (matchTools.length > 0) {
-          const toolsContext = matchTools.map((t: any) => 
-            `- Tool: "${t.name}"\n  Description: "${t.description || ''}"\n  Args Schema: ${JSON.stringify(t.inputSchema)}`
-          ).join("\n\n");
-          parts.push(
-            `[Skill/Plugin "${dbSkill?.name || m.id}" is ENABLED and active]:\n${dbSkill?.description ? `Description: ${dbSkill.description}\n` : ""}\nProvided tools:\n${toolsContext}`
-          );
-        } else {
-          const loadedSkill = await loadSkillInstructions(userId, cleanSkill, rootDir).catch(() => null);
-          if (loadedSkill) {
-            parts.push(
-              `[Skill "${loadedSkill.name}" Instructions]:\n${loadedSkill.instructions}`,
-            );
-          } else if (dbSkill) {
-            parts.push(`[Skill "${dbSkill.name}" is ENABLED. Description: ${dbSkill.description || "Active skill"}]`);
-          } else {
-            parts.push(`[Skill: ${m.id} is available for agent use.]`);
-          }
-        }
-      } catch (e: any) {
-        parts.push(`[Skill: ${m.id} is available. Note loading plugin tools: ${e?.message || String(e)}]`);
-      }
-    } else if (m.type === "mcp") {
-      try {
-        const cleanMcp = m.id.replace(/^["']|["']$/g, "").trim().toLowerCase();
-        const mcpServer = await db.mcpServer.findFirst({
-          where: {
-            name: { contains: cleanMcp },
-            OR: [{ userId }, { user: { role: "system" } }],
-          },
-        });
-        if (mcpServer && mcpServer.status === "connected" && mcpServer.tools) {
-          const toolsList = JSON.parse(mcpServer.tools as string);
-          const toolsContext = toolsList.map((t: any) => 
-            `- Tool: "${t.name}"\n  Description: "${t.description || ''}"\n  Args Schema: ${JSON.stringify(t.inputSchema)}`
-          ).join("\n\n");
-          parts.push(
-            `[MCP Server "${mcpServer.name}" is CONNECTED and provides tools. You can invoke them using "mcp_call" with server="${mcpServer.name}", tool="<name>"]:\n\n${toolsContext}`
-          );
-        } else if (mcpServer) {
-          parts.push(`[MCP server "${mcpServer.name}" is registered (status: ${mcpServer.status}). Connect it to enable tools.]`);
-        } else {
-          parts.push(`[MCP server "${m.id}" not found.]`);
-        }
-      } catch (e: any) {
-        parts.push(`[MCP server ${m.id} tools lookup error: ${e?.message || String(e)}]`);
-      }
-    } else if (m.type === "agent") {
-      try {
-        const cleanName = m.id.replace(/^["']|["']$/g, "").trim().toLowerCase();
-        const allPresets = await db.agentPreset.findMany({
-          where: {
-            OR: [{ isBuiltin: true }, { userId }],
-          },
-        });
-        const preset = allPresets.find(
-          (p) =>
-            p.name.toLowerCase() === cleanName ||
-            p.name.toLowerCase().replace(/[^a-z0-9]/g, "") === cleanName.replace(/[^a-z0-9]/g, "") ||
-            p.name.toLowerCase().includes(cleanName) ||
-            cleanName.includes(p.name.toLowerCase()),
-        );
-        if (preset) {
-          // The preset's prompt goes into the SYSTEM prompt (as the user's
-          // instructions) — repeating it here would pay for it twice.
-          systemPromptOverride = preset.systemPrompt;
-          if (typeof preset.temperature === "number") {
-            temperatureOverride = preset.temperature;
-          }
-          parts.push(`[Agent preset activated: "${preset.name}" (${preset.description})]`);
-        } else {
-          parts.push(`[Agent preset: "${m.id}" — not found. Available presets: ${allPresets.map((p) => p.name).join(", ")}]`);
-        }
-      } catch {
-        parts.push(`[Agent preset: "${m.id}" - error]`);
-      }
-    } else if (m.type === "folder") {
-      if (!wsName) {
-        parts.push(`[Referenced folder: ${m.id} — no workspace]`);
-        continue;
-      }
-      const abs = safePath(userId, wsName, m.id || ".", rootDir);
-      if (!abs) {
-        parts.push(`[Referenced folder: ${m.id} — invalid path]`);
-        continue;
-      }
-      try {
-        const entries = await fsPromises.readdir(abs, { withFileTypes: true });
-        const shown = entries.slice(0, 100);
-        parts.push(
-          `[Referenced folder: ${m.id || "."}]\n` +
-            (shown.length
-              ? shown.map((e) => `${e.isDirectory() ? "dir " : "file"} ${e.name}`).join("\n")
-              : "(empty)") +
-            (entries.length > shown.length ? `\n…[${entries.length - shown.length} more]` : ""),
-        );
-      } catch {
-        parts.push(`[Referenced folder: ${m.id} — not found]`);
-      }
-    } else if (m.type === "rule") {
-      const rules = await loadWorkspaceRules(rootDir).catch(() => "");
-      parts.push(rules.trim() || "[Workspace rules: none found (AGENTS.md / .agents/rules).]");
-    } else if (m.type === "git") {
-      if (!rootDir) {
-        parts.push("[Git context: no workspace]");
-        continue;
-      }
-      try {
-        const st = await gitStatus(rootDir);
-        const files = (label: string, list: Array<{ path: string }>) =>
-          list.length
-            ? `${label}: ${list.slice(0, 20).map((f) => f.path).join(", ")}${
-                list.length > 20 ? ` … +${list.length - 20}` : ""
-              }`
-            : "";
-        const lines = [
-          `[Git context] branch: ${st.branch || "(detached)"}${
-            st.ahead ? ` ahead ${st.ahead}` : ""
-          }${st.behind ? ` behind ${st.behind}` : ""}`,
-          files("Staged", st.staged),
-          files("Modified", st.modified),
-          files("Untracked", st.untracked),
-        ].filter(Boolean);
-        parts.push(capMentionContext(lines.join("\n")));
-      } catch {
-        parts.push("[Git context unavailable.]");
-      }
-    } else if (m.type === "terminal") {
-      const running = conversationId ? getRunningCommand(userId, conversationId) : null;
-      if (!running) {
-        parts.push("[Terminal: no command is currently running.]");
-      } else {
-        parts.push(
-          capMentionContext(
-            `[Running command: ${running.command} (${Math.round(running.elapsed / 1000)}s)]\n--- STDOUT ---\n${running.stdout}${
-              running.stderr.trim() ? `\n--- STDERR ---\n${running.stderr}` : ""
-            }`,
-          ),
-        );
-      }
-    }
-  }
-
-  return { contextBlock: parts.join("\n\n"), systemPromptOverride, temperatureOverride };
-}
 
 /** Handles slash commands (/clear, /compact, /agent, /model, /help) with early confirmation response. */
 async function handleCommand(opts: {
@@ -3977,93 +2378,99 @@ async function handleCommand(opts: {
         where: { conversationId },
         orderBy: { createdAt: "asc" },
       });
-      // Only re-summarize what the model actually needs: everything after the
-      // most recent compaction summary (prior summaries are already dense).
-      // The marker rows themselves are dropped after the window is computed,
-      // so the window logic still sees them (the window must NOT collapse to
-      // the full history) — the latest summary is passed in as the anchor.
-      const window = applyCompactionWindow(allMessages).filter(
-        (m) => m.id !== cmdMsg.id && !isCompactionMarker(m.content),
-      );
+      // Same planning pipeline as auto-compact: applyCompactionWindow keeps
+      // [anchor, latest marker, recent…]; planCompactionCut sizes the marker
+      // into the tail budget and anchors incrementally on its text.
+      const window = applyCompactionWindow(allMessages).filter((m) => m.id !== cmdMsg.id);
 
       const conv = await db.conversation.findUnique({ where: { id: conversationId } }).catch(() => null);
       const summaryProvider = conv?.provider ?? req.provider;
       const summaryModel = conv?.model ?? req.model;
-      // Incremental compaction: anchor on the most recent prior summary so the
-      // model only folds in the delta since the last compact.
-      const previousSummary = (() => {
-        for (let i = allMessages.length - 1; i >= 0; i--) {
-          const text = compactionSummaryText(allMessages[i].content);
-          if (text) return text;
-        }
-        return undefined;
-      })();
 
-      // Preserve the most recent turns verbatim (opencode select()) and
-      // summarize only the older head. When even the most recent turn alone
-      // cannot be preserved (tailStart === null), the whole window compacts.
       const convWindow = (await getModelContextWindow(user.id, summaryProvider as ProviderId, summaryModel)) || undefined;
-      const preserveBudget = resolvePreserveRecentBudget(
-        resolveEffectiveMaxInputBudget({ contextWindow: convWindow }) ?? convWindow ?? 0,
-      );
-      const tailStart = selectCompactionTail(window, preserveBudget, {
+      const estimate = (m: (typeof window)[number]): number =>
+        estimateMessageTokens(
+          {
+            role: m.role,
+            content: m.content,
+            toolCalls: m.toolCalls as any,
+            thinking: m.thinking,
+            attachments: m.attachments as any,
+            createdAt: m.createdAt,
+          },
+          summaryModel,
+        );
+      const historyEst = window
+        .filter((m) => !isCompactionMarker(m.content))
+        .reduce((s, m) => s + estimate(m), 0);
+      const preserveBudget =
+        resolveEffectiveMaxInputBudget({ contextWindow: convWindow, contextConfig }) !== undefined
+          ? resolvePreserveRecentBudget(
+              resolveEffectiveMaxInputBudget({ contextWindow: convWindow, contextConfig }) ?? convWindow ?? 0,
+            )
+          : Math.round(historyEst * PRESERVE_RECENT_RATIO);
+      const plan = planCompactionCut(window, preserveBudget, {
         tailTurns: contextConfig.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns,
+        estimate,
       });
-      let cutIndex = tailStart === null ? 0 : tailStart;
-      if (cutIndex <= 0) {
-        let lastTurnStart = -1;
-        for (let i = 0; i < window.length; i++) {
-          if (window[i].role === "user" && !isCompactionMarker(window[i].content)) {
-            lastTurnStart = i;
-          }
-        }
-        if (lastTurnStart > 0) {
-          cutIndex = lastTurnStart;
-        }
-      }
-      const summarizeTarget = window.slice(0, cutIndex).filter((m) => !isCompactionMarker(m.content));
-      if (summarizeTarget.length < 2) {
+      const summarizeTarget = plan.droppedMsgs;
+      if (plan.cutIndex <= 0 || summarizeTarget.length < 2) {
         confirmation =
-          tailStart === null
+          plan.tailStart === null
             ? "🗜️ The most recent turn alone exceeds the context budget — nothing to compact."
             : "🗜️ Conversation fits within its preserved window — nothing to compact.";
         break;
       }
 
-      const originalTokenEst = summarizeTarget.reduce(
-        (s, m) =>
-          s +
-          estimateMessageTokens({
-            content: m.content,
-            toolCalls: m.toolCalls as any,
-            thinking: m.thinking,
-            attachments: m.attachments as any,
-          }),
-        0,
-      );
+      const originalTokenEst = summarizeTarget.reduce((s, m) => s + estimate(m), 0);
 
       const compactionId = safeRandomUUID();
-      const summaryResult = await summarizeTranscript({
-        userId: user.id,
-        provider: summaryProvider,
-        model: summaryModel,
-        messages: summarizeTarget,
-        previousSummary,
-        maxPromptTokens: resolveEffectiveMaxInputBudget({ contextWindow: convWindow }) ?? convWindow,
-        via: "command",
-        compactionId,
-        tokensBefore: originalTokenEst,
-        signal,
-        emit,
-        numCtx: summaryProvider === "ollama" ? convWindow : undefined,
-        buildPrompt: (transcript) => buildCompactionPrompt({ transcript, previousSummary }),
-      });
-      const summaryText = summaryResult.summaryText;
+      // `/compact <focus>` steers what the summarizer must retain — the same
+      // escape hatch top-tier IDEs expose, instead of one fixed template.
+      const compactFocus = command.args.trim();
+
+      // Auto-compact parity: swap in a background-precomputed summary when it
+      // covers exactly this prefix (skipped with a focus — the held summary
+      // was built without it); abort any stale held work either way.
+      let summaryText = "";
+      const held = heldCompactions.get(conversationId);
+      if (!compactFocus && held?.key === compactionPrefixKey(window, plan.cutIndex)) {
+        summaryText = (await held.promise).trim();
+        heldCompactions.delete(conversationId);
+      } else if (held) {
+        held.abort.abort();
+        heldCompactions.delete(conversationId);
+      }
+      if (!summaryText) {
+        const summaryResult = await summarizeTranscript({
+          userId: user.id,
+          provider: summaryProvider,
+          model: summaryModel,
+          messages: summarizeTarget,
+          previousSummary: plan.previousSummary,
+          maxPromptTokens:
+            resolveEffectiveMaxInputBudget({ contextWindow: convWindow, contextConfig }) ?? convWindow ?? historyEst,
+          via: "command",
+          contextConfig,
+          compactionId,
+          tokensBefore: plan.tokensBefore,
+          signal,
+          emit,
+          numCtx: summaryProvider === "ollama" ? convWindow : undefined,
+          buildPrompt: (transcript) =>
+            buildCompactionPrompt({
+              transcript,
+              previousSummary: plan.previousSummary,
+              ...(compactFocus ? { instructions: compactFocus } : {}),
+            }),
+        });
+        summaryText = summaryResult.summaryText;
+      }
       if (!summaryText) {
         confirmation = "🗜️ Compaction aborted or produced no summary.";
         break;
       }
-      const summaryTokenEst = estimateMessageTokens({ content: summaryText });
+      const summaryTokenEst = estimateMessageTokens({ content: summaryText }, summaryModel);
 
       // Insert the summary as a user message (NOT delete old messages — they remain for history/undo).
       // The summary is created when the compaction ends at its real chronological place.
@@ -4080,25 +2487,19 @@ async function handleCommand(opts: {
         },
       });
 
-      const tailMsgs = tailStart !== null ? window.slice(tailStart) : [];
-      const tailTokens = tailMsgs.reduce(
-        (s, m) =>
-          s +
-          estimateMessageTokens({
-            content: m.content,
-            toolCalls: m.toolCalls as any,
-            thinking: m.thinking,
-            attachments: m.attachments as any,
-          }),
-        0,
-      );
+      const tailMsgs = window.slice(plan.cutIndex);
+      const tailTokens = tailMsgs.reduce((s, m) => s + estimate(m), 0);
+      // The anchor row stays verbatim in the window alongside the new summary
+      // (auto-compact accounting parity).
+      const anchorTokens =
+        window[0] && !isCompactionMarker(window[0].content) ? estimate(window[0]) : 0;
       const savedTokens = Math.max(0, originalTokenEst - summaryTokenEst);
       confirmation =
-        tailStart !== null
-          ? `🗜️ Conversation compacted — ${summarizeTarget.length} older messages summarized into 1; ${tailMsgs.length} recent messages kept verbatim (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${(summaryTokenEst + tailTokens).toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`
-          : `🗜️ Conversation compacted — ${summarizeTarget.length} messages summarized into 1 (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${summaryTokenEst.toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`;
+        plan.tailStart !== null
+          ? `🗜️ Conversation compacted — ${summarizeTarget.length} older messages summarized into 1; ${tailMsgs.length} recent messages kept verbatim (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${(anchorTokens + summaryTokenEst + tailTokens).toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`
+          : `🗜️ Conversation compacted — ${summarizeTarget.length} messages summarized into 1 (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${(anchorTokens + summaryTokenEst + tailTokens).toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`;
       // Emit compaction_done + context_trimmed so both streaming compaction UI and status bar update.
-      const postCompactTokens = summaryTokenEst + tailTokens;
+      const postCompactTokens = anchorTokens + summaryTokenEst + tailTokens;
       const summaryMsgPayload = {
         id: created.id,
         role: "user" as const,
@@ -4112,7 +2513,7 @@ async function handleCommand(opts: {
         dropped: summarizeTarget.length - 1,
         keptTokens: postCompactTokens,
         activePromptTokens: postCompactTokens,
-        tokensBefore: originalTokenEst,
+        tokensBefore: plan.tokensBefore,
         tokensAfter: postCompactTokens,
         summaryMessage: summaryMsgPayload,
       });
@@ -4191,7 +2592,7 @@ async function handleCommand(opts: {
     case "help": {
       confirmation = `**Commands**
 - \`/clear\` — delete all messages in this conversation
-- \`/compact\` — drop the middle of the conversation to save context
+- \`/compact [focus]\` — summarize the conversation, optionally prioritizing specific details to keep
 - \`/agent <name>\` — switch to an agent preset
 - \`/model <provider>/<model>\` — switch provider + model
 - \`/help\` — show this help
@@ -4232,7 +2633,12 @@ async function summarizeTranscript(opts: {
   userId: string;
   provider: string;
   model: string;
-  messages: Array<{ role: string; content?: string | null; createdAt?: Date }>;
+  messages: Array<{
+    role: string;
+    content?: string | null;
+    createdAt?: Date;
+    toolCalls?: Array<{ name?: string; arguments?: string }> | string | null;
+  }>;
   previousSummary?: string;
   buildPrompt?: (transcript: string) => string;
   maxPromptTokens?: number;
@@ -4242,6 +2648,7 @@ async function summarizeTranscript(opts: {
   signal?: AbortSignal;
   emit?: (event: ChatStreamEvent) => void;
   numCtx?: number;
+  contextConfig?: Partial<ContextConfig>;
 }): Promise<{ compactionId: string; summaryText: string; tokensBefore: number; tokensAfter: number; usedFallback: boolean }> {
   const {
     userId,
@@ -4257,12 +2664,16 @@ async function summarizeTranscript(opts: {
     signal,
     emit,
     numCtx,
+    contextConfig,
   } = opts;
 
   const securitySettings = await getSecuritySettings(userId);
   const scrubPrompt = (raw: string): string => scrubPromptString(raw, securitySettings) ?? "";
 
-  const streamSummary = async (prompt: string, onDelta: (chunk: string) => void): Promise<string> => {
+  const attemptStreamSummary = async (prompt: string, onDelta: (chunk: string) => void): Promise<string> => {
+    // Deltas buffer per attempt and flush only on success: a retried attempt
+    // must never concat its partial text into the caller's stream buffer.
+    const attemptBuffer: string[] = [];
     const auth = await resolveProviderAuth(userId, provider as ProviderId).catch(() => null);
     if (!auth) return "";
 
@@ -4270,7 +2681,18 @@ async function summarizeTranscript(opts: {
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const reg = await peekModelInRegistry(model, provider, { core: true }).catch(() => undefined);
-    const maxTokens = reg?.maxOutput ?? (provider === "anthropic" ? ANTHROPIC_SDK_DEFAULT_MAX_TOKENS : undefined);
+    // Cap summary output to the reserve fitCompactionPrompt holds back (25%
+    // of the prompt budget, itself derived from the model window):
+    // generating beyond what capCompactionSummary keeps is pure BYOK cost.
+    const summaryBudgetCap =
+      typeof maxPromptTokens === "number" && Number.isFinite(maxPromptTokens) && maxPromptTokens > 0
+        ? Math.max(1, Math.floor(maxPromptTokens * 0.25))
+        : undefined;
+    const regMax = reg?.maxOutput ?? (provider === "anthropic" ? ANTHROPIC_SDK_DEFAULT_MAX_TOKENS : undefined);
+    const maxTokens =
+      regMax !== undefined && summaryBudgetCap !== undefined
+        ? Math.min(regMax, summaryBudgetCap)
+        : (regMax ?? summaryBudgetCap);
 
     const runStreamOnce = async (curAuth: ResolvedProviderAuth): Promise<string> => {
       let acc = "";
@@ -4288,11 +2710,12 @@ async function summarizeTranscript(opts: {
                 instructions: COMPACTION_SUMMARY_TEMPLATE,
               }
             : undefined;
+        let anthropicFinish: string | undefined;
         for await (const chunk of streamAnthropic(
           curAuth.baseUrl,
           curAuth.apiKey,
           model,
-          "You are a context-compression assistant. Produce structured summaries.",
+          COMPACTION_SYSTEM_PROMPT,
           [{ role: "user", content: prompt }],
           undefined,
           reqSignal,
@@ -4305,16 +2728,26 @@ async function summarizeTranscript(opts: {
         )) {
           if (chunk.type === "content" && chunk.text) {
             acc += chunk.text;
-            onDelta(chunk.text);
+            attemptBuffer.push(chunk.text);
           } else if (chunk.type === "native_compaction" && chunk.text) {
             nativeSummaries.push(chunk.text);
+          } else if (chunk.type === "finish" && chunk.reason) {
+            anthropicFinish = normalizeFinishReason(chunk.reason);
           }
         }
-        return nativeSummaries.length > 0 ? nativeSummaries.join("\n\n") : acc;
+        if (nativeSummaries.length > 0) {
+          // Native summary is authoritative; don't also stream the raw acc text.
+          attemptBuffer.length = 0;
+          return nativeSummaries.join("\n\n");
+        }
+        if (anthropicFinish === "length") {
+          throw new CompactionIncompleteError();
+        }
+        return acc;
       }
 
       const streamMessages: OpenAIMessage[] = [
-        { role: "system", content: "You are a context-compression assistant. Produce structured summaries." },
+        { role: "system", content: COMPACTION_SYSTEM_PROMPT },
         { role: "user", content: prompt },
       ];
       const gen =
@@ -4345,16 +2778,16 @@ async function summarizeTranscript(opts: {
               maxTokens,
               provider,
               `summarize-${userId}`,
-              { initiator: "agent" },
+              { initiator: "agent", userId },
             );
 
       let finishReason: string | undefined;
       for await (const chunk of gen) {
         if (chunk.type === "content" && chunk.text) {
           acc += chunk.text;
-          onDelta(chunk.text);
+          attemptBuffer.push(chunk.text);
         } else if (chunk.type === "finish" && chunk.reason) {
-          finishReason = chunk.reason;
+          finishReason = normalizeFinishReason(chunk.reason);
         }
       }
       if (finishReason === "length") {
@@ -4364,26 +2797,53 @@ async function summarizeTranscript(opts: {
     };
 
     try {
-      return await runStreamOnce(auth);
+      const result = await runStreamOnce(auth);
+      for (const chunk of attemptBuffer) onDelta(chunk);
+      return result;
     } catch (err) {
+      const learnedLimit =
+        (err as { contextWindowLimit?: number })?.contextWindowLimit ??
+        parseProviderContextLimit(
+          err instanceof Error
+            ? `${err.message} ${((err as { responseBody?: string }).responseBody ?? "")}`
+            : "",
+        );
+      if (learnedLimit) {
+        void learnContextWindow(userId, provider as ProviderId, model, learnedLimit);
+      }
       if (getErrorStatusCode(err) === 401 && auth.refreshAuth && !signal?.aborted) {
         const refreshed = await auth.refreshAuth().catch(() => null);
         if (refreshed) {
-          return await runStreamOnce(refreshed);
+          attemptBuffer.length = 0;
+          const result = await runStreamOnce(refreshed);
+          for (const chunk of attemptBuffer) onDelta(chunk);
+          return result;
         }
       }
       throw err;
     }
   };
 
+  // Hot providers (429/overloaded/network) get the full shared retry ladder
+  // before the deterministic fallback takes over.
+  const streamSummary = async (prompt: string, onDelta: (chunk: string) => void): Promise<string> =>
+    withRetry(() => attemptStreamSummary(prompt, onDelta), { signal });
+
   return runStreamingCompaction({
     compactionId,
     via,
-    messages: messages.map((m) => ({
-      role: m.role,
-      content: m.content ?? "",
-      createdAt: m.createdAt,
-    })),
+    messages: messages.map((m) => {
+      // Native tool calls live outside `content` — render them into the
+      // transcript so the summarizer (and its Timeline) can see commands,
+      // paths, and arguments instead of empty narration.
+      let content = m.content ?? "";
+      if (Array.isArray(m.toolCalls)) {
+        for (const tc of m.toolCalls) {
+          if (tc?.name) content += `\n[TOOLCALL ${tc.name} ${tc.arguments ?? ""}]`;
+        }
+      }
+      return { role: m.role, content, createdAt: m.createdAt };
+    }),
     previousSummary,
     maxPromptTokens,
     model,
@@ -4391,6 +2851,7 @@ async function summarizeTranscript(opts: {
     buildPrompt,
     scrubPrompt,
     signal,
+    contextConfig,
     callbacks: {
       onStart: (info) => {
         try {
@@ -4957,7 +3418,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         const wsRoot = activeWs.rootDir;
         const runtimeMode = process.env.HERMOS_DESKTOP === "true" ? "Desktop App (Tauri Native)" : "Web Server / Dev";
         const appPort = String(getSelfListeningPort());
-        envBlock = `\n\n## Build Environment\n- **Runtime Mode**: ${runtimeMode}\n- **Platform**: ${platform}\n- **Shell**: ${shell}\n- **Working directory**: ${cwd}\n- **Workspace root**: ${wsRoot}\n- **Temporary & Sessions Directory**: ${ensureHermosTempDir()} (all modes have access to sessions and temp storage under com.hermos-ide)\n- **Date**: ${new Date().toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric", month: "short", day: "numeric" })}\n- **Path style**: Use workspace-relative paths (e.g., \`src/app/page.tsx\`). Never use absolute server paths like \`C:\\ROOT\\workspaces\\...\` or \`/home/user/workspaces/...\`.\n- **Dev servers**: HermOS IDE listens on port ${appPort}. To preview a project app, start its dev server with \`run_command\` passing \`WaitMsBeforeAsync:15000\` and \`readyPattern\` (so it returns immediately with \`detectedUrls\` once listening), then call \`browser_open\` with the printed URL (never port ${appPort}).`;
+        envBlock = `\n\n## Build Environment\n- **Runtime Mode**: ${runtimeMode}\n- **Platform**: ${platform}\n- **Shell**: ${shell}\n- **Working directory**: ${cwd}\n- **Workspace root**: ${wsRoot}\n- **Temporary & Sessions Directory**: ${ensureHermosTempDir()} (all modes have access to sessions and temp storage under com.hermos-ide)\n- **Current time**: ${formatCurrentTime()}\n- **Timestamps**: Each user turn and tool result is prefixed with its local time as \`[YYYY-MM-DD HH:mm]\`. Use those markers to reason about when work happened and how much time has elapsed.\n- **Path style**: Use workspace-relative paths (e.g., \`src/app/page.tsx\`). Never use absolute server paths like \`C:\\ROOT\\workspaces\\...\` or \`/home/user/workspaces/...\`.\n- **Dev servers**: HermOS IDE listens on port ${appPort}. To preview a project app, start its dev server with \`run_command\` passing \`WaitMsBeforeAsync:15000\` and \`readyPattern\` (so it returns immediately with \`detectedUrls\` once listening), then call \`browser_open\` with the printed URL (never port ${appPort}).`;
       }
     } catch {
       envBlock = "";
@@ -5084,6 +3545,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     // documented maximum output tokens from the models.dev registry instead
     // of stripping tools/thinking.
     let budgetRetried = false;
+    let lengthContinuations = 0;
     let budgetMaxTokens: number | undefined;
     // The max_tokens value actually sent in the most recent stream attempt.
     let maxTokensUsed: number | undefined;
@@ -5130,6 +3592,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     // because the executor persists exactly ONE assistant row per run,
     // created before the queued row existed.
     const answeredQueuedTurns: string[] = [];
+    const consumedQueuedTurns = new Set<string>();
 
     try {
       // In-memory conversation mirror with cursor-based deltas and memoized token estimates.
@@ -5190,11 +3653,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         thinking?: string | null;
         attachments?: any;
       }): number => {
-        if (!m.id) return estimateMessageTokens(m);
+        if (!m.id) return estimateMessageTokens(m, req.model);
         const sig = msgTokenSig(m);
         const hit = tokenMemo.get(m.id);
         if (hit && hit.content === m.content && hit.sig === sig) return hit.tokens;
-        const tokens = estimateMessageTokens(m);
+        const tokens = estimateMessageTokens(m, req.model);
         tokenMemo.set(m.id, { content: m.content, sig, tokens });
         return tokens;
       };
@@ -5277,66 +3740,40 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
        * now. Shared by the synchronous compaction and the background
        * precompute so both always agree on the preserved tail.
        */
-      const planCompactionSnapshot = (effectiveInputBudget: number) => {
+      const planCompactionSnapshot = (effectiveInputBudget: number, preserveOverride?: number) => {
         const window = applyCompactionWindow(cachedRows);
         if (window.length < 4) return null;
 
-        const tailStart = selectCompactionTail(window, resolvePreserveRecentBudget(effectiveInputBudget), {
+        // System-aware preserve from computeContextBudget when available;
+        // unknown window (budget 0) derives the same share from history size.
+        const preserveTokens =
+          preserveOverride !== undefined
+            ? preserveOverride
+            : effectiveInputBudget > 0
+              ? resolvePreserveRecentBudget(effectiveInputBudget)
+              : Math.round(
+                  window
+                    .filter((m) => !isCompactionMarker(m.content))
+                    .reduce((s, m) => s + tokenOf(m), 0) * PRESERVE_RECENT_RATIO,
+                );
+        const plan = planCompactionCut(window, preserveTokens, {
           tailTurns: ctxConfig.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns,
-          estimateMessageTokensFn: tokenOf,
+          estimate: tokenOf,
         });
-        // Skip compaction if insufficient history beyond current turns is preserveable.
-        let cutIndex = tailStart ?? 0;
-        if (cutIndex <= 0) {
-          let lastTurnStart = -1;
-          for (let i = 0; i < window.length; i++) {
-            if (window[i].role === "user" && !isCompactionMarker(window[i].content)) {
-              lastTurnStart = i;
-            }
-          }
-          if (lastTurnStart > 0) {
-            cutIndex = lastTurnStart;
-          }
-        }
-        if (cutIndex <= 0) return null;
-        const firstKept = window[cutIndex];
-        const droppedMsgs = window
-          .slice(0, cutIndex)
-          .filter((m) => !isCompactionMarker(m.content));
-        if (droppedMsgs.length < 2 || !firstKept) return null;
-
-        // Incremental compaction: fold in delta since last compact using previous summary as anchor.
-        const previousSummary = (() => {
-          for (const m of window) {
-            if (m.role === "user") {
-              const text = compactionSummaryText(m.content);
-              if (text) return text;
-            }
-          }
-          return undefined;
-        })();
-
-        const tokensBefore =
-          droppedMsgs.reduce((s, m) => s + tokenOf(m), 0) +
-          window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
-        return { window, cutIndex, droppedMsgs, previousSummary, tokensBefore };
+        if (plan.cutIndex <= 0 || plan.droppedMsgs.length < 2 || !window[plan.cutIndex]) return null;
+        return { window, ...plan };
       };
-
-      /**
-       * Identity of the summarized prefix: a held summary is reused only when
-       * it still covers the same head of history (new tail messages don't
-       * invalidate it, new head messages do).
-       */
-      const compactionPrefixKey = (window: Array<{ id: string }>, cutIndex: number): string =>
-        `${cutIndex}:${window[0]?.id ?? ""}:${window[cutIndex - 1]?.id ?? ""}:${window[cutIndex]?.id ?? ""}`;
 
       /**
        * opencode-style background precompute: write the summary while the
        * agent keeps working, so the next compaction is a swap instead of a
        * multi-minute stall on a local model.
        */
-      const startCompactionPrecompute = async (effectiveInputBudget: number): Promise<void> => {
-        const plan = planCompactionSnapshot(effectiveInputBudget);
+      const startCompactionPrecompute = async (
+        effectiveInputBudget: number,
+        preserveOverride?: number,
+      ): Promise<void> => {
+        const plan = planCompactionSnapshot(effectiveInputBudget, preserveOverride);
         if (!plan) return;
         const key = compactionPrefixKey(plan.window, plan.cutIndex);
         const held = heldCompactions.get(conversation.id);
@@ -5361,6 +3798,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           signal: precomputeSignal,
           emit: undefined,
           numCtx: req.provider === "ollama" ? modelWin : undefined,
+          contextConfig: ctxConfig,
           buildPrompt: (transcript) =>
             buildCompactionPrompt({ transcript, previousSummary: plan.previousSummary }),
         })
@@ -5376,10 +3814,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         effectiveInputBudget: number,
         systemTokens: number,
         via: CompactionVia = "auto",
+        preserveOverride?: number,
       ): Promise<boolean> => {
         let activeCompactionId: string | undefined;
         try {
-          const plan = planCompactionSnapshot(effectiveInputBudget);
+          const plan = planCompactionSnapshot(effectiveInputBudget, preserveOverride);
           if (!plan) return false;
           const { window, cutIndex, droppedMsgs, previousSummary, tokensBefore } = plan;
           activeCompactionId = safeRandomUUID();
@@ -5410,6 +3849,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               signal,
               emit,
               numCtx: req.provider === "ollama" ? modelWin : undefined,
+              contextConfig: ctxConfig,
               buildPrompt: (transcript) =>
                 buildCompactionPrompt({ transcript, previousSummary }),
             });
@@ -5865,7 +4305,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             contextConfig: ctxConfig,
           })
         ) {
-          prunedHistory = pruneOldToolOutputs(history, ctxConfig, tokenOf).messages;
+          prunedHistory = pruneOldToolOutputs(
+            history,
+            { ...ctxConfig, contextWindow: modelContextWindow },
+            tokenOf,
+          ).messages;
         }
         // Use PRE-truncation token count for overflow detection. After truncateHistory
         // runs, keptTokens already fits within the budget, so checking it would always
@@ -5874,7 +4318,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
         const effectiveInputBudget =
           contextBudget?.usableInputBudget ??
-          resolveEffectiveMaxInputBudget({ contextWindow: modelContextWindow }) ??
+          resolveEffectiveMaxInputBudget({ contextWindow: modelContextWindow, contextConfig: ctxConfig }) ??
           modelContextWindow ??
           0;
 
@@ -5897,13 +4341,22 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           );
           const compactionVia: CompactionVia =
             hasOverflow || triggerCheck.reason === "overflow" ? "overflow" : "auto";
-          const compacted = await compactContextNow(effectiveInputBudget, systemTokens, compactionVia);
+          const compacted = await compactContextNow(
+            effectiveInputBudget,
+            systemTokens,
+            compactionVia,
+            contextBudget?.preserveRecentTokens,
+          );
           if (compacted) {
             autoCompactTriggered = true;
             // Rebuild the working history from the compacted cache so THIS
             // iteration (not just the next one) sees the summary.
             history = mapHistory(applyCompactionWindow(cachedRows));
-            prunedHistory = pruneOldToolOutputs(history, ctxConfig, tokenOf).messages;
+            prunedHistory = pruneOldToolOutputs(
+              history,
+              { ...ctxConfig, contextWindow: modelContextWindow },
+              tokenOf,
+            ).messages;
             preTruncationTokens =
               prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
           }
@@ -6065,10 +4518,24 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         };
 
         let authRefreshed = false;
+        let retryWaitedMs = 0;
         // Retry transient errors (network, 5xx, 429) with exponential backoff.
         for (let streamAttempt = 0; ; streamAttempt++) {
-          // Snapshot segment count to roll back UI segments on retry failure.
+          // Snapshot segment state to roll back UI segments on retry failure.
+          // Splice alone cannot undo appends INTO a pre-existing last segment
+          // or live fullThinking growth, so snapshot their lengths too.
           const segCountBefore = segments.length;
+          const lastSegSnap = segments[segments.length - 1] as
+            | (typeof segments)[number] & Record<string, unknown>
+            | undefined;
+          const segSnapshot = {
+            lastSegIndex: segments.length - 1,
+            contentLen: typeof lastSegSnap?.content === "string" ? lastSegSnap.content.length : 0,
+            signatureLen: typeof lastSegSnap?.signature === "string" ? lastSegSnap.signature.length : 0,
+            thoughtSignatureLen:
+              typeof lastSegSnap?.thoughtSignature === "string" ? lastSegSnap.thoughtSignature.length : 0,
+            fullThinkingLen: fullThinking.length,
+          };
           const iterToolImages =
             isVisionModel && !screenshotImagesDisabled && screenshotImages.size > 0
               ? screenshotImages
@@ -6077,6 +4544,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           iterThinking = "";
           nativeToolCalls = [];
           iterMeasured = undefined;
+          lastFinishReason = undefined;
           const expectToolBlocks =
             openaiTools.length > 0 || anthropicTools.length > 0 || (mode !== "chat" && !toolsRejected);
           const tcBuffer = new BufferedToolCallStream(expectToolBlocks);
@@ -6106,7 +4574,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 continue;
               }
               if (chunk.type === "finish") {
-                lastFinishReason = chunk.reason;
+                lastFinishReason = normalizeFinishReason(chunk.reason);
                 continue;
               }
               if (chunk.type === "usage") {
@@ -6273,13 +4741,24 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               const hasVisionPayload = Boolean(
                 isVisionModel && ((imageData && imageData.size > 0) || (iterToolImages && iterToolImages.size > 0)),
               );
+              // Size num_ctx from the actual prompt plus the configured
+              // output reserve (both model-derived), capped by the resolved
+              // window — no fixed context-size thresholds.
               const ollamaNumCtx =
-                req.provider === "ollama"
-                  ? modelContextInfo.isRuntimeOrUserPinned && modelContextWindow
+                req.provider === "ollama" && modelContextWindow
+                  ? modelContextInfo.isRuntimeOrUserPinned
                     ? modelContextWindow
-                    : promptTokens > 3500 && modelContextWindow && modelContextWindow > 4096
-                      ? Math.min(modelContextWindow, Math.max(8192, Math.pow(2, Math.ceil(Math.log2(promptTokens + 4096)))))
-                      : undefined
+                    : Math.min(
+                        modelContextWindow,
+                        Math.pow(
+                          2,
+                          Math.ceil(
+                            Math.log2(
+                              Math.max(1, promptTokens + resolveOutputCapTokens(modelContextWindow, ctxConfig)),
+                            ),
+                          ),
+                        ),
+                      )
                   : undefined;
               const streamGen =
                 req.provider === "ollama"
@@ -6316,8 +4795,27 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                       {
                         initiator: iter === 0 ? "user" : "agent",
                         hasVision: hasVisionPayload,
+                        userId: user.id,
                       },
                     );
+              // Queued turns actually present in this call's truncated
+              // history are being read by the model NOW — validate them to
+              // the client (mark clears at read time, not run end).
+              if (queuedTurnsPending.length > 0) {
+                const newlyRead = queuedTurnsPending.filter(
+                  (id) =>
+                    !consumedQueuedTurns.has(id) &&
+                    truncatedHistory.some((m) => m.id === id),
+                );
+                if (newlyRead.length > 0) {
+                  for (const id of newlyRead) consumedQueuedTurns.add(id);
+                  try {
+                    emit({ type: "queued_consumed", ids: newlyRead });
+                  } catch {
+                    /* emit may be closed */
+                  }
+                }
+              }
               iterMeasured = await consumeProviderStream(streamGen);
             }
             iterContent = tcBuffer.getFullText();
@@ -6377,7 +4875,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   console.log(
                     `[context] auto-compact precompute started post-response: context=${postResponseTokens} (${Math.round((postResponseTokens / effectiveInputBudget) * 100)}% of effective budget=${Math.round(effectiveInputBudget)})`,
                   );
-                  await startCompactionPrecompute(effectiveInputBudget);
+                  await startCompactionPrecompute(effectiveInputBudget, contextBudget?.preserveRecentTokens);
                 }
               }
             }
@@ -6457,14 +4955,47 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             break;
           } catch (err) {
             lastStreamError = err;
+            // Self-heal unknown windows from provider-reported limits so the
+            // next run compacts against the real cap.
+            const learnedLimit =
+              (err as { contextWindowLimit?: number })?.contextWindowLimit ??
+              parseProviderContextLimit(
+                err instanceof Error
+                  ? `${err.message} ${((err as { responseBody?: string }).responseBody ?? "")}`
+                  : "",
+              );
+            if (learnedLimit) {
+              void learnContextWindow(user.id, req.provider, usedApiModel ?? req.model, learnedLimit);
+            }
             // Roll back segments to before this attempt so failed stream
             // data doesn't leak into the retry's output, creating duplicate
             // or out-of-order segments (thinking blocks, text fragments).
             // EXCEPT on abort: the client already received and displayed
             // this attempt's deltas — rolling them back would sever the
             // persisted message from what the user saw.
-            if (!signal?.aborted && segments.length > segCountBefore) {
-              segments.splice(segCountBefore);
+            if (!signal?.aborted) {
+              // Undo appends into the pre-existing last segment + live thinking.
+              const snapSeg = segments[segSnapshot.lastSegIndex] as
+                | (typeof segments)[number] & Record<string, unknown>
+                | undefined;
+              if (snapSeg) {
+                if (typeof snapSeg.content === "string") {
+                  snapSeg.content = snapSeg.content.slice(0, segSnapshot.contentLen);
+                }
+                if (typeof snapSeg.signature === "string") {
+                  snapSeg.signature = snapSeg.signature.slice(0, segSnapshot.signatureLen);
+                }
+                if (typeof snapSeg.thoughtSignature === "string") {
+                  snapSeg.thoughtSignature = snapSeg.thoughtSignature.slice(
+                    0,
+                    segSnapshot.thoughtSignatureLen,
+                  );
+                }
+              }
+              fullThinking = fullThinking.slice(0, segSnapshot.fullThinkingLen);
+              if (segments.length > segCountBefore) {
+                segments.splice(segCountBefore);
+              }
             }
             // The failed attempt's partial stream is discarded (segments
             // rolled back above). Clear the buffers so a later abort during
@@ -6620,7 +5151,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               continue;
             }
 
-            const is429 = status === 429 || /429|rate limit|too many requests/i.test(msg);
+            const is429 = isRateLimitedError(err);
+            const isOverloaded = isOverloadedError(err);
             const isNet = isNetworkError(err);
             const isTransient = isTransientStreamError(err);
             const isLocalConnRefused =
@@ -6630,15 +5162,23 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               isNet,
               isPermanentDnsError(err),
               isLocalConnRefused,
+              isOverloaded,
             );
             if (!isTransient || streamAttempt >= maxAttempts - 1) {
               // Non-retryable, or retries exhausted — fall through to emit + break.
               streamSucceeded = false;
               break;
             }
-            // Transient — wait and retry with exponential backoff + jitter or header reset
+            // Transient — wait and retry with exponential backoff + jitter or header reset,
+            // bounded by the cumulative per-call retry budget.
             const headerMs = (err as any)?.retryAfterMs || parseRetryHeader((err as any)?.retryAfter);
-            const delay = retryBackoffMs(streamAttempt, is429, headerMs);
+            const plannedDelay = retryBackoffMs(streamAttempt, is429 || isOverloaded, headerMs);
+            const delay = retryDelayWithinBudget(retryWaitedMs, plannedDelay);
+            if (delay === null) {
+              streamSucceeded = false;
+              break;
+            }
+            retryWaitedMs += delay;
 
             emit({
               type: "rate_limit_retry",
@@ -7075,6 +5615,56 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             continue;
           }
 
+          // Prose truncated by the output budget: persist the partial, then
+          // continue in a fresh iteration instead of presenting a cut-off
+          // answer as complete. Bounded per run.
+          if (
+            cleaned.trim() &&
+            lastFinishReason === "length" &&
+            toolCalls.length === 0 &&
+            nativeToolCalls.length === 0 &&
+            lengthContinuations < 3 &&
+            !waitingOnSubagents
+          ) {
+            lengthContinuations++;
+            try {
+              // Persist the ACCUMULATED answer (all chunks), not just this
+              // iteration's — otherwise a second continuation overwrites
+              // chunk 1 in history and the model loses it.
+              await db.message.update({
+                where: { id: assistantMsg.id },
+                data: {
+                  content: fullContent,
+                  thinking: fullThinking || null,
+                  segments: segments.length ? JSON.stringify(segments) : null,
+                  tokensIn: totalTokensIn,
+                  tokensOut: totalTokensOut,
+                  latencyMs: Date.now() - startedAt,
+                },
+              });
+              pendingRowUpdates.set(assistantMsg.id, {
+                content: fullContent,
+                thinking: fullThinking || null,
+                segments: segments.length ? JSON.stringify(segments) : null,
+              });
+            } catch {
+              /* ignore persist errors */
+            }
+            try {
+              await db.message.create({
+                data: {
+                  conversationId: conversation.id,
+                  role: "user",
+                  content:
+                    "Your previous response was cut off because it exceeded the output limit. Continue exactly from where you stopped — do not repeat anything you already said.",
+                },
+              });
+            } catch {
+              /* ignore persist errors */
+            }
+            continue;
+          }
+
           if (!cleaned.trim() && iterThinking.trim()) {
             const fallbackProse = iterThinking.trim();
             fullContent += (fullContent ? "\n\n" : "") + fallbackProse;
@@ -7350,6 +5940,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             userAllowedOutsideWorkspace: entry.userAllowedOutsideWorkspace,
             agentMode: mode,
             uiLanguage: uiLang,
+            contextConfig: ctxConfig,
+            allowedMcpServerIds: runtimeAllowedMcpIds,
             onProgress: (text) => {
               emit({ type: "command_output", toolCallId: entry.toolCallId, text, running: true });
             },
@@ -8379,37 +6971,3 @@ export async function testProvider(
   }
 }
 
-/** Reads workspace rules and guidelines (AGENTS.md, GEMINI.md, .agents/rules/*.md) from root directory. */
-async function loadWorkspaceRules(rootDir?: string | null): Promise<string> {
-  if (!rootDir) return "";
-  const loadedRules: string[] = [];
-
-  try {
-    const candidates = ["AGENTS.md", "GEMINI.md"];
-    for (const file of candidates) {
-      const p = path.join(/* turbopackIgnore: true */ rootDir, file);
-      try {
-        const content = await fsPromises.readFile(/* turbopackIgnore: true */ p, "utf-8");
-        if (content.trim()) {
-          loadedRules.push(`### File: ${file}\n${content.trim()}`);
-        }
-      } catch {}
-    }
-
-    const rulesDir = path.join(rootDir, ".agents", "rules");
-    try {
-      const files = await fsPromises.readdir(rulesDir);
-      for (const f of files) {
-        if (f.endsWith(".md") || f.endsWith(".txt")) {
-          const content = await fsPromises.readFile(path.join(rulesDir, f), "utf-8");
-          if (content.trim()) {
-            loadedRules.push(`### File: .agents/rules/${f}\n${content.trim()}`);
-          }
-        }
-      }
-    } catch {}
-  } catch {}
-
-  if (loadedRules.length === 0) return "";
-  return `\n\n<user_rules>\n# Workspace Rules & Guidelines (Auto-driven from workspace root AGENTS.md / rules)\nThe following project-specific instructions MUST be followed during all code edits, plans, and responses:\n\n${loadedRules.join("\n\n")}\n</user_rules>`;
-}

@@ -542,7 +542,8 @@ function mapSubagentMessages(
       role: msg.role === "user" ? "user" : "assistant",
       content: msg.content || "",
       thinking: msg.thinking || undefined,
-      createdAt: (msg as { createdAt?: string }).createdAt ?? fallbackCreatedAt,
+      createdAt:
+        msg.createdAt != null ? String(msg.createdAt) : fallbackCreatedAt,
       liveToolCalls: [],
       segments: [],
     };

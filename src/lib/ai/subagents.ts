@@ -37,6 +37,8 @@ export interface SubagentMessage {
   thinking?: string;
   toolCallId?: string;
   toolCalls?: Array<{ id: string; name: string; arguments: string }>;
+  /** Epoch-ms append time (per-message panel timestamps). */
+  createdAt?: number;
 }
 
 export interface Subagent {
@@ -83,6 +85,10 @@ export interface CreateSubagentOpts {
   maxIterations?: number;
   /** UI language of the invoking agent for subagent localized thinking and reporting. */
   uiLanguage?: string;
+  /** Context-governance settings inherited from the parent run. */
+  contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
+  /** MCP server allowlist inherited from the parent run (undefined = all connected). */
+  allowedMcpServerIds?: string[];
 }
 
 
@@ -191,6 +197,7 @@ export function getSubagentMessages(
     thinking: m.thinking,
     toolCallId: m.toolCallId,
     toolCalls: m.toolCalls,
+    createdAt: m.createdAt,
   }));
 }
 

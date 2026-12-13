@@ -73,17 +73,62 @@ function withTimeout(callerSignal?: AbortSignal, timeoutMs = 30_000): AbortSigna
   return AbortSignal.any([callerSignal, timeoutSignal]);
 }
 
+
+
+/**
+ * fetch with a cross-realm safety net: in jsdom test environments the global
+ * AbortSignal is jsdom's class, which undici's fetch rejects ("Expected
+ * signal ... instance of AbortSignal") before any network I/O. On that exact
+ * realm TypeError, retry without a signal and enforce timeout/abort by race.
+ * Real browsers accept DOM signals natively, so this path is test-only.
+ */
+async function fetchCompat(
+  input: string,
+  init: RequestInit,
+  callerSignal?: AbortSignal,
+  timeoutMs = 30_000,
+): Promise<Response> {
+  try {
+    return await fetch(input, { ...init, signal: withTimeout(callerSignal, timeoutMs) });
+  } catch (err) {
+    if (!(err instanceof TypeError) || !/instance of AbortSignal/.test(err.message)) throw err;
+    const { signal: _drop, ...rest } = init;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      const bail = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+      if (callerSignal?.aborted) {
+        bail();
+        return;
+      }
+      onAbort = bail;
+      callerSignal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(bail, timeoutMs);
+    });
+    try {
+      return await Promise.race([fetch(input, rest), timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) callerSignal?.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export async function apiGet<T>(
   path: string,
   opts: { query?: Record<string, unknown>; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<T> {
-  const res = await fetch(withQuery(path, opts.query), {
-    method: "GET",
-    headers: { Accept: "application/json" },
-    cache: "no-store",
-    signal: withTimeout(opts.signal, opts.timeoutMs),
-    credentials: "include",
-  });
+  const res = await fetchCompat(
+    withQuery(path, opts.query),
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      credentials: "include",
+    },
+    opts.signal,
+    opts.timeoutMs,
+  );
   return parseResponse<T>(res);
 }
 
@@ -92,17 +137,21 @@ export async function apiPost<T>(
   body?: unknown,
   opts: { signal?: AbortSignal; headers?: Record<string, string>; timeoutMs?: number } = {},
 ): Promise<T> {
-  const res = await fetch(path, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      ...(opts.headers || {}),
+  const res = await fetchCompat(
+    path,
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        ...(opts.headers || {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "include",
     },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: withTimeout(opts.signal, opts.timeoutMs),
-    credentials: "include",
-  });
+    opts.signal,
+    opts.timeoutMs,
+  );
   return parseResponse<T>(res);
 }
 
@@ -111,16 +160,20 @@ export async function apiPatch<T>(
   body?: unknown,
   opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<T> {
-  const res = await fetch(path, {
-    method: "PATCH",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
+  const res = await fetchCompat(
+    path,
+    {
+      method: "PATCH",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "include",
     },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: withTimeout(opts.signal, opts.timeoutMs),
-    credentials: "include",
-  });
+    opts.signal,
+    opts.timeoutMs,
+  );
   return parseResponse<T>(res);
 }
 
@@ -128,16 +181,20 @@ export async function apiDelete<T>(
   path: string,
   opts: { signal?: AbortSignal; timeoutMs?: number; body?: unknown } = {},
 ): Promise<T> {
-  const res = await fetch(path, {
-    method: "DELETE",
-    headers:
-      opts.body === undefined
-        ? { Accept: "application/json" }
-        : { Accept: "application/json", "Content-Type": "application/json" },
-    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-    signal: withTimeout(opts.signal, opts.timeoutMs),
-    credentials: "include",
-  });
+  const res = await fetchCompat(
+    path,
+    {
+      method: "DELETE",
+      headers:
+        opts.body === undefined
+          ? { Accept: "application/json" }
+          : { Accept: "application/json", "Content-Type": "application/json" },
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      credentials: "include",
+    },
+    opts.signal,
+    opts.timeoutMs,
+  );
   return parseResponse<T>(res);
 }
 

@@ -7,6 +7,7 @@ import {
   streamAnthropic,
   applyCompactionWindow,
 } from "@/lib/ai/executor";
+import { planCompactionCut, compactionPrefixKey } from "@/lib/ai/context";
 import type { ToolCall } from "@/lib/types";
 
 vi.mock("@/lib/ssrf", async (importOriginal) => {
@@ -319,6 +320,94 @@ describe("streamAnthropic native compaction", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("maps stop_reason max_tokens to a length finish (and passes others through)", async () => {
+    const runWithStopReason = async (stopReason: string) => {
+      const sseChunks = [
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":0}}}\n\n',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n',
+        'data: {"type":"content_block_stop","index":0}\n\n',
+        `data: {"type":"message_delta","delta":{"stop_reason":"${stopReason}"},"usage":{"output_tokens":50}}\n\n`,
+        'data: {"type":"message_stop"}\n\n',
+      ];
+      const stream = new ReadableStream({
+        start(controller) {
+          for (const chunk of sseChunks) controller.enqueue(new TextEncoder().encode(chunk));
+          controller.close();
+        },
+      });
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      );
+      try {
+        const chunks: Array<{ type: string; reason?: string }> = [];
+        for await (const chunk of streamAnthropic(
+          "https://api.anthropic.com",
+          "sk-test",
+          "claude-sonnet-5-5",
+          "sys",
+          [{ role: "user", content: "hi" }],
+        )) {
+          chunks.push(chunk as { type: string; reason?: string });
+        }
+        return chunks;
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    };
+
+    const truncated = await runWithStopReason("max_tokens");
+    expect(truncated.find((c) => c.type === "finish")).toEqual({ type: "finish", reason: "length" });
+
+    const complete = await runWithStopReason("end_turn");
+    expect(complete.find((c) => c.type === "finish")).toEqual({ type: "finish", reason: "end_turn" });
+  });
+
+  it("marks the final history block ephemeral so the prefix is cached", async () => {
+    const sseChunks = [
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n',
+    ];
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of sseChunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    );
+
+    try {
+      for await (const chunk of streamAnthropic(
+        "https://api.anthropic.com",
+        "sk-test",
+        "claude-sonnet-5-5",
+        "sys",
+        [
+          { role: "user", content: "first question" },
+          { role: "assistant", content: "first answer" },
+          { role: "user", content: "follow up" },
+        ],
+      )) {
+        void chunk;
+      }
+      const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body ?? "{}")) as {
+        system?: Array<{ cache_control?: { type?: string } }>;
+        messages?: Array<{ role: string; content?: unknown }>;
+      };
+      // System breakpoint intact, and the final block carries the prefix breakpoint.
+      expect(body.system?.[0]?.cache_control?.type).toBe("ephemeral");
+      const last = body.messages?.[body.messages.length - 1];
+      expect(Array.isArray(last?.content)).toBe(true);
+      const blocks = last?.content as Array<{ type?: string; cache_control?: { type?: string } }>;
+      expect(blocks[blocks.length - 1]?.cache_control?.type).toBe("ephemeral");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe("streamOpenAICompatible tool-call accumulation (Gemini quirks)", () => {
@@ -440,6 +529,44 @@ describe("applyCompactionWindow - Chronological Placement and Context Retention"
     expect(result[1].content).toContain("<context_summary");
     expect(result[2].content).toBe("New question 1");
     expect(result[result.length - 1].content).toBe("Answer 2");
+  });
+});
+
+describe("planCompactionCut — shared manual/auto planning", () => {
+  const sized = (id: string, role: string, content: string, tokens: number) =>
+    ({ id, role, content, tokens }) as never;
+
+  it("keeps the marker in the window, excludes it from dropped, and anchors on its text", () => {
+    const rows = [
+      sized("a", "user", "Root goal", 10),
+      sized("m", "user", '<context_summary compacted="true">\nPrior summary\n</context_summary>', 50),
+      sized("u2", "user", "step two", 10),
+      sized("a2", "assistant", "reply two", 10),
+      sized("u3", "user", "step three", 10),
+      sized("a3", "assistant", "reply three", 10),
+    ];
+    const window = applyCompactionWindow(rows as never);
+    const plan = planCompactionCut(window as never[], 40, {
+      tailTurns: 2,
+      estimate: (m: never) => (m as { tokens: number }).tokens,
+    });
+    expect(plan.previousSummary).toBe("Prior summary");
+    // Dropped head never re-summarizes the marker itself.
+    expect(plan.droppedMsgs.some((m: never) => (m as { id: string }).id === "m")).toBe(false);
+    expect(plan.droppedMsgs.map((m: never) => (m as { id: string }).id)).toContain("a");
+    expect(plan.cutIndex).toBeGreaterThan(1);
+    expect(plan.tokensBefore).toBeGreaterThan(0);
+  });
+
+  it("compactionPrefixKey is stable for the same prefix and changes with the head", () => {
+    const w = [{ id: "a" }, { id: "m" }, { id: "u2" }, { id: "a2" }];
+    expect(compactionPrefixKey(w, 2)).toMatch(/^2:a:m:u2:2:/);
+    expect(compactionPrefixKey(w, 2)).toBe(compactionPrefixKey(w, 2));
+    expect(compactionPrefixKey([{ id: "x" }, ...w.slice(1)], 2)).not.toBe(compactionPrefixKey(w, 2));
+    expect(compactionPrefixKey(w, 3)).not.toBe(compactionPrefixKey(w, 2));
+    // Interior dropped-id edits (same boundaries) must also change the key.
+    const interiorEdited = [{ id: "a" }, { id: "OTHER" }, { id: "u2" }, { id: "a2" }];
+    expect(compactionPrefixKey(interiorEdited, 2)).not.toBe(compactionPrefixKey(w, 2));
   });
 });
 

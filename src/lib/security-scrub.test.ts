@@ -33,6 +33,20 @@ describe("scrubString", () => {
   it("returns the same value when scrubbing is disabled", () => {
     expect(scrubString(`kept ${SECRET_KEY}`, off)).toBe(`kept ${SECRET_KEY}`);
   });
+
+  it("memoizes scrub results per content+regex (settings changes still apply)", () => {
+    const text = `k=${SECRET_KEY} token=COMPANY_TOKEN_123`;
+    const first = scrubString(text, on)!;
+    const second = scrubString(text, on)!;
+    expect(second).toBe(first);
+    expect(first).toContain("[REDACTED_API_KEY]");
+    expect(first).toContain("COMPANY_TOKEN_123");
+    // Same content under the custom-regex settings redacts additionally —
+    // the cache key must include the regex or this would return the stale cut.
+    const customized = scrubString(text, custom)!;
+    expect(customized).toContain("[REDACTED_CUSTOM_SECRET]");
+    expect(customized).not.toBe(first);
+  });
 });
 
 describe("scrubPromptString", () => {

@@ -74,7 +74,7 @@ export function parseRetryHeader(val: string | null | undefined): number | null 
  */
 export function isNonRetryableError(status: number | null, msg?: string): boolean {
   if (status !== null && [401, 403, 404, 422].includes(status)) return true;
-  if (msg && /unauthorized|invalid api key|invalid_api_key|model_not_found|model not found|permission_denied|quota_exceeded|insufficient_quota|account_deactivated|credit_balance_too_low|context_length_exceeded|context window|prompt tokens limit exceeded|maximum context length/i.test(msg)) {
+  if (msg && /unauthorized|invalid api key|invalid_api_key|model_not_found|model not found|permission_denied|quota_exceeded|quota exceeded|insufficient_quota|insufficient quota|account_deactivated|credit_balance_too_low|context_length_exceeded|context window|prompt tokens limit exceeded|maximum context length/i.test(msg)) {
     return true;
   }
   return false;
@@ -135,7 +135,7 @@ export function isTransientStreamError(err: unknown): boolean {
   // Non-retryable HTTP client errors (fail fast immediately)
   if (status !== null) {
     if ([400, 401, 403, 404, 422].includes(status)) return false;
-    if ([429, 500, 502, 503, 504, 529].includes(status)) return true;
+    if ([408, 409, 429, 500, 502, 503, 504, 529].includes(status)) return true;
   }
 
   // Network level transient errors
@@ -145,7 +145,7 @@ export function isTransientStreamError(err: unknown): boolean {
 
   // 429 / 5xx error text
   if (
-    /429|rate limit|too many requests|500|502|503|504|529|overloaded|engine_overloaded/i.test(
+    /429|rate limit|too many requests|408|request timeout|500|502|503|504|529|overloaded|engine_overloaded|service unavailable|temporarily unavailable|bad gateway|gateway timeout/i.test(
       msg,
     )
   ) {
@@ -153,6 +153,29 @@ export function isTransientStreamError(err: unknown): boolean {
   }
 
   return false;
+}
+
+/**
+ * Provider is hot: overloaded/capacity responses (502/503/504/529) behave
+ * like rate limits under load — they clear on their own within seconds to
+ * minutes, so they share the wide 429 retry ladder instead of failing fast.
+ */
+export function isOverloadedError(err: unknown): boolean {
+  if (!err) return false;
+  const status = getErrorStatusCode(err);
+  if (status !== null && [502, 503, 504, 529].includes(status)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /overloaded_error|engine_overloaded|overloaded|service unavailable|temporarily unavailable|bad gateway|gateway timeout|capacity exceeded|server is overloaded/i.test(
+    msg,
+  );
+}
+
+export function isRateLimitedError(err: unknown): boolean {
+  if (!err) return false;
+  const status = getErrorStatusCode(err);
+  if (status === 429) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /429|rate limit|too many requests|quota|tpm|tokens per minute/i.test(msg);
 }
 
 /**
@@ -166,44 +189,86 @@ export function isPermanentDnsError(err: unknown): boolean {
 }
 
 /**
- * Shared retry ladder for agent stream loops: rate limits are expected under
- * shared keys (15 attempts), network connectivity drops get 10 attempts to
- * ride out connection recovery, and other transient errors get 3.
+ * Shared retry ladder for agent stream loops: rate limits and overloaded
+ * providers are expected under shared keys / hot capacity (15 attempts),
+ * network connectivity drops get 10 attempts to ride out connection
+ * recovery, and other transient errors get 6.
  */
 export function retryAttemptLimit(
   is429: boolean,
   isNetwork = false,
   isPermanentDns = false,
   isLocalConnectionRefused = false,
+  isOverloaded = false,
 ): number {
-  if (is429) return 15;
+  if (is429 || isOverloaded) return 15;
   if (isLocalConnectionRefused) return 1;
   if (isPermanentDns) return 2;
   if (isNetwork) return 10;
-  return 3;
-}
-
-/** Exponential backoff with jitter; 429 honors Retry-After up to two minutes; network drops capped at 30s. */
-export function retryBackoffMs(attempt: number, is429: boolean, headerMs: number | null): number {
-  if (is429 && headerMs !== null && headerMs > 0) return Math.min(headerMs, 120_000);
-  const delay = (is429 ? 2000 : 1000) * Math.pow(2, attempt) + Math.random() * 500;
-  return is429 ? Math.min(delay, 120_000) : Math.min(delay, 30_000);
+  return 6;
 }
 
 /**
- * Retry a function with exponential backoff for transient network errors.
- * Retries on: ECONNRESET, ECONNREFUSED, ETIMEDOUT, ENOTFOUND, fetch TypeError,
- * and HTTP 429/500/502/503/504/529. Does NOT retry on 400/401/403/404/422.
- * Capped at max 3 retries (3 total attempts).
+ * Exponential backoff with jitter. `isHot` (429 or overloaded) honors the
+ * provider Retry-After header up to five minutes and grows to a three-minute
+ * cap; other transients cap at 30s.
+ */
+export function retryBackoffMs(attempt: number, isHot: boolean, headerMs: number | null): number {
+  if (isHot && headerMs !== null && headerMs > 0) return Math.min(headerMs, 300_000);
+  const delay = (isHot ? 2000 : 1000) * Math.pow(2, attempt) + Math.random() * 500;
+  return isHot ? Math.min(delay, 180_000) : Math.min(delay, 30_000);
+}
+
+/**
+ * Cumulative backoff budget per model call: hot providers may legitimately
+ * need many retries, but total sleep is bounded so a persistently hot
+ * provider cannot stall a run for an hour. Returns the delay to actually
+ * wait, or null when the cumulative budget is exhausted.
+ */
+export const RETRY_TOTAL_BUDGET_MS = 600_000;
+
+export function retryDelayWithinBudget(
+  waitedMs: number,
+  delayMs: number,
+  budgetMs: number = RETRY_TOTAL_BUDGET_MS,
+): number | null {
+  return waitedMs + delayMs <= budgetMs ? delayMs : null;
+}
+
+/** Normalize provider finish-reason spellings to the internal vocabulary. */
+export function normalizeFinishReason(reason: string | undefined | null): string | undefined {
+  if (!reason) return undefined;
+  const r = reason.trim().toLowerCase();
+  if (r === "max_tokens" || r === "max_output_tokens" || r === "length_limit") return "length";
+  return reason;
+}
+
+/** Abort-aware sleep: resolves false immediately when the signal fires. */
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    if (signal?.aborted) return false;
+    await new Promise((r) => setTimeout(r, Math.min(250, ms - (Date.now() - start))));
+  }
+  return !signal?.aborted;
+}
+
+/**
+ * Retry a function through the shared agent ladder: transient errors
+ * (429/overloaded/network/5xx) retry with exponential backoff + jitter,
+ * honoring provider Retry-After for hot providers; non-transient errors
+ * (400/401/403/404/422, auth, quota, context overflow) fail fast. Backoff
+ * sleeps abort promptly when `signal` fires. `opts.maxRetries`, when given,
+ * caps total attempts; otherwise the ladder decides per error class.
  */
 export async function withRetry<T>(
   fn: () => Promise<T>,
-  opts?: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal },
+  opts?: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal; maxTotalWaitMs?: number },
 ): Promise<T> {
-  const baseDelayMs = opts?.baseDelayMs ?? 500;
   let lastErr: unknown;
-  const maxRetries = opts?.maxRetries ?? 3;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
+  let waitedMs = 0;
+  const totalBudget = opts?.maxTotalWaitMs ?? RETRY_TOTAL_BUDGET_MS;
+  for (let attempt = 0; ; attempt++) {
     if (opts?.signal?.aborted) throw new Error("Aborted");
     try {
       return await fn();
@@ -211,21 +276,32 @@ export async function withRetry<T>(
       lastErr = err;
       if (!isTransientStreamError(err)) break;
 
-      const status = getErrorStatusCode(err);
-      const is429 = status === 429;
-      if (attempt >= maxRetries - 1) break;
+      const isHot = isRateLimitedError(err) || isOverloadedError(err);
+      const ladder = retryAttemptLimit(
+        isRateLimitedError(err),
+        isNetworkError(err),
+        isPermanentDnsError(err),
+        isConnectionRefusedError(err),
+        isOverloadedError(err),
+      );
+      const limit = opts?.maxRetries !== undefined ? Math.min(opts.maxRetries, ladder) : ladder;
+      if (attempt >= limit - 1) break;
 
       const headerMs = (err as any)?.retryAfterMs || parseRetryHeader((err as any)?.retryAfter);
-      let delay = (is429 ? 2000 : baseDelayMs) * Math.pow(2, attempt) + Math.random() * 500;
-      if (is429 && headerMs !== null && headerMs > 0) {
-        delay = Math.min(headerMs, 120000);
+      let delay = retryBackoffMs(attempt, isHot, headerMs);
+      if (opts?.baseDelayMs !== undefined && !(isHot && headerMs)) {
+        delay = Math.min(opts.baseDelayMs * Math.pow(2, attempt) + Math.random() * 500, isHot ? 180_000 : 30_000);
       }
+
+      if (retryDelayWithinBudget(waitedMs, delay, totalBudget) === null) break;
+      waitedMs += delay;
 
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(
-        `[retry] attempt ${attempt + 1}/${maxRetries} after ${Math.round(delay)}ms: ${msg.slice(0, 120)}`,
+        `[retry] attempt ${attempt + 1}/${limit} after ${Math.round(delay)}ms: ${msg.slice(0, 120)}`,
       );
-      await new Promise((r) => setTimeout(r, delay));
+      const completed = await sleepAbortable(delay, opts?.signal);
+      if (!completed) throw new Error("Aborted");
     }
   }
   throw lastErr;

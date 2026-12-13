@@ -312,6 +312,391 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     }
   });
 
+  it("emits queued_consumed when a queued turn enters the model call", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+    const { enqueueUserTurn } = await import("@/lib/ai/user-queue");
+
+    mocks.probeLocalModelContextWindow.mockResolvedValue({
+      contextWindow: 32768,
+      source: "ollama_ps",
+      isLoaded: true,
+    });
+
+    const uid = `u-q-${Date.now()}`;
+    const convId = `conv-q-${Date.now()}`;
+    const queuedId = `msg-q-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "QueueUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Queued Turn", mode: "chat" },
+    });
+    await db.message.create({
+      data: {
+        id: queuedId,
+        conversationId: convId,
+        role: "user",
+        content: "queued follow-up question",
+        createdAt: new Date(Date.now() + 1000),
+      },
+    });
+    enqueueUserTurn(uid, convId, queuedId);
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-q",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:14b", enabled: true }]),
+        isActive: true,
+      } as never,
+    });
+
+    const seenBodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "http://127.0.0.1:11434/api/chat") {
+        seenBodies.push(String(init?.body ?? ""));
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({ message: { role: "assistant", content: "Answering both" }, done: true }) + "\n",
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    const events: ChatStreamEvent[] = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "QueueUser", role: "user" },
+        req: {
+          conversationId: convId,
+          message: "hello local",
+          provider: "ollama",
+          model: "qwen3:14b",
+          mode: "chat",
+        },
+        emit: (e) => events.push(e),
+      });
+
+      const consumed = events.find(
+        (e): e is Extract<ChatStreamEvent, { type: "queued_consumed" }> => e.type === "queued_consumed",
+      );
+      expect(consumed?.ids).toEqual([queuedId]);
+      // The queued text must actually be in the model call body — consumption
+      // is defined by inclusion in truncatedHistory, not just cache presence.
+      expect(seenBodies.some((b) => b.includes("queued follow-up question"))).toBe(true);
+      const done = events.find((e): e is Extract<ChatStreamEvent, { type: "done" }> => e.type === "done" && e.final);
+      expect(done?.queuedAnsweredIds).toContain(queuedId);
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("continues a length-truncated prose answer instead of presenting it as final", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    mocks.probeLocalModelContextWindow.mockResolvedValue({
+      contextWindow: 32768,
+      source: "ollama_ps",
+      isLoaded: true,
+    });
+
+    const uid = `u-len-${Date.now()}`;
+    const convId = `conv-len-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "LenUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Length Continuation", mode: "chat" },
+    });
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-len",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:14b", enabled: true }]),
+        isActive: true,
+      } as never,
+    });
+
+    const bodies: string[] = [];
+    let calls = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "http://127.0.0.1:11434/api/chat") {
+        bodies.push(String(init?.body ?? ""));
+        calls++;
+        const lines =
+          calls === 1
+            ? [
+                JSON.stringify({ message: { role: "assistant", content: "PART1 " }, done: false }) + "\n",
+                JSON.stringify({ message: { role: "assistant", content: "" }, done: true, done_reason: "length" }) + "\n",
+              ]
+            : [
+                JSON.stringify({ message: { role: "assistant", content: "PART2" }, done: true, done_reason: "stop" }) + "\n",
+              ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const l of lines) controller.enqueue(new TextEncoder().encode(l));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LenUser", role: "user" },
+        req: { conversationId: convId, message: "write a long thing", provider: "ollama", model: "qwen3:14b", mode: "chat" },
+        emit: () => {},
+      });
+
+      expect(calls).toBe(2);
+      // Second call sees chunk 1 in history plus the continuation instruction.
+      expect(bodies[1]).toContain("PART1");
+      expect(bodies[1]).toContain("Continue exactly from where you stopped");
+      const rows = await db.message.findMany({ where: { conversationId: convId }, orderBy: { createdAt: "asc" } });
+      const lastAssistant = [...rows].reverse().find((m) => m.role === "assistant");
+      expect(lastAssistant?.content).toContain("PART1");
+      expect(lastAssistant?.content).toContain("PART2");
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("manual /compact reuses a held precomputed summary on exact prefix match", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const executor = await import("@/lib/ai/executor");
+    const { executeChat, heldCompactions, applyCompactionWindow } = executor;
+    const {
+      estimateMessageTokens,
+      resolveEffectiveMaxInputBudget,
+      resolvePreserveRecentBudget,
+      planCompactionCut,
+      compactionPrefixKey,
+    } = await import("@/lib/ai/context");
+
+    const uid = `u-held-${Date.now()}`;
+    const convId = `conv-held-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "HeldUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Held Swap", mode: "chat", provider: "ollama", model: "qwen3:8b" },
+    });
+    // getModelContextWindow reads the DB provider row — seed the same cap.
+    await db.providerKey.create({
+      data: {
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        keyHint: "test",
+        models: JSON.stringify([{ id: "qwen3:8b", enabled: true, serverContextWindow: 1200 }]),
+      },
+    });
+    const baseTs = Date.now() - 10_000;
+    for (let i = 0; i < 6; i++) {
+      await db.message.create({
+        data: {
+          conversationId: convId,
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `Turn ${i} substantive message details ${"word ".repeat(60)}`,
+          createdAt: new Date(baseTs + i * 100),
+        },
+      });
+    }
+
+    // Compute the exact plan the manual handler will compute, then seed held.
+    // (The "/compact" command itself is not persisted as a user row, so the
+    // handler window is exactly the seeded history.)
+    const seeded = await db.message.findMany({ where: { conversationId: convId }, orderBy: { createdAt: "asc" } });
+    const window = applyCompactionWindow(seeded as never);
+    const estimate = (m: (typeof window)[number]): number =>
+      estimateMessageTokens(
+        {
+          role: (m as { role: string }).role,
+          content: (m as { content: string }).content,
+          toolCalls: (m as never as { toolCalls?: unknown }).toolCalls as never,
+          thinking: (m as never as { thinking?: string }).thinking,
+          attachments: (m as never as { attachments?: string }).attachments as never,
+          createdAt: (m as { createdAt?: Date }).createdAt,
+        },
+        "qwen3:8b",
+      );
+    const preserveBudget = resolvePreserveRecentBudget(
+      resolveEffectiveMaxInputBudget({ contextWindow: 1200, contextConfig: {} }) ?? 1200,
+    );
+    const plan = planCompactionCut(window as never[], preserveBudget, { tailTurns: 2, estimate: estimate as never });
+    expect(plan.droppedMsgs.length).toBeGreaterThanOrEqual(2);
+    heldCompactions.set(convId, {
+      key: compactionPrefixKey(window as never, plan.cutIndex),
+      promise: Promise.resolve("HELD SUMMARY TEXT"),
+      abort: new AbortController(),
+    } as never);
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-held",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:8b", enabled: true, serverContextWindow: 1200 }]),
+        isActive: true,
+      } as never,
+    });
+
+    let summaryFetchCalls = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/chat")) {
+        summaryFetchCalls++;
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({ message: { role: "assistant", content: "FRESH SUMMARY" }, done: true }) + "\n",
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const events: ChatStreamEvent[] = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "HeldUser", role: "user" },
+        req: { conversationId: convId, message: "/compact", provider: "ollama", model: "qwen3:8b", mode: "chat" },
+        emit: (e) => events.push(e),
+      });
+      // Held summary swapped in — the summarizer was never invoked.
+      expect(summaryFetchCalls).toBe(0);
+      const doneEvt = events.find(
+        (e): e is Extract<ChatStreamEvent, { type: "compaction_done" }> => e.type === "compaction_done",
+      );
+      expect(doneEvt?.summaryMessage?.content).toContain("HELD SUMMARY TEXT");
+      expect(heldCompactions.has(convId)).toBe(false);
+    } finally {
+      heldCompactions.delete(convId);
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("retries a hot summary provider without duplicating streamed deltas", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-retry-${Date.now()}`;
+    const convId = `conv-retry-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com`, name: "RetryUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Retry Summary", mode: "chat", provider: "ollama", model: "qwen3:8b" },
+    });
+    const baseTs = Date.now() - 10_000;
+    for (let i = 0; i < 6; i++) {
+      await db.message.create({
+        data: {
+          conversationId: convId,
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `Turn ${i} substantive message details ${"word ".repeat(30)}`,
+          createdAt: new Date(baseTs + i * 100),
+        },
+      });
+    }
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-retry",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:8b", enabled: true, serverContextWindow: 16384 }]),
+        isActive: true,
+      } as never,
+    });
+
+    let calls = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/chat")) {
+        calls++;
+        if (calls === 1) return new Response("Service Unavailable", { status: 503 });
+        const lines = [
+          JSON.stringify({ message: { role: "assistant", content: "Recovered summary. " }, done: false }) + "\n",
+          JSON.stringify({ message: { role: "assistant", content: "Done." }, done: true }) + "\n",
+        ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const l of lines) controller.enqueue(new TextEncoder().encode(l));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const events: ChatStreamEvent[] = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "RetryUser", role: "user" },
+        req: { conversationId: convId, message: "/compact", provider: "ollama", model: "qwen3:8b", mode: "chat" },
+        emit: (e) => events.push(e),
+      }, );
+      expect(calls).toBeGreaterThanOrEqual(2);
+      const deltaText = events
+        .filter((e): e is Extract<ChatStreamEvent, { type: "compaction_delta" }> => e.type === "compaction_delta")
+        .map((e) => e.content)
+        .join("");
+      // Only the successful attempt's text — no duplicated partial attempts.
+      expect(deltaText).toBe("Recovered summary. Done.");
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("streams real-time compaction events when auto-compact triggers on context threshold", async () => {
     const { db } = await import("@/lib/db");
     const providerAuth = await import("@/lib/ai/provider-auth");

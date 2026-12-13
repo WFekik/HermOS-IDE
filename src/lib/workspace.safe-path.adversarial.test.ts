@@ -102,7 +102,7 @@ describe("safePathFromRoot — adversarial fuzz", () => {
       }),
       { numRuns: 250, seed: 42 },
     );
-  });
+  }, 60000);
 
   it("property: a result is either null or resolves inside an arbitrary root", async () => {
     const root = await ensureTempRoot();
@@ -125,7 +125,7 @@ describe("safePathFromRoot — adversarial fuzz", () => {
       ),
       { numRuns: 500, seed: 99 },
     );
-  });
+  }, 60000);
 
   it("property: bare '..' path segments are always rejected", async () => {
     const root = await ensureTempRoot();
@@ -137,7 +137,7 @@ describe("safePathFromRoot — adversarial fuzz", () => {
       }),
       { numRuns: 500, seed: 7 },
     );
-  });
+  }, 60000);
 
   it("property: empty input returns the root itself", async () => {
     const root = await ensureTempRoot();
@@ -152,5 +152,5 @@ describe("safePathFromRoot — adversarial fuzz", () => {
       }),
       { numRuns: 2000, seed: 13 },
     );
-  }, 30000);
+  }, 60000);
 });

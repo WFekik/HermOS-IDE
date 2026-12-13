@@ -9,8 +9,13 @@ import {
   isNetworkError,
   isPermanentDnsError,
   isTransientStreamError,
+  isOverloadedError,
+  isRateLimitedError,
   retryAttemptLimit,
   retryBackoffMs,
+  retryDelayWithinBudget,
+  normalizeFinishReason,
+  withRetry,
 } from "@/lib/ai/retry-utils";
 import { PROVIDERS, getProvider, isLocalProvider, modelSupportsVision, requiresReasoningEcho, rememberReasoningEchoRequired } from "@/lib/ai/providers";
 import { type ProviderId } from "@/lib/types";
@@ -134,12 +139,16 @@ import {
   isCompactionMarker,
   runStreamingCompaction,
   selectCompactionTail,
+  CompactionIncompleteError,
+  COMPACTION_SYSTEM_PROMPT,
 } from "@/lib/ai/context";
+import { formatCurrentTime, withTimeMarker } from "./message-time";
 import {
   hasContextHeadroom,
   resolveEffectiveMaxInputBudget,
   resolvePreserveRecentBudget,
   shouldTriggerCompaction,
+  DEFAULT_CONTEXT_CONFIG,
 } from "@/lib/ai/context-budget";
 import type { SecuritySettings } from "@/lib/security-types";
 import { getSecuritySettings } from "@/lib/security-settings";
@@ -148,8 +157,8 @@ import { recoverGroqTpmRateLimit } from "./token-budget";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { peekModelInRegistry } from "@/lib/models-dev";
 
-/** Character limit for subagent conclusion injected into parent conversation. */
-const SUBAGENT_REPORT_MAX_CHARS = 160_000;
+/** Share of the worker model's window a subagent conclusion may occupy in the parent context. */
+const SUBAGENT_REPORT_WINDOW_SHARE = 0.1;
 
 /** Idle timeout between SSE stream chunks before aborting a hung provider connection. */
 const SUBAGENT_READ_TIMEOUT_MS = 300_000;
@@ -394,6 +403,8 @@ export function spawnSubagent(
     agentMode?: AgentMode;
     maxIterations?: number;
     uiLanguage?: string;
+    contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
+    allowedMcpServerIds?: string[];
   },
 ): { subagentId: string; name: string; status: "running" } {
   const allowedTools = resolveSubagentAllowedTools(opts);
@@ -409,6 +420,8 @@ export function spawnSubagent(
     agentMode: opts.agentMode,
     maxIterations: opts.maxIterations,
     uiLanguage: opts.uiLanguage,
+    contextConfig: opts.contextConfig,
+    allowedMcpServerIds: opts.allowedMcpServerIds,
   });
   // Fire-and-forget with error boundary to prevent awaitSubagents from hanging on early crash.
   runSubagentWorker(session.id).catch((err) => {
@@ -459,21 +472,26 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       maxInputTokens: resolveEffectiveMaxInputBudget({
         contextWindow: modelLimits.contextWindow,
         maxOutputTokens: modelLimits.maxOutput,
+        contextConfig: session.contextConfig,
       }),
     });
     const availableTools = pickTools(session.allowedTools);
     let loadedIntegrationsVersion = getIntegrationsVersion(session.userId);
-    let discoveryBlock = await buildDiscoveryBlock(session.userId);
     // Resolve workspace root once to canonicalize tool lock keys with the parent agent.
     const subagentRootDir = await resolveWs(session.userId, session.parentConversationId)
       .then((ws) => ws.rootDir)
       .catch(() => undefined);
+    let discoveryBlock = await buildDiscoveryBlock(session.userId, {
+      workspaceDir: subagentRootDir,
+      allowedMcpServerIds: session.allowedMcpServerIds,
+    });
 
     // Server-authoritative secret scrubbing so prompts, history, and tools never leak creds.
     const securitySettings = await getSecuritySettings(session.userId);
 
     // Tracks if loop exited via final-answer break rather than max-iteration or convergence cut.
     let stoppedAfterAnswer = false;
+    let lengthContinuations = 0;
     let convergenceBreakReason: string | undefined;
     const convergence = new ConvergenceDetector();
     let disableVisionImages = false;
@@ -500,7 +518,10 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
       const currentIntegrationsVersion = getIntegrationsVersion(session.userId);
       if (currentIntegrationsVersion !== loadedIntegrationsVersion) {
-        discoveryBlock = await buildDiscoveryBlock(session.userId);
+        discoveryBlock = await buildDiscoveryBlock(session.userId, {
+          workspaceDir: subagentRootDir,
+          allowedMcpServerIds: session.allowedMcpServerIds,
+        });
         loadedIntegrationsVersion = currentIntegrationsVersion;
       }
 
@@ -527,16 +548,19 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       // usable-budget threshold. Below the threshold the full history (tool
       // results included) is kept verbatim so the worker never loses track.
       const compactionSystemPrompt =
-        scrubPromptString(session.systemPrompt + discoveryBlock, securitySettings) ?? "";
+        scrubPromptString(session.systemPrompt + discoveryBlock + "\n\nCurrent time: " + formatCurrentTime() + ". Bracketed [YYYY-MM-DD HH:mm] prefixes are message timestamps (when each message/tool result occurred).", securitySettings) ?? "";
       const compactionSystemTokens = estimateTokens(compactionSystemPrompt, byok.model);
       const preCompactionTokens =
         compactionSystemTokens +
-        live.messages.reduce((sum, m) => sum + estimateMessageTokens(m, byok.model), 0);
+        live.messages
+          .filter((m) => m.role !== "system")
+          .reduce((sum, m) => sum + estimateMessageTokens(m, byok.model), 0);
       const compactionTrigger = shouldTriggerCompaction({
         currentInputTokens: preCompactionTokens,
         contextWindow: modelLimits.contextWindow,
         maxOutputTokens: modelLimits.maxOutput,
         systemTokens: compactionSystemTokens,
+        contextConfig: session.contextConfig,
       });
       const hasFreshTurns = live.messages.length >= messagesAfterLastCompaction + 4;
       if (compactionTrigger.shouldCompact && hasFreshTurns) {
@@ -554,6 +578,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               maxTokens: modelLimits.maxOutput,
               signal: sessionAbort.signal,
               securitySettings,
+              tailTurns: session.contextConfig?.tailTurns,
+              contextConfig: session.contextConfig,
             });
             if (compacted) {
               const beforeCount = live.messages.length;
@@ -631,7 +657,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             totalMeasured.cacheWriteTokens += chunk.usage.cacheWriteTokens ?? 0;
           }
         } else if (chunk.type === "finish") {
-          lastFinishReason = chunk.reason ?? lastFinishReason;
+          lastFinishReason = normalizeFinishReason(chunk.reason) ?? lastFinishReason;
         }
       };
       // Track upstream finish_reason ("length" = output budget exhausted) to retry truncated outputs.
@@ -642,6 +668,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       let echoReasoning = requiresReasoningEcho(byok.baseUrl);
       let echoUpgraded = false;
       let authRefreshed = false;
+      let retryWaitedMs = 0;
 
       for (let attempts = 0; ; attempts++) {
         // Retry attempts must not inherit half-streamed state: stale tool calls
@@ -679,14 +706,15 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
           const truncationMsgs: SubagentTruncationMsg[] = currentMessages.map((m) => ({
             role: m.role,
             content: m.content,
-            createdAt: new Date(),
+            // Unstamped legacy messages stay unstamped (no fabricated "now").
+            createdAt: m.createdAt ? new Date(m.createdAt) : (undefined as unknown as Date),
             thinking: m.thinking,
             toolCallId: m.toolCallId,
             toolCalls: m.toolCalls,
           }));
           const estimateMsg = (m: SubagentTruncationMsg): number => estimateMessageTokens(m, byok.model);
           const subagentSystemPrompt =
-            scrubPromptString(session.systemPrompt + discoveryBlock, securitySettings) ?? "";
+            scrubPromptString(session.systemPrompt + discoveryBlock + "\n\nCurrent time: " + formatCurrentTime() + ". Bracketed [YYYY-MM-DD HH:mm] prefixes are message timestamps (when each message/tool result occurred).", securitySettings) ?? "";
           const systemTokens = estimateTokens(subagentSystemPrompt, byok.model);
           // Pruning/truncation is a pressure valve, not a routine: while the
           // whole history still fits, every tool result stays verbatim.
@@ -696,12 +724,13 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             contextWindow: effectiveContextWindow,
             maxOutputTokens: maxTokens ?? 0,
             systemTokens,
+            contextConfig: session.contextConfig,
           });
           const { messages: prunedMsgs } = hasFreeContext
             ? { messages: truncationMsgs }
             : pruneOldToolOutputs(
                 truncationMsgs,
-                { contextWindow: effectiveContextWindow },
+                { ...session.contextConfig, contextWindow: effectiveContextWindow },
                 estimateMsg,
               );
           const truncatedRes = truncateHistory(
@@ -712,6 +741,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               systemTokens,
               // 0 = unknown — let provider default apply without reservation.
               maxOutputTokens: maxTokens ?? 0,
+              contextConfig: session.contextConfig,
               estimateToken: (m) => estimateMsg(m as SubagentTruncationMsg),
             },
           );
@@ -719,6 +749,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             truncatedRes.messages.map((m) => ({
               role: m.role as SubagentSessionMessage["role"],
               content: m.content,
+              createdAt: (m as SubagentTruncationMsg).createdAt?.getTime(),
               thinking: (m as SubagentTruncationMsg).thinking,
               toolCallId: (m as SubagentTruncationMsg).toolCallId,
               toolCalls: (m as SubagentTruncationMsg).toolCalls,
@@ -841,7 +872,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
           }
           const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
           const errStatus = getErrorStatusCode(err) ?? 0;
-          const is429 = errStatus === 429 || /429|rate limit|too many requests/i.test(msg);
+          const is429 = isRateLimitedError(err);
 
           if (errStatus === 401 && !authRefreshed && byok.refreshAuth) {
             authRefreshed = true;
@@ -888,15 +919,20 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
           const isTransient = isTransientStreamError(err);
           if (isTransient) {
-            // Mirror the main agent's retry ladder: 429s are expected under
-            // shared-key rate limits, so wait them out (15 attempts) instead
-            // of failing the subagent after three; network drops get 10 attempts.
+            // Mirror the main agent's retry ladder: 429s and overloaded
+            // providers are expected under shared keys / hot capacity, so
+            // wait them out (15 attempts) instead of failing the subagent
+            // after a few tries; network drops get 10 attempts.
             const isNet = isNetworkError(err);
-            const maxAttempts = retryAttemptLimit(is429, isNet, isPermanentDnsError(err));
+            const isOverloaded = isOverloadedError(err);
+            const maxAttempts = retryAttemptLimit(is429, isNet, isPermanentDnsError(err), false, isOverloaded);
             if (attempts < maxAttempts - 1) {
               const headerVal = (err as any)?.retryAfter || (err as any)?.headers?.get?.("retry-after") || (err as any)?.headers?.get?.("x-ratelimit-reset");
               const headerMs = (err as any)?.retryAfterMs || parseRetryHeader(headerVal);
-              const delayMs = retryBackoffMs(attempts, is429, headerMs);
+              const plannedDelay = retryBackoffMs(attempts, is429 || isOverloaded, headerMs);
+              const delayMs = retryDelayWithinBudget(retryWaitedMs, plannedDelay);
+              if (delayMs !== null) {
+              retryWaitedMs += delayMs;
 
               const delaySec = Math.max(1, Math.ceil(delayMs / 1000));
               appendProgress(
@@ -908,6 +944,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
                 return; // Session deleted/cancelled
               }
               continue;
+              }
             }
             finishSubagent(sessionId, {
               status: "failed",
@@ -954,6 +991,17 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       clearSubagentPartial(sessionId);
 
       if (toolCalls.length === 0) {
+        // Output truncated by the token budget: continue in a fresh iteration
+        // instead of reporting a cut-off answer as final. Bounded per run.
+        if (lastFinishReason === "length" && iterContent.trim() && lengthContinuations < 3) {
+          lengthContinuations++;
+          appendMessage(sessionId, {
+            role: "user",
+            content:
+              "Your previous response was cut off because it exceeded the output limit. Continue exactly from where you stopped — do not repeat anything you already said.",
+          });
+          continue;
+        }
         stoppedAfterAnswer = true;
         updateSessionIfLive(sessionId, { status: "completing" });
         appendProgress(sessionId, "Final answer — building report");
@@ -974,6 +1022,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         checkpointId: session.checkpointId,
         signal: sessionAbort.signal,
         rootDir: subagentRootDir,
+        contextConfig: session.contextConfig,
+        allowedMcpServerIds: session.allowedMcpServerIds,
       };
 
       // Screen tools up front and execute sequentially in model-emitted order.
@@ -1376,7 +1426,11 @@ export function reviveSubagent(
   userId: string,
   subagentId: string,
   message: string,
-  opts?: { agentMode?: AgentMode },
+  opts?: {
+    agentMode?: AgentMode;
+    contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
+    allowedMcpServerIds?: string[];
+  },
 ): { ok: boolean; status: "queued" | "resumed"; note: string; error?: string } {
   const session = getSession(userId, subagentId);
   if (!session) {
@@ -1431,6 +1485,9 @@ export function reviveSubagent(
       allowedTools: session.allowedTools,
       readOnly: agentMode === "architect",
     }),
+    // Refresh inherited governance from the reviving run when provided.
+    ...(opts?.contextConfig ? { contextConfig: opts.contextConfig } : {}),
+    ...(opts?.allowedMcpServerIds ? { allowedMcpServerIds: opts.allowedMcpServerIds } : {}),
     revives: revives + 1,
   });
   appendMessage(subagentId, { role: "user", content: `[Continue instruction from main agent]\n\n${message}` });
@@ -1689,8 +1746,7 @@ async function resolveSubagentModelLimits(
   return { contextWindow, maxOutput };
 }
 
-const SUBAGENT_COMPACTION_SYSTEM_PROMPT =
-  "You are a context-compression assistant. Produce structured summaries.";
+
 
 interface SubagentCompactionResult {
   messages: SubagentSessionMessage[];
@@ -1715,6 +1771,8 @@ export async function compactSubagentHistory(opts: {
   maxTokens?: number;
   signal: AbortSignal;
   securitySettings: SecuritySettings;
+  tailTurns?: number;
+  contextConfig?: Partial<import("@/lib/ai/context-budget").ContextConfig>;
 }): Promise<SubagentCompactionResult | null> {
   const { messages } = opts;
   const anchorIdx = messages.findIndex(
@@ -1735,8 +1793,15 @@ export async function compactSubagentHistory(opts: {
   if (window.length < 3) return null;
 
   const estimate = (m: SubagentSessionMessage) => estimateMessageTokens(m, opts.model);
-  const preserveTokens = resolvePreserveRecentBudget(opts.maxPromptTokens);
+  // Preserve is clamped to post-system headroom (system prompt already
+  // consumed part of the budget — never preserve into tokens that don't exist).
+  const availableAfterSystem = Math.max(0, opts.maxPromptTokens - opts.systemTokens);
+  const preserveTokens = Math.min(
+    resolvePreserveRecentBudget(opts.maxPromptTokens),
+    Math.floor(availableAfterSystem * 0.45),
+  );
   const plannedCut = selectCompactionTail(window, preserveTokens, {
+    tailTurns: opts.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns,
     estimateMessageTokensFn: estimate,
   });
   let cutIndex = plannedCut ?? 0;
@@ -1757,7 +1822,11 @@ export async function compactSubagentHistory(opts: {
   }
   if (cutIndex <= 0) return null;
 
-  const dropped = window.slice(0, cutIndex).filter((m) => !isCompactionMarker(m.content));
+  // The system entry is never summarized (it is re-emitted verbatim every
+  // request via nextMessages) — keep it out of the summarizer transcript.
+  const dropped = window
+    .slice(0, cutIndex)
+    .filter((m) => m.role !== "system" && !isCompactionMarker(m.content));
   const tail = window.slice(cutIndex).filter((m) => !isCompactionMarker(m.content));
   if (dropped.length < 2 || tail.length === 0) return null;
 
@@ -1766,17 +1835,25 @@ export async function compactSubagentHistory(opts: {
       ? extractCompactionSummary(messages[summaryIdx].content) || undefined
       : undefined;
 
-  const streamSummary = async (
+  const attemptStreamSummary = async (
     prompt: string,
     onDelta: (chunk: string) => void,
   ): Promise<string> => {
+    // Buffer deltas per attempt; flush only on success so a retried attempt
+    // never concatenates partial summaries in the caller's stream buffer.
+    const attemptBuffer: string[] = [];
+    const flushBuffer = (): void => {
+      for (const chunk of attemptBuffer) onDelta(chunk);
+      attemptBuffer.length = 0;
+    };
     let acc = "";
     if (opts.provider === "anthropic") {
+      let anthropicFinish: string | undefined;
       for await (const chunk of streamAnthropic(
         opts.byok.baseUrl,
         opts.byok.apiKey,
         opts.model,
-        SUBAGENT_COMPACTION_SYSTEM_PROMPT,
+        COMPACTION_SYSTEM_PROMPT,
         [{ role: "user", content: prompt }],
         [],
         opts.maxTokens,
@@ -1788,16 +1865,21 @@ export async function compactSubagentHistory(opts: {
       )) {
         if (chunk.type === "content" && chunk.text) {
           acc += chunk.text;
-          onDelta(chunk.text);
+          attemptBuffer.push(chunk.text);
+        } else if (chunk.type === "finish" && chunk.reason) {
+          anthropicFinish = normalizeFinishReason(chunk.reason);
         }
       }
+      if (anthropicFinish === "length") throw new CompactionIncompleteError();
+      flushBuffer();
       return acc;
     }
 
     const wireMessages: OpenAIMessage[] = [
-      { role: "system", content: SUBAGENT_COMPACTION_SYSTEM_PROMPT },
+      { role: "system", content: COMPACTION_SYSTEM_PROMPT },
       { role: "user", content: prompt },
     ];
+    let finishReason: string | undefined;
     for await (const chunk of streamOpenAICompatible(
       opts.byok.baseUrl,
       opts.byok.apiKey,
@@ -1813,15 +1895,35 @@ export async function compactSubagentHistory(opts: {
     )) {
       if (chunk.type === "content" && chunk.text) {
         acc += chunk.text;
-        onDelta(chunk.text);
+        attemptBuffer.push(chunk.text);
+      } else if (chunk.type === "finish" && chunk.reason) {
+        finishReason = normalizeFinishReason(chunk.reason);
       }
     }
+    if (finishReason === "length") throw new CompactionIncompleteError();
+    flushBuffer();
     return acc;
   };
 
+  const streamSummary = async (
+    prompt: string,
+    onDelta: (chunk: string) => void,
+  ): Promise<string> =>
+    withRetry(() => attemptStreamSummary(prompt, onDelta), { signal: opts.signal });
+
   const result = await runStreamingCompaction({
     via: "auto",
-    messages: dropped,
+    // Subagent timestamps are epoch-ms; the transcript renderer wants Dates.
+    // Native tool calls live outside content — render them in for the summarizer.
+    messages: dropped.map((m) => ({
+      role: m.role,
+      content: m.toolCalls?.length
+        ? m.content +
+          m.toolCalls.map((tc) => `\n[TOOLCALL ${tc.name} ${tc.arguments ?? ""}]`).join("")
+        : m.content,
+      ...(m.createdAt ? { createdAt: new Date(m.createdAt) } : {}),
+    })),
+    contextConfig: opts.contextConfig,
     previousSummary,
     maxPromptTokens: opts.maxPromptTokens,
     model: opts.model,
@@ -1837,6 +1939,7 @@ export async function compactSubagentHistory(opts: {
   const summaryMessage: SubagentSessionMessage = {
     role: "user",
     content: `<context_summary compacted="true">\n${summaryText}\n</context_summary>`,
+    createdAt: Date.now(),
   };
   // The OpenAI wire converter emits the overridden system prompt only when
   // the history retains its leading system entry.
@@ -1846,8 +1949,11 @@ export async function compactSubagentHistory(opts: {
   if (anchorIdx >= 0) nextMessages.push(messages[anchorIdx]);
   nextMessages.push(summaryMessage, ...tail);
 
+  // systemTokens already accounts for the retained system entry — exclude
+  // system-role rows from the sum to avoid double-counting.
   const promptTokens =
-    opts.systemTokens + nextMessages.reduce((sum, m) => sum + estimate(m), 0);
+    opts.systemTokens +
+    nextMessages.filter((m) => m.role !== "system").reduce((sum, m) => sum + estimate(m), 0);
   return { messages: nextMessages, summaryText, promptTokens };
 }
 
@@ -1915,7 +2021,7 @@ export function toOpenAIMessages(
     if (m.role === "system") {
       out.push({ role: "system", content: systemPromptOverride ?? m.content });
     } else if (m.role === "user") {
-      out.push({ role: "user", content: m.content });
+      out.push({ role: "user", content: withTimeMarker(m.content, m.createdAt ? new Date(m.createdAt) : undefined) });
     } else if (m.role === "assistant") {
       // Preserve thinking content for recent turns, matching main executor behavior
       const isRecentTurn = idx >= historyLen - 4;
@@ -1961,7 +2067,7 @@ export function toOpenAIMessages(
       }
       out.push({
         role: "tool",
-        content: m.content,
+        content: withTimeMarker(m.content, m.createdAt ? new Date(m.createdAt) : undefined),
         tool_call_id: m.toolCallId ?? "",
       });
       const imgs = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
@@ -2007,7 +2113,10 @@ function toAnthropicHistory(
         }));
       return {
         role: m.role as string,
-        content: m.content ?? "",
+        content:
+          m.role === "user" || m.role === "tool"
+            ? withTimeMarker(m.content ?? "", m.createdAt ? new Date(m.createdAt) : undefined)
+            : (m.content ?? ""),
         toolCallId: m.toolCallId,
         ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
       };
@@ -2096,17 +2205,23 @@ function summarizeToolEvidence(content: string, maxLen = 240): string {
 
 /** Build structured report from session messages, capturing summary, findings across all turns, and conclusion. */
 export function buildReport(session: SubagentSession): { hasFinalAnswer: boolean; report: SubagentReport } {
-  // Extract final assistant message text for report summary and conclusion.
-  let finalText = "";
+  // Extract final assistant text: length continuations append each chunk as
+  // its own assistant message separated by the synthetic continuation prompt,
+  // so collect consecutive assistant segments (stopping at any tool result or
+  // non-continuation user turn) and rejoin them chronologically.
+  const CONTINUATION_PREFIX = "Your previous response was cut off because it exceeded the output limit.";
+  const segments: string[] = [];
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const m = session.messages[i];
-    if (m.role !== "assistant") continue;
-    const cleaned = cleanContent((m.content ?? "").trim());
-    if (cleaned) {
-      finalText = cleaned;
-      break;
+    if (m.role === "assistant") {
+      const cleaned = cleanContent((m.content ?? "").trim());
+      if (cleaned) segments.unshift(cleaned);
+      continue;
     }
+    if (m.role === "user" && (m.content ?? "").trim().startsWith(CONTINUATION_PREFIX)) continue;
+    break;
   }
+  const finalText = segments.join("\n");
 
   if (!finalText) {
     // No clean final answer — report that honestly instead of fabricating
@@ -2153,15 +2268,61 @@ export function buildReport(session: SubagentSession): { hasFinalAnswer: boolean
   });
 
   const firstLine = finalText.split(/\n+/).map((l) => l.trim()).find((l) => l.length > 0) ?? "";
+  // The whole delivered report is budgeted, not just the conclusion: known
+  // window → 10% of it (70% conclusion / 25% findings / 5% summary); unknown
+  // window → conclusion uncapped but findings/summary bounded as shares of
+  // the final text, with parent governance as the final bound.
+  const windowTokens = session.contextWindow ?? lookupContextWindow(session.model);
+  const reportBudgetChars =
+    typeof windowTokens === "number" && windowTokens > 0
+      ? Math.floor(windowTokens * 4 * SUBAGENT_REPORT_WINDOW_SHARE)
+      : undefined;
+  const conclusionBudget =
+    reportBudgetChars !== undefined ? Math.floor(reportBudgetChars * 0.7) : finalText.length;
+  // Unknown window: findings/summary budget derives from the session size
+  // itself (evidence comes from session tool results, so this only binds
+  // when summarization would expand beyond its source).
+  const sessionTotalChars = session.messages.reduce((s, m) => s + (m.content?.length ?? 0), 0);
+  // Unknown window: findings stay uncapped (per-item evidence is already
+  // bounded and the parent's prune/truncate governs the injected report);
+  // the known-window branch caps findings at 25% of the report budget.
+  const findingsBudget =
+    reportBudgetChars !== undefined ? Math.floor(reportBudgetChars * 0.25) : Number.POSITIVE_INFINITY;
+  const summaryCap = Math.max(
+    1,
+    Math.floor((reportBudgetChars ?? sessionTotalChars) * 0.05),
+  );
+
+  const boundedFindings: SubagentReport["findings"] = [];
+  let findingsChars = 0;
+  for (const f of findings) {
+    const cost = (f.file?.length ?? 0) + f.action.length + f.evidence.length + 8;
+    if (findingsChars + cost > findingsBudget && boundedFindings.length > 0) break;
+    boundedFindings.push(f);
+    findingsChars += cost;
+  }
+  if (boundedFindings.length < findings.length) {
+    boundedFindings.push({
+      action: "more",
+      evidence: `+${findings.length - boundedFindings.length} more findings omitted for parent context`,
+    });
+  }
+
+  let conclusion = finalText;
+  if (finalText.length > conclusionBudget) {
+    const marker = "\n\n…[report middle truncated for parent context]\n\n";
+    const bodyCap = Math.max(1, conclusionBudget - marker.length);
+    const headChars = Math.floor(bodyCap * 0.7);
+    const tailChars = Math.max(0, bodyCap - headChars);
+    conclusion =
+      finalText.slice(0, headChars) + marker + (tailChars > 0 ? finalText.slice(-tailChars) : "");
+  }
   return {
     hasFinalAnswer: !!finalText,
     report: {
-      summary: firstLine.slice(0, 800),
-      findings,
-      conclusion:
-        finalText.length > SUBAGENT_REPORT_MAX_CHARS
-          ? `${finalText.slice(0, SUBAGENT_REPORT_MAX_CHARS)}… (report truncated for context)`
-          : finalText,
+      summary: firstLine.slice(0, summaryCap),
+      findings: boundedFindings,
+      conclusion,
     },
   };
 }
@@ -2597,8 +2758,17 @@ async function* streamOpenAICompatibleFromResponse(
       if (json.type === "response.failed") {
         throw new Error(`Provider error: ${extractUpstreamError(json.error ?? json.response?.error)}`);
       }
-      if (json.type === "response.completed") {
-        finishReason = "stop";
+      if (
+        json.type === "response.completed" ||
+        json.type === "response.done" ||
+        json.type === "response.incomplete"
+      ) {
+        finishReason =
+          (json.response?.status === "incomplete" ||
+            json.type === "response.incomplete") &&
+          json.response?.incomplete_details?.reason === "max_output_tokens"
+            ? "length"
+            : "stop";
         if (json.response?.usage) {
           const usage = extractOpenAIUsage(json.response.usage);
           if (usage) subagentUsage = usage;
@@ -2843,6 +3013,23 @@ async function* streamAnthropic(
       }
     } else if (m.role !== "system") {
       messagesOut.push({ role: m.role, content: m.content });
+    }
+  }
+  // Prefix caching: cache the whole history prefix for the next iteration.
+  const lastOut = messagesOut[messagesOut.length - 1] as { content?: unknown } | undefined;
+  if (lastOut) {
+    if (Array.isArray(lastOut.content) && lastOut.content.length > 0) {
+      const lastBlock = lastOut.content[lastOut.content.length - 1] as Record<string, unknown>;
+      if (
+        lastBlock &&
+        typeof lastBlock === "object" &&
+        (lastBlock.type === "text" || lastBlock.type === "image" || lastBlock.type === "tool_result") &&
+        !lastBlock.cache_control
+      ) {
+        lastBlock.cache_control = { type: "ephemeral" };
+      }
+    } else if (typeof lastOut.content === "string" && lastOut.content) {
+      lastOut.content = [{ type: "text", text: lastOut.content, cache_control: { type: "ephemeral" } }];
     }
   }
   const url = `${baseUrl}/messages`;

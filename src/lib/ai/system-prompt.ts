@@ -18,6 +18,7 @@ export const BASE_SYSTEM_RULES = `- SCOPE: do only what the user asked — no un
 - VERIFY: run targeted checks/tests for your changes (avoid redundant full-repo loops); on failure, fix the root cause and retry.
 - SECRETS: never print or commit real keys, tokens, or secrets.
 - TASK TRACKING: use todo_write only for multi-step work.
+- ORIENTATION: you may lose track of what you already did — especially after compaction, interruptions, or long tool sequences. Never guess your state: re-read your own artifacts (artifacts/… via read_file or list_directory), your todo list, recent subagent reports and tool outputs, and the conversation timeline before acting. Your artifacts are your durable memory — when in doubt about what exists or what remains, inspect them first, then continue. Bracketed [YYYY-MM-DD HH:mm] prefixes are the local timestamps of each message/tool result.
 - QUESTIONS: ask only when genuinely ambiguous (ask_question); never ask what tools can answer.
 - CONCISE: use workspace-relative paths. Put detailed reports in an artifact (create_artifact) and keep a short résumé in chat.
 - SUBAGENTS: spawn_subagent runs in the background. Prefer ending your turn while the workers run — only keep iterating when a small step is genuinely needed; their reports arrive automatically, so never poll or loop-wait.

@@ -175,9 +175,11 @@ export async function POST(
   // Does NOT abort on client disconnect / browser hard refresh.
   const abortController = new AbortController();
 
-  // Rolling inactivity timeout — mirrors /api/agents/chat. Local providers get
-  // no deadline: prompt prefill can be silent for a long time while the server
-  // is still working, and the executor enforces activity-based stream timeouts.
+  // Rolling inactivity timeout — mirrors /api/agents/chat. `stream_heartbeat`
+  // counts as activity so long silent tool executions are never killed.
+  // Local providers get no deadline: prompt prefill can be silent for a long
+  // time while the server is still working, and the executor enforces
+  // activity-based stream timeouts.
   const inactivityTimeoutMs = isLocalProvider(conv.provider as ProviderId) ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;
@@ -200,9 +202,7 @@ export async function POST(
     async start(controller) {
       let closed = false;
       const emit = (event: ChatStreamEvent) => {
-        if (event.type !== "stream_heartbeat") {
-          resetInactivityTimer();
-        }
+        resetInactivityTimer();
         if (closed) return;
         try {
           controller.enqueue(

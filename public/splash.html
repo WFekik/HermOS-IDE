@@ -4,10 +4,11 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>HermOS IDE</title>
-<!-- COUPLING: this splash relies on Tauri CSP allowing inline style+script
-  (tauri.conf.json: style-src/script-src 'unsafe-inline'). It loads via the
-  tauri:// App protocol, NOT the Next.js headers() CSP. Dropping
-  'unsafe-inline' from the Tauri CSP blanks this frameless window. -->
+<!-- COUPLING: this splash loads via the tauri:// App protocol, NOT the
+  Next.js proxy CSP. It relies on Tauri CSP allowing inline STYLE
+  (style-src 'unsafe-inline' in tauri.conf.json) and its one external
+  script (tauri-window-controls.js, 'self'). It has no inline scripts or
+  handlers, so script-src needs no 'unsafe-inline'. -->
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; overflow: hidden; }

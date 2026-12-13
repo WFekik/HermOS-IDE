@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { compactSubagentHistory, toOpenAIMessages } from "./subagent-executor";
+import { buildReport, compactSubagentHistory, toOpenAIMessages } from "./subagent-executor";
 import type { SubagentSessionMessage } from "./subagent-session";
 import { DEFAULT_SECURITY_SETTINGS } from "@/lib/security-types";
 
@@ -176,6 +176,33 @@ describe("compactSubagentHistory", () => {
     expect(summarized.messages.some((m: SubagentSessionMessage) => m.content === oversizedResult)).toBe(false);
   });
 
+  it("converts epoch-ms createdAt to Dates for the compaction transcript", async () => {
+    const when = new Date(2026, 0, 5, 9, 7).getTime();
+    const messages: SubagentSessionMessage[] = [
+      { role: "user", content: "Audit every file", createdAt: when },
+    ];
+    for (let i = 0; i < 14; i++) {
+      messages.push(...toolTurn(i).map((m) => ({ ...m, createdAt: when })));
+    }
+
+    const result = await compactSubagentHistory({
+      messages,
+      systemTokens: 100,
+      provider: "openai",
+      model: "gpt-4o",
+      byok: BYOK,
+      maxPromptTokens: 2_000,
+      signal: new AbortController().signal,
+      securitySettings: DEFAULT_SECURITY_SETTINGS,
+    });
+
+    expect(result).not.toBeNull();
+    const summarized = mocks.runStreamingCompaction.mock.calls[0][0];
+    const stamped = summarized.messages.find((m: SubagentSessionMessage) => m.createdAt !== undefined);
+    expect(stamped?.createdAt).toBeInstanceOf(Date);
+    expect((stamped!.createdAt as Date).getTime()).toBe(when);
+  });
+
   it("returns null when there is not enough history to compact", async () => {
     const result = await compactSubagentHistory({
       messages: [
@@ -193,5 +220,154 @@ describe("compactSubagentHistory", () => {
 
     expect(result).toBeNull();
     expect(mocks.runStreamingCompaction).not.toHaveBeenCalled();
+  });
+});
+
+describe("compactSubagentHistory accounting", () => {
+  it("never sends the system entry to the summarizer", async () => {
+    const messages: SubagentSessionMessage[] = [
+      { role: "system", content: "Worker instructions" },
+      { role: "user", content: "Audit every file" },
+    ];
+    for (let i = 0; i < 14; i++) messages.push(...toolTurn(i));
+
+    const result = await compactSubagentHistory({
+      messages,
+      systemTokens: 100,
+      provider: "openai",
+      model: "gpt-4o",
+      byok: BYOK,
+      maxPromptTokens: 2_000,
+      signal: new AbortController().signal,
+      securitySettings: DEFAULT_SECURITY_SETTINGS,
+    });
+    expect(result).not.toBeNull();
+    const summarized = mocks.runStreamingCompaction.mock.calls[0][0];
+    expect(summarized.messages.every((m: SubagentSessionMessage) => m.role !== "system")).toBe(true);
+  });
+
+  it("honors tailTurns when splitting the boundary turn", async () => {
+    const stepTurn = (i: number, withUser: boolean): SubagentSessionMessage[] => [
+      ...(withUser ? [{ role: "user" as const, content: `step ${i} ` + "word ".repeat(20) }] : []),
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: `tc-${i}`, name: "read_file", arguments: JSON.stringify({ path: `f${i}` }) }],
+      },
+      { role: "tool", toolCallId: `tc-${i}`, content: "detail ".repeat(30) },
+    ];
+    const build = (): SubagentSessionMessage[] => [
+      { role: "user", content: "task" },
+      ...stepTurn(1, true),
+      ...stepTurn(2, true),
+      ...stepTurn(3, true),
+    ];
+    const run = async (tailTurns: number) => {
+      mocks.runStreamingCompaction.mockClear();
+      await compactSubagentHistory({
+        messages: build(),
+        systemTokens: 100,
+        provider: "openai",
+        model: "gpt-4o",
+        byok: BYOK,
+        maxPromptTokens: 576,
+        signal: new AbortController().signal,
+        securitySettings: DEFAULT_SECURITY_SETTINGS,
+        tailTurns,
+      });
+      return (mocks.runStreamingCompaction.mock.calls[0][0] as { messages: unknown[] }).messages.length;
+    };
+
+    const droppedTail1 = await run(1);
+    const droppedTail2 = await run(2);
+    // Guarantee of 2 turns lets the boundary turn split — less gets summarized.
+    expect(droppedTail2).toBeLessThan(droppedTail1);
+  });
+});
+
+describe("buildReport", () => {
+  const asSession = (messages: SubagentSessionMessage[], extra: Record<string, unknown> = {}) =>
+    ({
+      messages,
+      model: "gpt-4o",
+      contextWindow: 8192,
+      ...extra,
+    }) as never;
+
+  it("concatenates length-continuation segments into the conclusion", () => {
+    const session = asSession([
+      { role: "user", content: "Write the report" },
+      { role: "assistant", content: "PART_ONE of the findings." },
+      {
+        role: "user",
+        content:
+          "Your previous response was cut off because it exceeded the output limit. Continue exactly from where you stopped — do not repeat anything you already said.",
+      },
+      { role: "assistant", content: "PART_TWO concludes it." },
+    ]);
+    const { report } = buildReport(session);
+    expect(report.conclusion).toContain("PART_ONE");
+    expect(report.conclusion).toContain("PART_TWO");
+  });
+
+  it("bounds findings to a share of the report budget with a remainder marker", () => {
+    const messages: SubagentSessionMessage[] = [{ role: "user", content: "Audit" }];
+    for (let i = 0; i < 8; i++) {
+      messages.push(
+        {
+          role: "assistant",
+          content: `checking ${i}`,
+          toolCalls: [{ id: `tc-${i}`, name: "read_file", arguments: JSON.stringify({ path: `src/f${i}.ts` }) }],
+        },
+        { role: "tool", toolCallId: `tc-${i}`, content: "ok result details ".repeat(20) },
+      );
+    }
+    messages.push({ role: "assistant", content: "All done." });
+    const { report } = buildReport(asSession(messages));
+    expect(report.findings.length).toBeLessThan(8);
+    expect(report.findings[report.findings.length - 1]?.evidence).toContain("more findings");
+  });
+
+  it("unknown window: conclusion uncapped but summary bounded as a share of it", () => {
+    const longFinal = "x".repeat(5000);
+    const session = asSession([{ role: "user", content: "task" }, { role: "assistant", content: longFinal }], {
+      contextWindow: undefined,
+      model: "mystery-model-zzz",
+    });
+    const { report } = buildReport(session);
+    expect(report.conclusion).toBe(longFinal);
+    expect(report.summary.length).toBeLessThan(longFinal.length);
+    expect(report.summary.length).toBeLessThanOrEqual(Math.floor(longFinal.length * 0.05));
+  });
+});
+
+describe("toOpenAIMessages timestamps", () => {
+  const when = new Date(2026, 0, 5, 9, 7).getTime();
+
+  it("prefixes stamped user and tool turns with their local time", () => {
+    const out = toOpenAIMessages([
+      { role: "user", content: "Audit the repo", createdAt: when },
+      {
+        role: "assistant",
+        content: "Reading now",
+        toolCalls: [{ id: "tc-1", name: "read_file", arguments: "{}" }],
+      },
+      { role: "tool", toolCallId: "tc-1", content: "file body", createdAt: when },
+    ]);
+    const userMsg = out.find((m) => m.role === "user");
+    const toolMsg = out.find((m) => m.role === "tool");
+    expect(userMsg?.content).toBe("[2026-01-05 09:07] Audit the repo");
+    expect(toolMsg?.content).toBe("[2026-01-05 09:07] file body");
+  });
+
+  it("leaves unstamped legacy messages untouched", () => {
+    const out = toOpenAIMessages([{ role: "user", content: "Legacy turn" }]);
+    expect(out[0].content).toBe("Legacy turn");
+  });
+
+  it("never double-stamps compaction summaries", () => {
+    const summary = '<context_summary compacted="true">\n## Objective\n- x\n</context_summary>';
+    const out = toOpenAIMessages([{ role: "user", content: summary, createdAt: when }]);
+    expect(out[0].content).toBe(summary);
   });
 });

@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import "./globals.css";
 import { Toaster as SonnerToaster } from "@/components/ui/sonner";
 import { Providers } from "@/components/providers";
@@ -27,11 +28,14 @@ export const viewport: Viewport = {
   interactiveWidget: "resizes-content",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // Per-request CSP nonce minted by src/proxy.ts; required on raw inline
+  // scripts now that script-src is nonce-based (no 'unsafe-inline').
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html lang="en" suppressHydrationWarning>
       <body className="antialiased bg-background text-foreground">
@@ -54,6 +58,7 @@ export default function RootLayout({
           corrects via applyLanguageDocumentDir.
         */}
         <script
+          nonce={nonce}
           dangerouslySetInnerHTML={{
             __html: `try{var t=localStorage.getItem("theme")||"system";var r=t==="system"?(window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"):t;var root=document.documentElement;root.classList.remove("light","dark");root.classList.add(r);root.style.colorScheme=r;var fs=localStorage.getItem(${JSON.stringify(FONT_SIZE_KEY)});var n=fs?parseInt(fs,10):${DEFAULT_FONT_SIZE};root.style.fontSize=(!isNaN(n)&&n>=${FONT_SIZE_MIN}&&n<=${FONT_SIZE_MAX}?n:${DEFAULT_FONT_SIZE})+"px";var al=${JSON.stringify(SUPPORTED_LANGUAGE_CODES)};var l=localStorage.getItem(${JSON.stringify(LANGUAGE_STORAGE_KEY)})||"en";if(al.indexOf(l)===-1){l="en";}root.setAttribute("lang",l);if(l==="ar"){root.setAttribute("dir","rtl");root.classList.add("rtl");}else{root.setAttribute("dir","ltr");root.classList.remove("rtl");}}catch(e){}`,
           }}

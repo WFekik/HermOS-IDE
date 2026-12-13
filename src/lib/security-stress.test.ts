@@ -87,7 +87,8 @@ vi.mock("@/app/api/_lib/helpers", () => ({
 
 vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => {
   return {
-    StdioClientTransport: vi.fn().mockImplementation((opts: { command: string; args?: string[]; env?: Record<string, string> }) => {
+    // vitest 5: constructor mocks must be functions, not arrow functions.
+    StdioClientTransport: vi.fn().mockImplementation(function (opts: { command: string; args?: string[]; env?: Record<string, string> }) {
       return {
         opts,
         start: vi.fn().mockResolvedValue(undefined),
@@ -99,7 +100,7 @@ vi.mock("@modelcontextprotocol/sdk/client/stdio.js", () => {
 
 vi.mock("@modelcontextprotocol/sdk/client/index.js", () => {
   return {
-    Client: vi.fn().mockImplementation(() => {
+    Client: vi.fn().mockImplementation(function () {
       return {
         connect: vi.fn().mockResolvedValue(undefined),
         listTools: vi.fn().mockResolvedValue({ tools: [] }),

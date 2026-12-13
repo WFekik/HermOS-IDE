@@ -29,6 +29,7 @@ vi.mock("@/lib/models-dev", () => ({
 }));
 
 import { getModelContextWindow } from "./executor";
+import { learnContextWindow, parseProviderContextLimit } from "./executor/model-context";
 
 describe("getModelContextWindow", () => {
   beforeEach(() => {
@@ -198,5 +199,65 @@ describe("getModelContextWindow", () => {
 
     const win = await getModelContextWindow("user-1", "custom", "unknown-custom-model");
     expect(win).toBeUndefined();
+  });
+});
+
+describe("parseProviderContextLimit", () => {
+  it("parses OpenAI-compatible and Groq phrasing", () => {
+    expect(
+      parseProviderContextLimit("This model's maximum context length is 131072 tokens. However, you requested about 150000 tokens"),
+    ).toBe(131072);
+    expect(parseProviderContextLimit("maximum context length is 128000 tokens, requested 140000 tokens")).toBe(128000);
+  });
+
+  it("parses Anthropic's prompt-too-long phrasing", () => {
+    expect(parseProviderContextLimit("prompt is too long: 213462 tokens > 200000 maximum")).toBe(200000);
+    expect(parseProviderContextLimit("prompt is too long 210,000 tokens > 200,000 maximum")).toBe(200000);
+  });
+
+  it("returns undefined for unrelated errors", () => {
+    expect(parseProviderContextLimit("")).toBeUndefined();
+    expect(parseProviderContextLimit("Rate limit exceeded, retry in 30s")).toBeUndefined();
+    expect(parseProviderContextLimit("can only afford 1200 tokens")).toBeUndefined();
+  });
+});
+
+describe("learnContextWindow", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("persists the learned server cap with compare-and-swap on the models blob", async () => {
+    const models = JSON.stringify([{ id: "custom-model", contextWindow: 999999, enabled: true }]);
+    mocks.findUnique.mockResolvedValue({ id: "pk-1", models });
+
+    await learnContextWindow("user-1", "custom", "custom-model", 32768);
+
+    expect(mocks.updateMany).toHaveBeenCalledTimes(1);
+    const arg = mocks.updateMany.mock.calls[0][0] as {
+      where: { id: string; models: string };
+      data: { models: string };
+    };
+    expect(arg.where).toEqual({ id: "pk-1", models });
+    const next = JSON.parse(arg.data.models) as Array<Record<string, unknown>>;
+    expect(next[0].serverContextWindow).toBe(32768);
+    expect(next[0].contextWindow).toBe(999999);
+  });
+
+  it("is a no-op when no stored entry matches or the cap is already learned", async () => {
+    const models = JSON.stringify([{ id: "other-model", serverContextWindow: 32768 }]);
+    mocks.findUnique.mockResolvedValue({ id: "pk-1", models });
+
+    await learnContextWindow("user-1", "custom", "custom-model", 32768);
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+
+    await learnContextWindow("user-1", "custom", "other-model", 32768);
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("ignores invalid limits without touching the DB", async () => {
+    await learnContextWindow("user-1", "custom", "custom-model", 0);
+    await learnContextWindow("user-1", "custom", "custom-model", Number.NaN);
+    expect(mocks.findUnique).not.toHaveBeenCalled();
   });
 });
