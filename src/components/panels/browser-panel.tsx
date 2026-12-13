@@ -112,6 +112,24 @@ import {
   type BrowserViewportConfig,
 } from "@/components/browser/types";
 import { subscribeBrowserEvents } from "@/lib/browser-client";
+import {
+  bindNativeSession,
+  closeNativeWebview,
+  computeNativeBounds,
+  createNativeWebview,
+  fetchNativeServerCapabilities,
+  fetchNativeTargets,
+  focusNativeWebview,
+  getNativeCapabilities,
+  nativeWebviewLabel,
+  navigateNativeWebview,
+  onNativeWebviewNav,
+  onNativeWebviewPopup,
+  pickNativeBindCandidates,
+  setNativeWebviewBounds,
+  syncNativeUrl,
+  unbindNativeSession,
+} from "@/lib/native-browser";
 import { tOr } from "@/lib/i18n";
 import { type BrowserTrustTier } from "@/lib/browser-trust";
 import { useAppStore } from "@/stores/app-store";
@@ -120,9 +138,10 @@ import { useTranslation } from "@/hooks/use-translation";
 /* ------------------------------------------------------------------ *
  * BrowserPanel — Unified real-time interactive browser viewport.
  *
- * Streams live CDP frames into an imperative rAF-painted viewport at up
- * to 60fps with ResizeObserver-backed viewport matching and isolated
- * per-tab `sessionKey` support for parallel user/agent sessions.
+ * Preferred renderer (Windows/Tauri): a native child webview glued to the
+ * panel rect, with the agent attached to the same page over CDP — zero
+ * encode/decode. Fallback (web mode, non-Windows, bind failure): live CDP
+ * screencast frames painted imperatively via rAF at up to 60fps.
  * ------------------------------------------------------------------ */
 
 export interface BrowserPanelProps {
@@ -327,6 +346,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const browserAgentActive = useAppStore((s) => s.browserAgentActive);
   const browserAgentScopes = useAppStore((s) => s.browserAgentScopes);
   const setBrowserScopeActive = useAppStore((s) => s.setBrowserScopeActive);
+  const openNewBrowserTab = useAppStore((s) => s.openNewBrowserTab);
   const browserActivityTrails = useAppStore((s) => s.browserActivityTrails);
   const lastBrowserActivityScope = useAppStore((s) => s.lastBrowserActivityScope);
   const activityScope =
@@ -354,13 +374,30 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const [frameDims, setFrameDims] = React.useState<StreamFrameDims | null>(null);
   const [outerSize, setOuterSize] = React.useState<{ width: number; height: number } | null>(null);
   const outerSizeRef = React.useRef<{ width: number; height: number } | null>(null);
-  const lastQualityUpgradeAtRef = React.useRef<number>(0);
-  const upgradeAttemptsRef = React.useRef<number>(0);
   const [streamConnected, setStreamConnected] = React.useState(false);
   const [streamError, setStreamError] = React.useState<string | null>(null);
   const [streamRetryNonce, setStreamRetryNonce] = React.useState(0);
   const [actionError, setActionError] = React.useState<string | null>(null);
   const [remoteCursor, setRemoteCursor] = React.useState<string>("default");
+
+  // Native pane (Tauri child webview): when supported, the visible page is a
+  // real WebView2 instead of the screencast canvas; the agent attaches to it
+  // over CDP. Falls back to screencast whenever support/bind is unavailable.
+  const [nativeSupported, setNativeSupported] = React.useState(false);
+  const [nativeBound, setNativeBound] = React.useState(false);
+  const nativeModeRef = React.useRef(false);
+  const nativeCdpPortRef = React.useRef<number | null>(null);
+  const nativeTargetIdRef = React.useRef<string | null>(null);
+  const nativeLabelRef = React.useRef<string | null>(null);
+  const nativeReadyRef = React.useRef(false);
+  const nativeAliveRef = React.useRef(false);
+  const nativeCloseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nativeCloseLabelRef = React.useRef<string | null>(null);
+  const [nativeBindNonce, setNativeBindNonce] = React.useState(0);
+  const nativeBoundsSyncRef = React.useRef<(() => void) | null>(null);
+  const overlayOpenRef = React.useRef(false);
+  const [downloadsOpen, setDownloadsOpen] = React.useState(false);
+  const [activityOpen, setActivityOpen] = React.useState(false);
 
   const reportError = React.useCallback((e: unknown) => {
     const msg = toErrorMessage(e);
@@ -399,6 +436,18 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     deviceWidth: number;
     deviceHeight: number;
   } | null>(null);
+  // Latest queued bitmap frame awaiting decode; superseded frames are acked
+  // without decoding so backlog never wastes main-thread/GPU decode work.
+  const pendingDecodeRef = React.useRef<{
+    blob: Blob;
+    ticket: number;
+    seq?: number;
+    deviceWidth: number;
+    deviceHeight: number;
+    fallbackDataUrl?: () => string;
+  } | null>(null);
+  const decodeInFlightRef = React.useRef(false);
+  const pumpDecodeRef = React.useRef<() => void>(() => {});
   const decodeTicketRef = React.useRef(0);
   const paintedTicketRef = React.useRef(0);
   const isComposingRef = React.useRef(false);
@@ -438,6 +487,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   React.useEffect(() => {
     sessionIdRef.current = session?.id ?? null;
   }, [session?.id]);
+  const sessionUrlRef = React.useRef<string>("");
+  React.useEffect(() => {
+    sessionUrlRef.current = session?.url ?? "";
+  }, [session?.url]);
   const liveIdRef = React.useRef<string | null>(null);
   const liveSeqRef = React.useRef(0);
   const liveAppliedAtRef = React.useRef(0);
@@ -473,6 +526,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
       pendingBitmapRef.current = null;
     }
+    pendingDecodeRef.current = null;
     frameDimsRef.current = null;
     frameSrcRef.current = "";
     pendingFrameSrcRef.current = null;
@@ -542,8 +596,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     setUrlInput(initialUrl ?? "");
     setLiveDownloadsDir(undefined);
     setViewportFocused(false);
+    setDownloadsOpen(false);
+    setActivityOpen(false);
+    setShotOpen(false);
     isComposingRef.current = false;
-    upgradeAttemptsRef.current = 0;
     lastConsoleEntryRef.current = null;
   }, [normalizedSessionKey, initialUrl, clearFrameBuffers]);
 
@@ -611,6 +667,88 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     return true;
   }, []);
 
+  const pumpBitmapDecode = React.useCallback(() => {
+    if (decodeInFlightRef.current) return;
+    const job = pendingDecodeRef.current;
+    if (!job) return;
+    pendingDecodeRef.current = null;
+    decodeInFlightRef.current = true;
+    const { blob, ticket, seq, deviceWidth, deviceHeight, fallbackDataUrl } = job;
+    void createImageBitmap(blob)
+      .then((bitmap) => {
+        if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
+          bitmap.close();
+          // Still ack so the relay does not stall if a newer frame superseded this one.
+          sendFrameAck(seq);
+          return;
+        }
+        const latestDims = frameDimsRef.current;
+        if (
+          !latestDims ||
+          latestDims.deviceWidth !== deviceWidth ||
+          latestDims.deviceHeight !== deviceHeight ||
+          latestDims.pixelWidth !== bitmap.width ||
+          latestDims.pixelHeight !== bitmap.height
+        ) {
+          const nextDims: StreamFrameDims = {
+            deviceWidth,
+            deviceHeight,
+            pixelWidth: bitmap.width,
+            pixelHeight: bitmap.height,
+          };
+          frameDimsRef.current = nextDims;
+          setFrameDims(nextDims);
+        }
+        if (pendingBitmapRef.current) {
+          try {
+            pendingBitmapRef.current.bitmap.close();
+          } catch {
+            /* ignore */
+          }
+        }
+        pendingBitmapRef.current = { bitmap, ticket, seq, deviceWidth, deviceHeight };
+        // Ack as soon as decode finishes so the next frame pipelines in parallel with VSync paint.
+        sendFrameAck(seq);
+        if (framePaintRafRef.current !== null) return;
+        const flushCanvasPaint = () => {
+          framePaintRafRef.current = null;
+          // If <canvas> isn't mounted yet (first frame), useLayoutEffect([frameDims]) paints it.
+          paintBitmapPending(ticket);
+        };
+        if (typeof requestAnimationFrame === "function") {
+          framePaintRafRef.current = requestAnimationFrame(flushCanvasPaint);
+        } else {
+          flushCanvasPaint();
+        }
+      })
+      .catch(() => {
+        sendFrameAck(seq);
+        if (ticket < paintedTicketRef.current) return;
+        if (fallbackDataUrl && imgRef.current) {
+          const nextSrc = fallbackDataUrl();
+          frameSrcRef.current = nextSrc;
+          pendingFrameSrcRef.current = nextSrc;
+          if (imgRef.current.src !== nextSrc) {
+            imgRef.current.src = nextSrc;
+          }
+          return;
+        }
+        // Bitmap-canvas mode has no <img> fallback: surface the failure
+        // instead of silently painting nothing on a "connected" stream.
+        if (fallbackDataUrl) {
+          setStreamError("Live preview frame failed to decode.");
+        }
+      })
+      .finally(() => {
+        decodeInFlightRef.current = false;
+        pumpDecodeRef.current();
+      });
+  }, [paintBitmapPending, sendFrameAck]);
+
+  React.useEffect(() => {
+    pumpDecodeRef.current = pumpBitmapDecode;
+  }, [pumpBitmapDecode]);
+
   const scheduleBitmapBlobPaint = React.useCallback(
     (
       blob: Blob,
@@ -632,65 +770,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
 
       const ticket = ++decodeTicketRef.current;
-      void createImageBitmap(blob)
-        .then((bitmap) => {
-          if (ticket < paintedTicketRef.current || ticket !== decodeTicketRef.current) {
-            bitmap.close();
-            // Still ack so the relay does not stall if a newer frame superseded this one.
-            sendFrameAck(seq);
-            return;
-          }
-          const latestDims = frameDimsRef.current;
-          if (
-            !latestDims ||
-            latestDims.deviceWidth !== deviceWidth ||
-            latestDims.deviceHeight !== deviceHeight ||
-            latestDims.pixelWidth !== bitmap.width ||
-            latestDims.pixelHeight !== bitmap.height
-          ) {
-            const nextDims: StreamFrameDims = {
-              deviceWidth,
-              deviceHeight,
-              pixelWidth: bitmap.width,
-              pixelHeight: bitmap.height,
-            };
-            frameDimsRef.current = nextDims;
-            setFrameDims(nextDims);
-          }
-          if (pendingBitmapRef.current) {
-            try {
-              pendingBitmapRef.current.bitmap.close();
-            } catch {
-              /* ignore */
-            }
-          }
-          pendingBitmapRef.current = { bitmap, ticket, seq, deviceWidth, deviceHeight };
-          // Ack as soon as decode finishes so the next frame pipelines in parallel with VSync paint.
-          sendFrameAck(seq);
-          if (framePaintRafRef.current !== null) return;
-          const flushCanvasPaint = () => {
-            framePaintRafRef.current = null;
-            // If <canvas> isn't mounted yet (first frame), useLayoutEffect([frameDims]) paints it.
-            paintBitmapPending(ticket);
-          };
-          if (typeof requestAnimationFrame === "function") {
-            framePaintRafRef.current = requestAnimationFrame(flushCanvasPaint);
-          } else {
-            flushCanvasPaint();
-          }
-        })
-        .catch(() => {
-          sendFrameAck(seq);
-          if (ticket < paintedTicketRef.current || !fallbackDataUrl) return;
-          const nextSrc = fallbackDataUrl();
-          frameSrcRef.current = nextSrc;
-          pendingFrameSrcRef.current = nextSrc;
-          if (imgRef.current && imgRef.current.src !== nextSrc) {
-            imgRef.current.src = nextSrc;
-          }
-        });
+      // A still-queued frame superseded before decode starts never decodes.
+      const superseded = pendingDecodeRef.current;
+      if (superseded && superseded.seq !== undefined) sendFrameAck(superseded.seq);
+      pendingDecodeRef.current = { blob, ticket, seq, deviceWidth, deviceHeight, fallbackDataUrl };
+      pumpDecodeRef.current();
     },
-    [paintBitmapPending, sendFrameAck],
+    [sendFrameAck],
   );
 
   const scheduleFramePaint = React.useCallback(
@@ -758,9 +844,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       clearFrameBuffers();
       if (moveRafRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
       }
       if (wheelRafRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(wheelRafRef.current);
+        wheelRafRef.current = null;
       }
       if (pasteFallbackTimerRef.current !== null) {
         clearTimeout(pasteFallbackTimerRef.current);
@@ -975,10 +1063,19 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     return unsub;
   }, [queryClient, inspectorOpen, inspectorTab, normalizedSessionKey, sessionKeySet, appendConsoleEntry]);
 
-  // Connect to live CDP frame stream while a browser session is active:
-  // prefer direct loopback WebSocket (0-hop, renderer ack-paced, uncapped FPS)
-  // and fall back automatically to EventSource SSE for remote/test clients.
+  // Connect to live CDP frame stream while a browser session is active.
+  // Single transport per run: loopback clients use the direct binary
+  // WebSocket (bounded reconnect); remote clients use EventSource SSE.
   React.useEffect(() => {
+    if (nativeSupported) {
+      clearFrameBuffers();
+      setFrameDims(null);
+      setStreamConnected(false);
+      setStreamError(null);
+      return;
+    }
+    setStreamConnected(false);
+    setStreamError(null);
     if (!session?.id) {
       clearFrameBuffers();
       setFrameDims(null);
@@ -991,33 +1088,13 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     let cancelled = false;
     let es: EventSource | null = null;
     let ws: WebSocket | null = null;
-    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let wsRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let wsRetryCount = 0;
-    let receivedFrame = false;
-    let fallbackInFlight = false;
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-
-    const triggerFallbackFrame = () => {
-      if (cancelled || receivedFrame || fallbackInFlight) return;
-      fallbackInFlight = true;
-      void fetchScreenshot(normalizedSessionKey)
-        .then((res) => {
-          if (cancelled || receivedFrame || !res.dataUrl) return;
-          const b64 = res.dataUrl.replace(/^data:image\/\w+;base64,/, "");
-          scheduleFramePaint(
-            b64,
-            measuredViewportRef.current?.width || 1280,
-            measuredViewportRef.current?.height || 720,
-          );
-        })
-        .catch(() => {})
-        .finally(() => {
-          fallbackInFlight = false;
-        });
-    };
-
-    fallbackTimer = setTimeout(triggerFallbackFrame, 2000);
+    // One transport per effect run, decided once: loopback clients use the
+    // direct binary WebSocket (with bounded reconnect); remote clients use
+    // SSE (which reconnects natively). No cross-fallback mid-stream.
+    const useDirectWs = isLoopbackClientHost();
 
     const handleStreamPayload = (raw: string) => {
       try {
@@ -1034,21 +1111,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           text?: string;
         };
         if (msg.type === "frame" && msg.data) {
-          if (msg.data.startsWith("/9j/")) {
-            const now = Date.now();
-            if (
-              upgradeAttemptsRef.current < 3 &&
-              now - lastQualityUpgradeAtRef.current >= 2500
-            ) {
-              lastQualityUpgradeAtRef.current = now;
-              upgradeAttemptsRef.current += 1;
-              const infoUrl = normalizedSessionKey
-                ? `/api/browser/stream?mode=info&upgrade=1&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
-                : "/api/browser/stream?mode=info&upgrade=1";
-              void fetch(infoUrl, { credentials: "include", cache: "no-store" }).catch(() => {});
-            }
-          }
-          receivedFrame = true;
           setStreamError(null);
           scheduleFramePaint(
             msg.data,
@@ -1076,7 +1138,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           appendConsoleEntry("stream", msg.entry);
         } else if (msg.type === "error" && msg.message) {
           setStreamError(msg.message);
-          triggerFallbackFrame();
         }
       } catch {
         /* ignore */
@@ -1108,16 +1169,19 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         es.onmessage = (ev) => handleStreamPayload(ev.data);
         es.onerror = () => {
           setStreamConnected(false);
-          triggerFallbackFrame();
         };
       } catch {
         setStreamConnected(false);
-        triggerFallbackFrame();
+        setStreamError("Live stream unavailable.");
       }
     };
 
     const scheduleWsReconnect = () => {
-      if (cancelled || wsRetryTimer || wsRetryCount >= 3 || !isLoopbackClientHost()) return;
+      if (cancelled || wsRetryTimer) return;
+      if (wsRetryCount >= 3) {
+        setStreamError("Live browser stream is unavailable.");
+        return;
+      }
       const delay = 3000 * 2 ** wsRetryCount;
       wsRetryCount += 1;
       wsRetryTimer = setTimeout(() => {
@@ -1129,10 +1193,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     };
 
     const startDirectWebSocket = async () => {
-      if (!isLoopbackClientHost()) {
-        startEventSource();
-        return;
-      }
       try {
         const infoUrl = normalizedSessionKey
           ? `/api/browser/stream?mode=info&sessionKey=${encodeURIComponent(normalizedSessionKey)}`
@@ -1144,16 +1204,17 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         });
         if (cancelled) return;
         if (!res.ok) {
-          startEventSource();
           if (res.status >= 500 || res.status === 404) {
             scheduleWsReconnect();
+          } else {
+            setStreamError(`Live stream unavailable (HTTP ${res.status}).`);
           }
           return;
         }
         const payload = (await res.json()) as { wsUrl?: string };
         const wsUrl = typeof payload?.wsUrl === "string" ? payload.wsUrl : null;
         if (!isLoopbackWsUrl(wsUrl)) {
-          startEventSource();
+          scheduleWsReconnect();
           return;
         }
         if (cancelled) return;
@@ -1170,7 +1231,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             } catch {
               /* ignore */
             }
-            startEventSource();
             scheduleWsReconnect();
           }
         }, 2500);
@@ -1181,9 +1241,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             return;
           }
           wsOpened = true;
-          // The retry budget stays cumulative for this effect: a socket that
-          // opens and immediately closes must not restart the cycle forever.
-          closeEventSource();
+          wsRetryCount = 0;
           streamWsRef.current = socket;
           if (canUseBitmapCanvas()) {
             try {
@@ -1199,7 +1257,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           if (ev.data instanceof ArrayBuffer) {
             const decoded = decodeBinaryFrameBuffer(ev.data);
             if (!decoded) return;
-            receivedFrame = true;
             setStreamError(null);
             scheduleBitmapBlobPaint(
               decoded.blob,
@@ -1215,7 +1272,6 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           clearTimeout(connectTimeout);
           if (streamWsRef.current === socket) streamWsRef.current = null;
           if (!cancelled) {
-            startEventSource();
             scheduleWsReconnect();
           }
         };
@@ -1224,24 +1280,25 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           if (streamWsRef.current === socket) streamWsRef.current = null;
           if (!cancelled) {
             setStreamConnected(false);
-            startEventSource();
             scheduleWsReconnect();
           }
         };
       } catch {
         if (!cancelled) {
-          startEventSource();
           scheduleWsReconnect();
         }
       }
     };
 
-    void startDirectWebSocket();
+    if (useDirectWs) {
+      void startDirectWebSocket();
+    } else {
+      startEventSource();
+    }
 
     return () => {
       cancelled = true;
       ac?.abort();
-      if (fallbackTimer) clearTimeout(fallbackTimer);
       if (wsRetryTimer) clearTimeout(wsRetryTimer);
       if (ws) {
         if (streamWsRef.current === ws) streamWsRef.current = null;
@@ -1253,10 +1310,227 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
       closeEventSource();
     };
-  }, [session?.id, normalizedSessionKey, streamRetryNonce, scheduleFramePaint, scheduleBitmapBlobPaint, appendConsoleEntry, clearFrameBuffers]);
+  }, [session?.id, normalizedSessionKey, streamRetryNonce, scheduleFramePaint, scheduleBitmapBlobPaint, appendConsoleEntry, clearFrameBuffers, nativeSupported]);
+
+  // Resolve native-pane support once (Tauri + WebView2 CDP room).
+  React.useEffect(() => {
+    let cancelled = false;
+    void getNativeCapabilities().then((caps) => {
+      if (cancelled || !caps?.supported) return;
+      nativeModeRef.current = true;
+      nativeCdpPortRef.current = caps.cdpPort ?? null;
+      setNativeSupported(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const overlayOpen = downloadsOpen || activityOpen || shotOpen;
+  React.useEffect(() => {
+    overlayOpenRef.current = overlayOpen;
+    nativeBoundsSyncRef.current?.();
+  }, [overlayOpen]);
+
+  // The activity popover unmounts when steps clear without a toggle
+  // callback; never let its open mirror strand the native pane hidden.
+  React.useEffect(() => {
+    if (activitySteps.length === 0) setActivityOpen(false);
+  }, [activitySteps.length]);
+
+  // Native lifecycle: snapshot targets -> create child webview -> bind the
+  // new CDP target to this session so the agent drives the visible page.
+  // Cleanup hides the webview; the deferred close separates tab-hide
+  // (React.Activity, page state preserved) from real unmount.
+  React.useEffect(() => {
+    if (!nativeSupported) return;
+    const scopeKey = normalizedSessionKey;
+    const label = nativeWebviewLabel(scopeKey);
+    nativeLabelRef.current = label;
+    nativeAliveRef.current = true;
+    if (nativeCloseTimerRef.current && nativeCloseLabelRef.current === label) {
+      clearTimeout(nativeCloseTimerRef.current);
+      nativeCloseTimerRef.current = null;
+      nativeCloseLabelRef.current = null;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    let unlistenPopup: (() => void) | null = null;
+
+    const teardown = (closeWebview: boolean) => {
+      nativeReadyRef.current = false;
+      setNativeBound(false);
+      unlisten?.();
+      unlisten = null;
+      unlistenPopup?.();
+      unlistenPopup = null;
+      void setNativeWebviewBounds(label, { x: 0, y: 0, w: 0, h: 0, visible: false });
+      if (closeWebview) {
+        void closeNativeWebview(label);
+        void unbindNativeSession(scopeKey, { keepalive: true });
+      }
+    };
+
+    void (async () => {
+      const [caps, before] = await Promise.all([
+        fetchNativeServerCapabilities(scopeKey),
+        fetchNativeTargets(scopeKey, nativeCdpPortRef.current),
+      ]);
+      if (!nativeCdpPortRef.current && caps?.cdpPort) {
+        nativeCdpPortRef.current = caps.cdpPort;
+      }
+      if (cancelled) return;
+      const rect = viewportOuterRef.current?.getBoundingClientRect();
+      const startBounds = rect
+        ? computeNativeBounds(rect, window.devicePixelRatio || 1, false)
+        : { x: 0, y: 0, w: 1, h: 1, visible: false as const };
+      const startUrl =
+        sessionUrlRef.current ||
+        (urlInputRef.current?.trim() ? normalizeBrowserUrl(urlInputRef.current) : "about:blank");
+      const createResult = await createNativeWebview(label, startUrl, startBounds);
+      if (cancelled) return;
+      if (!createResult) {
+        nativeModeRef.current = false;
+        setNativeSupported(false);
+        toast.error(tOr("browser_native_failed", "Native browser unavailable — using live preview."));
+        return;
+      }
+      let bound = false;
+      for (let attempt = 0; attempt < 24 && !cancelled && !bound; attempt++) {
+        const after = await fetchNativeTargets(scopeKey, nativeCdpPortRef.current);
+        if (cancelled) return;
+        const candidates = pickNativeBindCandidates(before, after, {
+          preferredTargetId: caps?.targetId ?? nativeTargetIdRef.current ?? null,
+          preferredUrl: startUrl !== "about:blank" ? startUrl : null,
+        });
+        for (const candidate of candidates) {
+          if (cancelled) return;
+          if (await bindNativeSession(scopeKey, candidate.id, nativeCdpPortRef.current)) {
+            nativeTargetIdRef.current = candidate.id;
+            bound = true;
+            break;
+          }
+        }
+        if (!bound) await new Promise((r) => setTimeout(r, 50));
+      }
+      if (cancelled) return;
+      if (!bound) {
+        nativeModeRef.current = false;
+        setNativeSupported(false);
+        toast.error(tOr("browser_native_failed", "Native browser unavailable — using live preview."));
+        teardown(true);
+        return;
+      }
+      nativeReadyRef.current = true;
+      setNativeBound(true);
+      let currentUrl = startUrl;
+      unlisten = await onNativeWebviewNav((payload) => {
+        if (payload.label !== label) return;
+        const url = payload.url;
+        if (!url || url === "about:blank") return;
+        currentUrl = url;
+        if (!urlInputFocusedRef.current) setUrlInput(url);
+        setSession((cur) => (cur && cur.url !== url ? { ...cur, url } : cur));
+        void syncNativeUrl(scopeKey, url);
+      });
+      unlistenPopup = await onNativeWebviewPopup((payload) => {
+        if (payload.label !== label) return;
+        if (payload.url && !payload.url.startsWith("about:blank")) {
+          openNewBrowserTab(payload.url);
+        }
+      });
+      if (cancelled) {
+        unlisten?.();
+        unlistenPopup?.();
+        return;
+      }
+      // Reconcile with the authoritative session URL once listening: a
+      // pre-existing pane may show any page, and the session may have
+      // arrived after the create-time snapshot.
+      const sessionUrlNow = sessionUrlRef.current;
+      if (sessionUrlNow && sessionUrlNow !== currentUrl) {
+        void navigateNativeWebview(label, sessionUrlNow);
+      } else if (!createResult.created && startUrl !== "about:blank" && startUrl !== currentUrl) {
+        void navigateNativeWebview(label, startUrl);
+      }
+      nativeBoundsSyncRef.current?.();
+    })();
+
+    return () => {
+      cancelled = true;
+      nativeAliveRef.current = false;
+      teardown(false);
+      if (nativeCloseTimerRef.current) clearTimeout(nativeCloseTimerRef.current);
+      nativeCloseLabelRef.current = label;
+      nativeCloseTimerRef.current = setTimeout(() => {
+        nativeCloseTimerRef.current = null;
+        nativeCloseLabelRef.current = null;
+        const superseded = nativeLabelRef.current !== label;
+        const tabStillOpen = useAppStore
+          .getState()
+          .openDockTabs.some((t) => t.kind === "browser" && t.sessionKey === scopeKey);
+        // Preserve the page across ordinary tab switches (same pane, tab
+        // still open); close only when superseded by another session or
+        // when its dock tab is gone (real close/unmount).
+        if (superseded || !tabStillOpen) teardown(true);
+      }, 120);
+    };
+  }, [nativeSupported, normalizedSessionKey, nativeBindNonce]);
+
+  // Keep the child webview glued to the placeholder rect (physical pixels),
+  // hidden while the panel is collapsed, sessionless, or overlay-covered.
+  React.useEffect(() => {
+    if (!nativeSupported) return;
+    const outer = viewportOuterRef.current;
+    if (!outer || typeof ResizeObserver === "undefined") return;
+    let lastSig = "";
+    const sync = () => {
+      const label = nativeLabelRef.current;
+      if (!label || !nativeReadyRef.current) return;
+      const rect = outer.getBoundingClientRect();
+      const visible = Boolean(sessionIdRef.current) && !overlayOpenRef.current;
+      const bounds = computeNativeBounds(rect, window.devicePixelRatio || 1, visible);
+      const sig = `${bounds.x},${bounds.y},${bounds.w},${bounds.h},${bounds.visible}`;
+      if (sig === lastSig) return;
+      lastSig = sig;
+      void setNativeWebviewBounds(label, bounds).then((ok) => {
+        if (!ok && nativeReadyRef.current) {
+          // Pane died underneath us: drop to screencast instead of a
+          // permanently blank placeholder with suppressed retries.
+          nativeReadyRef.current = false;
+          setNativeBound(false);
+          nativeModeRef.current = false;
+          setNativeSupported(false);
+          toast.error(
+            tOr("browser_native_failed", "Native browser unavailable — using live preview."),
+          );
+        }
+      });
+    };
+    // Direct sync (no rAF): the native view must track layout in the same
+    // frame, not one frame late; sig-dedupe bounds the IPC rate.
+    nativeBoundsSyncRef.current = sync;
+    const ro = new ResizeObserver(sync);
+    ro.observe(outer);
+    window.addEventListener("resize", sync);
+    const dprMql =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+        : null;
+    const onDprChange = () => sync();
+    dprMql?.addEventListener?.("change", onDprChange);
+    sync();
+    return () => {
+      if (nativeBoundsSyncRef.current === sync) nativeBoundsSyncRef.current = null;
+      ro.disconnect();
+      window.removeEventListener("resize", sync);
+      dprMql?.removeEventListener?.("change", onDprChange);
+    };
+  }, [nativeSupported, session?.id]);
 
   // Dynamic HiDPI viewport resize sync matching actual panel dimensions & DPR 1:1
   React.useEffect(() => {
+    if (nativeSupported) return;
     const outer = viewportOuterRef.current;
     if (!outer || typeof ResizeObserver === "undefined") return;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1323,7 +1597,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       }
       if (debounceTimer) clearTimeout(debounceTimer);
     };
-  }, [session?.id, normalizedSessionKey]);
+  }, [session?.id, normalizedSessionKey, nativeSupported]);
 
   // Reconcile polled session truth
   const polledSession = sessionQuery.data?.session ?? null;
@@ -1561,6 +1835,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   }, [initialUrl, session, sessionQuery.isLoading, triggerOpenBrowser]);
 
   const focusViewportSoon = React.useCallback(() => {
+    if (nativeModeRef.current) {
+      if (!nativeReadyRef.current) return;
+      const label = nativeLabelRef.current;
+      if (label) void focusNativeWebview(label);
+      return;
+    }
     if (frameDimsRef.current && viewportRef.current) {
       shouldAutoFocusViewportRef.current = false;
       viewportRef.current.focus({ preventScroll: true });
@@ -1605,6 +1885,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     mutationFn: () => closeBrowser(normalizedSessionKey),
     onMutate: () => setActionError(null),
     onSuccess: () => {
+      // Server cleared the native binding; rebind the still-open pane on
+      // the next open instead of driving an owned Chromium behind it.
+      if (nativeModeRef.current) setNativeBindNonce((n) => n + 1);
       liveIdRef.current = null;
       liveSeqRef.current = 0;
       liveNullStreakRef.current = 0;
@@ -2137,6 +2420,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             hasSession={Boolean(session)}
             isFetching={downloadsQuery.isFetching}
             onRefresh={() => void downloadsQuery.refetch()}
+            onOpenChange={setDownloadsOpen}
           />
 
           {chatLayoutMode === "collapsed" && (
@@ -2170,7 +2454,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           </ToolbarIconButton>
 
           {activitySteps.length > 0 && (
-            <Popover>
+            <Popover onOpenChange={setActivityOpen}>
               <PopoverTrigger asChild>
                 <Button
                   size="sm"
@@ -2381,6 +2665,19 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 />
               </div>
             )
+          ) : nativeSupported ? (
+            <div
+              data-testid="browser-native-placeholder"
+              aria-label={session.title || session.url}
+              className="absolute inset-0 bg-card"
+            >
+              {!nativeBound && (
+                <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                  <Loader2 className="size-5 animate-spin text-brand" />
+                  <span>{tOr("browser_native_starting", "Starting native browser…")}</span>
+                </div>
+              )}
+            </div>
           ) : frameDims ? (() => {
             const dpr = getNormalizedDevicePixelRatio();
             const fittedViewport = computeFittedViewportDimensions(frameDims, outerSize, dpr);

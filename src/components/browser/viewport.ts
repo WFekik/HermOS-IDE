@@ -41,8 +41,8 @@ export function snapViewportForDpr(
   dpr: number,
 ): BrowserViewportConfig {
   const normalizedDpr = Math.min(3, Math.max(1, Number((dpr || 1).toFixed(2))));
-  const clampedW = Math.max(240, Math.min(1920, Math.floor(rawWidth)));
-  const clampedH = Math.max(200, Math.min(1440, Math.floor(rawHeight)));
+  const clampedW = Math.max(240, Math.min(3840, Math.floor(rawWidth)));
+  const clampedH = Math.max(200, Math.min(2160, Math.floor(rawHeight)));
   const scaledHundredths = Math.round(normalizedDpr * 100);
   const step = 100 / gcd(scaledHundredths, 100);
   if (step > 1 && step <= 16) {

@@ -19,6 +19,12 @@ const browserGlobal = globalThis as typeof globalThis & {
   __hermosBrowserDprs?: Map<string, number>;
   __hermosBrowserLastCursor?: Map<string, { x: number; y: number }>;
   __hermosBrowserCursorIdleTimers?: Map<string, ReturnType<typeof setTimeout>>;
+  __hermosBrowserNativeBindings?: Map<
+    string,
+    { targetId: string; port: number; url: string; verifiedAt: number }
+  >;
+  __hermosBrowserNativeGhost?: Map<string, { at: number; x: number; y: number }>;
+  __hermosBrowserNativePinned?: Set<string>;
   __hermosBrowserDownloads?: Map<string, BrowserDownloadItem[]>;
   __hermosBrowserDownloadsLoaded?: boolean;
   __hermosBrowserDownloadWatcher?: FSWatcher | null;
@@ -126,6 +132,73 @@ const dprBySession: Map<string, number> =
     return map;
   })();
 
+interface NativeBinding {
+  targetId: string;
+  port: number;
+  url: string;
+  verifiedAt: number;
+}
+
+/** Native-pane bindings: sessionKey -> WebView2 CDP target + port it is pinned to. */
+const nativeBindings: Map<string, NativeBinding> =
+  browserGlobal.__hermosBrowserNativeBindings ??
+  (() => {
+    const map = new Map<string, NativeBinding>();
+    browserGlobal.__hermosBrowserNativeBindings = map;
+    return map;
+  })();
+
+const nativeCursorGhostState: Map<string, { at: number; x: number; y: number }> =
+  browserGlobal.__hermosBrowserNativeGhost ??
+  (() => {
+    const map = new Map<string, { at: number; x: number; y: number }>();
+    browserGlobal.__hermosBrowserNativeGhost = map;
+    return map;
+  })();
+
+/** Sessions whose agent-browser daemon has completed the tab+pin attach. */
+const nativePinnedKeys: Set<string> =
+  browserGlobal.__hermosBrowserNativePinned ??
+  (() => {
+    const set = new Set<string>();
+    browserGlobal.__hermosBrowserNativePinned = set;
+    return set;
+  })();
+
+export function parseNativeCdpPort(raw: string | undefined): number | null {
+  if (!raw || !/^\d+$/.test(raw.trim())) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+}
+
+/** Loopback WebView2 CDP port injected by the Tauri shell (Windows only). */
+export function getNativeCdpPort(): number | null {
+  return parseNativeCdpPort(process.env.HERMOS_WEBVIEW_CDP_PORT);
+}
+
+export function isNativeAttached(sessionKey = "default"): boolean {
+  return nativeBindings.has(getCleanSessionKey(sessionKey));
+}
+
+export function getNativeBindingTargetId(sessionKey = "default"): string | null {
+  return nativeBindings.get(getCleanSessionKey(sessionKey))?.targetId ?? null;
+}
+
+export function getNativeBindingPort(sessionKey = "default"): number | null {
+  return nativeBindings.get(getCleanSessionKey(sessionKey))?.port ?? null;
+}
+
+function clearNativeBinding(key: string): void {
+  nativeBindings.delete(key);
+  nativePinnedKeys.delete(key);
+  nativeCursorGhostState.delete(key);
+}
+
+/** Clear only if the binding is still the one the caller captured. */
+function clearNativeBindingIf(key: string, expected: NativeBinding): void {
+  if (nativeBindings.get(key) === expected) clearNativeBinding(key);
+}
+
 export function getSessionLaunchDpr(sessionKey = "default"): number {
   return dprBySession.get(getCleanSessionKey(sessionKey)) ?? 2;
 }
@@ -221,6 +294,41 @@ export function emitBrowserCursor(
     lastCursorBySession.set(key, { x: payload.x, y: payload.y });
   }
   browserEvents.emit("cursor", payload);
+  maybeEmitNativeCursorGhost(key, payload);
+}
+
+/**
+ * Native panes paint above the DOM, so the panel's cursor overlay can never
+ * show the agent's pointer. Instead an injected ghost element inside the
+ * page itself tracks agent cursor events (recreated after navigations).
+ */
+
+function buildNativeCursorGhostScript(payload: BrowserCursorEvent): string {
+  const opacity = payload.action === "idle" ? "0" : "1";
+  return `(function(){var el=document.getElementById('__hermos_agent_cursor__');if(!el){el=document.createElement('div');el.id='__hermos_agent_cursor__';el.style.cssText='position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;will-change:transform;transition:opacity 180ms ease;';el.innerHTML='<svg width="26" height="26" viewBox="0 0 26 26" fill="none"><path d="M5 2 L5 19.5 L9.8 15.8 L12.3 22 L14.9 20.9 L12.4 14.8 L18.5 14.8 Z" fill="#6366f1" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/></svg>';document.documentElement.appendChild(el);}el.style.transform='translate(${payload.x}px,${payload.y}px)';el.style.opacity='${opacity}';})();`;
+}
+
+function maybeEmitNativeCursorGhost(key: string, payload: BrowserCursorEvent): void {
+  if (!nativeBindings.has(key)) return;
+  const now = Date.now();
+  const prev = nativeCursorGhostState.get(key);
+  const important = payload.action !== "move" && payload.action !== "hover";
+  if (
+    !important &&
+    prev &&
+    now - prev.at < 50 &&
+    Math.abs(payload.x - prev.x) < 6 &&
+    Math.abs(payload.y - prev.y) < 6
+  ) {
+    return;
+  }
+  if (stoppedBrowserKeys.has(key)) return;
+  nativeCursorGhostState.set(key, { at: now, x: payload.x, y: payload.y });
+  // Direct (unqueued) eval with a short timeout: ghost updates must never
+  // stall the serialized agent-action FIFO behind a hung page.
+  void runCliOnce(["eval", buildNativeCursorGhostScript(payload)], key, {
+    timeoutMs: 3000,
+  }).catch(() => {});
 }
 
 export function emitBrowserActivity(
@@ -709,6 +817,7 @@ function pruneStaleSessions(): void {
   let closes = 0;
   const evict = (key: string) => {
     sessions.delete(key);
+    clearNativeBinding(key);
     clearSessionCursorState(key);
     emitSessionChange(key, null);
     if (closes < MAX_CLOSES_PER_PRUNE) {
@@ -1220,10 +1329,6 @@ function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.Proce
     AGENT_BROWSER_HEADED: "false",
     AGENT_BROWSER_SESSION: sessionKey,
     AGENT_BROWSER_DOWNLOAD_PATH: getBrowserDownloadDir(sessionKey),
-    AGENT_BROWSER_STREAM_FORMAT: process.env.AGENT_BROWSER_STREAM_FORMAT || "png",
-    AGENT_BROWSER_STREAM_QUALITY: process.env.AGENT_BROWSER_STREAM_QUALITY || "100",
-    AGENT_BROWSER_STREAM_MAX_WIDTH: process.env.AGENT_BROWSER_STREAM_MAX_WIDTH || "3840",
-    AGENT_BROWSER_STREAM_MAX_HEIGHT: process.env.AGENT_BROWSER_STREAM_MAX_HEIGHT || "2160",
     AGENT_BROWSER_ARGS: rawLaunchArgs.join(","),
     ...(resolvedRuntime.executablePath
       ? { AGENT_BROWSER_EXECUTABLE_PATH: resolvedRuntime.executablePath }
@@ -1316,19 +1421,6 @@ export async function runBrowserCli(args: string[], sessionKey = "default"): Pro
   return runCli(args, sessionKey);
 }
 
-const RETRYABLE_CLI_COMMANDS = new Set([
-  "cdp-url",
-  "eval",
-  "get",
-  "open",
-  "screenshot",
-  "snapshot",
-  "status",
-  "stream",
-  "tabs",
-  "wait",
-]);
-
 /**
  * Every CLI command for a session must reach the daemon in order: `open`,
  * `snapshot`, and `get url` interleaving across callers makes the session
@@ -1351,35 +1443,37 @@ function enqueueCli<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** A browser that just closed/respawned refuses CDP connections for a moment. */
-function isTransientDaemonConnectError(message: string): boolean {
-  return /failed to connect|connection refused|econnrefused|os error 10061/i.test(message);
-}
-
 async function runCli(
   args: string[],
   sessionKey = "default",
   opts?: { timeoutMs?: number },
 ): Promise<RunResult> {
+  // Single attempt, errors surface as-is: silent retries re-executed
+  // commands whose response was lost after the action already happened.
   return enqueueCli(sessionKey, async () => {
-    let res = await runCliOnce(args, sessionKey, opts);
-    const retryable = RETRYABLE_CLI_COMMANDS.has(args[0] ?? "");
-    let attempts = 0;
-    // A daemon answering with an empty body never executed the command; a
-    // refused CDP connect never reached the page. Both are safe to retry.
-    while (
-      !res.ok &&
-      retryable &&
-      attempts < 3 &&
-      !stoppedBrowserKeys.has(getCleanSessionKey(sessionKey)) &&
-      (/invalid response|EOF while parsing a value/i.test(res.error ?? "") ||
-        isTransientDaemonConnectError(res.error ?? ""))
+    // Lazy native attach: the daemon pins to the visible page only when the
+    // agent actually acts. Attaching at bind time enables CDP domains
+    // (Runtime/Network) on a page the user is merely looking at, which
+    // bot-protected sites detect and serve blank shells to.
+    const cleanKey = getCleanSessionKey(sessionKey);
+    const binding = nativeBindings.get(cleanKey);
+    if (binding && !nativePinnedKeys.has(cleanKey)) {
+      const pinned = await ensureNativePinned(cleanKey);
+      if (!pinned.ok) {
+        clearNativeBindingIf(cleanKey, binding);
+        await runCliOnce(["close"], cleanKey).catch(() => {});
+      }
+    } else if (
+      binding &&
+      nativePinnedKeys.has(cleanKey) &&
+      Date.now() - binding.verifiedAt > 30_000
     ) {
-      attempts++;
-      await new Promise((resolve) => setTimeout(resolve, 120 * attempts));
-      res = await runCliOnce(args, sessionKey, opts);
+      if (!(await verifyNativeTargetAlive(cleanKey))) {
+        clearNativeBindingIf(cleanKey, binding);
+        await runCliOnce(["close"], cleanKey).catch(() => {});
+      }
     }
-    return res;
+    return runCliOnce(args, sessionKey, opts);
   });
 }
 
@@ -1406,7 +1500,24 @@ async function runCliOnce(
   } catch {
     /* best-effort download directory prep */
   }
-  const cliArgs = [...prefixArgs, "--session", safeKey, ...profileArgs, ...args];
+  // Native-attached sessions drive the WebView2 page the user sees: attach
+  // to the shared CDP port instead of launching an owned Chromium (no
+  // --profile; `--pin-tab` once the daemon is bound to the session target).
+  const nativeBinding = nativeBindings.get(cleanKey);
+  const nativePort = nativeBinding?.port ?? getNativeCdpPort();
+  const attached = Boolean(nativeBinding && nativePort);
+  const attachArgs =
+    attached && nativeBinding && nativePort
+      ? ["--cdp", String(nativePort), ...(nativePinnedKeys.has(cleanKey) ? ["--pin-tab"] : [])]
+      : [];
+  const cliArgs = [
+    ...prefixArgs,
+    "--session",
+    safeKey,
+    ...attachArgs,
+    ...(attached ? [] : profileArgs),
+    ...args,
+  ];
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -1752,60 +1863,13 @@ export interface BrowserViewport {
 }
 
 function normalizeViewport(vp?: BrowserViewport): { width: number; height: number; dpr: number } {
-  const width = Math.max(240, Math.min(1920, Math.round(vp?.width ?? 1280)));
-  const height = Math.max(200, Math.min(1440, Math.round(vp?.height ?? 800)));
+  const width = Math.max(240, Math.min(3840, Math.round(vp?.width ?? 1280)));
+  const height = Math.max(200, Math.min(2160, Math.round(vp?.height ?? 800)));
   const rawDpr = typeof vp?.deviceScaleFactor === "number" && Number.isFinite(vp.deviceScaleFactor)
     ? vp.deviceScaleFactor
     : 2;
   const dpr = Math.max(1, Math.min(3, Number(rawDpr.toFixed(2))));
   return { width, height, dpr };
-}
-
-function hasExistingDaemonSocket(key: string): boolean {
-  try {
-    const cliKey = toCliSessionName(key);
-    const socketDir =
-      process.env.AGENT_BROWSER_SOCKET_DIR?.trim() ||
-      (process.env.XDG_RUNTIME_DIR?.trim()
-        ? path.join(process.env.XDG_RUNTIME_DIR.trim(), "agent-browser")
-        : path.join(os.homedir(), ".agent-browser"));
-    return (
-      existsSync(/*turbopackIgnore: true*/ path.join(socketDir, `${cliKey}.port`)) ||
-      existsSync(/*turbopackIgnore: true*/ path.join(socketDir, `${cliKey}.sock`))
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Adopt a browser left running by an earlier server lifecycle instead of
- * tearing it down. The profile (cookies, localStorage) and the user's page
- * survive restarts, and the conversation keeps one browser session.
- */
-async function adoptExistingBrowserSession(key: string): Promise<BrowserSession | null> {
-  if (!hasExistingDaemonSocket(key)) return null;
-  const [urlRes, titleRes] = await Promise.all([
-    runCli(["get", "url"], key),
-    runCli(["get", "title"], key),
-  ]);
-  if (!urlRes.ok) return null;
-  const liveUrl = urlRes.stdout.trim();
-  const url =
-    !liveUrl || liveUrl === "about:blank" || isBrowserInternalPageUrl(liveUrl)
-      ? "about:blank"
-      : liveUrl;
-  const session: BrowserSession = {
-    id: randomUUID(),
-    url,
-    title: titleRes.ok ? titleRes.stdout.trim() : "",
-    createdAt: Date.now(),
-    trust: classifyBrowserTrust(url).tier,
-    seq: nextSeq(),
-  };
-  sessions.set(key, session);
-  emitSessionChange(key, session);
-  return session;
 }
 
 /** Resize the live Chromium viewport dynamically to match the IDE panel size. */
@@ -1822,6 +1886,9 @@ export async function browserSetViewport(
   viewportSeqBySession.set(key, seq);
   viewportBySession.set(key, { width, height, deviceScaleFactor: dpr });
   dprBySession.set(key, dpr);
+  // Native-attached pages are sized by the real window; emitting the event
+  // would restart screencast emulation over the visible pane.
+  if (nativeBindings.has(key)) return { ok: true };
   browserEvents.emit("viewport", {
     sessionKey: key,
     viewport: { width, height, deviceScaleFactor: dpr },
@@ -1846,6 +1913,214 @@ function alternateLoopbackHost(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+export interface NativeCdpTarget {
+  id: string;
+  type: string;
+  url: string;
+}
+
+/**
+ * List page targets on the WebView2 CDP endpoint. Returns null when the
+ * endpoint is unreachable (distinct from an empty-but-healthy list) so
+ * callers never mistake a transient hiccup for a dead target.
+ */
+export async function listNativeCdpTargets(
+  portOverride?: number | null,
+): Promise<NativeCdpTarget[] | null> {
+  const port = portOverride ?? getNativeCdpPort();
+  if (!port) return null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(1500),
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Array<{ id?: unknown; type?: unknown; url?: unknown }>;
+    if (!Array.isArray(data)) return null;
+    return data
+      .filter(
+        (t): t is { id: string; type: string; url: string } =>
+          typeof t?.id === "string" && t.type === "page" && typeof t.url === "string",
+      )
+      .map((t) => ({ id: t.id, type: t.type, url: t.url }));
+  } catch {
+    return null;
+  }
+}
+
+async function verifyNativeTargetAlive(key: string): Promise<boolean> {
+  const binding = nativeBindings.get(key);
+  if (!binding) return false;
+  const targets = await listNativeCdpTargets(binding.port);
+  // Endpoint unreachable: unknown, keep the binding (avoid false clears).
+  if (!targets) return true;
+  const found = targets.find((t) => t.id === binding.targetId);
+  if (!found) return false;
+  if (nativeBindings.get(key) === binding) {
+    binding.url = found.url;
+    binding.verifiedAt = Date.now();
+  }
+  return true;
+}
+
+/**
+ * Pin the session's agent-browser daemon to its bound WebView2 target:
+ * `tab <targetId>` switch first (unpinned), then any command with
+ * `--pin-tab` so the binding sticks across daemon restarts. Uses
+ * runCliOnce directly because callers already hold the per-session CLI
+ * chain (runCli would deadlock re-entering it).
+ */
+async function ensureNativePinned(
+  key: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const binding = nativeBindings.get(key);
+  if (!binding) return err("No native browser binding for session.");
+  if (nativePinnedKeys.has(key)) return { ok: true };
+  const switched = await runCliOnce(["tab", binding.targetId], key);
+  if (!switched.ok) {
+    return err(switched.error || "Failed to attach to native browser tab.");
+  }
+  // A concurrent rebind/unbind superseded us while the switch was in flight.
+  if (nativeBindings.get(key) !== binding) {
+    return err("Native browser binding changed during attach.");
+  }
+  nativePinnedKeys.add(key);
+  const verify = await runCliOnce(["tab", "list", "--json"], key);
+  if (!verify.ok) {
+    nativePinnedKeys.delete(key);
+    return err(verify.error || "Failed to verify native browser attach.");
+  }
+  if (nativeBindings.get(key) !== binding) {
+    nativePinnedKeys.delete(key);
+    return err("Native browser binding changed during attach.");
+  }
+  try {
+    const parsed = JSON.parse(verify.stdout) as {
+      data?: { tabs?: Array<{ active?: unknown; targetId?: unknown }> };
+    };
+    const active = parsed?.data?.tabs?.find((t) => t?.active === true);
+    if (!active || active.targetId !== binding.targetId) {
+      nativePinnedKeys.delete(key);
+      return err("Native browser attach pinned the wrong tab.");
+    }
+  } catch {
+    nativePinnedKeys.delete(key);
+    return err("Failed to verify native browser attach.");
+  }
+  binding.verifiedAt = Date.now();
+  return { ok: true };
+}
+
+/**
+ * Bind a session to a WebView2 page target (the native pane the user sees).
+ * Closes any owned-Chromium daemon for the session first so the agent
+ * switches to driving the visible page. Recording only: the agent daemon
+ * pins lazily on first use (see runCli) so merely viewing the page never
+ * enables CDP domains on it.
+ */
+export async function bindNativeSession(
+  sessionKey: string,
+  targetId: string,
+  portOverride?: number | null,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  // The shell-injected env port is authoritative; a caller-supplied port is
+  // honored only when env is absent (dev servers outside the sidecar).
+  const effectivePort =
+    getNativeCdpPort() ??
+    parseNativeCdpPort(portOverride != null ? String(portOverride) : undefined);
+  if (!effectivePort) {
+    return err("Native browser CDP endpoint is unavailable.");
+  }
+  if (!/^[A-Fa-f0-9-]{8,64}$/.test(targetId)) {
+    return err("Invalid native browser target id.");
+  }
+  const hasDuplicateTarget = () =>
+    [...nativeBindings.entries()].some(
+      ([otherKey, other]) => otherKey !== key && other.targetId === targetId,
+    );
+  if (hasDuplicateTarget()) {
+    return err("Native browser target is already bound to another session.");
+  }
+  if (!nativeBindings.has(key)) {
+    await runCli(["close"], key).catch(() => {});
+  }
+  // Reserve synchronously (duplicate re-check + set with no await between)
+  // so concurrent binds cannot both claim the same target or clobber
+  // whichever binding is current; identity checks below abort stale work.
+  if (hasDuplicateTarget()) {
+    return err("Native browser target is already bound to another session.");
+  }
+  const reservation: NativeBinding = {
+    targetId,
+    port: effectivePort,
+    url: "",
+    verifiedAt: Date.now(),
+  };
+  nativeBindings.set(key, reservation);
+  nativePinnedKeys.delete(key);
+  const targets = await listNativeCdpTargets(effectivePort);
+  if (nativeBindings.get(key) !== reservation) {
+    return err("Native browser binding was superseded.");
+  }
+  if (!targets) {
+    clearNativeBindingIf(key, reservation);
+    return err("Native browser CDP endpoint is unreachable.");
+  }
+  const found = targets.find((t) => t.id === targetId);
+  if (!found) {
+    clearNativeBindingIf(key, reservation);
+    return err("Native browser target not found (stale binding).");
+  }
+  reservation.url = found.url;
+  return { ok: true };
+}
+
+/** Detach a session from its native pane (daemon close is best-effort). */
+export async function unbindNativeSession(
+  sessionKey: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  if (!nativeBindings.has(key)) return { ok: true };
+  clearNativeBinding(key);
+  await runCli(["close"], key).catch(() => {});
+  return { ok: true };
+}
+
+/** Record a URL the user navigated to inside the native pane. */
+export async function syncNativeSessionUrl(
+  sessionKey: string,
+  url: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  if (!nativeBindings.has(key)) return err("No native browser binding for session.");
+  const session = sessions.get(key);
+  if (!session) return err("No active browser session.");
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LEN) return err("Invalid URL.");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return err("Invalid URL.");
+  }
+  if (!["http:", "https:", "about:"].includes(parsed.protocol)) {
+    return { ok: true };
+  }
+  touchSession(key);
+  if (trimmed !== session.url) {
+    const prevTrust = session.trust;
+    session.url = trimmed;
+    session.trust = classifyBrowserTrust(trimmed).tier;
+    session.seq = nextSeq();
+    emitSessionChange(key, session);
+    if (session.trust !== prevTrust) {
+      void resetNetworkGuards(key, session.trust === "public").catch(() => {});
+    }
+  }
+  return { ok: true };
 }
 
 /** Opens a URL in the session, returning an interactive snapshot and page title. */
@@ -1878,11 +2153,26 @@ export async function browserOpen(
     dprBySession.set(key, vp.dpr);
   }
 
-  // Reusing a live daemon is what keeps cookies/localStorage across app
-  // restarts; closing it here would wipe the page the user was working on.
-  const adopted = !hadSession ? (await adoptExistingBrowserSession(key)) !== null : false;
+  // Native-attached sessions navigate the visible WebView2 pane instead of
+  // launching Chromium; a dead target (pane closed) falls back to owned.
+  let nativeAttached = false;
+  const bindingAtOpen = nativeBindings.get(key);
+  if (bindingAtOpen) {
+    if (await verifyNativeTargetAlive(key)) {
+      nativeAttached = true;
+      const pinned = await ensureNativePinned(key);
+      if (!pinned.ok) {
+        clearNativeBindingIf(key, bindingAtOpen);
+        await runCliOnce(["close"], key).catch(() => {});
+        nativeAttached = false;
+      }
+    } else {
+      clearNativeBindingIf(key, bindingAtOpen);
+      await runCliOnce(["close"], key).catch(() => {});
+    }
+  }
 
-  if (!sessions.has(key)) {
+  if (!sessions.has(key) && !nativeAttached) {
     // Launch on a blank page: without an explicit URL the daemon opens its
     // default homepage, which then competes with the requested tab for the
     // screencast/CDP target.
@@ -1902,7 +2192,10 @@ export async function browserOpen(
   }
 
   await installNetworkGuards(key, requestedTrust === "public");
-  if (!hadSession || adopted || opts?.viewport?.deviceScaleFactor !== undefined) {
+  if (
+    !nativeAttached &&
+    (!hadSession || opts?.viewport?.deviceScaleFactor !== undefined)
+  ) {
     viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
     try {
       await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
@@ -1933,7 +2226,7 @@ export async function browserOpen(
     }
   }
   if (!openRes.ok) {
-    if (!hadSession && !adopted) {
+    if (!hadSession && !nativeAttached) {
       dprBySession.delete(key);
       viewportBySession.delete(key);
       void runCli(["close"], key).catch(() => {});
@@ -3432,12 +3725,26 @@ export async function browserClose(
 > {
   const key = getCleanSessionKey(sessionKey);
   pruneStaleSessions();
-  if (!sessions.has(key)) return err("No active browser session.");
+  const owner = sessions.get(key) ?? null;
+  if (!owner) {
+    // Orphaned native binding (pane bound before any session existed):
+    // detach it instead of leaking the pinned daemon forever.
+    if (nativeBindings.has(key)) {
+      clearNativeBinding(key);
+      await runCli(["close"], key).catch(() => {});
+    }
+    return err("No active browser session.");
+  }
+  clearNativeBinding(key);
   await runCli(["close"], key);
-  sessions.delete(key);
-  stopDownloadsWatcherIfIdle();
-  clearSessionCursorState(key);
-  emitSessionChange(key, null);
+  // A browserOpen that completed during the close owns the key now; only
+  // tear down the session this call set out to close.
+  if (sessions.get(key) === owner) {
+    sessions.delete(key);
+    stopDownloadsWatcherIfIdle();
+    clearSessionCursorState(key);
+    emitSessionChange(key, null);
+  }
   return { ok: true };
 }
 

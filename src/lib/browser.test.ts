@@ -284,10 +284,6 @@ describe("Browser Session Registry", () => {
     expect(firstCallArgs[0]).toBe(cmdInfo.cmd);
     const opts = firstCallArgs[2] as { env?: Record<string, string> };
     expect(opts.env?.AGENT_BROWSER_DOWNLOAD_PATH).toBe(getBrowserDownloadDir("user_portable"));
-    expect(opts.env?.AGENT_BROWSER_STREAM_FORMAT).toBe("png");
-    expect(opts.env?.AGENT_BROWSER_STREAM_QUALITY).toBe("100");
-    expect(opts.env?.AGENT_BROWSER_STREAM_MAX_WIDTH).toBe("3840");
-    expect(opts.env?.AGENT_BROWSER_STREAM_MAX_HEIGHT).toBe("2160");
 
     const viewportCall = spawnMock.mock.calls.find((c: unknown[]) => {
       const a = c[1] as string[];
@@ -827,7 +823,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     expect(getBrowserRuntimeStatus().managedDir).toBe(getManagedBrowserDir());
   });
 
-  it("retries a daemon empty-response race instead of surfacing a JSON parse error", async () => {
+  it("surfaces daemon empty-response errors instead of silently retrying commands", async () => {
     let call = 0;
     spawnMock.mockImplementation(() => {
       call += 1;
@@ -838,13 +834,15 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
               stderr:
                 "Invalid response: EOF while parsing a value at line 1 column 0 (the command produced no output)",
             }
-          : { code: 0, stdout: call === 2 ? "https://example.com" : "" },
+          : { code: 0, stdout: "https://example.com" },
       );
     });
 
     const res = await browserOpen("https://example.com", "retry_user");
-    expect(res.ok).toBe(true);
-    expect(call).toBeGreaterThanOrEqual(2);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain("Invalid response");
+    // Exactly one launch attempt: no hidden re-execution of the command.
+    expect(call).toBe(1);
   });
 
   it("resolves runCli on exit even when Windows daemon keeps stdout/stderr pipes open without close EOF", async () => {
@@ -901,7 +899,6 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     const spawnEnv = spawnMock.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv | undefined;
     expect(spawnEnv?.AGENT_BROWSER_ARGS).toContain("--disable-blink-features=AutomationControlled");
     expect(spawnEnv?.AGENT_BROWSER_ARGS).toContain("--force-device-scale-factor=2");
-    expect(spawnEnv?.AGENT_BROWSER_STREAM_QUALITY).toBe("100");
 
     // Explicit DPR passed to browserOpen locks --force-device-scale-factor for that session
     await browserOpen("https://hidpi.example", "user_A:sa:hidpi", {
@@ -931,7 +928,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
       (c: unknown[]) =>
         Array.isArray(c[1]) &&
         c[1].includes("viewport") &&
-        c[1].includes("1920") &&
+        c[1].includes("3840") &&
         c[1].includes("200") &&
         c[1].includes("3"),
     );

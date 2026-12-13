@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Manager, RunEvent};
 
+mod browser_webview;
 mod commands;
 mod msstore;
 mod server;
@@ -1231,6 +1232,9 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
     );
     cmd.env("ENCRYPTION_KEY", &enc_key);
     cmd.env("HERMOS_INSTANCE_TOKEN", &instance_token);
+    if let Some(cdp_port) = browser_webview::cdp_port() {
+      cmd.env("HERMOS_WEBVIEW_CDP_PORT", cdp_port.to_string());
+    }
 
     // Open the log ONCE per boot (append) so attempt 2/3 never truncate the
     // crash evidence from attempt 1. `node_log_file` is created before the
@@ -1417,6 +1421,8 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  // Expose WebView2's CDP endpoint before any webview exists (Windows).
+  browser_webview::init_cdp_env();
   let builder = tauri::Builder::default()
     .plugin(tauri_plugin_process::init())
     .plugin(tauri_plugin_dialog::init())
@@ -1451,7 +1457,13 @@ pub fn run() {
       msstore::start_msstore_update,
       get_backend_url,
       stop_node_sidecar,
-      check_install_locks
+      check_install_locks,
+      browser_webview::browser_native_capabilities,
+      browser_webview::browser_webview_create,
+      browser_webview::browser_webview_set_bounds,
+      browser_webview::browser_webview_navigate,
+      browser_webview::browser_webview_focus,
+      browser_webview::browser_webview_close
     ]);
 
   let app = builder

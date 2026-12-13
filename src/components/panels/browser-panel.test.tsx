@@ -55,6 +55,34 @@ vi.mock("@/lib/browser-client", () => ({
   subscribeBrowserEvents: vi.fn(() => () => {}),
 }));
 
+const nativeMocks = vi.hoisted(() => ({
+  getNativeCapabilities: vi.fn().mockResolvedValue(null),
+  fetchNativeServerCapabilities: vi.fn().mockResolvedValue(null),
+  fetchNativeTargets: vi.fn().mockResolvedValue([]),
+  createNativeWebview: vi.fn().mockResolvedValue({ created: true }),
+  bindNativeSession: vi.fn().mockResolvedValue(false),
+  closeNativeWebview: vi.fn().mockResolvedValue(true),
+  setNativeWebviewBounds: vi.fn().mockResolvedValue(true),
+  navigateNativeWebview: vi.fn().mockResolvedValue(true),
+  focusNativeWebview: vi.fn().mockResolvedValue(true),
+  onNativeWebviewNav: vi.fn().mockResolvedValue(null),
+  onNativeWebviewPopup: vi.fn().mockResolvedValue(null),
+  syncNativeUrl: vi.fn().mockResolvedValue(undefined),
+  unbindNativeSession: vi.fn().mockResolvedValue(true),
+}));
+
+vi.mock("@/lib/native-browser", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/native-browser")>();
+  return { ...actual, ...nativeMocks };
+});
+
+const loopbackState = vi.hoisted(() => ({ value: true }));
+
+vi.mock("@/components/browser/viewport", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/browser/viewport")>();
+  return { ...actual, isLoopbackClientHost: () => loopbackState.value };
+});
+
 class MockEventSource {
   static instances: MockEventSource[] = [];
   onopen: (() => void) | null = null;
@@ -99,6 +127,12 @@ describe("BrowserPanel Unified Live Preview", () => {
   afterEach(() => {
     cleanup();
     MockEventSource.instances = [];
+    // Native-capability mocks must not leak into screencast-path tests.
+    loopbackState.value = true;
+    nativeMocks.getNativeCapabilities.mockResolvedValue(null);
+    nativeMocks.fetchNativeTargets.mockResolvedValue([]);
+    nativeMocks.createNativeWebview.mockResolvedValue({ created: true });
+    nativeMocks.bindNativeSession.mockResolvedValue(false);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -129,7 +163,65 @@ describe("BrowserPanel Unified Live Preview", () => {
     expect(screen.queryByText("browser_snapshot")).toBeNull();
   });
 
+  it("renders the native pane and binds the session when a native webview is supported", async () => {
+    const TARGET = "ABCDEF0123456789ABCDEF0123456789";
+    nativeMocks.getNativeCapabilities.mockResolvedValue({ supported: true, cdpPort: 9222 });
+    nativeMocks.fetchNativeServerCapabilities.mockResolvedValue({
+      cdpPort: 9222,
+      attached: false,
+      targetId: null,
+    });
+    nativeMocks.fetchNativeTargets
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ id: TARGET, type: "page", url: "about:blank" }]);
+    nativeMocks.createNativeWebview.mockResolvedValue({ created: true });
+    nativeMocks.bindNativeSession.mockResolvedValue(true);
+
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url === "/api/browser/session") {
+        return {
+          session: {
+            id: "s-native",
+            url: "http://localhost:4200",
+            title: "Dev App",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url === "/api/browser/downloads") return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return {
+          status: {
+            ready: true,
+            source: "system-edge",
+            executablePath: "C:\\Edge\\msedge.exe",
+            managedDir: "/tmp/runtime",
+            installing: false,
+          },
+        } as any;
+      }
+      return {} as any;
+    });
+
+    renderPanel();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("browser-native-placeholder")).toBeTruthy();
+    });
+    expect(document.querySelector("canvas")).toBeNull();
+    expect(nativeMocks.createNativeWebview).toHaveBeenCalled();
+    await waitFor(() => {
+      expect(nativeMocks.bindNativeSession).toHaveBeenCalledWith(undefined, TARGET, 9222);
+    });
+
+    nativeMocks.getNativeCapabilities.mockResolvedValue(null);
+    nativeMocks.fetchNativeTargets.mockResolvedValue([]);
+  });
+
   it("locks the viewport and navigation while a subagent controls the browser, and stops on demand", async () => {
+    loopbackState.value = false;
     useAppStore.setState({
       browserAgentActive: true,
       browserActivity: {
@@ -383,6 +475,7 @@ describe("BrowserPanel Unified Live Preview", () => {
   });
 
   it("attaches wheel listener after liveFrame arrives, projects letterboxed coordinates accurately, sends Enter text, and rejects failed input", async () => {
+    loopbackState.value = false;
     vi.mocked(apiGet).mockImplementation(async (url: string) => {
       if (url === "/api/browser/session") {
         return {
@@ -487,6 +580,7 @@ describe("BrowserPanel Unified Live Preview", () => {
   });
 
   it("resets refs and viewport cleanly on sessionKey change and avoids React re-renders on subsequent same-size frames", async () => {
+    loopbackState.value = false;
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -582,6 +676,7 @@ describe("BrowserPanel Unified Live Preview", () => {
   });
 
   it("auto-opens initialUrl with sessionKey scoping, shows rounded omnibox + google.com quick link, and suppresses 'Opened' toasts", async () => {
+    loopbackState.value = false;
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -672,6 +767,7 @@ describe("BrowserPanel Unified Live Preview", () => {
   });
 
   it("blocks non-http(s) hrefs on Open in new tab and deduplicates console feed across events/stream", async () => {
+    loopbackState.value = false;
     const { subscribeBrowserEvents } = await import("@/lib/browser-client");
     let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
     vi.mocked(subscribeBrowserEvents).mockImplementation((onEvt) => {
@@ -818,6 +914,7 @@ describe("BrowserPanel Unified Live Preview", () => {
   });
 
   it("forwards Backspace/Delete with CDP virtual key codes without double-firing, supports IME composition, and serializes HTTP key input", async () => {
+    loopbackState.value = false;
     let resolveFirstFetch!: () => void;
     let firstKeyFetchPending = true;
     vi.stubGlobal(
@@ -945,7 +1042,7 @@ describe("BrowserPanel Unified Live Preview", () => {
     });
   });
 
-  it("renders crisp HiDPI frames onto canvas with high-quality smoothing and requests PNG upgrade on JPEG frames", async () => {
+  it("renders crisp HiDPI live JPEG frames onto canvas with high-quality smoothing", async () => {
     const drawImage = vi.fn();
     const ctxMock = {
       imageSmoothingEnabled: false,
@@ -1044,13 +1141,13 @@ describe("BrowserPanel Unified Live Preview", () => {
     expect(ctxMock.imageSmoothingEnabled).toBe(true);
     expect(ctxMock.imageSmoothingQuality).toBe("high");
     expect(ws.sent).toContain(JSON.stringify({ type: "ack", seq: 12 }));
-    expect(vi.mocked(fetch)).toHaveBeenCalledWith(
-      "/api/browser/stream?mode=info&upgrade=1",
-      expect.objectContaining({ credentials: "include", cache: "no-store" }),
-    );
+    // Live JPEG is the designed format now: no PNG-upgrade polling.
+    expect(
+      vi.mocked(fetch).mock.calls.some((c) => String(c[0]).includes("upgrade=1")),
+    ).toBe(false);
   });
 
-  it("caps PNG upgrade requests across interleaved PNG frames", async () => {
+  it("never polls for PNG upgrades across interleaved JPEG/PNG frames", async () => {
     class Socket {
       static OPEN = 1;
       static instances: Socket[] = [];
@@ -1130,7 +1227,7 @@ describe("BrowserPanel Unified Live Preview", () => {
       const upgrades = vi
         .mocked(fetch)
         .mock.calls.filter((c) => String(c[0]).includes("mode=info&upgrade=1"));
-      expect(upgrades).toHaveLength(3);
+      expect(upgrades).toHaveLength(0);
       await act(async () => {});
     } finally {
       vi.useRealTimers();
@@ -1320,6 +1417,7 @@ describe("BrowserPanel Unified Live Preview", () => {
   });
 
   it("paints lossless PNG HiDPI frames cleanly without upgrade polling and retries failed viewport syncs", async () => {
+    loopbackState.value = false;
     const drawImage = vi.fn();
     const ctxMock = {
       imageSmoothingEnabled: false,
@@ -1463,6 +1561,7 @@ describe("computeFittedViewportDimensions", () => {
 describe("AgentCursorOverlay & projectCursorToViewport", () => {
   afterEach(() => {
     cleanup();
+    loopbackState.value = true;
     vi.useRealTimers();
   });
 
@@ -1552,6 +1651,7 @@ describe("AgentCursorOverlay & projectCursorToViewport", () => {
   });
 
   it("streams cursor SSE events to AgentCursorOverlay without re-rendering BrowserPanel or refetching session", async () => {
+    loopbackState.value = false;
     const { subscribeBrowserEvents } = await import("@/lib/browser-client");
     let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
     vi.mocked(subscribeBrowserEvents).mockImplementation((onEvt) => {
@@ -1704,6 +1804,7 @@ describe("browser keyboard helpers", () => {
 describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
   afterEach(() => {
     cleanup();
+    loopbackState.value = true;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1754,6 +1855,7 @@ describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
   });
 
   it("disables canvas smoothing at 1:1 DPR, tracks drags outside viewport, and supports Ctrl+L / Ctrl+V / cursor_style / clipboard", async () => {
+    loopbackState.value = true;
     const origDpr = window.devicePixelRatio;
     Object.defineProperty(window, "devicePixelRatio", { value: 1.5, configurable: true });
 

@@ -48,6 +48,7 @@ export interface BrowserDownloadsPopoverProps {
   hasSession: boolean;
   isFetching?: boolean;
   onRefresh: () => void;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export function BrowserDownloadsPopover({
@@ -57,6 +58,7 @@ export function BrowserDownloadsPopover({
   hasSession,
   isFetching = false,
   onRefresh,
+  onOpenChange,
 }: BrowserDownloadsPopoverProps) {
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const [busyKey, setBusyKey] = React.useState<string | null>(null);
@@ -126,7 +128,7 @@ export function BrowserDownloadsPopover({
   const disabled = !hasSession && downloads.length === 0 && !downloadsDir;
 
   return (
-    <Popover>
+    <Popover onOpenChange={onOpenChange}>
       <PopoverTrigger asChild>
         <Button
           size="sm"

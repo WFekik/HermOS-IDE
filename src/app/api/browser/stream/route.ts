@@ -5,6 +5,7 @@ import { withErrorHandler, ok, apiError, unauthorized } from "@/app/api/_lib/hel
 import { getBrowserSession } from "@/lib/browser";
 import {
   ensureStreamPort,
+  getDesiredStreamFormat,
   subscribeBrowserStream,
   type BrowserStreamEvent,
 } from "@/lib/browser-stream";
@@ -33,17 +34,11 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
       return apiError("No active browser session.", 404);
     }
     try {
-      const upgrade = req.nextUrl.searchParams.get("upgrade") === "1";
-      const port = upgrade
-        ? await ensureStreamPort(sessionKey, { forceConfig: true })
-        : await ensureStreamPort(sessionKey);
-      const format =
-        (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() === "jpeg"
-          ? "jpeg"
-          : "png";
+      const port = await ensureStreamPort(sessionKey);
+      const format = getDesiredStreamFormat();
       return ok({
         port,
-        wsUrl: `ws://127.0.0.1:${port}/?pacing=ack&maxFps=0`,
+        wsUrl: `ws://127.0.0.1:${port}/?pacing=ack`,
         format,
       });
     } catch (e) {
@@ -70,6 +65,15 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
     start(controller) {
       const send = (evt: BrowserStreamEvent) => {
         try {
+          // Backpressure: drop live frames for a stalled SSE client instead
+          // of buffering multi-MB base64 payloads without bound.
+          if (
+            evt.type === "frame" &&
+            controller.desiredSize !== null &&
+            controller.desiredSize < -1_000_000
+          ) {
+            return;
+          }
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(evt)}\n\n`));
         } catch {
           /* stream closed */

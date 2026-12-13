@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   withRateLimit: vi.fn(),
   subscribeBrowserStream: vi.fn(),
   ensureStreamPort: vi.fn(),
+  getDesiredStreamFormat: vi.fn(() => "jpeg"),
   getBrowserSession: vi.fn(),
 }));
 
@@ -28,6 +29,7 @@ vi.mock("@/lib/browser", async (importOriginal) => {
 vi.mock("@/lib/browser-stream", () => ({
   subscribeBrowserStream: (...args: unknown[]) => mocks.subscribeBrowserStream(...args),
   ensureStreamPort: (...args: unknown[]) => mocks.ensureStreamPort(...args),
+  getDesiredStreamFormat: (...args: unknown[]) => mocks.getDesiredStreamFormat(...args),
 }));
 
 import { GET } from "./route";
@@ -72,7 +74,7 @@ describe("GET /api/browser/stream", () => {
     expect(unsub).toHaveBeenCalledTimes(1);
   });
 
-  it("returns direct loopback WebSocket info when mode=info for an active session and supports upgrade=1", async () => {
+  it("returns direct loopback WebSocket info when mode=info for an active session", async () => {
     mocks.getBrowserSession.mockReturnValue({ id: "s1" });
     mocks.ensureStreamPort.mockResolvedValue(49155);
 
@@ -81,16 +83,10 @@ describe("GET /api/browser/stream", () => {
     const body = await res.json();
     expect(body).toEqual({
       port: 49155,
-      wsUrl: "ws://127.0.0.1:49155/?pacing=ack&maxFps=0",
-      format: "png",
+      wsUrl: "ws://127.0.0.1:49155/?pacing=ack",
+      format: "jpeg",
     });
     expect(mocks.ensureStreamPort).toHaveBeenCalledWith("u1:tab-1");
-
-    const upgradeRes = await GET(
-      new NextRequest("http://127.0.0.1:3000/api/browser/stream?mode=info&upgrade=1&sessionKey=tab-1"),
-    );
-    expect(upgradeRes.status).toBe(200);
-    expect(mocks.ensureStreamPort).toHaveBeenCalledWith("u1:tab-1", { forceConfig: true });
   });
 
   it("returns 404 when mode=info is requested without an active session", async () => {

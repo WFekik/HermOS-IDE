@@ -1,9 +1,6 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 import {
   browserEvents,
   emitBrowserConsole,
@@ -84,7 +81,7 @@ interface RelayWsClient {
   socket: net.Socket;
   pacing: "ack" | "push";
   binaryFrames: boolean;
-  awaitingAckSeq: number | null;
+  inFlightAcks: Map<number, number>;
   pendingLatestFrame: Extract<BrowserStreamEvent, { type: "frame" }> | null;
   recvBuf: Buffer;
   closed: boolean;
@@ -98,9 +95,6 @@ interface CdpPendingCall {
 
 interface StreamEntry {
   key: string;
-  port: number | null;
-  ws: WebSocket | null;
-  cdpMode: boolean;
   cdpWs: WebSocket | null;
   cdpBrowserWs: WebSocket | null;
   cdpBrowserUrl: string | null;
@@ -126,6 +120,8 @@ interface StreamEntry {
   relayPort: number | null;
   relayClients: Set<RelayWsClient>;
   connecting: Promise<void> | null;
+  cdpConnecting: Promise<boolean> | null;
+  relayConnecting: Promise<number> | null;
   subscribers: Set<(evt: BrowserStreamEvent) => void>;
   latestFrame: Extract<BrowserStreamEvent, { type: "frame" }> | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -141,6 +137,9 @@ const RECONNECT_MAX_MS = 8_000;
 const MAX_RECONNECT_FAILURES = 6;
 const CDP_CALL_TIMEOUT_MS = 4_000;
 const RELAY_MAX_INBOUND_BYTES = 256 * 1024;
+/** Frames allowed in flight per ack-paced client: decode pipelines instead
+ * of stop-and-wait, while latest-frame-wins still bounds memory. */
+const RELAY_ACK_WINDOW = 2;
 const MAX_STREAM_WIDTH = 5760;
 const MAX_STREAM_HEIGHT = 4320;
 const SETTLED_CAPTURE_DELAY_MS = 95;
@@ -166,7 +165,7 @@ if (!g.__hermosBrowserStreamChangeHook) {
     }
     const key = getCleanSessionKey(payload.sessionKey);
     const entry = streams.get(key);
-    if (entry?.cdpMode) {
+    if (entry?.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
       void refreshCdpTargetOrScreencast(entry);
     }
   });
@@ -186,17 +185,12 @@ if (!g.__hermosBrowserStreamChangeHook) {
         };
         broadcast(entry, {
           type: "status",
-          streaming: Boolean(
-            (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) ||
-              (entry.ws && entry.ws.readyState === WebSocket.OPEN),
-          ),
+          streaming: Boolean(entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN),
           viewport: { width: payload.viewport.width, height: payload.viewport.height },
         });
       }
       if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
         void applyCdpViewportAndRestartScreencast(entry, payload.viewport);
-      } else if (isPngStreamPreferred()) {
-        void configureHighQualityScreencast(key, { force: true });
       }
     },
   );
@@ -207,9 +201,7 @@ function getOrCreateEntry(key: string): StreamEntry {
   if (!entry) {
     entry = {
       key,
-      port: null,
-      ws: null,
-      cdpMode: false,
+
       cdpWs: null,
       cdpBrowserWs: null,
       cdpBrowserUrl: null,
@@ -235,6 +227,8 @@ function getOrCreateEntry(key: string): StreamEntry {
       relayPort: null,
       relayClients: new Set(),
       connecting: null,
+      cdpConnecting: null,
+      relayConnecting: null,
       subscribers: new Set(),
       latestFrame: null,
       idleTimer: null,
@@ -248,153 +242,17 @@ function getOrCreateEntry(key: string): StreamEntry {
   return entry;
 }
 
-function parseStreamPort(raw: string): { enabled?: boolean; port?: number } {
-  const trimmed = raw.trim();
-  if (!trimmed) return {};
-  try {
-    const parsed = JSON.parse(trimmed) as {
-      enabled?: boolean;
-      port?: number;
-      data?: { enabled?: boolean; port?: number };
-    };
-    const obj = parsed.data ?? parsed;
-    const port =
-      typeof obj.port === "number" && Number.isInteger(obj.port) && obj.port > 0 && obj.port <= 65535
-        ? obj.port
-        : undefined;
-    return { enabled: obj.enabled, port };
-  } catch {
-    const m = /port["']?\s*[:=]\s*(\d{2,5})/i.exec(trimmed);
-    const port = m ? Number(m[1]) : undefined;
-    return {
-      port: port && port > 0 && port <= 65535 ? port : undefined,
-    };
-  }
-}
-
-const SCREENCAST_CONFIG_COOLDOWN_MS = 2000;
-const DAEMON_IPC_TIMEOUT_MS = 1500;
-const DAEMON_IPC_MAX_BYTES = 64 * 1024;
-
-interface ScreencastConfigEntry {
-  lastAttemptAt: number;
-  lastSuccessAt: number;
-  inFlight?: Promise<boolean>;
-}
-
-const screencastConfigState = new Map<string, ScreencastConfigEntry>();
-
-/** Resolves the daemon IPC socket directory matching agent-browser's lookup order. */
-export function getBrowserSocketDir(): string {
-  const explicit = process.env.AGENT_BROWSER_SOCKET_DIR?.trim();
-  if (explicit) return explicit;
-  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
-  if (xdg) return path.join(xdg, "agent-browser");
-  return path.join(os.homedir(), ".agent-browser");
-}
-
-function isSafeSocketKey(key: string): boolean {
-  return Boolean(key) && key !== "." && key !== ".." && !key.includes("..") && !/[\\/\0]/.test(key);
-}
-
-function resolveCliSocketKey(sessionKey: string): string {
-  return getCleanSessionKey(sessionKey).replace(/[^a-zA-Z0-9_-]/g, "_");
-}
-
-interface DaemonCommandResponse {
-  id?: string;
-  success?: boolean;
-  error?: string;
-  data?: unknown;
-}
-
 /**
- * Sends a single newline-delimited IPC JSON command to an active agent-browser daemon.
- * Returns null if no daemon socket/port file exists or the daemon does not respond.
+ * Live screencast format. JPEG by default: motion frames are 5-10x smaller
+ * than lossless PNG and encode/decode far faster, which is what makes
+ * scrolling smooth; a lossless PNG still lands via settled-screenshot
+ * capture once motion stops. Set AGENT_BROWSER_STREAM_FORMAT=png to opt
+ * back into lossless live frames.
  */
-async function sendDaemonCommand(
-  sessionKey: string,
-  command: Record<string, unknown>,
-): Promise<DaemonCommandResponse | null> {
-  if (!isSafeSocketKey(sessionKey)) return null;
-  const cliKey = resolveCliSocketKey(sessionKey);
-  const socketDir = getBrowserSocketDir();
-  const sockPath = path.join(socketDir, `${cliKey}.sock`);
-  const portPath = path.join(socketDir, `${cliKey}.port`);
-
-  let target: { path: string } | { host: string; port: number } | null = null;
-  if (process.platform !== "win32" && fs.existsSync(sockPath)) {
-    target = { path: sockPath };
-  } else {
-    try {
-      const rawPort = (await fs.promises.readFile(portPath, "utf8")).trim();
-      const port = Number(rawPort);
-      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
-        target = { host: "127.0.0.1", port };
-      }
-    } catch {
-      return null;
-    }
-  }
-  if (!target) return null;
-
-  return new Promise<DaemonCommandResponse | null>((resolve) => {
-    let settled = false;
-    let buffer = "";
-    const finish = (val: DaemonCommandResponse | null) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(val);
-    };
-
-    const socket = net.createConnection(target);
-    socket.setTimeout(DAEMON_IPC_TIMEOUT_MS);
-    socket.once("connect", () => {
-      const id = `sc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      socket.write(`${JSON.stringify({ id, ...command })}\n`);
-    });
-    socket.on("data", (chunk: Buffer | string) => {
-      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      if (buffer.length > DAEMON_IPC_MAX_BYTES) {
-        finish(null);
-        return;
-      }
-      const newlineIdx = buffer.indexOf("\n");
-      if (newlineIdx === -1) return;
-      const line = buffer.slice(0, newlineIdx).trim();
-      if (!line) return;
-      try {
-        finish(JSON.parse(line) as DaemonCommandResponse);
-      } catch {
-        finish(null);
-      }
-    });
-    socket.once("timeout", () => finish(null));
-    socket.once("error", () => finish(null));
-    socket.once("end", () => {
-      const trimmed = buffer.trim();
-      if (!trimmed) {
-        finish(null);
-        return;
-      }
-      try {
-        finish(JSON.parse(trimmed) as DaemonCommandResponse);
-      } catch {
-        finish(null);
-      }
-    });
-  });
-}
-
-function isPngStreamPreferred(): boolean {
-  return (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() !== "jpeg";
-}
-
 export function getDesiredStreamFormat(): "png" | "jpeg" {
-  return (process.env.AGENT_BROWSER_STREAM_FORMAT || "png").trim().toLowerCase() === "jpeg"
-    ? "jpeg"
-    : "png";
+  return (process.env.AGENT_BROWSER_STREAM_FORMAT || "jpeg").trim().toLowerCase() === "png"
+    ? "png"
+    : "jpeg";
 }
 
 function getDesiredStreamConfig(): {
@@ -415,68 +273,11 @@ function getDesiredStreamConfig(): {
   if (format === "jpeg") {
     const quality = Math.max(
       1,
-      Math.min(100, Math.round(Number(process.env.AGENT_BROWSER_STREAM_QUALITY) || 100)),
+      Math.min(100, Math.round(Number(process.env.AGENT_BROWSER_STREAM_QUALITY) || 85)),
     );
     return { format, maxWidth, maxHeight, quality };
   }
   return { format, maxWidth, maxHeight };
-}
-
-/**
- * Reconfigures the live CDP screencast on the running daemon (defaults to lossless PNG
- * at full viewport/HiDPI bounds) so text and UI edges avoid JPEG 4:2:0 chroma noise.
- */
-export async function configureHighQualityScreencast(
-  sessionKey: string,
-  options?: { force?: boolean },
-): Promise<boolean> {
-  if (!isSafeSocketKey(sessionKey)) return false;
-  const cliKey = resolveCliSocketKey(sessionKey);
-  const existing = screencastConfigState.get(cliKey);
-  if (existing?.inFlight) return existing.inFlight;
-  if (
-    !options?.force &&
-    existing &&
-    existing.lastSuccessAt > 0 &&
-    Date.now() - existing.lastSuccessAt < SCREENCAST_CONFIG_COOLDOWN_MS
-  ) {
-    return false;
-  }
-
-  const run = (async (): Promise<boolean> => {
-    const cfg = getDesiredStreamConfig();
-    const startCmd: Record<string, unknown> = {
-      action: "screencast_start",
-      format: cfg.format,
-      maxWidth: cfg.maxWidth,
-      maxHeight: cfg.maxHeight,
-      everyNthFrame: 1,
-    };
-    if (cfg.quality !== undefined) {
-      startCmd.quality = cfg.quality;
-    }
-
-    let res = await sendDaemonCommand(sessionKey, startCmd);
-    if (res && res.success === false && typeof res.error === "string" && /already active/i.test(res.error)) {
-      await sendDaemonCommand(sessionKey, { action: "screencast_stop" });
-      res = await sendDaemonCommand(sessionKey, startCmd);
-    }
-
-    const ok = Boolean(res?.success);
-    const now = Date.now();
-    screencastConfigState.set(cliKey, {
-      lastAttemptAt: now,
-      lastSuccessAt: ok ? now : existing?.lastSuccessAt ?? 0,
-    });
-    return ok;
-  })();
-
-  screencastConfigState.set(cliKey, {
-    lastAttemptAt: Date.now(),
-    lastSuccessAt: existing?.lastSuccessAt ?? 0,
-    inFlight: run,
-  });
-  return run;
 }
 
 function isLoopbackHostString(host: string): boolean {
@@ -583,11 +384,16 @@ function sendToRelayClient(
 ): void {
   if (client.closed || client.socket.destroyed) return;
   if (evt.type === "frame" && client.pacing === "ack") {
-    if (client.awaitingAckSeq !== null) {
+    // Expire lost acks so a dropped frame can never freeze the relay.
+    const now = Date.now();
+    for (const [s, at] of client.inFlightAcks) {
+      if (now - at > 2000) client.inFlightAcks.delete(s);
+    }
+    if (client.inFlightAcks.size >= RELAY_ACK_WINDOW) {
       client.pendingLatestFrame = evt;
       return;
     }
-    client.awaitingAckSeq = evt.seq;
+    client.inFlightAcks.set(evt.seq, now);
   }
   try {
     if (evt.type === "frame" && client.binaryFrames) {
@@ -610,7 +416,13 @@ function scheduleIdleCloseIfUnused(entry: StreamEntry): void {
   if (entry.subscribers.size === 0 && entry.relayClients.size === 0 && !entry.idleTimer) {
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
-      if (entry.subscribers.size === 0 && entry.relayClients.size === 0) {
+      // Identity check: a timer armed on a replaced entry must not tear
+      // down its live successor under the same key.
+      if (
+        streams.get(entry.key) === entry &&
+        entry.subscribers.size === 0 &&
+        entry.relayClients.size === 0
+      ) {
         closeBrowserStream(entry.key);
       }
     }, STREAM_IDLE_CLOSE_MS);
@@ -695,18 +507,13 @@ function processRelaySocketFrames(entry: StreamEntry, client: RelayWsClient): vo
         continue;
       }
       if (msg.type === "ack") {
-        if (
-          typeof msg.seq === "number" &&
-          client.awaitingAckSeq !== null &&
-          msg.seq !== client.awaitingAckSeq
-        ) {
-          continue;
-        }
-        client.awaitingAckSeq = null;
-        const nextFrame = client.pendingLatestFrame;
-        client.pendingLatestFrame = null;
-        if (nextFrame) {
-          sendToRelayClient(client, nextFrame);
+        if (typeof msg.seq === "number") client.inFlightAcks.delete(msg.seq);
+        if (client.inFlightAcks.size < RELAY_ACK_WINDOW) {
+          const nextFrame = client.pendingLatestFrame;
+          client.pendingLatestFrame = null;
+          if (nextFrame) {
+            sendToRelayClient(client, nextFrame);
+          }
         }
       } else if (msg.type === "config") {
         if (typeof msg.binaryFrames === "boolean") {
@@ -715,7 +522,7 @@ function processRelaySocketFrames(entry: StreamEntry, client: RelayWsClient): vo
         if (msg.pacing === "push" || msg.pacing === "ack") {
           client.pacing = msg.pacing;
           if (client.pacing === "push") {
-            client.awaitingAckSeq = null;
+            client.inFlightAcks.clear();
             const nextFrame = client.pendingLatestFrame;
             client.pendingLatestFrame = null;
             if (nextFrame) sendToRelayClient(client, nextFrame);
@@ -783,25 +590,19 @@ function enqueueRelayClientInput(entry: StreamEntry, payload: BrowserInputPayloa
 }
 
 async function dispatchRelayClientInput(entry: StreamEntry, payload: BrowserInputPayload): Promise<void> {
+  if (!(entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN)) {
+    await connectEntry(entry).catch(() => {});
+  }
   if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) {
     try {
       await dispatchCdpInput(entry, payload);
-      return;
     } catch {
-      /* fall through to legacy WS if CDP closed */
+      /* Attempted over CDP: never re-execute via CLI (double-insert hazard). */
     }
+    return;
   }
   if (payload.type === "insert_text") {
     await runBrowserCli(["keyboard", "inserttext", payload.text], entry.key).catch(() => {});
-    return;
-  }
-  if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
-    const out = payload.type === "input_keyboard" ? normalizeKeyboardInput(payload) : payload;
-    try {
-      entry.ws.send(JSON.stringify(out));
-    } catch {
-      /* ignore */
-    }
   }
 }
 
@@ -809,6 +610,14 @@ async function ensureRelayServer(entry: StreamEntry): Promise<number> {
   if (entry.relayServer && entry.relayPort) {
     return entry.relayPort;
   }
+  if (entry.relayConnecting) return entry.relayConnecting;
+  entry.relayConnecting = ensureRelayServerOnce(entry).finally(() => {
+    entry.relayConnecting = null;
+  });
+  return entry.relayConnecting;
+}
+
+async function ensureRelayServerOnce(entry: StreamEntry): Promise<number> {
 
   const server = http.createServer((_req, res) => {
     res.writeHead(426, { "Content-Type": "text/plain" });
@@ -845,7 +654,7 @@ async function ensureRelayServer(entry: StreamEntry): Promise<number> {
       socket: netSock,
       pacing,
       binaryFrames,
-      awaitingAckSeq: null,
+      inFlightAcks: new Map<number, number>(),
       pendingLatestFrame: null,
       recvBuf: head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0),
       closed: false,
@@ -870,7 +679,7 @@ async function ensureRelayServer(entry: StreamEntry): Promise<number> {
     sendToRelayClient(client, {
       type: "status",
       streaming: Boolean(entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN),
-      engine: "cdp-png",
+      engine: "cdp",
     });
     if (entry.latestFrame) {
       sendToRelayClient(client, entry.latestFrame);
@@ -1028,8 +837,13 @@ async function resolveLoopbackCdpTargets(
         item.webSocketDebuggerUrl.startsWith("ws") &&
         !isIgnoredInternalTargetUrl(item.url),
     );
-    const expectedUrl = normalizeComparableUrl(getBrowserSession(sessionKey)?.url);
+    const sessionUrl = getBrowserSession(sessionKey)?.url;
+    const expectedUrl = normalizeComparableUrl(sessionUrl);
+    // Exact URL first (query/hash distinguish same-path tabs), then the
+    // path-only comparison (SPA navigations move query/hash freely), then
+    // any real page.
     const preferred =
+      (sessionUrl ? pages.find((p) => p.url === sessionUrl) : undefined) ??
       (expectedUrl
         ? pages.find((p) => normalizeComparableUrl(p.url) === expectedUrl)
         : undefined) ??
@@ -1214,7 +1028,7 @@ async function applyCdpViewportAndRestartScreencast(
 }
 
 async function refreshCdpTargetOrScreencast(entry: StreamEntry): Promise<void> {
-  if (!entry.cdpMode) return;
+  if (!entry.cdpWs) return;
   const pageWsUrl = await resolveLoopbackCdpPageTarget(entry.key);
   if (pageWsUrl && pageWsUrl !== entry.cdpTargetUrl) {
     closeCdpSocket(entry);
@@ -1515,6 +1329,15 @@ function ensureBrowserTargetWatcher(entry: StreamEntry, browserWsUrl: string): v
 
 async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<boolean> {
   if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) return true;
+  if (entry.cdpConnecting) return entry.cdpConnecting;
+  entry.cdpConnecting = connectCdpOnce(entry, preResolvedUrl).finally(() => {
+    entry.cdpConnecting = null;
+  });
+  return entry.cdpConnecting;
+}
+
+async function connectCdpOnce(entry: StreamEntry, preResolvedUrl?: string): Promise<boolean> {
+  if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) return true;
   if (typeof WebSocket === "undefined") return false;
   let pageWsUrl = preResolvedUrl ?? null;
   let browserWsUrl = entry.cdpBrowserUrl;
@@ -1551,8 +1374,17 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
 
     ws.addEventListener("open", () => {
       clearTimeout(openTimeout);
-      closeSocket(entry);
-      entry.cdpMode = true;
+      if (streams.get(entry.key) !== entry) {
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
+        settled = true;
+        reject(new Error("Browser stream entry was closed while connecting."));
+        return;
+      }
+      if (entry.cdpWs && entry.cdpWs !== ws) closeCdpSocket(entry);
       entry.cdpWs = ws;
       entry.cdpTargetUrl = pageWsUrl;
       entry.cdpTargetId = targetId ?? extractTargetIdFromWsUrl(pageWsUrl);
@@ -1576,15 +1408,23 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
           mobile: false,
           scale: 1,
         }).catch(() => {});
-        await startCdpScreencast(entry).catch(() => {});
+        const screencastStarted = await startCdpScreencast(entry)
+          .then(() => true)
+          .catch(() => false);
+        if (!screencastStarted) {
+          broadcast(entry, { type: "error", message: "Failed to start browser screencast." });
+        }
         scheduleSettledScreenshot(entry, 35);
       })();
-      broadcast(entry, { type: "status", streaming: true, engine: "cdp-png" });
+      broadcast(entry, { type: "status", streaming: true, engine: "cdp" });
       resolve();
     });
 
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data !== "string") return;
+      // A superseded socket must never broadcast or ack on behalf of the
+      // current one (stale frames would interleave with live ones).
+      if (entry.cdpWs !== ws) return;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(ev.data) as Record<string, unknown>;
@@ -1768,49 +1608,16 @@ async function connectCdp(entry: StreamEntry, preResolvedUrl?: string): Promise<
   return true;
 }
 
-export async function ensureStreamPort(
-  sessionKey: string,
-  options?: { forceConfig?: boolean },
-): Promise<number> {
+export async function ensureStreamPort(sessionKey: string): Promise<number> {
   const key = getCleanSessionKey(sessionKey);
   const entry = getOrCreateEntry(key);
-  const cdpReady = await connectCdp(entry).catch(() => false);
-  if (cdpReady) {
-    if (options?.forceConfig) {
-      await startCdpScreencast(entry).catch(() => {});
-    }
-    return ensureRelayServer(entry);
+  // Single-flight via connectEntry: concurrent info/subscribe calls share
+  // one connection attempt instead of racing orphan sockets.
+  await connectEntry(entry).catch(() => {});
+  if (!entry.cdpWs || entry.cdpWs.readyState !== WebSocket.OPEN) {
+    throw new Error("Browser CDP endpoint is unavailable.");
   }
-
-  const force = Boolean(options?.forceConfig);
-  const statusRes = await runBrowserCli(["stream", "status", "--json"], key);
-  if (statusRes.ok) {
-    const info = parseStreamPort(statusRes.stdout);
-    if (info.enabled !== false && info.port) {
-      await configureHighQualityScreencast(key, { force }).catch(() => false);
-      return info.port;
-    }
-  }
-
-  const enableRes = await runBrowserCli(["stream", "enable"], key);
-  if (enableRes.ok) {
-    const info = parseStreamPort(enableRes.stdout);
-    if (info.port) {
-      await configureHighQualityScreencast(key, { force }).catch(() => false);
-      return info.port;
-    }
-  }
-
-  const recheck = await runBrowserCli(["stream", "status", "--json"], key);
-  if (recheck.ok) {
-    const info = parseStreamPort(recheck.stdout);
-    if (info.port) {
-      await configureHighQualityScreencast(key, { force }).catch(() => false);
-      return info.port;
-    }
-  }
-
-  throw new Error(enableRes.error || statusRes.error || "Failed to enable browser live stream.");
+  return ensureRelayServer(entry);
 }
 
 function broadcast(entry: StreamEntry, evt: BrowserStreamEvent): void {
@@ -1824,7 +1631,12 @@ function broadcast(entry: StreamEntry, evt: BrowserStreamEvent): void {
   let cachedBinaryFrame: Buffer | undefined;
   if (evt.type === "frame") {
     for (const client of entry.relayClients) {
-      if (client.binaryFrames && client.awaitingAckSeq === null && !client.closed && !client.socket.destroyed) {
+      if (
+        client.binaryFrames &&
+        client.inFlightAcks.size < RELAY_ACK_WINDOW &&
+        !client.closed &&
+        !client.socket.destroyed
+      ) {
         cachedBinaryFrame = encodeWsBinaryFrame(encodeBinaryFramePacket(evt));
         break;
       }
@@ -1858,20 +1670,8 @@ function scheduleUrlSync(entry: StreamEntry, urlHint?: string): void {
   }, 120);
 }
 
-function closeSocket(entry: StreamEntry): void {
-  if (entry.ws) {
-    try {
-      entry.ws.close();
-    } catch {
-      /* ignore */
-    }
-    entry.ws = null;
-  }
-}
-
 async function connectEntry(entry: StreamEntry): Promise<void> {
   if (entry.cdpWs && entry.cdpWs.readyState === WebSocket.OPEN) return;
-  if (entry.ws && entry.ws.readyState === WebSocket.OPEN) return;
   if (entry.connecting) return entry.connecting;
 
   entry.connecting = (async () => {
@@ -1883,134 +1683,9 @@ async function connectEntry(entry: StreamEntry): Promise<void> {
     }
 
     const cdpOk = await connectCdp(entry).catch(() => false);
-    if (cdpOk) {
-      return;
+    if (!cdpOk) {
+      throw new Error("Failed to connect to browser via CDP.");
     }
-
-    const port = await ensureStreamPort(entry.key);
-    if (streams.get(entry.key) !== entry || !getBrowserSession(entry.key)) {
-      return;
-    }
-    entry.port = port;
-    closeSocket(entry);
-
-    await new Promise<void>((resolve, reject) => {
-      const wsUrl = `ws://127.0.0.1:${port}/?pacing=ack&maxFps=0`;
-      const ws = new WebSocket(wsUrl);
-      let settled = false;
-
-      const openTimeout = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try { ws.close(); } catch {}
-          reject(new Error("Timed out connecting to browser stream server."));
-        }
-      }, 8_000);
-
-      ws.addEventListener("open", () => {
-        clearTimeout(openTimeout);
-        closeCdpSocket(entry);
-        entry.cdpMode = false;
-        entry.ws = ws;
-        entry.backoffMs = RECONNECT_BASE_MS;
-        entry.reconnectFailures = 0;
-        settled = true;
-        broadcast(entry, { type: "status", streaming: true });
-        resolve();
-      });
-
-      ws.addEventListener("message", (ev) => {
-        if (typeof ev.data !== "string") return;
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(ev.data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        const type = msg.type;
-        if (type === "frame" && typeof msg.data === "string" && typeof msg.seq === "number") {
-          try {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: "ack", seq: msg.seq }));
-            }
-          } catch {
-            /* ignore ack send error */
-          }
-          const frameEvt: Extract<BrowserStreamEvent, { type: "frame" }> = {
-            type: "frame",
-            seq: msg.seq,
-            data: msg.data,
-            metadata: (msg.metadata as BrowserFrameMetadata) ?? {
-              deviceWidth: 1280,
-              deviceHeight: 720,
-            },
-          };
-          entry.latestFrame = frameEvt;
-          entry.lastLiveFrameAt = Date.now();
-          broadcast(entry, frameEvt);
-        } else if (type === "url" && typeof msg.url === "string") {
-          broadcast(entry, { type: "url", url: msg.url });
-          scheduleUrlSync(entry);
-        } else if (type === "console") {
-          emitBrowserConsole(entry.key, msg);
-          broadcast(entry, { type: "console", entry: msg });
-        } else if (type === "tabs" && Array.isArray(msg.tabs)) {
-          broadcast(entry, { type: "tabs", tabs: msg.tabs });
-        } else if (type === "status") {
-          broadcast(entry, {
-            type: "status",
-            streaming: Boolean(msg.screencasting ?? true),
-            engine: typeof msg.engine === "string" ? msg.engine : undefined,
-          });
-        }
-      });
-
-      ws.addEventListener("close", () => {
-        clearTimeout(openTimeout);
-        if (entry.ws !== ws) {
-          if (!settled) {
-            settled = true;
-            reject(new Error("Browser stream WebSocket was superseded before opening."));
-          }
-          return;
-        }
-        entry.ws = null;
-        if (!settled) {
-          settled = true;
-          reject(new Error("Browser stream WebSocket closed before opening."));
-          return;
-        }
-        broadcast(entry, { type: "status", streaming: false });
-        if ((entry.subscribers.size > 0 || entry.relayClients.size > 0) && getBrowserSession(entry.key) && !entry.reconnectTimer) {
-          if (entry.reconnectFailures >= MAX_RECONNECT_FAILURES) {
-            broadcast(entry, { type: "error", message: "Live browser stream is unavailable." });
-            return;
-          }
-          entry.reconnectFailures += 1;
-          const delay = entry.backoffMs;
-          entry.backoffMs = Math.min(entry.backoffMs * 2, RECONNECT_MAX_MS);
-          entry.reconnectTimer = setTimeout(() => {
-            entry.reconnectTimer = null;
-            if ((entry.subscribers.size > 0 || entry.relayClients.size > 0) && getBrowserSession(entry.key)) {
-              void connectEntry(entry).catch((e) => {
-                broadcast(entry, {
-                  type: "error",
-                  message: e instanceof Error ? e.message : "Stream reconnect failed.",
-                });
-              });
-            }
-          }, delay);
-        }
-      });
-
-      ws.addEventListener("error", () => {
-        if (!settled) {
-          clearTimeout(openTimeout);
-          settled = true;
-          reject(new Error("Browser stream WebSocket error."));
-        }
-      });
-    });
   })().finally(() => {
     entry.connecting = null;
   });
@@ -2044,13 +1719,27 @@ export function subscribeBrowserStream(
     }
   }
 
-  void connectEntry(entry).catch((e) => {
-    if (!entry.subscribers.has(listener)) return;
-    listener({
-      type: "error",
-      message: e instanceof Error ? e.message : "Failed to connect live browser stream.",
+  const attemptConnect = () => {
+    void connectEntry(entry).catch((e) => {
+      if (!entry.subscribers.has(listener)) return;
+      if (entry.reconnectFailures < MAX_RECONNECT_FAILURES && getBrowserSession(entry.key)) {
+        entry.reconnectFailures += 1;
+        const delay = entry.backoffMs;
+        entry.backoffMs = Math.min(entry.backoffMs * 2, RECONNECT_MAX_MS);
+        entry.reconnectTimer = setTimeout(() => {
+          entry.reconnectTimer = null;
+          attemptConnect();
+        }, delay);
+        entry.reconnectTimer.unref?.();
+        return;
+      }
+      listener({
+        type: "error",
+        message: e instanceof Error ? e.message : "Failed to connect live browser stream.",
+      });
     });
-  });
+  };
+  attemptConnect();
 
   return () => {
     entry.subscribers.delete(listener);
@@ -2291,8 +1980,12 @@ export async function sendBrowserInput(
       try {
         await dispatchCdpInput(entry, payload);
         return { ok: true };
-      } catch {
-        /* fall back to CLI below */
+      } catch (e) {
+        // Attempted over CDP and may have executed: never re-insert via CLI.
+        return {
+          ok: false,
+          error: e instanceof Error ? e.message : "Failed to insert text.",
+        };
       }
     }
     const r = await runBrowserCli(["keyboard", "inserttext", payload.text], key);
@@ -2324,19 +2017,7 @@ export async function sendBrowserInput(
     }
   }
 
-  if (!entry.ws || entry.ws.readyState !== WebSocket.OPEN) {
-    return { ok: false, error: "Browser stream socket is not open." };
-  }
-
-  try {
-    entry.ws.send(JSON.stringify(outboundPayload));
-    return { ok: true };
-  } catch (e) {
-    return {
-      ok: false,
-      error: e instanceof Error ? e.message : "Failed to dispatch browser input.",
-    };
-  }
+  return { ok: false, error: "Browser CDP socket is not open." };
 }
 
 export function closeBrowserStream(sessionKey: string): void {
@@ -2348,7 +2029,6 @@ export function closeBrowserStream(sessionKey: string): void {
   if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
   closeCdpSocket(entry);
   closeCdpBrowserSocket(entry);
-  closeSocket(entry);
   for (const client of [...entry.relayClients]) {
     client.closed = true;
     try {
@@ -2367,7 +2047,6 @@ export function closeBrowserStream(sessionKey: string): void {
     entry.relayServer = null;
     entry.relayPort = null;
   }
-  entry.cdpMode = false;
   entry.subscribers.clear();
   entry.latestFrame = null;
   streams.delete(key);
