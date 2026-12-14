@@ -856,7 +856,8 @@ export const spawnSubagentSchema = z.object({
   task: z.string().trim().min(1).max(32_000),
   systemPrompt: z.string().trim().max(16_000).optional(),
   allowedTools: z.array(z.string()).optional(),
-  maxIterations: z.number().int().min(1).max(100_000).optional(),
+  // NOTE: no maxIterations knob for the model — step caps are operator
+  // config (env/UI), never per-spawn model choices (models invent tiny caps).
 });
 export const getSubagentSchema = z.object({
   id: z.string().trim().min(1).max(120),

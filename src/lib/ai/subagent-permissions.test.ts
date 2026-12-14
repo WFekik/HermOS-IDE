@@ -55,6 +55,19 @@ describe("resolveSubagentToolPermission", () => {
       Object.keys(spawnSubagentSchema.shape),
     ).not.toContain("permissionMode");
   });
+
+  it("gives the model no say in the subagent's iteration cap", () => {
+    // Step caps are operator config (env/UI), never per-spawn model choices:
+    // models invent tiny caps (e.g. 5) that truncate workers mid-task.
+    const parsed = spawnSubagentSchema.safeParse({
+      name: "worker",
+      task: "run tests",
+      maxIterations: 5,
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && "maxIterations" in parsed.data).toBe(false);
+    expect(Object.keys(spawnSubagentSchema.shape)).not.toContain("maxIterations");
+  });
 });
 
 describe("resolveSubagentAllowedTools", () => {
