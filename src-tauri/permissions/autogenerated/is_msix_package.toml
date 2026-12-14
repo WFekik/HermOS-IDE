@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-is-msix-package"
+description = "Enables the is_msix_package command without any pre-configured scope."
+commands.allow = ["is_msix_package"]
+
+[[permission]]
+identifier = "deny-is-msix-package"
+description = "Denies the is_msix_package command without any pre-configured scope."
+commands.deny = ["is_msix_package"]

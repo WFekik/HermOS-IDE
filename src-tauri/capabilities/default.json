@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "enables the default permissions",
-  "webviews": [
+  "windows": [
     "main"
   ],
   "permissions": [
@@ -18,7 +18,21 @@
     "core:window:allow-unmaximize",
     "core:window:allow-is-maximized",
     "core:window:allow-start-resize-dragging",
-    "updater:default"
+    "updater:default",
+    "allow-pick-folder",
+    "allow-reveal-in-file-manager",
+    "allow-open-external-url",
+    "allow-is-msix-package",
+    "allow-start-msstore-update",
+    "allow-get-backend-url",
+    "allow-stop-node-sidecar",
+    "allow-check-install-locks",
+    "allow-browser-native-capabilities",
+    "allow-browser-webview-create",
+    "allow-browser-webview-set-bounds",
+    "allow-browser-webview-navigate",
+    "allow-browser-webview-focus",
+    "allow-browser-webview-close"
   ],
   "remote": {
     "urls": [

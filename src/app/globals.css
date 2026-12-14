@@ -416,3 +416,17 @@ body[data-resizing="true"] [class*="backdrop-blur"],
   content-visibility: auto;
   contain-intrinsic-size: auto 20px;
 }
+
+/*
+ * Native browser pane: the child HWND sits above the DOM and DOM overlays
+ * reach it only through exact window-region holes. Radix entry motion would
+ * scale/fade the overlay inside a hole already cut at its final rect — the
+ * page edge shows through as a frame and the overlay reads as delayed. While
+ * a pane is live, floating layers snap to their open geometry. Scoped to
+ * content roots so spinners inside overlays keep animating.
+ */
+html[data-native-pane] [data-radix-popper-content-wrapper] > *,
+html[data-native-pane] [role="dialog"][data-state],
+html[data-native-pane] [role="alertdialog"][data-state] {
+  animation: none !important;
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-webview-close"
+description = "Enables the browser_webview_close command without any pre-configured scope."
+commands.allow = ["browser_webview_close"]
+
+[[permission]]
+identifier = "deny-browser-webview-close"
+description = "Denies the browser_webview_close command without any pre-configured scope."
+commands.deny = ["browser_webview_close"]

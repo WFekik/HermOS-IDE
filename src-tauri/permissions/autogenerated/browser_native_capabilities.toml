@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-native-capabilities"
+description = "Enables the browser_native_capabilities command without any pre-configured scope."
+commands.allow = ["browser_native_capabilities"]
+
+[[permission]]
+identifier = "deny-browser-native-capabilities"
+description = "Denies the browser_native_capabilities command without any pre-configured scope."
+commands.deny = ["browser_native_capabilities"]

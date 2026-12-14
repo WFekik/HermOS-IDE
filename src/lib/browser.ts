@@ -165,6 +165,18 @@ const nativePinnedKeys: Set<string> =
     return set;
   })();
 
+/** In-flight pane binds: an open must never decide it is sessionless first. */
+const nativeBindGates = new Map<string, Promise<void>>();
+
+async function waitForNativeBind(key: string): Promise<void> {
+  for (;;) {
+    const gate = nativeBindGates.get(key);
+    if (!gate) return;
+    await gate;
+    if (nativeBindGates.get(key) === gate) return;
+  }
+}
+
 export function parseNativeCdpPort(raw: string | undefined): number | null {
   if (!raw || !/^\d+$/.test(raw.trim())) return null;
   const n = Number(raw);
@@ -816,13 +828,20 @@ function pruneStaleSessions(): void {
   if (sessions.size === 0) return;
   let closes = 0;
   const evict = (key: string) => {
+    const binding = nativeBindings.get(key);
     sessions.delete(key);
     clearNativeBinding(key);
     clearSessionCursorState(key);
     emitSessionChange(key, null);
     if (closes < MAX_CLOSES_PER_PRUNE) {
       closes++;
-      void runCli(["close"], key);
+      if (binding) {
+        void runCliOnce(["close"], key, {
+          cliSession: nativeCliSessionName(key, binding),
+        }).catch(() => {});
+      } else {
+        void runCli(["close"], key);
+      }
     }
   };
   if (sessions.size > MAX_SESSIONS) {
@@ -844,6 +863,15 @@ export function getCleanSessionKey(sessionKey = "default"): string {
 /** Map a scoped session key to the safe filename/CLI session token used by agent-browser. */
 export function toCliSessionName(sessionKey = "default"): string {
   return getCleanSessionKey(sessionKey).replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+/**
+ * CLI session name for a native pane binding. Scoping by CDP target keeps the
+ * daemon that drives a pane from ever reusing state attached to another pane
+ * or to an owned Chromium under the same logical session key.
+ */
+function nativeCliSessionName(sessionKey: string, binding: NativeBinding): string {
+  return `${toCliSessionName(sessionKey)}-n-${binding.targetId.slice(0, 8)}`;
 }
 
 /**
@@ -1494,20 +1522,21 @@ async function runCli(
     // bot-protected sites detect and serve blank shells to.
     const cleanKey = getCleanSessionKey(sessionKey);
     const binding = nativeBindings.get(cleanKey);
-    if (binding && !nativePinnedKeys.has(cleanKey)) {
-      const pinned = await ensureNativePinned(cleanKey);
-      if (!pinned.ok) {
-        clearNativeBindingIf(cleanKey, binding);
-        await runCliOnce(["close"], cleanKey).catch(() => {});
-      }
-    } else if (
-      binding &&
-      nativePinnedKeys.has(cleanKey) &&
-      Date.now() - binding.verifiedAt > 30_000
-    ) {
-      if (!(await verifyNativeTargetAlive(cleanKey))) {
-        clearNativeBindingIf(cleanKey, binding);
-        await runCliOnce(["close"], cleanKey).catch(() => {});
+    if (binding) {
+      if (!nativePinnedKeys.has(cleanKey)) {
+        const pinned = await ensureNativePinned(cleanKey);
+        if (!pinned.ok) {
+          // Never fall through to an unpinned command. On a shared WebView2
+          // endpoint an unpinned session adopts the active tab (often the
+          // app shell) and later navigates it away from the IDE.
+          clearNativeBindingIf(cleanKey, binding);
+          return { ok: false, stdout: "", stderr: "", error: pinned.error };
+        }
+      } else if (Date.now() - binding.verifiedAt > 30_000) {
+        if (!(await verifyNativeTargetAlive(cleanKey))) {
+          clearNativeBindingIf(cleanKey, binding);
+          return { ok: false, stdout: "", stderr: "", error: "Native browser tab is gone." };
+        }
       }
     }
     return runCliOnce(args, sessionKey, opts);
@@ -1517,11 +1546,13 @@ async function runCli(
 async function runCliOnce(
   args: string[],
   sessionKey = "default",
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; cliSession?: string; pinTab?: boolean },
 ): Promise<RunResult> {
   const effectiveTimeoutMs = opts?.timeoutMs ?? TIMEOUT_MS;
   const cleanKey = getCleanSessionKey(sessionKey);
-  const safeKey = toCliSessionName(cleanKey);
+  const binding = nativeBindings.get(cleanKey);
+  const safeKey =
+    opts?.cliSession ?? (binding ? nativeCliSessionName(cleanKey, binding) : toCliSessionName(cleanKey));
   const launchDpr = dprBySession.get(cleanKey) ?? 2;
   const { cmd, prefixArgs } = findAgentBrowserCommand();
   let profileArgs: string[] = [];
@@ -1540,12 +1571,12 @@ async function runCliOnce(
   // Native-attached sessions drive the WebView2 page the user sees: attach
   // to the shared CDP port instead of launching an owned Chromium (no
   // --profile; `--pin-tab` once the daemon is bound to the session target).
-  const nativeBinding = nativeBindings.get(cleanKey);
-  const nativePort = nativeBinding?.port ?? getNativeCdpPort();
-  const attached = Boolean(nativeBinding && nativePort);
+  const nativePort = binding?.port ?? getNativeCdpPort();
+  const attached = Boolean(binding && nativePort);
+  const pinTab = opts?.pinTab ?? nativePinnedKeys.has(cleanKey);
   const attachArgs =
-    attached && nativeBinding && nativePort
-      ? ["--cdp", String(nativePort), ...(nativePinnedKeys.has(cleanKey) ? ["--pin-tab"] : [])]
+    attached && binding && nativePort
+      ? ["--cdp", String(nativePort), ...(pinTab ? ["--pin-tab"] : [])]
       : [];
   const cliArgs = [
     ...prefixArgs,
@@ -1916,20 +1947,23 @@ export async function browserSetViewport(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const key = getCleanSessionKey(sessionKey);
   pruneStaleSessions();
-  if (!sessions.has(key)) return err("No active browser session.");
+  await waitForNativeBind(key);
+  const nativeBound = nativeBindings.has(key);
+  if (!sessions.has(key) && !nativeBound) return err("No active browser session.");
   touchSession(key);
   const { width, height, dpr } = normalizeViewport(viewport);
   const seq = (viewportSeqBySession.get(key) ?? 0) + 1;
   viewportSeqBySession.set(key, seq);
   viewportBySession.set(key, { width, height, deviceScaleFactor: dpr });
   dprBySession.set(key, dpr);
-  // Native-attached pages are sized by the real window; emitting the event
-  // would restart screencast emulation over the visible pane.
-  if (nativeBindings.has(key)) return { ok: true };
   browserEvents.emit("viewport", {
     sessionKey: key,
     viewport: { width, height, deviceScaleFactor: dpr },
   });
+  // The native pane is already laid out at its real size by the shell.
+  // Emulation over it is rejected by the daemon on the shared WebView2 and
+  // can restart it mid-run, so only the local metrics are updated.
+  if (nativeBound) return { ok: true };
   const r = await runCli(["set", "viewport", String(width), String(height), String(dpr)], key);
   if (viewportSeqBySession.get(key) !== seq) {
     return { ok: true };
@@ -2003,6 +2037,18 @@ async function verifyNativeTargetAlive(key: string): Promise<boolean> {
 }
 
 /**
+ * The CLI reports this when it spawned a daemon that closed the socket before
+ * answering (slow startup, usually the first attach to a fresh pane). The
+ * command may not have run, so it is only retried where that is harmless.
+ */
+function isDaemonStartError(error: string | undefined): boolean {
+  return (
+    !!error &&
+    /Invalid response: EOF|daemon may be busy or unresponsive/i.test(error)
+  );
+}
+
+/**
  * Pin the session's agent-browser daemon to its bound WebView2 target:
  * `tab <targetId>` switch first (unpinned), then any command with
  * `--pin-tab` so the binding sticks across daemon restarts. Uses
@@ -2015,7 +2061,16 @@ async function ensureNativePinned(
   const binding = nativeBindings.get(key);
   if (!binding) return err("No native browser binding for session.");
   if (nativePinnedKeys.has(key)) return { ok: true };
-  const switched = await runCliOnce(["tab", binding.targetId], key);
+  let switched = await runCliOnce(["tab", binding.targetId], key);
+  // A tab switch is idempotent and never navigates: safe to re-send when the
+  // daemon startup was too slow to answer. Without this, the first URL opened
+  // in a fresh pane fails even though the browser itself is healthy.
+  for (let attempt = 1; attempt <= 2 && !switched.ok; attempt++) {
+    if (!isDaemonStartError(switched.error)) break;
+    if (nativeBindings.get(key) !== binding) break;
+    await new Promise((r) => setTimeout(r, 200 * attempt));
+    switched = await runCliOnce(["tab", binding.targetId], key);
+  }
   if (!switched.ok) {
     return err(switched.error || "Failed to attach to native browser tab.");
   }
@@ -2024,7 +2079,9 @@ async function ensureNativePinned(
     return err("Native browser binding changed during attach.");
   }
   nativePinnedKeys.add(key);
-  const verify = await runCliOnce(["tab", "list", "--json"], key);
+  // Establish strict pinning against the tab selected above. `--pin-tab` is
+  // only safe once a tab is bound: on a fresh attach it would open a new tab.
+  const verify = await runCliOnce(["tab", "list", "--json"], key, { pinTab: true });
   if (!verify.ok) {
     nativePinnedKeys.delete(key);
     return err(verify.error || "Failed to verify native browser attach.");
@@ -2074,20 +2131,48 @@ export async function bindNativeSession(
   if (!/^[A-Fa-f0-9-]{8,64}$/.test(targetId)) {
     return err("Invalid native browser target id.");
   }
-  const hasDuplicateTarget = () =>
-    [...nativeBindings.entries()].some(
-      ([otherKey, other]) => otherKey !== key && other.targetId === targetId,
-    );
-  if (hasDuplicateTarget()) {
+  if (hasDuplicateNativeTarget(key, targetId)) {
     return err("Native browser target is already bound to another session.");
   }
-  if (!nativeBindings.has(key)) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  nativeBindGates.set(key, gate);
+  try {
+    return await reserveNativeBinding(key, targetId, effectivePort);
+  } finally {
+    release();
+    if (nativeBindGates.get(key) === gate) nativeBindGates.delete(key);
+  }
+}
+
+function hasDuplicateNativeTarget(key: string, targetId: string): boolean {
+  return [...nativeBindings.entries()].some(
+    ([otherKey, other]) => otherKey !== key && other.targetId === targetId,
+  );
+}
+
+async function reserveNativeBinding(
+  key: string,
+  targetId: string,
+  effectivePort: number,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const previous = nativeBindings.get(key);
+  if (previous) {
+    // Release the previous pane's daemon under its own session name; the new
+    // binding will use a target-scoped name and cannot inherit its state.
+    await runCliOnce(["close"], key, {
+      cliSession: nativeCliSessionName(key, previous),
+      pinTab: false,
+    }).catch(() => {});
+  } else {
     await runCli(["close"], key).catch(() => {});
   }
   // Reserve synchronously (duplicate re-check + set with no await between)
   // so concurrent binds cannot both claim the same target or clobber
   // whichever binding is current; identity checks below abort stale work.
-  if (hasDuplicateTarget()) {
+  if (hasDuplicateNativeTarget(key, targetId)) {
     return err("Native browser target is already bound to another session.");
   }
   const reservation: NativeBinding = {
@@ -2120,9 +2205,12 @@ export async function unbindNativeSession(
   sessionKey: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const key = getCleanSessionKey(sessionKey);
-  if (!nativeBindings.has(key)) return { ok: true };
+  const binding = nativeBindings.get(key);
+  if (!binding) return { ok: true };
   clearNativeBinding(key);
-  await runCli(["close"], key).catch(() => {});
+  await runCliOnce(["close"], key, { cliSession: nativeCliSessionName(key, binding) }).catch(
+    () => {},
+  );
   return { ok: true };
 }
 
@@ -2132,10 +2220,16 @@ export async function syncNativeSessionUrl(
   url: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const key = getCleanSessionKey(sessionKey);
-  if (!nativeBindings.has(key)) return err("No native browser binding for session.");
-  const session = sessions.get(key);
-  if (!session) return err("No active browser session.");
+  const binding = nativeBindings.get(key);
+  if (!binding) return err("No native browser binding for session.");
   const trimmed = url.trim();
+  const session = sessions.get(key);
+  if (!session) {
+    // The panel reports the typed URL before the first open creates a
+    // session; recording it on the binding keeps the sync a success.
+    if (trimmed && trimmed.length <= MAX_URL_LEN) binding.url = trimmed;
+    return { ok: true };
+  }
   if (!trimmed || trimmed.length > MAX_URL_LEN) return err("Invalid URL.");
   let parsed: URL;
   try {
@@ -2149,6 +2243,7 @@ export async function syncNativeSessionUrl(
   touchSession(key);
   if (trimmed !== session.url) {
     const prevTrust = session.trust;
+    binding.url = trimmed;
     session.url = trimmed;
     session.trust = classifyBrowserTrust(trimmed).tier;
     session.seq = nextSeq();
@@ -2190,6 +2285,10 @@ export async function browserOpen(
     dprBySession.set(key, vp.dpr);
   }
 
+  // The panel creates the pane and binds it in parallel with the first open;
+  // deciding before that bind lands launches an owned Chromium that the user
+  // cannot see (and the pane stays blank).
+  await waitForNativeBind(key);
   // Native-attached sessions navigate the visible WebView2 pane instead of
   // launching Chromium; a dead target (pane closed) falls back to owned.
   let nativeAttached = false;
@@ -2200,12 +2299,10 @@ export async function browserOpen(
       const pinned = await ensureNativePinned(key);
       if (!pinned.ok) {
         clearNativeBindingIf(key, bindingAtOpen);
-        await runCliOnce(["close"], key).catch(() => {});
         nativeAttached = false;
       }
     } else {
       clearNativeBindingIf(key, bindingAtOpen);
-      await runCliOnce(["close"], key).catch(() => {});
     }
   }
 
@@ -3763,17 +3860,26 @@ export async function browserClose(
   const key = getCleanSessionKey(sessionKey);
   pruneStaleSessions();
   const owner = sessions.get(key) ?? null;
+  const binding = nativeBindings.get(key);
   if (!owner) {
     // Orphaned native binding (pane bound before any session existed):
     // detach it instead of leaking the pinned daemon forever.
-    if (nativeBindings.has(key)) {
+    if (binding) {
       clearNativeBinding(key);
-      await runCli(["close"], key).catch(() => {});
+      await runCliOnce(["close"], key, {
+        cliSession: nativeCliSessionName(key, binding),
+      }).catch(() => {});
     }
     return err("No active browser session.");
   }
   clearNativeBinding(key);
-  await runCli(["close"], key);
+  if (binding) {
+    await runCliOnce(["close"], key, {
+      cliSession: nativeCliSessionName(key, binding),
+    });
+  } else {
+    await runCli(["close"], key);
+  }
   // A browserOpen that completed during the close owns the key now; only
   // tear down the session this call set out to close.
   if (sessions.get(key) === owner) {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browser-webview-navigate"
+description = "Enables the browser_webview_navigate command without any pre-configured scope."
+commands.allow = ["browser_webview_navigate"]
+
+[[permission]]
+identifier = "deny-browser-webview-navigate"
+description = "Denies the browser_webview_navigate command without any pre-configured scope."
+commands.deny = ["browser_webview_navigate"]

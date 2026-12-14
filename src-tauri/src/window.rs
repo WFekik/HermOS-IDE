@@ -31,8 +31,13 @@ pub(crate) fn is_backend_app_url(url: &tauri::Url) -> bool {
 
 /// Pure navigation gate for the main window: once the backend app has been
 /// reached, never allow WebView back-navigation (Mouse4, Alt+Left, swipe) to
-/// return to `splash.html`.
+/// return to `splash.html`. `about:blank` is never a valid shell document —
+/// automation attached to the shared CDP endpoint can otherwise blank the
+/// whole IDE by navigating the active tab.
 pub(crate) fn should_allow_main_navigation(url: &tauri::Url, has_left_splash: bool) -> bool {
+  if url.scheme() == "about" {
+    return false;
+  }
   !(has_left_splash && is_splash_url(url))
 }
 
@@ -319,5 +324,12 @@ mod tests {
     assert!(!should_allow_main_navigation(&win_splash, true));
     assert!(!should_allow_main_navigation(&mac_splash, true));
     assert!(should_allow_main_navigation(&backend, true));
+  }
+
+  #[test]
+  fn main_navigation_guard_never_allows_blank_documents() {
+    let about: tauri::Url = "about:blank".parse().unwrap();
+    assert!(!should_allow_main_navigation(&about, false));
+    assert!(!should_allow_main_navigation(&about, true));
   }
 }

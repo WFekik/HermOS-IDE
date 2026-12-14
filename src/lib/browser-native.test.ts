@@ -31,6 +31,7 @@ vi.mock("@/lib/ssrf", async () => {
 
 function makeMockChild(
   responder: () => { code: number; stdout?: string; stderr?: string },
+  delayMs = 0,
 ) {
   const child = new EventEmitter() as EventEmitter & {
     stdout: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
@@ -46,14 +47,16 @@ function makeMockChild(
   child.kill = vi.fn();
   child.killed = false;
   child.exitCode = null;
-  setImmediate(() => {
+  const emit = () => {
     const res = responder();
     if (res.stdout) stdout.emit("data", res.stdout);
     if (res.stderr) stderr.emit("data", res.stderr);
     child.exitCode = res.code;
     child.emit("exit", res.code, null);
     child.emit("close", res.code, null);
-  });
+  };
+  if (delayMs > 0) setTimeout(emit, delayMs);
+  else setImmediate(emit);
   return child;
 }
 
@@ -78,6 +81,7 @@ function joinedCalls(): string[] {
 
 const KEY = "user_native_attach";
 const TARGET_ID = "ABCDEF0123456789ABCDEF0123456789";
+const NATIVE = `${KEY}-n-${TARGET_ID.slice(0, 8)}`;
 const PORT = "9333";
 
 describe("native browser attach", () => {
@@ -161,13 +165,17 @@ describe("native browser attach", () => {
     expect(tabCall).toBeTruthy();
     expect(tabCall).toContain(`--cdp ${PORT}`);
     expect(tabCall).not.toContain("--pin-tab");
+    // Native daemons live under a target-scoped session name, never the
+    // owned-browser name: a reused daemon cannot drag the shell tab in.
+    expect(openCalls.filter((c) => c.includes(`--cdp ${PORT}`)).every((c) => c.includes(`--session ${NATIVE}`))).toBe(true);
     expect(openCalls.some((c) => c.includes("set viewport"))).toBe(false);
 
-    // Viewport emulation must never override the real native window size.
+    // The native pane is sized by the shell; viewport emulation over the
+    // shared WebView2 is rejected by the daemon, so only local metrics update.
     spawnMock.mockClear();
     const vp = await browserSetViewport({ width: 900, height: 700 }, KEY);
     expect(vp.ok).toBe(true);
-    expect(spawnMock).not.toHaveBeenCalled();
+    expect(joinedCalls().some((c) => c.includes("set viewport"))).toBe(false);
 
     // Native navigations sync back into the session record.
     expect((await syncNativeSessionUrl(KEY, "https://example.com/next")).ok).toBe(true);
@@ -175,8 +183,158 @@ describe("native browser attach", () => {
     expect((await syncNativeSessionUrl(KEY, "file:///etc/passwd")).ok).toBe(true);
     expect(getBrowserSession(KEY)?.url).toBe("https://example.com/next");
 
+    spawnMock.mockClear();
     expect((await unbindNativeSession(KEY)).ok).toBe(true);
     expect(isNativeAttached(KEY)).toBe(false);
+    const closeCall = joinedCalls().find((c) => c.includes(" close"));
+    expect(closeCall).toContain(`--session ${NATIVE}`);
+  });
+
+  it("accepts the fitted viewport before the first open on a bound pane", async () => {
+    process.env.HERMOS_WEBVIEW_CDP_PORT = PORT;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [{ id: TARGET_ID, type: "page", url: "about:blank" }],
+      }),
+    );
+    expect((await bindNativeSession(KEY, TARGET_ID)).ok).toBe(true);
+    expect(getBrowserSession(KEY)).toBeNull();
+    spawnMock.mockClear();
+    const vp = await browserSetViewport({ width: 660, height: 595 }, KEY);
+    expect(vp.ok).toBe(true);
+    expect(joinedCalls().some((c) => c.includes("set viewport"))).toBe(false);
+  });
+
+  it("aborts instead of running an unpinned CLI command when attach fails", async () => {
+    process.env.HERMOS_WEBVIEW_CDP_PORT = PORT;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [
+          { id: "SHELL", type: "page", url: "http://127.0.0.1:3000/?v=1.2.0" },
+          { id: TARGET_ID, type: "page", url: "about:blank" },
+        ],
+      }),
+    );
+    expect((await bindNativeSession(KEY, TARGET_ID)).ok).toBe(true);
+
+    // A failed tab switch leaves the shared daemon unpinned. Anything sent
+    // next without a pin would adopt (and could navigate) the app shell.
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() =>
+        (args ?? []).join(" ").includes("tab ")
+          ? { code: 1, stderr: "tab_locked" }
+          : { code: 0, stdout: "" },
+      ),
+    );
+    spawnMock.mockClear();
+    const opened = await browserOpen("https://example.com", KEY);
+    // The request falls back to an owned browser under the plain session
+    // name; it must not be sent through the shared native daemon.
+    expect(opened.ok).toBe(true);
+    const calls = joinedCalls();
+    expect(calls.some((c) => c.includes(" close"))).toBe(false);
+    expect(calls.some((c) => c.includes(" open ") && c.includes(`--session ${NATIVE}`))).toBe(
+      false,
+    );
+    expect(isNativeAttached(KEY)).toBe(false);
+  });
+
+  it("retries the first native attach when the daemon reports a startup EOF", async () => {
+    process.env.HERMOS_WEBVIEW_CDP_PORT = PORT;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [
+          { id: "SHELL", type: "page", url: "http://127.0.0.1:3000/?v=1.2.0" },
+          { id: TARGET_ID, type: "page", url: "about:blank" },
+        ],
+      }),
+    );
+    expect((await bindNativeSession(KEY, TARGET_ID)).ok).toBe(true);
+
+    // Fresh daemons can answer with EOF while they bring up their socket.
+    // The tab switch is idempotent, so the attach is re-sent instead of
+    // failing the user's first navigation.
+    let tabAttempts = 0;
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        if (joined.includes(`tab ${TARGET_ID}`)) {
+          tabAttempts++;
+          if (tabAttempts === 1) {
+            return {
+              code: 1,
+              stderr: "Invalid response: EOF while parsing a value at line 1 column 0",
+            };
+          }
+        }
+        let out = "";
+        if (joined.includes("tab list")) {
+          out = JSON.stringify({ data: { tabs: [{ active: true, targetId: TARGET_ID }] } });
+        } else if (joined.includes("get title")) out = "Example Domain";
+        else if (joined.includes("get url")) out = "https://example.com/";
+        else if (joined.includes("snapshot")) out = '- link "Learn more"';
+        return { code: 0, stdout: out };
+      }),
+    );
+    spawnMock.mockClear();
+    const opened = await browserOpen("https://example.com", KEY);
+    expect(opened.ok).toBe(true);
+    expect(tabAttempts).toBe(2);
+    expect(isNativeAttached(KEY)).toBe(true);
+    expect(
+      joinedCalls().some(
+        (c) => c.includes(`open https://example.com`) && c.includes("--pin-tab"),
+      ),
+    ).toBe(true);
+  });
+
+  it("waits for an in-flight pane bind before opening, instead of launching owned Chromium", async () => {
+    process.env.HERMOS_WEBVIEW_CDP_PORT = PORT;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [
+          { id: "SHELL", type: "page", url: "http://127.0.0.1:3000/?v=1.2.0" },
+          { id: TARGET_ID, type: "page", url: "about:blank" },
+        ],
+      }),
+    );
+    // The panel fires open while bind is still releasing the owned daemon
+    // (the close step is slow on Windows).
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const joined = (args ?? []).join(" ");
+      return makeMockChild(
+        () => {
+          let out = "";
+          if (joined.includes("tab list")) {
+            out = JSON.stringify({ data: { tabs: [{ active: true, targetId: TARGET_ID }] } });
+          } else if (joined.includes("get title")) out = "Example Domain";
+          else if (joined.includes("get url")) out = "https://example.com/";
+          else if (joined.includes("snapshot")) out = '- link "Learn more"';
+          return { code: 0, stdout: out };
+        },
+        joined.includes(" close") ? 150 : 0,
+      );
+    });
+
+    const binding = bindNativeSession(KEY, TARGET_ID);
+    await new Promise((r) => setTimeout(r, 20));
+    const opened = await browserOpen("https://example.com", KEY);
+    expect((await binding).ok).toBe(true);
+    expect(opened.ok).toBe(true);
+    const calls = joinedCalls();
+    expect(calls.some((c) => c.includes("open about:blank"))).toBe(false);
+    expect(calls.some((c) => c.includes(" open ") && c.includes("--profile"))).toBe(false);
+    expect(
+      calls.some((c) => c.includes("open https://example.com") && c.includes(`--cdp ${PORT}`)),
+    ).toBe(true);
   });
 
   it("binds via an explicit port override when the env port is absent (tauri dev)", async () => {

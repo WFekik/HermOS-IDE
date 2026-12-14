@@ -547,7 +547,7 @@ fn kill_scoped_orphan_nodes(app: &tauri::AppHandle) -> bool {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "Get-CimInstance Win32_Process -Filter \"Name = 'node.exe' OR Name LIKE 'node-%' OR Name = 'app.exe' OR Name = 'HermOS IDE.exe'\" | Select-Object Name,ProcessId,ExecutablePath | ConvertTo-Csv -NoTypeInformation",
+      "Get-CimInstance Win32_Process -Filter \"Name = 'node.exe' OR Name LIKE 'node-%' OR Name LIKE 'agent-browser-%' OR Name = 'app.exe' OR Name = 'HermOS IDE.exe'\" | Select-Object Name,ProcessId,ExecutablePath | ConvertTo-Csv -NoTypeInformation",
     ])
     .creation_flags(CREATE_NO_WINDOW);
   let out = match cmd.output() {
@@ -614,7 +614,10 @@ fn kill_scoped_orphan_nodes(app: &tauri::AppHandle) -> bool {
       sibling_instances += 1;
       continue;
     }
-    if is_node_image_name(cells[0].trim()) {
+    // Node sidecars and agent-browser daemons both live under our install
+    // tree; a daemon orphaned by a killed/crashed instance keeps profile
+    // sockets bound to a dead CDP port (clients then EOF). Same path scope.
+    if is_node_image_name(cells[0].trim()) || name.starts_with("agent-browser-") {
       nodes.push(Candidate {
         pid,
         exe_display: cells[2].trim().to_string(),
@@ -638,7 +641,7 @@ fn kill_scoped_orphan_nodes(app: &tauri::AppHandle) -> bool {
       continue;
     }
     log::info!(
-      "orphan sweep: taskkill node pid {} under install dir ({})",
+      "orphan sweep: taskkill pid {} under install dir ({})",
       node.pid,
       node.exe_display
     );
@@ -1472,6 +1475,15 @@ pub fn run() {
       let app_handle = app.handle().clone();
 
       window::create_main_window(&app_handle)?;
+
+      // Boot sweep (sibling-vetoed, path-scoped): a crashed/killed prior
+      // instance can orphan the Node sidecar and agent-browser daemons,
+      // which then hold the backend port and dead CDP profile sockets.
+      // Clearing them first prevents stale-backend reuse and daemon EOFs.
+      #[cfg(target_os = "windows")]
+      {
+        let _ = kill_scoped_orphan_nodes(&app_handle);
+      }
 
       let boot_handle = app_handle.clone();
       std::thread::spawn(move || {
