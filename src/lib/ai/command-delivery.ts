@@ -328,10 +328,6 @@ export function initCommandDelivery(): void {
       const stderrSnippet = completed.stderr.trim() ? `\n\n--- STDERR ---\n${completed.stderr}` : "";
       const content = `[System: Background command finished]\nCommand: \`${completed.command}\` ${statusText} (exit code ${completed.exitCode ?? 0}):\n\n\`\`\`\n${stdoutSnippet}${stderrSnippet}\n\`\`\``;
 
-      // Claim BEFORE the awaited DB writes — the executor drain gates its
-      // posts on this ack, so claiming first closes the double-post TOCTOU.
-      acknowledgeCompletedCommand(userId, conversationId, completed.execId);
-
       // 1. Post command result as user-role turn input in the conversation
       await db.message.create({
         data: {
@@ -340,6 +336,11 @@ export function initCommandDelivery(): void {
           content,
         },
       });
+
+      // Acknowledge only after the durable post: acking before the write
+      // loses the completion forever if the write fails (executor drain
+      // gates on this ack), and the agent then re-checks endlessly.
+      acknowledgeCompletedCommand(userId, conversationId, completed.execId);
 
       // 2. Update the previous assistant message's running tool call so its
       // card converges to terminal state without waiting for a reload.

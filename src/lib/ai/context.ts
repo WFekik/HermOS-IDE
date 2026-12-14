@@ -45,11 +45,38 @@ import {
 export interface MessageTokenEstimateTarget {
   role?: string;
   content?: string | null;
-  toolCalls?: Array<{ name?: string; arguments?: string; id?: string }> | string | null;
+  toolCalls?: Array<{ name?: string; arguments?: string; args?: unknown; id?: string }> | string | null;
   thinking?: string | null;
+  /**
+   * Only the latest iteration's reasoning segment. When set (even to ""),
+   * it replaces `thinking` for cost purposes: accumulated multi-iteration
+   * rows store every iteration's reasoning concatenated, but the wire
+   * builders only ever send the latest segment.
+   */
+  latestThinking?: string | null;
+  /**
+   * Parsed segment list when available (unknown-typed to coexist with the
+   * DB JSON-string `segments` column on row-shaped targets). Rows with
+   * tool_call segments are wire-emitted per segment, so their full
+   * thinking is sent and must be counted.
+   */
+  segments?: unknown;
   attachments?: Array<unknown> | string | null;
   /** Wire timestamp anchor (main loop: Date; subagents: epoch ms). */
   createdAt?: Date | number;
+}
+
+/**
+ * Stable signature of a tool result for doom-loop output-streak detection:
+ * same tool returning byte-identical output repeatedly (even with varying
+ * arguments) is a non-progress loop. Cheap djb2 over the content.
+ */
+export function toolOutputSignature(toolName: string, content: string): string {
+  let hash = 5381;
+  for (let i = 0; i < content.length; i++) {
+    hash = ((hash << 5) + hash + content.charCodeAt(i)) | 0;
+  }
+  return `${toolName}:${content.length}:${hash >>> 0}`;
 }
 
 /** Chat framing overhead (role markers, separators) charged per non-empty message. */
@@ -73,8 +100,16 @@ export function estimateMessageTokens(
 ): number {
   if (!m) return 0;
   let tokens = estimateTokens(m.content ?? "", model);
-  if (m.thinking) {
-    tokens += estimateTokens(m.thinking, model);
+  const hasToolSegments =
+    Array.isArray(m.segments) &&
+    (m.segments as Array<{ kind?: unknown }>).some((s) => s?.kind === "tool_call");
+  const thinkText = hasToolSegments
+    ? m.thinking
+    : typeof m.latestThinking === "string"
+      ? m.latestThinking
+      : m.thinking;
+  if (thinkText) {
+    tokens += estimateTokens(thinkText, model);
   }
   if (m.toolCalls) {
     if (typeof m.toolCalls === "string") {
@@ -82,7 +117,15 @@ export function estimateMessageTokens(
     } else if (Array.isArray(m.toolCalls)) {
       for (const tc of m.toolCalls) {
         if (!tc) continue;
-        tokens += estimateTokens(tc.name ?? "", model) + estimateTokens(tc.arguments ?? "", model) + 8;
+        // Parsed calls carry `args` (object); the wire sends its JSON form.
+        // Stored `result` payloads are never sent — excluded here.
+        const argsText =
+          typeof tc.arguments === "string"
+            ? tc.arguments
+            : tc.args !== undefined && tc.args !== null
+              ? JSON.stringify(tc.args)
+              : "";
+        tokens += estimateTokens(tc.name ?? "", model) + estimateTokens(argsText, model) + 8;
       }
     }
   }
@@ -496,6 +539,23 @@ export function pruneOldToolOutputs<T extends PrunableMessage>(
     }
   }
 
+  // Every tool output in the CURRENT user turn is the in-flight working
+  // set: clearing it mid-turn makes the model re-read/re-search files it
+  // already examined instead of advancing. Only completed turns prune;
+  // true overflow is compaction's job (Stage 2 summarizes completed turns).
+  let currentTurnStart = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].role === "user" && !isCompactionMarker(history[i].content)) {
+      currentTurnStart = i;
+      break;
+    }
+  }
+  if (currentTurnStart >= 0) {
+    for (let i = currentTurnStart + 1; i < history.length; i++) {
+      if (history[i].role === "tool") protectedIndices.add(i);
+    }
+  }
+
   const clearedTokens = estimateTokens(TOOL_OUTPUT_CLEARED);
   let tokensFreed = 0;
   const result: T[] = history.map((msg, i) => {
@@ -656,16 +716,30 @@ export function truncateHistory<T extends HistoryMessage>(
         }
       }
     }
-    // If still over target, drop from front of tail (never the first user message)
+    // If still over target, drop from front of tail (never the first user
+    // message). Drop whole assistant+tool groups so tool call/result pairs
+    // are never split (orphaned results are skipped by builders, but the
+    // call they answered must not survive without them either).
     if (currentTokens > target && tailStartIdx < turnBoundaries.length) {
       for (let t = tailStartIdx; t < turnBoundaries.length && currentTokens > target; t++) {
         const turn = turnBoundaries[t];
-        for (let idx = turn.start; idx < turn.end && currentTokens > target; idx++) {
-          if (idx === firstUserIdx) continue;
-          if (keptIdx.delete(idx)) {
-            currentTokens -= tokenFor(idx);
-            dropped++;
+        let idx = turn.start;
+        while (idx < turn.end && currentTokens > target) {
+          if (idx === firstUserIdx) { idx++; continue; }
+          const group: number[] = [idx];
+          let j = idx + 1;
+          while (j < turn.end && messages[j].role === "tool") {
+            group.push(j);
+            j++;
           }
+          for (const gi of group) {
+            if (gi === firstUserIdx) continue;
+            if (keptIdx.delete(gi)) {
+              currentTokens -= tokenFor(gi);
+              dropped++;
+            }
+          }
+          idx = j;
         }
       }
     }

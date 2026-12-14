@@ -101,6 +101,8 @@ export interface ParsedToolCall {
   endIndex: number;
   thought_signature?: string;
   thoughtSignature?: string;
+  /** Set when native arguments were present but unparseable (truncation). */
+  argsParseError?: string;
 }
 
 export function tryJson(s: string): Record<string, unknown> | null {

@@ -291,6 +291,19 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
     });
   });
 
+  it("command_stop on an already-finished command explains instead of bare stopped:false", async () => {
+    vi.spyOn(workspaceMod, "stopBackgroundCommandDetailed").mockReturnValueOnce({
+      stopped: false,
+      item: undefined,
+    } as never);
+    vi.spyOn(workspaceMod, "acknowledgeCompletedCommand").mockImplementation(() => {});
+
+    const res = await runTool("command_stop", { commandId: "u-w2:conv-w2:gone" }, ctx);
+    expect(res.ok).toBe(true);
+    expect(res.result).toMatchObject({ stopped: false });
+    expect((res.result as { note?: string }).note).toContain("already stopped or completed");
+  });
+
   it("isolates concurrent subagent browser lock keys and activity sessionKeys when browserSessionKey is set", async () => {
     const browserModule = await import("@/lib/browser");
     const sub1Ctx = {

@@ -5,9 +5,25 @@ describe("ConvergenceDetector", () => {
   it("returns ok on distinct productive tool calls", () => {
     const det = new ConvergenceDetector();
     expect(det.record("Reading file a", [{ name: "read_file", args: { path: "a.ts" } }])).toBe("ok");
-    expect(det.record("Reading file a", [{ name: "read_file", args: { path: "b.ts" } }])).toBe("ok");
-    expect(det.record("Reading file a", [{ name: "read_file", args: { path: "c.ts" } }])).toBe("ok");
-    expect(det.record("Reading file a", [{ name: "read_file", args: { path: "d.ts" } }])).toBe("ok");
+    expect(det.record("Reading file b", [{ name: "read_file", args: { path: "b.ts" } }])).toBe("ok");
+    expect(det.record("Reading file c", [{ name: "read_file", args: { path: "c.ts" } }])).toBe("ok");
+    expect(det.record("Reading file d", [{ name: "read_file", args: { path: "d.ts" } }])).toBe("ok");
+  });
+
+  it("warns at 4 and breaks at 6 on identical prose with rotating seen tool calls", () => {
+    const det = new ConvergenceDetector();
+    const verdicts: string[] = [];
+    const queries = ["alpha", "beta", "gamma"];
+    for (let i = 0; i < 8; i++) {
+      verdicts.push(
+        det.record("Let me stop the dev server and check the remaining details", [
+          { name: "grep", args: { query: queries[i % 3] } },
+        ]),
+      );
+    }
+    // First cycle is novel work (ok); repeats of seen signatures accumulate.
+    expect(verdicts).toEqual(["ok", "ok", "ok", "ok", "ok", "warn", "warn", "break"]);
+    expect(det.lastCycleKind).toBe("prose");
   });
 
   it("warns at 3 consecutive identical tool/prose turns and breaks at 5", () => {

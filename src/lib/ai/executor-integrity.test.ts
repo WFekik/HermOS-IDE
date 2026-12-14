@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   buildCompletionIntegrityNudge,
+  buildDoomLoopNudge,
+  toOpenAIMessagesWithTools,
   BufferedToolCallStream,
   streamOpenAICompatible,
   streamOllamaNative,
@@ -37,6 +39,95 @@ function failedCall(id: string, name = "run_command", path?: string, error = "ex
     result: { error },
   };
 }
+
+describe("buildDoomLoopNudge", () => {
+  const read = (id: string) =>
+    call({ id, name: "read_file", args: { path: "src/a.ts", offset: 1, limit: 60 }, status: "done" });
+
+  it("warns once when identical calls reach the threshold", () => {
+    const warned = new Set<string>();
+    const two = [read("1"), read("2")];
+    expect(buildDoomLoopNudge(two, warned)).toBeNull();
+    const three = [...two, read("3")];
+    const nudge = buildDoomLoopNudge(three, warned);
+    expect(nudge).not.toBeNull();
+    expect(nudge!).toContain("read_file called 3 times with identical arguments");
+    // Warned signatures do not repeat the nudge.
+    expect(buildDoomLoopNudge([...three, read("4")], warned)).toBeNull();
+  });
+
+  it("treats differing args as advancing, not looping", () => {
+    const warned = new Set<string>();
+    const calls = [
+      call({ id: "1", name: "read_file", args: { path: "a.ts" } }),
+      call({ id: "2", name: "read_file", args: { path: "b.ts" } }),
+      call({ id: "3", name: "read_file", args: { path: "c.ts" } }),
+    ];
+    expect(buildDoomLoopNudge(calls, warned)).toBeNull();
+  });
+});
+
+describe("toOpenAIMessagesWithTools — segment-ordered emission", () => {
+  it("replays accumulated steps in order: think+call chunk, result, think+call chunk, result", () => {
+    const history = [
+      { role: "user" as const, content: "create the skills" },
+      {
+        role: "assistant" as const,
+        content: "",
+        thinking: "first reasoning second reasoning",
+        latestThinking: "second reasoning",
+        segments: [
+          { kind: "thinking", content: "first reasoning" },
+          { kind: "tool_call", toolCallId: "c1" },
+          { kind: "thinking", content: "second reasoning" },
+          { kind: "tool_call", toolCallId: "c2" },
+        ],
+        toolCalls: [
+          { id: "c1", name: "read_file", args: { path: "a.ts" } },
+          { id: "c2", name: "read_file", args: { path: "b.ts" } },
+        ],
+      },
+      { role: "tool" as const, content: "result one", toolCallId: "c1" },
+      { role: "tool" as const, content: "result two", toolCallId: "c2" },
+    ];
+    const out = toOpenAIMessagesWithTools("sys", history as never, undefined, false, false);
+    const wire = out.slice(1); // drop system
+    expect(wire.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"]);
+    expect(String(wire[1].content)).toContain("first reasoning");
+    expect(wire[1].tool_calls?.[0]?.function.name).toBe("read_file");
+    expect(wire[2].content).toContain("result one");
+    expect(String(wire[3].content)).toContain("second reasoning");
+    expect(wire[4].content).toContain("result two");
+  });
+
+  it("echoes reasoning_content on every tool chunk and merges text into the next tool chunk", () => {
+    const history = [
+      { role: "user" as const, content: "go" },
+      {
+        role: "assistant" as const,
+        content: "",
+        segments: [
+          { kind: "text", content: "Let me read it." },
+          { kind: "tool_call", toolCallId: "c1" },
+          { kind: "tool_call", toolCallId: "c2" },
+        ],
+        toolCalls: [
+          { id: "c1", name: "read_file", args: { path: "a.ts" } },
+          { id: "c2", name: "read_file", args: { path: "b.ts" } },
+        ],
+      },
+      { role: "tool" as const, content: "r1", toolCallId: "c1" },
+      { role: "tool" as const, content: "r2", toolCallId: "c2" },
+    ];
+    const out = toOpenAIMessagesWithTools("sys", history as never, undefined, false, true);
+    const wire = out.slice(1);
+    // One assistant chunk (text merged in), no consecutive assistants.
+    expect(wire.map((m) => m.role)).toEqual(["user", "assistant", "tool", "tool"]);
+    expect(String(wire[1].content)).toContain("Let me read it.");
+    expect(wire[1].tool_calls).toHaveLength(2);
+    expect(wire[1].reasoning_content).toBe("");
+  });
+});
 
 describe("buildCompletionIntegrityNudge", () => {
   it("returns null when there are no tool calls", () => {

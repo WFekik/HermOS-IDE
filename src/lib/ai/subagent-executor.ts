@@ -134,6 +134,7 @@ import {
   pruneOldToolOutputs,
   estimateTokens,
   estimateMessageTokens,
+  toolOutputSignature,
   buildCompactionPrompt,
   extractCompactionSummary,
   isCompactionMarker,
@@ -168,6 +169,30 @@ const MAX_SUBAGENT_SCREENSHOTS = 2;
 
 /** Subagent session read tracker to catch repeated reads of identical line ranges. */
 const subagentReadTracker = new Map<string, Set<string>>();
+
+/** Per-session identical tool+args execution counts (doom-loop guard). */
+const subagentDoomTracker = new Map<string, Map<string, number>>();
+/** Per-session identical tool-output counts (output-streak doom guard). */
+const subagentOutputTracker = new Map<string, Map<string, number>>();
+const SUBAGENT_DOOM_BLOCK_THRESHOLD = 5;
+
+function subagentToolSignature(name: string, args: unknown): string {
+  try {
+    const sort = (v: unknown): unknown =>
+      Array.isArray(v)
+        ? v.map(sort)
+        : v && typeof v === "object"
+          ? Object.fromEntries(
+              Object.entries(v as Record<string, unknown>)
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([k, val]) => [k, sort(val)]),
+            )
+          : v;
+    return `${name}:${JSON.stringify(sort(args) ?? "")}`;
+  } catch {
+    return `${name}:${String(args ?? "")}`;
+  }
+}
 
 /** Per-session screenshot/rendered-page dataUrls keyed by toolCallId (never serialized in session DTOs). */
 const subagentImages = new Map<string, Map<string, string[]>>();
@@ -1245,6 +1270,18 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
           let content: string;
           try {
             const parsedArgs = parseArgs(tc.arguments);
+            // Doom-loop hard stop (parity with main executor): identical
+            // tool+args beyond the threshold never executes again.
+            const doomSig = subagentToolSignature(tc.name, parsedArgs);
+            const sigCounts = subagentDoomTracker.get(sessionId) ?? new Map<string, number>();
+            const priorRuns = sigCounts.get(doomSig) ?? 0;
+            if (priorRuns >= SUBAGENT_DOOM_BLOCK_THRESHOLD) {
+              throw new Error(
+                `Blocked: identical tool call repeated ${priorRuns} times (doom-loop guard). Use the previous result or change approach.`,
+              );
+            }
+            sigCounts.set(doomSig, priorRuns + 1);
+            subagentDoomTracker.set(sessionId, sigCounts);
             const ctx = entry.userAllowedOutsideWorkspace
               ? { ...toolCtx, userAllowedOutsideWorkspace: true }
               : toolCtx;
@@ -1321,6 +1358,18 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             }
           } catch (toolErr) {
             content = `Tool error: ${toolErr instanceof Error ? toolErr.message : "unknown"}`;
+          }
+          // Output-streak doom guard: identical results repeated (even with
+          // varying arguments) mean no progress — warn, then withhold.
+          const outputSig = toolOutputSignature(tc.name, content);
+          const outCounts = subagentOutputTracker.get(sessionId) ?? new Map<string, number>();
+          const outputCount = (outCounts.get(outputSig) ?? 0) + 1;
+          outCounts.set(outputSig, outputCount);
+          subagentOutputTracker.set(sessionId, outCounts);
+          if (outputCount >= 6) {
+            content = `[System] This tool returned an identical result ${outputCount} times. The repeated result is withheld: use the previous result or change approach; do not repeat this call.`;
+          } else if (outputCount >= 3) {
+            content += `\n\n[System Note: This tool returned an identical result ${outputCount} times. Do not repeat identical calls; use the previous result or change approach.]`;
           }
           entry.content = content;
         };
@@ -1412,6 +1461,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     clearSubagentPartial(sessionId);
     unregisterSessionAbort(sessionId, sessionAbort);
     subagentReadTracker.delete(sessionId);
+    subagentDoomTracker.delete(sessionId);
+    subagentOutputTracker.delete(sessionId);
     subagentImages.delete(sessionId);
     try {
       stopRunningCommand(session.userId, sessionId);

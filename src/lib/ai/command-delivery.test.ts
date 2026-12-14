@@ -84,10 +84,11 @@ describe("command-delivery — background tool wake-up architecture", () => {
     // 4. Verifies wake was issued to wake up the agent
     expect(wakeSpy).toHaveBeenCalledWith("u1", "conv1");
 
-    // 5. Verifies the completion is claimed before any awaited DB writes,
-    // so the executor drain can never double-post the same command
-    expect(ackSpy.mock.invocationCallOrder[0]).toBeLessThan(
-      mockCreateMessage.mock.invocationCallOrder[0],
+    // 5. Verifies the completion is acknowledged only AFTER the durable
+    // post — acking first would lose the completion forever if the write
+    // failed (the executor drain gates on this ack and would skip it)
+    expect(mockCreateMessage.mock.invocationCallOrder[0]).toBeLessThan(
+      ackSpy.mock.invocationCallOrder[0],
     );
   });
 

@@ -575,13 +575,14 @@ describe("Subagent Session", () => {
         { role: "tool", content: "LARGE TOOL RESULT ".repeat(100), toolCallId: "t1" },
         { role: "assistant", content: "Reading another file...", toolCalls: [{ id: "t2", name: "read_file", arguments: "{}" }] },
         { role: "tool", content: "LARGE TOOL RESULT ".repeat(100), toolCallId: "t2" },
+        { role: "user", content: "Follow-up prompt" },
         { role: "assistant", content: "Recent thought" },
         { role: "tool", content: "recent tool result", toolCallId: "t3" },
       ];
 
       const pruned = pruneOldToolOutputs(msgs, { protectTokensOverride: 50 });
       expect(pruned.messages[2].content).toBe(TOOL_OUTPUT_CLEARED);
-      expect(pruned.messages[6].content).toBe("recent tool result");
+      expect(pruned.messages[7].content).toBe("recent tool result");
       expect(pruned.tokensFreed).toBeGreaterThan(0);
     });
 

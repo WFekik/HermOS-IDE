@@ -5,6 +5,21 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.3.0" || tag === "1.3.0") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Agent Loop Reliability**: Agent steps now replay in exact stream order — each step's reasoning, tool calls, and results stay paired and sequential — so agents advance on their previous reads and tool outputs instead of re-deriving the task or re-reading files they already examined. Tool outputs from the current turn are protected from pruning until the turn completes.
+- **Honest Context Accounting**: Token estimates mirror what is actually sent (tool-call arguments counted at wire size, only sent reasoning counted, provider-measured prompt usage feeding headroom decisions), eliminating premature pruning and compaction that forced agents to redo finished work and waste tokens.
+- **Context Overflow Self-Healing**: Provider-reported context limits are learned and applied mid-run; an overflow now compacts against the real cap and retries the step instead of failing the run, and background compaction precompute swaps in without stalling.
+- **Doom-Loop Guard**: Identical tool calls are warned once at three repeats and hard-blocked at the sixth, in both the main agent and subagents — runaway re-read/retry loops stop with an actionable error instead of burning tokens indefinitely.
+- **Pair-Safe Context Fitting**: When history must shrink to fit the window, whole tool call/result groups are dropped together and the current turn's working set is summarized rather than silently cleared.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.2.0" || tag === "1.2.0") {
     return `### HermOS IDE ${tag}
 

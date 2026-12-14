@@ -7,6 +7,8 @@ export class ConvergenceDetector {
   private history: string[] = [];
   private toolSignatures: string[] = [];
   private pollOnlyStreak = 0;
+  private proseStreak = 0;
+  private lastProse = "";
   public lastConsecutive = 0;
   public lastCycleKind: "two" | "three" | "four" | "rotation" | "prose" | "poll" | null = null;
 
@@ -153,6 +155,19 @@ export class ConvergenceDetector {
     }
     this.pollOnlyStreak = 0;
 
+    // Prose streak independent of tool-signature resets: identical narration
+    // across iterations is a loop even when the calls around it vary — but
+    // genuinely novel tool signatures count as progress and reset it.
+    const sigIsNovel = !this.toolSignatures.includes(toolSig);
+    if (normalized) {
+      this.proseStreak =
+        normalized === this.lastProse && !sigIsNovel ? this.proseStreak + 1 : 1;
+      this.lastProse = normalized;
+    } else {
+      this.proseStreak = 0;
+      this.lastProse = "";
+    }
+
     const lastToolSig = this.toolSignatures[this.toolSignatures.length - 1];
     this.toolSignatures.push(toolSig);
     if (this.toolSignatures.length > 20) {
@@ -210,6 +225,15 @@ export class ConvergenceDetector {
       return "break";
     }
     if (consecutive >= 3) return "warn";
+
+    // Prose-only streak (tool signatures kept changing, resetting history):
+    // warn later than the fingerprint path (4) and break at 6.
+    if (this.proseStreak >= 6) {
+      this.lastConsecutive = this.proseStreak;
+      this.lastCycleKind = "prose";
+      return "break";
+    }
+    if (this.proseStreak >= 4) return "warn";
     return "ok";
   }
 
@@ -217,6 +241,8 @@ export class ConvergenceDetector {
     this.history = [];
     this.toolSignatures = [];
     this.pollOnlyStreak = 0;
+    this.proseStreak = 0;
+    this.lastProse = "";
     this.lastConsecutive = 0;
     this.lastCycleKind = null;
   }

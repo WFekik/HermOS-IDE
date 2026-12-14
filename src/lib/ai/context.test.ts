@@ -6,6 +6,7 @@ import { describe, it, expect } from "vitest";
 import {
   estimateTokens,
   estimateMessageTokens,
+  toolOutputSignature,
   findCompactionCutIndex,
   selectCompactionTail,
   isContextOverflow,
@@ -195,19 +196,22 @@ describe("pruneOldToolOutputs — non-destructive prune", () => {
   });
 
   it("clears old tool outputs beyond the protect window", () => {
-    // Build a big history with old tool outputs: [user, assistant, tool(old), assistant, tool(old),
-    // assistant, tool(recent)] The OLD tool outputs should be cleared; the recent one preserved.
-    // ~1500 tokens each: within a 2000-token protection window (1% of 200k)
-    // only the most recent old output survives; the oldest is cleared.
+    // Two turns: completed turn 1 tools prune; the CURRENT turn's tools are
+    // the in-flight working set and survive even beyond the protect window
+    // (clearing them mid-turn makes the model re-read what it already saw).
     const big = "word ".repeat(1500);
+    const currentBig = "word ".repeat(3000);
     const msgs = [
       { role: "user", content: "first question" },
       { role: "assistant", content: "thinking..." },
       { role: "tool", content: big, toolCallId: "t1" },
       { role: "assistant", content: "thinking..." },
       { role: "tool", content: big, toolCallId: "t2" },
+      { role: "user", content: "follow-up question" },
       { role: "assistant", content: "thinking..." },
-      { role: "tool", content: "small recent tool result", toolCallId: "t3" },
+      { role: "tool", content: currentBig, toolCallId: "t3" },
+      { role: "assistant", content: "thinking..." },
+      { role: "tool", content: "small recent tool result", toolCallId: "t4" },
     ];
     const result = pruneOldToolOutputs(msgs, {
       contextWindow: 200_000,
@@ -218,9 +222,18 @@ describe("pruneOldToolOutputs — non-destructive prune", () => {
     ).length;
     expect(clearedCount).toBeGreaterThan(0);
     expect(result.tokensFreed).toBeGreaterThan(0);
-    // The recent small tool output must survive.
+    // Completed-turn outputs beyond the window are cleared...
+    expect(
+      result.messages.find((m) => m.role === "tool" && m.toolCallId === "t1")
+        ?.content,
+    ).toBe(TOOL_OUTPUT_CLEARED);
+    // ...but the current turn's big output survives intact.
     expect(
       result.messages.find((m) => m.role === "tool" && m.toolCallId === "t3")
+        ?.content,
+    ).toBe(currentBig);
+    expect(
+      result.messages.find((m) => m.role === "tool" && m.toolCallId === "t4")
         ?.content,
     ).toBe("small recent tool result");
   });
@@ -491,6 +504,35 @@ describe("truncateHistory — OpenCode-compatible mid-truncate", () => {
     // Middle should be partially or fully dropped
     expect(r.dropped).toBeGreaterThan(0);
   });
+
+  it("drops tail assistant+tool groups whole, never splitting pairs", () => {
+    // Single tail turn oversized: phase-2 must drop oldest groups intact —
+    // a kept tool result must never lose its assistant call (or vice versa).
+    const filler = "word ".repeat(60);
+    const msgs: HistoryMessage[] = [
+      { role: "user", content: "TASK" },
+      { role: "assistant", content: `STEP_ONE ${filler}` },
+      { role: "tool", content: `RESULT_ONE ${filler}`, toolCallId: "c1" },
+      { role: "assistant", content: `STEP_TWO ${filler}` },
+      { role: "tool", content: `RESULT_TWO ${filler}`, toolCallId: "c2" },
+      { role: "assistant", content: "FINAL" },
+    ];
+    const r = truncateHistory(msgs, systemPrompt, {
+      contextWindow: 400,
+      maxOutputTokens: 0,
+      tailTurns: 1,
+    });
+    const kept = new Set(r.messages.map((m) => m.content));
+    expect(kept.has("TASK")).toBe(true);
+    for (const [step, res] of [
+      ["STEP_ONE", "RESULT_ONE"],
+      ["STEP_TWO", "RESULT_TWO"],
+    ] as const) {
+      const stepKept = [...kept].some((c) => c.startsWith(step));
+      const resKept = [...kept].some((c) => c.startsWith(res));
+      expect(stepKept).toBe(resKept);
+    }
+  });
 });
 
 describe("compactConversation — fallback structured summary", () => {
@@ -611,6 +653,42 @@ describe("estimateMessageTokens & findCompactionCutIndex enterprise accuracy", (
     };
     const estimated = estimateMessageTokens(msg);
     expect(estimated).toBeGreaterThan(200);
+  });
+
+  it("counts only the latest thinking segment when latestThinking is set", () => {
+    // Accumulated rows concatenate every iteration's reasoning; the wire
+    // sends only the latest segment, so cost must reflect that — counting
+    // the full concatenation forces premature pruning/compaction.
+    const accumulated = {
+      role: "assistant",
+      content: "",
+      thinking: "step ".repeat(2_000),
+      latestThinking: "step ".repeat(10),
+    };
+    const fullOnly = { role: "assistant", content: "", thinking: "step ".repeat(10) };
+    expect(estimateMessageTokens(accumulated)).toBe(estimateMessageTokens(fullOnly));
+    expect(estimateMessageTokens(accumulated)).toBeLessThan(100);
+  });
+
+  it("signs identical tool outputs identically and distinct outputs distinctly", () => {
+    expect(toolOutputSignature("read_file", "abc")).toBe(toolOutputSignature("read_file", "abc"));
+    expect(toolOutputSignature("read_file", "abc")).not.toBe(toolOutputSignature("read_file", "abd"));
+    expect(toolOutputSignature("read_file", "abc")).not.toBe(toolOutputSignature("grep", "abc"));
+  });
+
+  it("counts parsed tool-call args (object form) at their wire JSON size", () => {
+    const msg = {
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id: "call_1",
+          name: "write_file",
+          args: { path: "large.ts", content: "a".repeat(5_000) },
+        },
+      ],
+    };
+    expect(estimateMessageTokens(msg as never)).toBeGreaterThan(600);
   });
 
   it("findCompactionCutIndex uses estimateMessageTokens to cut correctly when tool calls are large", () => {
@@ -765,15 +843,16 @@ describe("pruneOldToolOutputs — small/local context window scaling", () => {
       { role: "tool", content: toolContent, toolCallId: "t1" },
       { role: "tool", content: toolContent, toolCallId: "t2" },
       { role: "tool", content: toolContent, toolCallId: "t3" },
+      { role: "user", content: "follow-up" },
       { role: "tool", content: toolContent, toolCallId: "t4" },
       { role: "assistant", content: "working on latest step" },
     ];
     // On an 8192 context window the protect window is 20% (1638 tokens):
-    // t1–t3 are pruned while the newest output survives.
+    // completed-turn t1–t3 prune beyond it; current-turn t4 survives.
     const res = pruneOldToolOutputs(msgs, { contextWindow: 8192 });
     expect(res.tokensFreed).toBeGreaterThan(0);
     expect(res.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
-    expect(res.messages[4].content).toBe(toolContent);
+    expect(res.messages[5].content).toBe(toolContent);
   });
 
   it("derives protection from history size when the window is unknown", () => {
@@ -783,6 +862,7 @@ describe("pruneOldToolOutputs — small/local context window scaling", () => {
       { role: "tool", content: toolContent, toolCallId: "t1" },
       { role: "tool", content: toolContent, toolCallId: "t2" },
       { role: "tool", content: toolContent, toolCallId: "t3" },
+      { role: "user", content: "follow-up" },
       { role: "tool", content: toolContent, toolCallId: "t4" },
       { role: "assistant", content: "working on latest step" },
     ];
@@ -791,12 +871,12 @@ describe("pruneOldToolOutputs — small/local context window scaling", () => {
     expect(res.tokensFreed).toBeGreaterThan(0);
     expect(res.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
     expect(res.messages[2].content).toBe(TOOL_OUTPUT_CLEARED);
-    expect(res.messages[4].content).toBe(toolContent);
+    expect(res.messages[5].content).toBe(toolContent);
     // 90% of history: t2/t3/t4 survive, only t1 is cleared.
     const wide = pruneOldToolOutputs(msgs, { pruneProtectPercent: 90 });
     expect(wide.messages[1].content).toBe(TOOL_OUTPUT_CLEARED);
     expect(wide.messages[2].content).toBe(toolContent);
-    expect(wide.messages[4].content).toBe(toolContent);
+    expect(wide.messages[5].content).toBe(toolContent);
   });
 
   it("never prunes the newest tool output, even when it exceeds the protection window", () => {

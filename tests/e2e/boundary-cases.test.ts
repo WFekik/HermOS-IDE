@@ -339,6 +339,7 @@ describe("Boundary Cases — E2E Boundaries & Edge Conditions", () => {
           toolCalls: [{ name: "read_file", arguments: '{"path":"old.txt"}', id: "call_1" }],
         },
         { role: "tool", content: "HUGE OLD OUTPUT ".repeat(200), toolCallId: "call_1" },
+        { role: "user", content: "Now check the recent file" },
         {
           role: "assistant",
           content: "Calling second tool",
@@ -351,7 +352,7 @@ describe("Boundary Cases — E2E Boundaries & Edge Conditions", () => {
 
       expect(pruned.tokensFreed).toBeGreaterThan(0);
       expect(pruned.messages[2].content).toBe(TOOL_OUTPUT_CLEARED);
-      expect(pruned.messages[4].content).toBe("RECENT OUTPUT KEEP ME");
+      expect(pruned.messages[5].content).toBe("RECENT OUTPUT KEEP ME");
       // Assistant's tool metadata remains intact
       expect(pruned.messages[1].toolCalls).toBeDefined();
     });

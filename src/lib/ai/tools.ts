@@ -2532,6 +2532,13 @@ async function runToolImpl(
                   item: stopRes.item,
                 }
               : {}),
+            // Bare {stopped:false} reads as failure and makes models
+            // re-check/re-stop endlessly; say plainly it is already done.
+            ...(!stopRes.stopped
+              ? {
+                  note: "No running command with this id: it already stopped or completed and its output was already delivered in this conversation. Do not repeat stop or status checks for it.",
+                }
+              : {}),
           },
         };
       }
