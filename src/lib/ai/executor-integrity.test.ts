@@ -2,7 +2,9 @@ import { describe, it, expect, vi } from "vitest";
 import {
   buildCompletionIntegrityNudge,
   buildDoomLoopNudge,
+  pickVerificationCommand,
   toOpenAIMessagesWithTools,
+  toAnthropicMessages,
   BufferedToolCallStream,
   streamOpenAICompatible,
   streamOllamaNative,
@@ -126,6 +128,49 @@ describe("toOpenAIMessagesWithTools — segment-ordered emission", () => {
     expect(String(wire[1].content)).toContain("Let me read it.");
     expect(wire[1].tool_calls).toHaveLength(2);
     expect(wire[1].reasoning_content).toBe("");
+  });
+});
+
+describe("pickVerificationCommand", () => {
+  it("prefers typecheck, then lint, then test", () => {
+    expect(pickVerificationCommand({ typecheck: "tsc --noEmit", lint: "eslint .", test: "vitest" })).toBe("npm run typecheck");
+    expect(pickVerificationCommand({ lint: "eslint .", test: "vitest" })).toBe("npm run lint");
+    expect(pickVerificationCommand({ test: "vitest" })).toBe("npm run test");
+    expect(pickVerificationCommand({ build: "next build" })).toBeNull();
+    expect(pickVerificationCommand(null)).toBeNull();
+    expect(pickVerificationCommand({ lint: "  " })).toBeNull();
+  });
+});
+
+describe("toAnthropicMessages — segment-ordered emission", () => {
+  it("emits per-step assistant messages with signature-paired thinking blocks", () => {
+    const history = [
+      { role: "user" as const, content: "go" },
+      {
+        role: "assistant" as const,
+        content: "",
+        segments: [
+          { kind: "thinking", content: "first reasoning", signature: "sig-1" },
+          { kind: "tool_call", toolCallId: "c1" },
+          { kind: "thinking", content: "second reasoning", signature: "sig-2" },
+          { kind: "tool_call", toolCallId: "c2" },
+        ],
+        toolCalls: [
+          { id: "c1", name: "read_file", args: { path: "a.ts" } },
+          { id: "c2", name: "read_file", args: { path: "b.ts" } },
+        ],
+      },
+      { role: "tool" as const, content: "result one", toolCallId: "c1" },
+      { role: "tool" as const, content: "result two", toolCallId: "c2" },
+    ];
+    const out = toAnthropicMessages(history as never);
+    expect(out.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant", "user"]);
+    const first = out[1].content as Array<Record<string, unknown>>;
+    expect(first[0]).toMatchObject({ type: "thinking", thinking: "first reasoning", signature: "sig-1" });
+    expect(first[1]).toMatchObject({ type: "tool_use", id: "c1" });
+    const second = out[3].content as Array<Record<string, unknown>>;
+    expect(second[0]).toMatchObject({ type: "thinking", thinking: "second reasoning", signature: "sig-2" });
+    expect(second[1]).toMatchObject({ type: "tool_use", id: "c2" });
   });
 });
 

@@ -2398,7 +2398,9 @@ async function runToolImpl(
         const lockedCmd = undoLockError(ctx);
         if (lockedCmd) return lockedCmd;
 
-        acknowledgeCompletedCommand(ctx.userId, ctx.conversationId);
+        // NOTE: never ack pending completions here — an unacked completion
+        // from an earlier command would be silently deleted (alias key)
+        // and its output never delivered. Drain/handler own consumption.
 
         const result = startBackgroundCommand(ctx.userId, ctx.conversationId, ws.name, cmd, {
           onProgress: ctx.onProgress,
@@ -2497,7 +2499,9 @@ async function runToolImpl(
           ctx.conversationId,
           parsed.data?.commandId,
         );
-        acknowledgeCompletedCommand(ctx.userId, ctx.conversationId, stopRes.item?.execId);
+        if (stopRes.item?.execId) {
+          acknowledgeCompletedCommand(ctx.userId, ctx.conversationId, stopRes.item.execId);
+        }
         if (stopRes.stopped && stopRes.item) {
           await reconcileRunningCommandToolCalls(ctx.conversationId, {
             commandId: stopRes.item.commandId,
@@ -2536,7 +2540,7 @@ async function runToolImpl(
             // re-check/re-stop endlessly; say plainly it is already done.
             ...(!stopRes.stopped
               ? {
-                  note: "No running command with this id: it already stopped or completed and its output was already delivered in this conversation. Do not repeat stop or status checks for it.",
+                  note: "No running command with this id: it already stopped, completed, or never started; any output is delivered automatically. Do not repeat stop or status checks for it.",
                 }
               : {}),
           },

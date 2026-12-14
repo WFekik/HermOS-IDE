@@ -65,6 +65,18 @@ describe("ConvergenceDetector", () => {
     expect(det.lastCycleKind).toBe("three");
   });
 
+  it("breaks at 6 identical tool signatures even when prose varies", () => {
+    const det = new ConvergenceDetector();
+    let verdict: string = "ok";
+    for (let i = 0; i < 6; i++) {
+      verdict = det.record(`checking step ${i} now`, [
+        { name: "grep", args: { query: "same" } },
+      ]);
+    }
+    expect(verdict).toBe("break");
+    expect(det.lastCycleKind).toBe("toolloop");
+  });
+
   it("breaks poll-only get_subagent streaks at 5", () => {
     const det = new ConvergenceDetector();
     const poll = [{ name: "get_subagent", args: { id: "sa-1" } }];

@@ -40,6 +40,25 @@ export interface BackgroundCommandReconcileUpdate {
   stderr?: string;
 }
 
+/**
+ * Synchronous claim set shared by the delivery handler and the executor
+ * drain: whoever claims an execId first owns posting it. Prevents the
+ * ack-after-post double-post race (handler vs post-unregister drain)
+ * without losing completions on write failure (release + stay unacked).
+ */
+const completionClaims = new Set<string>();
+
+export function claimCompletion(userId: string, conversationId: string, execId: string | undefined): boolean {
+  const key = `${userId}:${conversationId}:${execId ?? ""}`;
+  if (completionClaims.has(key)) return false;
+  completionClaims.add(key);
+  return true;
+}
+
+export function releaseCompletionClaim(userId: string, conversationId: string, execId: string | undefined): void {
+  completionClaims.delete(`${userId}:${conversationId}:${execId ?? ""}`);
+}
+
 export function resetCommandDeliveryForTest(): void {
   const state = getCommandDeliveryState();
   state.unsubscribe?.();
@@ -319,8 +338,12 @@ export function initCommandDelivery(): void {
       return;
     }
 
+    if (!claimCompletion(userId, conversationId, completed.execId)) {
+      return; // Executor drain claimed it first and owns the post
+    }
+
     try {
-      const cmdOk = completed.exitCode === 0 || completed.exitCode === null;
+      const cmdOk = completed.exitCode === 0;
       const statusText = cmdOk
         ? "completed successfully"
         : `failed with exit code ${completed.exitCode ?? "?"}`;
@@ -356,7 +379,10 @@ export function initCommandDelivery(): void {
 
       // 3. Issue wake grant and trigger client autoWake
       grantAndPublishWake(userId, conversationId);
+      releaseCompletionClaim(userId, conversationId, completed.execId);
     } catch (err) {
+      // Release so the next executor drain can retry the unacked completion.
+      releaseCompletionClaim(userId, conversationId, completed.execId);
       console.error("[command-delivery] Failed to deliver completed background command:", err);
     }
   });

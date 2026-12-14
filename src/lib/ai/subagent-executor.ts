@@ -1306,6 +1306,12 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
             if (isWriteTool(tc.name)) {
               subagentReadTracker.delete(sessionId);
+              if (result.ok) {
+                // Successful edits are progress: reset doom counters so
+                // legitimate verify-after-edit cycles never accumulate.
+                subagentDoomTracker.delete(sessionId);
+                subagentOutputTracker.delete(sessionId);
+              }
             }
 
             if (

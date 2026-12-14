@@ -1,5 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { buildDiscoveryBlock } from "./discovery";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { buildDiscoveryBlock, buildRepoMapSection, rankRepoMapEntries } from "./discovery";
 import { db } from "@/lib/db";
 import { scanWorkspaceSkills } from "@/lib/skills/loader";
 
@@ -138,5 +141,74 @@ describe("buildDiscoveryBlock", () => {
     expect(block).toContain("`security-review`: Audit code for vulnerabilities");
     expect(block).toContain("`repo-conventions` (.agents/skills): Repo coding conventions");
     expect(block).not.toContain("disabled-sys-skill");
+  });
+});
+
+describe("repo map ranking", () => {
+  it("ranks heavily-imported files first and extracts symbols", () => {
+    const ranked = rankRepoMapEntries([
+      {
+        path: "src/lib/util.ts",
+        content: "export function helper() {}\nexport const VERSION = 1;\n",
+      },
+      {
+        path: "src/app/main.ts",
+        content: "import { helper } from '../lib/util';\nimport { helper as h2 } from '../lib/util';\nexport function main() {}\n",
+      },
+      {
+        path: "src/app/other.ts",
+        content: "import { helper } from '../lib/util';\nexport class Other {}\n",
+      },
+    ]);
+    expect(ranked[0].path).toBe("src/lib/util.ts");
+    expect(ranked[0].symbols).toContain("helper");
+    expect(ranked[0].score).toBeGreaterThan(ranked[1].score);
+  });
+
+  describe("buildRepoMapSection", () => {
+    let dir: string;
+    beforeEach(async () => {
+      dir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-repomap-"));
+      await fs.mkdir(path.join(dir, "src"), { recursive: true });
+      await fs.mkdir(path.join(dir, "node_modules", "pkg"), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, "src", "core.ts"),
+        "export function coreFn() {}\n",
+        "utf-8",
+      );
+      await fs.writeFile(
+        path.join(dir, "src", "entry.ts"),
+        "import { coreFn } from './core';\ncoreFn();\n",
+        "utf-8",
+      );
+      await fs.writeFile(
+        path.join(dir, "node_modules", "pkg", "index.js"),
+        "module.exports = 1;\n",
+        "utf-8",
+      );
+      await fs.mkdir(path.join(dir, ".next-build", "dev"), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, ".next-build", "dev", "generated.js"),
+        "export function generatedChunk() {}\n".repeat(50),
+        "utf-8",
+      );
+    });
+    afterEach(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+
+    it("builds a ranked section skipping dependency dirs", async () => {
+      const section = await buildRepoMapSection(dir);
+      expect(section).toContain("## Repository Map (ranked by relevance)");
+      expect(section).toContain("src/core.ts — coreFn");
+      expect(section.indexOf("src/core.ts")).toBeLessThan(section.indexOf("src/entry.ts"));
+      expect(section).not.toContain("node_modules");
+      expect(section).not.toContain(".next-build");
+    });
+
+    it("respects the char budget", async () => {
+      const section = await buildRepoMapSection(dir, 120);
+      expect(section.length).toBeLessThanOrEqual(120 + 200);
+    });
   });
 });

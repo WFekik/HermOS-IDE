@@ -229,6 +229,8 @@ import {
   applyBackgroundCommandUpdateToToolCalls,
   reconcileRunningCommandToolCalls,
   reconcileDeadBackgroundCommands,
+  claimCompletion,
+  releaseCompletionClaim,
   type BackgroundCommandReconcileUpdate,
 } from "@/lib/ai/command-delivery";
 import { truncateToolOutput } from "@/lib/truncate";
@@ -465,7 +467,13 @@ export interface LoadedMessage {
    */
   latestThinking?: string;
   /** Parsed stored segments in stream order (thinking/text/tool_call). */
-  segments?: Array<{ kind: string; content?: string; toolCallId?: string }>;
+  segments?: Array<{
+    kind: string;
+    content?: string;
+    toolCallId?: string;
+    signature?: string;
+    thoughtSignature?: string;
+  }>;
   thoughtSignature?: string;
   /** JSON stringified array of { id, name, type, size } from the DB. */
   attachments?: string;
@@ -582,6 +590,8 @@ function mapHistory(rows: Array<{
               kind: s.kind,
               content: typeof s.content === "string" ? s.content : undefined,
               toolCallId: typeof s.toolCallId === "string" ? s.toolCallId : undefined,
+              signature: typeof s.signature === "string" ? s.signature : undefined,
+              thoughtSignature: typeof s.thoughtSignature === "string" ? s.thoughtSignature : undefined,
             }));
           // Latest thinking = final run of thinking segments (one iteration
           // may emit thinking → text → thinking). Accumulated rows
@@ -599,18 +609,13 @@ function mapHistory(rows: Array<{
             if (typeof s.content === "string") trailing.unshift(s.content);
           }
           m.latestThinking = trailing.join("");
-          // Pair signature with the text it was issued for: prefer the
-          // signature of the final thinking segment; only when no thinking
-          // segment carries one fall back to any signed segment.
-          if (lastThinkSeg?.thoughtSignature || lastThinkSeg?.signature) {
+          // Pair signature with the text it was issued for: only a
+          // single-segment trailing run can take that segment's signature.
+          // Multi-segment runs would pair concatenated text with one
+          // segment's signature (Anthropic rejects) — leave unset so the
+          // legacy builder demotes thinking to a text block instead.
+          if (trailing.length === 1 && (lastThinkSeg?.thoughtSignature || lastThinkSeg?.signature)) {
             m.thoughtSignature = lastThinkSeg.thoughtSignature || lastThinkSeg.signature;
-          } else if (!lastThinkSeg) {
-            const thinkSeg = parsedSegs.find(
-              (s: any) => s && s.kind === "thinking" && (s.thoughtSignature || s.signature),
-            );
-            if (thinkSeg) {
-              m.thoughtSignature = thinkSeg.thoughtSignature || thinkSeg.signature;
-            }
           }
         }
       } catch {
@@ -619,8 +624,13 @@ function mapHistory(rows: Array<{
     }
     if (r.toolCalls) {
       try {
-        m.toolCalls = JSON.parse(r.toolCalls) as ToolCall[];
-        if (!m.thoughtSignature && Array.isArray(m.toolCalls)) {
+        const parsedCalls = JSON.parse(r.toolCalls);
+        m.toolCalls = (Array.isArray(parsedCalls) ? parsedCalls : []).filter(
+          (tc: unknown) => !!tc && typeof tc === "object",
+        ) as ToolCall[];
+        // Tool-call signatures pair with their own call, not the row's
+        // thinking — only borrow one when no segments exist to pair against.
+        if (!m.thoughtSignature && !m.segments && Array.isArray(m.toolCalls)) {
           const tcWithSig = m.toolCalls.find(
             (tc: unknown) =>
               !!tc &&
@@ -752,8 +762,22 @@ export function toOpenAIMessagesWithTools(
       // with every call grouped and no reasoning narrative. Falls back to
       // the legacy grouped emission when no tool_call segments exist.
       const segs = m.segments;
-      if (segs && segs.some((s) => s.kind === "tool_call") && m.toolCalls && m.toolCalls.length > 0) {
-        const callById = new Map(m.toolCalls.filter((tc) => tc.id).map((tc) => [tc.id, tc]));
+      const segReferencedIds = segs
+        ? new Set(segs.filter((s) => s.kind === "tool_call").map((s) => s.toolCallId))
+        : new Set<string>();
+      const hasUnreferencedFulfilledCall =
+        !!m.toolCalls &&
+        m.toolCalls.some(
+          (tc) => tc?.id && availableToolResults.has(tc.id) && !segReferencedIds.has(tc.id),
+        );
+      if (
+        segs &&
+        !hasUnreferencedFulfilledCall &&
+        segs.some((s) => s.kind === "tool_call") &&
+        m.toolCalls &&
+        m.toolCalls.length > 0
+      ) {
+        const callById = new Map(m.toolCalls.filter((tc) => tc?.id).map((tc) => [tc.id, tc]));
         const mapCall = (tc: ToolCall): any => {
           if (tc.id) emittedToolCallIds.add(tc.id);
           const res: any = {
@@ -776,10 +800,18 @@ export function toOpenAIMessagesWithTools(
           return res;
         };
         let emittedAny = false;
-        const emitChunk = (contentText: string | null, calls: ToolCall[], think: string): boolean => {
+        const emitChunk = (
+          contentText: string | null,
+          calls: ToolCall[],
+          think: string,
+          allowTextOnly = false,
+        ): boolean => {
           const wireCalls = calls
-            .filter((tc) => tc.id && availableToolResults.has(tc.id))
+            .filter((tc) => tc?.id && availableToolResults.has(tc.id))
             .map(mapCall);
+          // Mid-row chunks with no valid calls stay buffered into the next
+          // chunk — emitting them would create consecutive assistant msgs.
+          if (wireCalls.length === 0 && !allowTextOnly) return false;
           const hasThink = think.trim().length > 0;
           const content = reasoningEcho
             ? contentText
@@ -816,6 +848,7 @@ export function toOpenAIMessagesWithTools(
               }
             }
           }
+          flushToolImages();
           return true;
         };
         // Text accumulates into the next tool chunk (or a trailing text
@@ -843,7 +876,7 @@ export function toOpenAIMessagesWithTools(
             }
           }
         }
-        if (pendingText || thinkBuf.trim()) emitChunk(pendingText || "", [], thinkBuf);
+        if (pendingText || thinkBuf.trim()) emitChunk(pendingText || "", [], thinkBuf, true);
         if (emittedAny) continue;
         // Nothing emittable (all calls orphaned): fall through to legacy.
       }
@@ -2010,7 +2043,7 @@ async function readChunkWithIdleTimeout(
 }
 
 /** Converts LoadedMessage history to strict alternating Anthropic messages with tool_use and tool_result blocks. */
-function toAnthropicMessages(
+export function toAnthropicMessages(
   history: LoadedMessage[],
   imageData?: ResolvedImageData,
   supportsVision?: boolean,
@@ -2024,10 +2057,21 @@ function toAnthropicMessages(
   // assistant message — otherwise Anthropic rejects with "tool role
   // message without a previous assistant message with a tool call".
   const emittedToolUseIds = new Set<string>();
+  // Segment-ordered emission consumes tool results inline (per step).
+  const anthropicToolResultById = new Map<string, LoadedMessage>();
+  for (const m of history) {
+    if (m.role === "tool" && m.toolCallId && !anthropicToolResultById.has(m.toolCallId)) {
+      anthropicToolResultById.set(m.toolCallId, m);
+    }
+  }
+  const emittedAnthropicResults = new Set<string>();
 
   for (const m of history) {
     if (m.role === "system") continue;
     if (m.role === "tool") {
+      if (m.toolCallId && emittedAnthropicResults.has(m.toolCallId)) {
+        continue;
+      }
       // Only emit a tool result if a matching tool_use has already been
       // pushed in the output sequence.
       if (!m.toolCallId || !emittedToolUseIds.has(m.toolCallId)) {
@@ -2056,6 +2100,113 @@ function toAnthropicMessages(
       continue;
     }
     if (m.role === "assistant") {
+      // Segment-ordered emission (parity with the OpenAI builder): replay
+      // each step as its own assistant message — thinking block(s) first
+      // (signature paired per segment), text, tool_use — followed by a
+      // user tool_result message for that step's calls.
+      const asegs = m.segments;
+      const asegReferencedIds = asegs
+        ? new Set(asegs.filter((s) => s.kind === "tool_call").map((s) => s.toolCallId))
+        : new Set<string>();
+      const aHasUnreferencedFulfilledCall =
+        !!m.toolCalls &&
+        m.toolCalls.some(
+          (tc) => tc?.id && anthropicToolResultById.has(tc.id) && !asegReferencedIds.has(tc.id),
+        );
+      if (
+        asegs &&
+        !aHasUnreferencedFulfilledCall &&
+        asegs.some((s) => s.kind === "tool_call") &&
+        m.toolCalls &&
+        m.toolCalls.length > 0
+      ) {
+        const acallById = new Map(m.toolCalls.filter((tc) => tc?.id).map((tc) => [tc.id, tc]));
+        let aEmittedAny = false;
+        const emitAChunk = (
+          text: string,
+          calls: ToolCall[],
+          thinkSegs: NonNullable<LoadedMessage["segments"]>,
+          allowTextOnly = false,
+        ): boolean => {
+          const earlyValid = calls.filter((tc) => tc?.id && anthropicToolResultById.has(tc.id));
+          if (earlyValid.length === 0 && !allowTextOnly) return false;
+          const blocks: AnthropicContentBlock[] = [];
+          let unsignedThink = "";
+          for (const ts of thinkSegs) {
+            const sig = ts.thoughtSignature || ts.signature;
+            if (sig && ts.content) {
+              if (unsignedThink) {
+                blocks.push({ type: "text", text: `<thinking>${unsignedThink}</thinking>` });
+                unsignedThink = "";
+              }
+              blocks.push({ type: "thinking", thinking: ts.content, signature: sig } as unknown as AnthropicContentBlock);
+            } else if (ts.content) {
+              unsignedThink += ts.content;
+            }
+          }
+          if (unsignedThink) blocks.push({ type: "text", text: `<thinking>${unsignedThink}</thinking>` });
+          if (text) blocks.push({ type: "text", text });
+          const validCalls = calls.filter((tc) => tc.id && anthropicToolResultById.has(tc.id));
+          for (const tc of validCalls) {
+            if (tc.id) emittedToolUseIds.add(tc.id);
+            blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.args });
+          }
+          if (blocks.length === 0) return false;
+          out.push({ role: "assistant", content: blocks });
+          aEmittedAny = true;
+          if (validCalls.length > 0) {
+            const resultBlocks: AnthropicContentBlock[] = [];
+            for (const tc of validCalls) {
+              if (!tc.id || emittedAnthropicResults.has(tc.id)) continue;
+              const res = anthropicToolResultById.get(tc.id);
+              if (!res) continue;
+              emittedAnthropicResults.add(tc.id);
+              const shots = supportsVision && toolImages ? toolImages.get(tc.id) : undefined;
+              resultBlocks.push({
+                type: "tool_result",
+                tool_use_id: tc.id,
+                content:
+                  shots && shots.length > 0
+                    ? [
+                        { type: "text", text: withTimeMarker(res.content, res.createdAt) },
+                        ...shots.map((shot) => ({
+                          type: "image" as const,
+                          source: { type: "base64" as const, media_type: shot.mediaType, data: shot.base64 },
+                        })),
+                      ]
+                    : withTimeMarker(res.content, res.createdAt),
+              });
+            }
+            if (resultBlocks.length > 0) out.push({ role: "user", content: resultBlocks });
+          }
+          return true;
+        };
+        let thinkSegs: NonNullable<LoadedMessage["segments"]> = [];
+        let pendingText = "";
+        for (let si = 0; si < asegs.length; si++) {
+          const seg = asegs[si];
+          if (seg.kind === "thinking") {
+            thinkSegs.push(seg);
+          } else if (seg.kind === "text") {
+            pendingText += seg.content ?? "";
+          } else if (seg.kind === "tool_call") {
+            const run: ToolCall[] = [];
+            while (si < asegs.length && asegs[si].kind === "tool_call") {
+              const tcId = asegs[si].toolCallId;
+              const tc = tcId ? acallById.get(tcId) : undefined;
+              if (tc) run.push(tc);
+              si++;
+            }
+            si--;
+            if (emitAChunk(pendingText, run, thinkSegs)) {
+              thinkSegs = [];
+              pendingText = "";
+            }
+          }
+        }
+        if (pendingText || thinkSegs.length > 0) emitAChunk(pendingText, [], thinkSegs, true);
+        if (aEmittedAny) continue;
+      }
       const blocks: AnthropicContentBlock[] = [];
       const thinkText = typeof m.latestThinking === "string" ? m.latestThinking : m.thinking;
       if (thinkText && thinkText.trim()) {
@@ -2063,11 +2214,15 @@ function toAnthropicMessages(
           m && typeof m === "object" && typeof (m as unknown as Record<string, unknown>).thought_signature === "string"
             ? String((m as unknown as Record<string, unknown>).thought_signature)
             : undefined;
-        const sig =
-          m.thoughtSignature ||
-          m.toolCalls?.[0]?.thoughtSignature ||
-          m.toolCalls?.[0]?.thought_signature ||
-          legacySig;
+        // With segments present, only a segment-paired signature may be
+        // used (mapHistory guarantees pairing); tool-call signatures belong
+        // to their own calls and must not label this thinking text.
+        const sig = m.segments
+          ? m.thoughtSignature
+          : m.thoughtSignature ||
+            m.toolCalls?.[0]?.thoughtSignature ||
+            m.toolCalls?.[0]?.thought_signature ||
+            legacySig;
         if (sig) {
           blocks.push(
             { type: "thinking", thinking: thinkText, signature: sig } as unknown as AnthropicContentBlock,
@@ -2081,8 +2236,10 @@ function toAnthropicMessages(
         blocks.push({ type: "text", text: m.content });
       }
       if (m.toolCalls && m.toolCalls.length > 0) {
+        // Never emit a tool_use the following tool_result can't answer.
         for (const tc of m.toolCalls) {
-          if (tc.id) emittedToolUseIds.add(tc.id);
+          if (!tc?.id || !anthropicToolResultById.has(tc.id)) continue;
+          emittedToolUseIds.add(tc.id);
           blocks.push({
             type: "tool_use",
             id: tc.id,
@@ -3187,6 +3344,19 @@ function findUnverifiedWorkspaceEdits(
   return { unverifiedPaths, lspErrors };
 }
 
+/** Picks the workspace verification command from package.json scripts (typecheck → lint → test). */
+export function pickVerificationCommand(scripts: Record<string, unknown> | null | undefined): string | null {
+  if (!scripts || typeof scripts !== "object") return null;
+  for (const name of ["typecheck", "lint", "test"]) {
+    const v = scripts[name];
+    if (typeof v !== "string" || !v.trim()) continue;
+    // npm's default placeholder test script always fails — never pick it.
+    if (name === "test" && /no test specified/i.test(v)) continue;
+    return `npm run ${name}`;
+  }
+  return null;
+}
+
 /** Builds completion integrity nudge listing unresolved tool failures and unverified edits. */
 export function buildCompletionIntegrityNudge(
   allToolCalls: ToolCall[],
@@ -3742,6 +3912,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     const toolCallSignatures = new Map<string, number>();
     const toolOutputSignatures = new Map<string, number>();
     const doomWarnedSigs = new Set<string>();
+    let verificationAttempts = 0;
+    let verificationCommandCache: string | null | undefined;
     let overflowCompactRetries = 0;
     const segments: Array<{ kind: "thinking" | "text" | "tool_call"; id: string; content?: string; toolCallId?: string }> = [];
     // Tool-reliability nudge: only fires once per executeChat run, only on
@@ -3755,6 +3927,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     let emptyRetried = false;
     let emptyBarePromptTried = false;
     let thinkingOnlyNudged = false;
+    let proseFinalNudged = false;
     let forceLowThinking = false;
     // Completion-integrity nag (unresolved tool failures): injected into the
     // prompt before the model streams, so no duplicate "final answer" is
@@ -3902,10 +4075,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         attachments?: any;
       }): number => {
         // Segment-ordered rows send every thinking segment on the wire
-        // (inlined per chunk), so their thinking always counts.
+        // (inlined per chunk), so their thinking always counts. CachedRow
+        // segments arrive as a JSON string on compaction-planning paths.
         const hasToolSegments =
-          Array.isArray(m.segments) &&
-          (m.segments as Array<{ kind?: unknown }>).some((s) => s?.kind === "tool_call");
+          (Array.isArray(m.segments) &&
+            (m.segments as Array<{ kind?: unknown }>).some((s) => s?.kind === "tool_call")) ||
+          (typeof m.segments === "string" && m.segments.includes('"tool_call"'));
         const keepThinking =
           echoForEstimates || hasToolSegments || !m.id || m.id === lastAssistantRowId;
         const estimateTarget = keepThinking ? m : { ...m, thinking: undefined, latestThinking: undefined };
@@ -4288,6 +4463,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           const dedupKey = completedCmd.execId || `${completedCmd.command}:${completedCmd.completedAt}`;
           if (seenExecs.has(dedupKey)) break;
           seenExecs.add(dedupKey);
+          // Synchronous claim vs the delivery handler: first claimer posts.
+          if (!claimCompletion(user.id, conversation.id, completedCmd.execId)) break;
           const cmdOk = completedCmd.exitCode === 0;
           const status: "completed" | "failed" = cmdOk ? "completed" : "failed";
           const commandId = `${user.id}:${conversation.id}:${completedCmd.execId}`;
@@ -4329,9 +4506,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             // acking before the write loses the completion forever on
             // persist failure and the agent re-checks endlessly.
             acknowledgeCompletedCommand(user.id, conversation.id, completedCmd.execId);
+            releaseCompletionClaim(user.id, conversation.id, completedCmd.execId);
             drainedCount += 1;
           } catch {
-            // Unacknowledged: next drain retries this completion.
+            // Unacknowledged + claim released: next drain retries.
+            releaseCompletionClaim(user.id, conversation.id, completedCmd.execId);
           }
         }
         return drainedCount;
@@ -5599,7 +5778,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             let args: Record<string, unknown> = {};
             let argsParseError: string | undefined;
             try {
-              const raw = (c.arguments || "").trim();
+              const raw = typeof c.arguments === "string"
+                ? c.arguments.trim()
+                : c.arguments
+                  ? JSON.stringify(c.arguments)
+                  : "";
               let parsed: any = tryJson(raw);
               if (!parsed && raw) {
                 try { parsed = JSON.parse(raw); } catch {}
@@ -5624,7 +5807,10 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   "Tool call arguments were truncated or invalid JSON (likely hit the output token limit). Split the operation into smaller calls and retry.";
               }
             } catch {
-              /* keep empty args */
+              if (c.arguments) {
+                argsParseError =
+                  "Tool call arguments were truncated or invalid JSON (likely hit the output token limit). Split the operation into smaller calls and retry.";
+              }
             }
             return {
               toolName: c.name,
@@ -5782,7 +5968,10 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             });
             // Mirror into the run cache — this row was already loaded (empty
             // content) and the delta fetch cannot see content updates.
-            pendingRowUpdates.set(assistantMsg.id, { content: iterContent });
+            pendingRowUpdates.set(assistantMsg.id, {
+              content: iterContent,
+              segments: segments.length ? JSON.stringify(segments) : null,
+            });
           } catch {
             /* ignore persist errors */
           }
@@ -5993,6 +6182,40 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             continue;
           }
 
+          // Prose-only finish with incomplete integrity: the model narrated
+          // intent without acting, or declared done despite failures /
+          // unverified edits. Nudge once and continue instead of ending.
+          if (cleaned.trim() && !proseFinalNudged && !waitingOnSubagents) {
+            const { unverifiedPaths: pendingUnverified } = findUnverifiedWorkspaceEdits(
+              allToolCalls,
+              deniedToolCallIds,
+            );
+            const pendingFailures = findUnresolvedFailures(allToolCalls, deniedToolCallIds);
+            if (pendingFailures.length > 0 || pendingUnverified.length > 0) {
+              try {
+                await db.message.create({
+                  data: {
+                    conversationId: conversation.id,
+                    role: "user",
+                    content:
+                      "You ended the turn without finishing: earlier steps still have unresolved failures or unverified edits (see the system integrity note). Continue with the necessary tools now, or confirm completion explicitly if the work is actually done.",
+                  },
+                });
+                proseFinalNudged = true;
+                // Mirror current assistant state into the run cache so the
+                // next iteration's history includes the prose just emitted.
+                pendingRowUpdates.set(assistantMsg.id, {
+                  content: fullContent,
+                  thinking: fullThinking || null,
+                  segments: segments.length ? JSON.stringify(segments) : null,
+                });
+              } catch {
+                /* persist failed — do not consume the one-shot nudge */
+              }
+              continue;
+            }
+          }
+
           if (!cleaned.trim() && iterThinking.trim()) {
             const fallbackProse = iterThinking.trim();
             fullContent += (fullContent ? "\n\n" : "") + fallbackProse;
@@ -6045,6 +6268,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   content: fullContent,
                   thinking: fullThinking || null,
                   toolCalls: allToolCalls.length ? JSON.stringify(allToolCalls) : null,
+                  segments: segments.length ? JSON.stringify(segments) : null,
                 });
               } catch {
                 /* best-effort persist */
@@ -6154,6 +6378,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             pendingRowUpdates.set(assistantMsg.id, {
               content: fullContent,
               toolCalls: JSON.stringify(allToolCallsForPersist),
+              segments: segments.length ? JSON.stringify(segments) : null,
             });
           } catch {
             /* ignore persist errors — best-effort */
@@ -6515,7 +6740,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             } catch {
               /* ignore audit failures */
             }
-          } else if (permissionMode === "ask") {
+          } else if (permissionMode === "ask" && !tc.argsParseError) {
             // Register and display the tool card in the chat immediately so the user
             // sees the tool and its arguments alongside the permission prompt
             emitToolStart(toolCallId, tc.toolName, tc.args);
@@ -6635,7 +6860,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         for (const entry of toolEntries) {
           const { toolCallId, toolName, args } = entry;
 
-          if (entry.allowed && entry.result) {
+          if ((entry.allowed || entry.argsParseError) && entry.result) {
             const result = entry.result;
             const durationMs = entry.durationMs ?? 0;
 
@@ -6653,6 +6878,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               thought_signature: entry.thought_signature,
               thoughtSignature: entry.thoughtSignature,
             });
+            // Successful edits are progress: reset doom counters so
+            // legitimate verify-after-edit cycles never accumulate to a block.
+            if (result.ok && CODE_EDIT_TOOLS.has(toolName)) {
+              toolCallSignatures.clear();
+              toolOutputSignatures.clear();
+            }
             if (
               toolName === "command_stop" &&
               result.ok &&
@@ -6765,13 +6996,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             }
             // Output-streak doom guard: identical results repeated (even
             // with varying arguments) mean no progress — warn, then withhold.
-            const outputSig = toolOutputSignature(toolName, resultContent);
-            const outputCount = (toolOutputSignatures.get(outputSig) ?? 0) + 1;
-            toolOutputSignatures.set(outputSig, outputCount);
-            if (outputCount >= 6) {
-              resultContent = `[System] This tool returned an identical result ${outputCount} times. The repeated result is withheld: use the previous result or change approach; do not repeat this call.`;
-            } else if (outputCount >= 3) {
-              resultContent += `\n\n[System Note: This tool returned an identical result ${outputCount} times. Do not repeat identical calls; use the previous result or change approach.]`;
+            // Still-running placeholders are not results: never counted.
+            if (!isRunning) {
+              const outputSig = toolOutputSignature(toolName, resultContent);
+              const outputCount = (toolOutputSignatures.get(outputSig) ?? 0) + 1;
+              toolOutputSignatures.set(outputSig, outputCount);
+              if (outputCount >= 6) {
+                resultContent = `[System] This tool returned an identical result ${outputCount} times. The repeated result is withheld: use the previous result or change approach; do not repeat this call.`;
+              } else if (outputCount >= 3) {
+                resultContent += `\n\n[System Note: This tool returned an identical result ${outputCount} times. Do not repeat identical calls; use the previous result or change approach.]`;
+              }
             }
             // Cap what the model sees (not what's stored/audited).
             // The SSE event already sent the full result to the frontend.
@@ -6846,6 +7080,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               content: fullContent,
               thinking: fullThinking || null,
               toolCalls: JSON.stringify(allToolCalls),
+              segments: segments.length ? JSON.stringify(segments) : null,
             },
           });
           // Mirror into the run cache — the next iteration rebuilds history
@@ -6854,10 +7089,141 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             content: fullContent,
             thinking: fullThinking || null,
             toolCalls: JSON.stringify(allToolCalls),
+            segments: segments.length ? JSON.stringify(segments) : null,
           });
         } catch {
           /* best-effort persist */
         }
+
+        // Auto-verification (bounded Aider-style lint/test loop): after
+        // successful edits, run the workspace check once and feed the
+        // result back as a tool result so the next iteration fixes
+        // failures instead of completing unverified. Max 2 attempts/run.
+        {
+          const lastEditIdx = toolEntries.reduce(
+            (acc, e, i) => (e.allowed && e.result?.ok && CODE_EDIT_TOOLS.has(e.toolName) ? i : acc),
+            -1,
+          );
+          const alreadyVerified =
+            lastEditIdx >= 0 &&
+            toolEntries
+              .slice(lastEditIdx + 1)
+              .some((e) => (e.toolName === "run_command" || e.toolName === "lsp_diagnostics") && e.result?.ok);
+          if (
+            lastEditIdx >= 0 &&
+            !alreadyVerified &&
+            verificationAttempts < 2 &&
+            !signal?.aborted &&
+            mode === "agent"
+          ) {
+            if (verificationCommandCache === undefined && toolRootDir) {
+              try {
+                const pkgRaw = await fsPromises.readFile(path.join(toolRootDir, "package.json"), "utf-8");
+                // Latch only on successful parse — a package.json created
+                // later in the run must still be picked up.
+                verificationCommandCache = pickVerificationCommand(
+                  (JSON.parse(pkgRaw) as { scripts?: Record<string, unknown> }).scripts,
+                );
+              } catch {
+                /* no package.json yet — retry next iteration */
+              }
+            }
+            const verifyCmd = verificationCommandCache;
+            // Same gate as model shell commands: never execute workspace
+            // scripts without the user's command permission decision.
+            const verifyDecision = verifyCmd
+              ? await evaluateToolPermission(user.id, "run_command", mode, toolPermConfig, "command.run").catch(
+                  () => "ask" as const,
+                )
+              : null;
+            if (verifyCmd && verifyDecision === "allow") {
+              verificationAttempts++;
+              const verifyId = `${assistantMsg.id}-verify-${verificationAttempts}`;
+              await audit(user.id, "auto_verification", JSON.stringify({ command: verifyCmd })).catch(() => {});
+              emitToolStart(verifyId, "run_command", { command: verifyCmd });
+              const verifyStartedAt = Date.now();
+              const vRes = await runTool(
+                "run_command",
+                { command: verifyCmd, WaitMsBeforeAsync: 180000 },
+                {
+                  userId: user.id,
+                  conversationId: conversation.id,
+                  browserSessionKey: `conv:${conversation.id}`,
+                  toolCallId: verifyId,
+                  emit,
+                  provider: req.provider,
+                  model: req.model,
+                  thinkingLevel: req.thinkingLevel,
+                  checkpointId: preTurnCheckpointId,
+                  signal,
+                  rootDir: toolRootDir,
+                  workspace: toolWs ?? undefined,
+                  agentMode: mode,
+                  uiLanguage: uiLang,
+                  contextConfig: ctxConfig,
+                  allowedMcpServerIds: runtimeAllowedMcpIds,
+                  onProgress: (text) => {
+                    emit({ type: "command_output", toolCallId: verifyId, text, running: true });
+                  },
+                },
+              ).catch((e) => ({ ok: false, result: { error: e instanceof Error ? e.message : String(e) } }));
+              const vIsRunning =
+                typeof vRes.result === "object" &&
+                vRes.result !== null &&
+                ((vRes.result as Record<string, unknown>).status === "running" ||
+                  (vRes.result as Record<string, unknown>).running === true);
+              const vTextRaw =
+                typeof vRes.result === "string"
+                  ? vRes.result
+                  : JSON.stringify(vRes.result)?.slice(0, 12000) ?? "";
+              const vText = (await truncateToolOutput(vTextRaw, user.id)).content;
+              let vRowCreated = false;
+              try {
+                await db.message.create({
+                  data: {
+                    conversationId: conversation.id,
+                    role: "tool",
+                    content: `<tool_result tool="run_command" ok="${vRes.ok}">[Auto-verification: ${verifyCmd}]\n${vText}</tool_result>`,
+                    toolCallId: verifyId,
+                  },
+                });
+                vRowCreated = true;
+              } catch {
+                /* row persist failed — skip synthetic call entirely below */
+              }
+              await db.toolExecution
+                .create({
+                  data: {
+                    conversationId: conversation.id,
+                    toolName: "run_command",
+                    input: JSON.stringify({ command: verifyCmd }).slice(0, 8000),
+                    output: JSON.stringify(vRes.result).slice(0, 8000),
+                    status: vRes.ok ? "success" : "error",
+                    durationMs: Date.now() - verifyStartedAt,
+                  },
+                })
+                .catch(() => {});
+              if (vRowCreated) {
+                allToolCalls.push({
+                  id: verifyId,
+                  name: "run_command",
+                  args: { command: verifyCmd },
+                  status: vIsRunning ? "running" : vRes.ok ? "done" : "error",
+                  result: vRes.result,
+                });
+                segments.push({ kind: "tool_call", id: `seg-tc-${verifyId}`, toolCallId: verifyId });
+                pendingRowUpdates.set(assistantMsg.id, {
+                  ...pendingRowUpdates.get(assistantMsg.id),
+                  toolCalls: JSON.stringify(allToolCalls),
+                  segments: JSON.stringify(segments),
+                });
+              }
+              emit({ type: "tool_call_result", toolCallId: verifyId, result: vRes.result, ok: vRes.ok });
+              emit({ type: "tool_call_end", toolCallId: verifyId });
+            }
+          }
+        }
+
         // Loop continues — the model will see the tool results next iteration.
         const midLoopDrained = await persistQueuedSubagentReports(user.id, conversation.id, emit);
         for (const row of midLoopDrained) {
@@ -6980,6 +7346,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           content: fullContent || "(no response)",
           thinking: fullThinking || null,
           toolCalls: allToolCalls.length ? JSON.stringify(allToolCalls) : null,
+          segments: segments.length ? JSON.stringify(segments) : null,
         });
       } catch {
         /* best-effort persist */

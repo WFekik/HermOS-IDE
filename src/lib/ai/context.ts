@@ -100,32 +100,65 @@ export function estimateMessageTokens(
 ): number {
   if (!m) return 0;
   let tokens = estimateTokens(m.content ?? "", model);
-  const hasToolSegments =
-    Array.isArray(m.segments) &&
-    (m.segments as Array<{ kind?: unknown }>).some((s) => s?.kind === "tool_call");
-  const thinkText = hasToolSegments
-    ? m.thinking
-    : typeof m.latestThinking === "string"
-      ? m.latestThinking
-      : m.thinking;
+  // Segments may arrive parsed (LoadedMessage) or as stored JSON (CachedRow /
+  // DB rows on compaction-planning paths) — normalize once.
+  let parsedSegments: Array<{ kind?: unknown; content?: unknown }> | null = null;
+  if (Array.isArray(m.segments)) {
+    parsedSegments = m.segments as Array<{ kind?: unknown; content?: unknown }>;
+  } else if (typeof m.segments === "string" && m.segments) {
+    try {
+      const parsed = JSON.parse(m.segments);
+      if (Array.isArray(parsed)) parsedSegments = parsed;
+    } catch {
+      /* fall through to thinking-column estimate */
+    }
+  }
+  const hasToolSegments = parsedSegments?.some((s) => s?.kind === "tool_call") ?? false;
+  let thinkText: string | null | undefined;
+  if (hasToolSegments && parsedSegments) {
+    // Segment-ordered builders send the sum of thinking-segment contents.
+    thinkText = parsedSegments
+      .filter((s) => s?.kind === "thinking" && typeof s.content === "string")
+      .map((s) => s.content as string)
+      .join("");
+  } else {
+    thinkText = typeof m.latestThinking === "string" ? m.latestThinking : m.thinking;
+  }
   if (thinkText) {
     tokens += estimateTokens(thinkText, model);
   }
   if (m.toolCalls) {
+    const countCall = (tc: { name?: string; arguments?: string; args?: unknown }): void => {
+      // Parsed calls carry `args` (object); the wire sends its JSON form.
+      // Stored `result` payloads are never sent — excluded here.
+      const argsText =
+        typeof tc.arguments === "string"
+          ? tc.arguments
+          : tc.args !== undefined && tc.args !== null
+            ? JSON.stringify(tc.args)
+            : "";
+      tokens += estimateTokens(tc.name ?? "", model) + estimateTokens(argsText, model) + 8;
+    };
     if (typeof m.toolCalls === "string") {
-      tokens += estimateTokens(m.toolCalls, model);
+      // Stored JSON form embeds results — count name+args only, like the
+      // array branch, instead of the whole blob (double-counts results).
+      let parsedCalls: unknown = null;
+      try {
+        parsedCalls = JSON.parse(m.toolCalls);
+      } catch {
+        /* fall back to raw string estimate */
+      }
+      if (Array.isArray(parsedCalls)) {
+        for (const tc of parsedCalls) {
+          if (tc && typeof tc === "object") countCall(tc as never);
+        }
+      } else {
+        tokens += estimateTokens(m.toolCalls, model);
+      }
     } else if (Array.isArray(m.toolCalls)) {
       for (const tc of m.toolCalls) {
         if (!tc) continue;
-        // Parsed calls carry `args` (object); the wire sends its JSON form.
-        // Stored `result` payloads are never sent — excluded here.
-        const argsText =
-          typeof tc.arguments === "string"
-            ? tc.arguments
-            : tc.args !== undefined && tc.args !== null
-              ? JSON.stringify(tc.args)
-              : "";
-        tokens += estimateTokens(tc.name ?? "", model) + estimateTokens(argsText, model) + 8;
+        countCall(tc);
       }
     }
   }

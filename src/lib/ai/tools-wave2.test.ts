@@ -301,7 +301,7 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
     const res = await runTool("command_stop", { commandId: "u-w2:conv-w2:gone" }, ctx);
     expect(res.ok).toBe(true);
     expect(res.result).toMatchObject({ stopped: false });
-    expect((res.result as { note?: string }).note).toContain("already stopped or completed");
+    expect((res.result as { note?: string }).note).toContain("already stopped, completed, or never started");
   });
 
   it("isolates concurrent subagent browser lock keys and activity sessionKeys when browserSessionKey is set", async () => {

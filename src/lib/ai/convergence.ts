@@ -9,8 +9,10 @@ export class ConvergenceDetector {
   private pollOnlyStreak = 0;
   private proseStreak = 0;
   private lastProse = "";
+  private sigStreak = 0;
+  private lastSigTracked = "";
   public lastConsecutive = 0;
-  public lastCycleKind: "two" | "three" | "four" | "rotation" | "prose" | "poll" | null = null;
+  public lastCycleKind: "two" | "three" | "four" | "rotation" | "prose" | "poll" | "toolloop" | null = null;
 
   private normalize(text: string): string {
     return text.trim().toLowerCase().replace(/\s+/g, " ");
@@ -155,6 +157,17 @@ export class ConvergenceDetector {
     }
     this.pollOnlyStreak = 0;
 
+    // Same-signature streak: identical tool batch every iteration regardless
+    // of prose is a loop even when narration varies (prose fingerprint and
+    // cycle detectors both miss that shape).
+    if (toolSig !== "no_tools") {
+      this.sigStreak = toolSig === this.lastSigTracked ? this.sigStreak + 1 : 1;
+      this.lastSigTracked = toolSig;
+    } else {
+      this.sigStreak = 0;
+      this.lastSigTracked = "";
+    }
+
     // Prose streak independent of tool-signature resets: identical narration
     // across iterations is a loop even when the calls around it vary — but
     // genuinely novel tool signatures count as progress and reset it.
@@ -226,6 +239,12 @@ export class ConvergenceDetector {
     }
     if (consecutive >= 3) return "warn";
 
+    if (this.sigStreak >= 6) {
+      this.lastConsecutive = this.sigStreak;
+      this.lastCycleKind = "toolloop";
+      return "break";
+    }
+
     // Prose-only streak (tool signatures kept changing, resetting history):
     // warn later than the fingerprint path (4) and break at 6.
     if (this.proseStreak >= 6) {
@@ -243,6 +262,8 @@ export class ConvergenceDetector {
     this.pollOnlyStreak = 0;
     this.proseStreak = 0;
     this.lastProse = "";
+    this.sigStreak = 0;
+    this.lastSigTracked = "";
     this.lastConsecutive = 0;
     this.lastCycleKind = null;
   }
