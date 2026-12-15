@@ -1,5 +1,6 @@
 import type { AgentMode } from "@/lib/types";
 import { browserSubagentScopeKey, clearBrowserUseSession } from "./subagent-permissions";
+import { cancelPendingApproval } from "../permissions-prompt";
 
 export type SubagentStatus =
   | "pending"
@@ -77,7 +78,6 @@ export interface SubagentSession {
   allowedTools: string[];
   status: SubagentStatus;
   messages: SubagentSessionMessage[];
-  progressLog: string[];
   report?: SubagentReport;
   error?: string;
   revives: number;
@@ -251,7 +251,6 @@ export function createSession(
     allowedTools: opts.allowedTools,
     status: "pending",
     messages: [],
-    progressLog: [],
     revives: 0,
     createdAt: now,
     provider: opts.provider,
@@ -378,10 +377,9 @@ export function updateSession(id: string, patch: Partial<SubagentSession>): void
   publish(id, s.userId, s.parentConversationId);
 }
 
-export function appendProgress(id: string, entry: string): void {
+export function appendProgress(id: string, _entry: string): void {
   const s = registry.get(id);
   if (!s) return;
-  s.progressLog.push(entry);
   publish(id, s.userId, s.parentConversationId);
 }
 
@@ -500,6 +498,15 @@ export function deleteSession(userId: string, id: string): boolean {
   const deleted = registry.delete(id);
   if (deleted) {
     abortSession(id);
+    // Cancel any pending permission so a deleted session can't leave a ghost
+    // "awaiting approval" prompt behind (M-10).
+    if (s.pendingPermission?.approvalId) {
+      try {
+        cancelPendingApproval(s.pendingPermission.approvalId);
+      } catch {
+        /* best-effort */
+      }
+    }
     clearBrowserUseSession(browserSubagentScopeKey(userId, id));
     notifyDeleted(s);
     publish(id, userId, s.parentConversationId);
@@ -541,6 +548,14 @@ export function clearConversationSubagents(userId: string, conversationId: strin
   wakeChannel.clearKey(key);
   for (const [id, s] of [...registry]) {
     if (s.parentConversationId === conversationId && s.userId === userId) {
+      // Cancel pending approvals so cleared sessions don't ghost-prompt (M-10).
+      if (s.pendingPermission?.approvalId) {
+        try {
+          cancelPendingApproval(s.pendingPermission.approvalId);
+        } catch {
+          /* best-effort */
+        }
+      }
       abortSession(id);
       clearBrowserUseSession(browserSubagentScopeKey(userId, id));
       registry.delete(id);
@@ -580,6 +595,14 @@ export function clearSubagentsRolledBack(
       continue;
     }
     s.rolledBack = true;
+    // Cancel pending approval so rolled-back sessions don't ghost-prompt (M-10).
+    if (s.pendingPermission?.approvalId) {
+      try {
+        cancelPendingApproval(s.pendingPermission.approvalId);
+      } catch {
+        /* best-effort */
+      }
+    }
     s.pendingPermission = undefined;
     // Terminal state + timestamp: without it the session keeps its status
     // ("running") and no completedAt, so the TTL sweep never reclaims it and

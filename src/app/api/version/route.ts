@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { getAppInfo, isNewerVersion, parseSemver } from "@/lib/version";
-import { ok, apiError, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
+import { ok, apiError, withErrorHandler } from "@/app/api/_lib/helpers";
 import { withRateLimit } from "@/lib/rate-limit";
 import { MSSTORE_PRODUCT_ID, MSSTORE_URL } from "@/lib/store-links";
 
@@ -196,8 +196,6 @@ async function fetchStoreCatalogVersion(url: string): Promise<ParsedStoreVersion
  * Rate-limited at 30 req/min/IP.
  */
 export const GET = withErrorHandler(async (req: NextRequest) => {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
 
   const limited = await withRateLimit(req, "version-check", {
     capacity: 30,

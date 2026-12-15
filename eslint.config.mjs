@@ -16,15 +16,14 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
     // warnings file-by-file. Keeping them "off" globally now is intentional to
     // avoid a noisy launch blocker, but should not remain permanently disabled.
     // TypeScript rules
-    "@typescript-eslint/no-explicit-any": "off",
-    "@typescript-eslint/no-unused-vars": "off",
+    "@typescript-eslint/no-explicit-any": "warn",
+    "@typescript-eslint/no-unused-vars": ["warn", { "argsIgnorePattern": "^_" }],
     "@typescript-eslint/no-non-null-assertion": "off",
     "@typescript-eslint/ban-ts-comment": "off",
     "@typescript-eslint/prefer-as-const": "warn",
     
     // React rules
-    "react-hooks/exhaustive-deps": "off",
-    "react-hooks/purity": "off",
+    "react-hooks/exhaustive-deps": "warn",
     "react-hooks/set-state-in-effect": "off",
     "react-hooks/preserve-manual-memoization": "off",
     "react-hooks/immutability": "off",

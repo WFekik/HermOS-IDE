@@ -9,6 +9,7 @@ import {
   warmRegistryCache,
   reasoningCapsFromRegistryEntry,
   resetRegistryCache,
+  type RegistryReasoningInfo,
 } from "./models-dev";
 import { lookupContextWindow } from "./model-context-windows";
 import { mergeReasoningCapability, parseModelsColumn } from "./provider-models";
@@ -195,7 +196,7 @@ describe("Model Registry Stress — Reasoning Capabilities & Echo Cleanup", () =
 
   it("preserves prevCaps when registry entry only carries contextWindow (no reasoning facts)", () => {
     const prevCaps = { interleavedField: "reasoning_content" as const };
-    const limitsOnlyEntry = { contextWindow: 128000 };
+    const limitsOnlyEntry = { contextWindow: 128000 } as RegistryReasoningInfo;
 
     const merged = mergeReasoningCapability(undefined, prevCaps, limitsOnlyEntry);
     expect(merged?.interleavedField).toBe("reasoning_content");

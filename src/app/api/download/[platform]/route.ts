@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { existsSync, statSync, readdirSync } from "fs";
-import { readFile } from "fs/promises";
 import path from "path";
 import { enforceLoopbackRequest } from "@/app/api/_lib/helpers";
+import { fileReadStream } from "@/app/api/_lib/http-cache";
 import { getAppVersion, getAppRepo } from "@/lib/version";
 
 export const dynamic = "force-dynamic";
@@ -177,8 +177,7 @@ export async function GET(
     if (existsSync(localFilePath)) {
       try {
         const stat = statSync(localFilePath);
-        const fileBuffer = await readFile(localFilePath);
-        return new Response(fileBuffer, {
+        return new Response(fileReadStream(localFilePath), {
           status: 200,
           headers: {
             "Content-Type": local.contentType,

@@ -83,7 +83,6 @@ describe("Subagent Session", () => {
       expect(session.contextConfig).toEqual({ pruneProtectPercent: 35, tailTurns: 4 });
       expect(session.status).toBe("pending");
       expect(session.messages).toEqual([]);
-      expect(session.progressLog).toEqual([]);
       expect(session.createdAt).toBeGreaterThan(0);
     });
 
@@ -219,7 +218,7 @@ describe("Subagent Session", () => {
   });
 
   describe("appendProgress / appendMessage", () => {
-    it("should append progress log entries", () => {
+    it("appendProgress publishes without storing entries", () => {
       const session = createTrackedSession({
         name: "progress-test",
         task: "track progress",
@@ -229,14 +228,12 @@ describe("Subagent Session", () => {
         model: "gpt-4",
       });
 
-      appendProgress(session.id, "Starting task");
-      appendProgress(session.id, "Reading file");
-      appendProgress(session.id, "Done");
-
-      const s = getSession(userId, session.id);
-      expect(s!.progressLog).toHaveLength(3);
-      expect(s!.progressLog[0]).toBe("Starting task");
-      expect(s!.progressLog[2]).toBe("Done");
+      expect(() => {
+        appendProgress(session.id, "Starting task");
+        appendProgress(session.id, "Done");
+        appendProgress("no-such-id", "ignored");
+      }).not.toThrow();
+      expect(getSession(userId, session.id)?.status).toBe("pending");
     });
 
     it("should append messages", () => {
@@ -338,7 +335,6 @@ describe("Subagent Session", () => {
       const final = getSession(userId, session.id);
       expect(final!.status).toBe("completed");
       expect(final!.completedAt).toBeGreaterThan(0);
-      expect(final!.progressLog).toHaveLength(1);
       expect(final!.messages).toHaveLength(2);
 
       // Delete
@@ -426,6 +422,7 @@ describe("Subagent Session", () => {
           toolCallId: "tc1",
           toolName: "run_command",
           action: "command.run",
+          ttlMs: 0,
           target: "run `npm test`",
           createdAt: Date.now(),
         },
@@ -473,6 +470,7 @@ describe("Subagent Session", () => {
           approvalId: "pa_blocked",
           toolCallId: "tc1",
           toolName: "run_command",
+          ttlMs: 0,
           action: "command.run",
           target: "run `npm test`",
           createdAt: Date.now(),

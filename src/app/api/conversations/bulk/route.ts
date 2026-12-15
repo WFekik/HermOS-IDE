@@ -5,6 +5,7 @@ import { db } from "@/lib/db";
 import { clearConversationCache } from "@/lib/ai/executor";
 import { invalidateResolvedWsCache, stopRunningCommand } from "@/lib/workspace";
 import { clearConversationDelivery } from "@/lib/ai/subagent-delivery";
+import { releaseCompletionClaimsForConversation } from "@/lib/ai/command-delivery";
 import { clearConversationSubagents } from "@/lib/ai/subagent-session";
 import { cancelPendingForConversation } from "@/lib/permissions-prompt";
 import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
@@ -128,6 +129,7 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
     clearConversationCache(cid);
     invalidateResolvedWsCache(user.id, cid);
     clearConversationDelivery(user.id, cid);
+    releaseCompletionClaimsForConversation(user.id, cid);
     await deleteConversationCheckpoints(user.id, cid);
   }
 

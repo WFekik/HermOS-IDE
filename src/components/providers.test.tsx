@@ -5,6 +5,7 @@ import { render, screen, cleanup } from "@testing-library/react";
 import { Providers } from "@/components/providers";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTheme } from "@/components/theme/theme-provider";
+// @ts-ignore
 import providersSource from "./providers.tsx?raw";
 
 beforeEach(() => {

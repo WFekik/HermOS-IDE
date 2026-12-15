@@ -7,7 +7,6 @@ import {
   estimateTokens,
   estimateMessageTokens,
   toolOutputSignature,
-  findCompactionCutIndex,
   selectCompactionTail,
   isContextOverflow,
   pruneOldToolOutputs,
@@ -25,7 +24,6 @@ import {
   computeContextBudget,
   shouldTriggerCompaction,
   hasContextHeadroom,
-  planCompaction,
   fitCompactionPrompt,
   runStreamingCompaction,
   buildCompactionPrompt,
@@ -512,9 +510,9 @@ describe("truncateHistory — OpenCode-compatible mid-truncate", () => {
     const msgs: HistoryMessage[] = [
       { role: "user", content: "TASK" },
       { role: "assistant", content: `STEP_ONE ${filler}` },
-      { role: "tool", content: `RESULT_ONE ${filler}`, toolCallId: "c1" },
+      { role: "tool", content: `RESULT_ONE ${filler}` },
       { role: "assistant", content: `STEP_TWO ${filler}` },
-      { role: "tool", content: `RESULT_TWO ${filler}`, toolCallId: "c2" },
+      { role: "tool", content: `RESULT_TWO ${filler}` },
       { role: "assistant", content: "FINAL" },
     ];
     const r = truncateHistory(msgs, systemPrompt, {
@@ -595,7 +593,7 @@ describe("Token estimation parity and regex deduplication", () => {
   });
 });
 
-describe("estimateMessageTokens & findCompactionCutIndex enterprise accuracy", () => {
+describe("estimateMessageTokens enterprise accuracy", () => {
   it("charges wire framing + timestamp marker overhead, but nothing for empty messages", () => {
     const base = estimateTokens("Hello world");
     // No payload → no overhead (empty assistant turns are dropped on the wire).
@@ -691,7 +689,7 @@ describe("estimateMessageTokens & findCompactionCutIndex enterprise accuracy", (
     expect(estimateMessageTokens(msg as never)).toBeGreaterThan(600);
   });
 
-  it("findCompactionCutIndex uses estimateMessageTokens to cut correctly when tool calls are large", () => {
+  it("selectCompactionTail cuts correctly when tool calls are large", () => {
     const messages = [
       { role: "user", content: "Initial prompt" },
       {
@@ -710,8 +708,8 @@ describe("estimateMessageTokens & findCompactionCutIndex enterprise accuracy", (
     ];
 
     // Total tokens of all messages is > 1200.
-    // If preserveRecentTokens = 500, findCompactionCutIndex should cut the first assistant tool call!
-    const cutIndex = findCompactionCutIndex(messages, 500);
+    // If preserveRecentTokens = 500, the preserved tail should start after the first assistant tool call!
+    const cutIndex = selectCompactionTail(messages, 500, { tailTurns: 2 }) ?? 0;
     expect(cutIndex).toBeGreaterThan(0);
   }, 60_000);
 });
@@ -943,34 +941,7 @@ describe("computeContextBudget & shouldTriggerCompaction", () => {
   });
 });
 
-describe("planCompaction & fitCompactionPrompt", () => {
-  it("plans two-stage pruning + tail cut and extracts previous summary", () => {
-    const msgs: CompactionCutMessage[] = [
-      { role: "user", content: "Root objective" },
-      { role: "user", content: '<context_summary compacted="true">\nPrior summary\n</context_summary>' },
-      { role: "assistant", content: "step 1" },
-      { role: "tool", content: "big output ".repeat(2000) },
-      // A newer tool result exists, so the big old one is prunable (the
-      // newest tool output is never pruned).
-      { role: "assistant", content: "step 1b" },
-      { role: "tool", content: "small recent result" },
-      { role: "user", content: "turn 2" },
-      { role: "assistant", content: "reply 2" },
-      { role: "user", content: "turn 3" },
-      { role: "assistant", content: "reply 3" },
-    ];
-    const plan = planCompaction({
-      messages: msgs,
-      contextWindow: 8192,
-      systemTokens: 500,
-    });
-    expect(plan).not.toBeNull();
-    expect(plan!.previousSummary).toBe("Prior summary");
-    expect(plan!.droppedMessages.length).toBeGreaterThanOrEqual(2);
-    expect(plan!.keptTailMessages.length).toBeGreaterThanOrEqual(2);
-    expect(plan!.pruneTokensFreed).toBeGreaterThan(0);
-  });
-
+describe("fitCompactionPrompt", () => {
   it("fits large transcripts dynamically within small maxPromptTokens without dropping the task anchor", () => {
     const msgs: HistoryMessage[] = [
       { role: "user", content: "ANCHOR_GOAL: build streaming compaction" },

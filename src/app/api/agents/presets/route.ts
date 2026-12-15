@@ -15,8 +15,10 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export const GET = withErrorHandler(async () => {
+export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
+  const limited = await withRateLimit(req, `presets:${user.id}`, { capacity: 30, refillPerSec: 30 / 60 });
+  if (limited) return limited;
   await seedIfNeeded();
   const rows = await db.agentPreset.findMany({
     where: {

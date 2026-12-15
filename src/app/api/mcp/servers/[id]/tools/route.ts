@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
+import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import {
   withErrorHandler,
@@ -12,8 +13,10 @@ import type { McpTool } from "@/lib/types";
 export const dynamic = "force-dynamic";
 
 export const GET = withErrorHandler(
-  async (_req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
+  async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
     const user = await requireUser();
+    const limited = await withRateLimit(req, `mcp-tools:${user.id}`, { capacity: 30, refillPerSec: 30 / 60 });
+    if (limited) return limited;
     const { id } = await params;
     const systemId = await getSystemUserId();
     const row = await db.mcpServer.findUnique({ where: { id } });

@@ -49,6 +49,7 @@ import {
   drainSubagentMailbox,
 } from "./subagent-queue";
 import { runTool, resolveWs, PUBLIC_BUILTIN_TOOLS } from "@/lib/ai/tools";
+import { parseImageDataUrl } from "@/lib/ai/vision-attachments";
 import { modeToolDenyReason } from "@/lib/ai/mode-policy";
 import type { ToolCtx } from "@/lib/ai/tool-registry";
 import type { AgentMode } from "@/lib/types";
@@ -137,6 +138,7 @@ import {
   toolOutputSignature,
   buildCompactionPrompt,
   extractCompactionSummary,
+  formatToolCallsForTranscript,
   isCompactionMarker,
   runStreamingCompaction,
   selectCompactionTail,
@@ -175,6 +177,8 @@ const subagentDoomTracker = new Map<string, Map<string, number>>();
 /** Per-session identical tool-output counts (output-streak doom guard). */
 const subagentOutputTracker = new Map<string, Map<string, number>>();
 const SUBAGENT_DOOM_BLOCK_THRESHOLD = 5;
+/** Cap for images a subagent records into its own transcript (approx bytes). */
+const SUBAGENT_IMAGE_BYTE_CAP = 5 * 1024 * 1024;
 
 function subagentToolSignature(name: string, args: unknown): string {
   try {
@@ -210,12 +214,6 @@ function recordSubagentImages(sessionId: string, toolCallId: string, dataUrls: s
     if (oldestKey === undefined) break;
     map.delete(oldestKey);
   }
-}
-
-function parseImageDataUrl(dataUrl: string): { mediaType: string; data: string } | null {
-  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
-  if (!m) return null;
-  return { mediaType: m[1].toLowerCase(), data: m[2].replace(/\s+/g, "") };
 }
 
 type OpenAIContentPart =
@@ -354,6 +352,10 @@ const SUBAGENT_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set([
   "get_subagent",
   "message_subagent",
   "ask_question",
+  // Todos are scoped to the parent conversation — a worker's write would
+  // replace/auto-clear the parent's list.
+  "todo_write",
+  "todo_read",
 ]);
 
 /**
@@ -367,8 +369,19 @@ export const MAX_SUBAGENT_ITERATIONS: number = (() => {
   return Number.isFinite(n) && n > 0 ? n : Infinity;
 })();
 
-const conversationToolLocks = new Map<string, Promise<void>>();
-const conversationToolResolvers = new Map<string, () => void>();
+const g = globalThis as typeof globalThis & {
+  __subagentToolLocks?: Map<string, Promise<void>>;
+  __subagentToolResolvers?: Map<string, () => void>;
+};
+if (!g.__subagentToolLocks) g.__subagentToolLocks = new Map<string, Promise<void>>();
+if (!g.__subagentToolResolvers) g.__subagentToolResolvers = new Map<string, () => void>();
+
+function getToolLocks(): Map<string, Promise<void>> {
+  return g.__subagentToolLocks!;
+}
+function getToolResolvers(): Map<string, () => void> {
+  return g.__subagentToolResolvers!;
+}
 
 /** Pauses tool execution for all workers in a conversation (e.g. during checkpoint restore). */
 export function pauseConversationToolExecution(conversationId: string): () => void {
@@ -376,21 +389,21 @@ export function pauseConversationToolExecution(conversationId: string): () => vo
   const promise = new Promise<void>((resolve) => {
     resolveLock = resolve;
   });
-  conversationToolLocks.set(conversationId, promise);
-  conversationToolResolvers.set(conversationId, resolveLock);
+  getToolLocks().set(conversationId, promise);
+  getToolResolvers().set(conversationId, resolveLock);
 
   return () => {
-    const resolver = conversationToolResolvers.get(conversationId);
+    const resolver = getToolResolvers().get(conversationId);
     if (resolver) {
       resolver();
-      conversationToolResolvers.delete(conversationId);
+      getToolResolvers().delete(conversationId);
     }
-    conversationToolLocks.delete(conversationId);
+    getToolLocks().delete(conversationId);
   };
 }
 
 async function waitForConversationToolLock(conversationId: string): Promise<void> {
-  const lock = conversationToolLocks.get(conversationId);
+  const lock = getToolLocks().get(conversationId);
   if (lock) await lock;
 }
 
@@ -502,10 +515,10 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     });
     const availableTools = pickTools(session.allowedTools);
     let loadedIntegrationsVersion = getIntegrationsVersion(session.userId);
-    // Resolve workspace root once to canonicalize tool lock keys with the parent agent.
-    const subagentRootDir = await resolveWs(session.userId, session.parentConversationId)
-      .then((ws) => ws.rootDir)
-      .catch(() => undefined);
+    // Resolve workspace once: reused as rootDir for lock-key parity and passed
+    // through tool ctx so tool calls skip re-resolving per call.
+    const toolWs = await resolveWs(session.userId, session.parentConversationId).catch(() => undefined);
+    const subagentRootDir = toolWs?.rootDir;
     let discoveryBlock = await buildDiscoveryBlock(session.userId, {
       workspaceDir: subagentRootDir,
       allowedMcpServerIds: session.allowedMcpServerIds,
@@ -560,8 +573,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       const completedCmd = getCompletedCommand(session.userId, sessionId);
       if (completedCmd) {
         acknowledgeCompletedCommand(session.userId, sessionId);
-        const cmdOk = !completedCmd.exitCode || completedCmd.exitCode === 0;
-        const resultContent = `Command: ${completedCmd.command} (${cmdOk ? "completed" : "FAILED"})\nExit code: ${completedCmd.exitCode ?? 0}\n\n--- STDOUT ---\n${completedCmd.stdout}\n${completedCmd.stderr?.trim() ? `--- STDERR ---\n${completedCmd.stderr}\n` : ""}`;
+        const cmdOk = completedCmd.exitCode === 0;
+        const resultContent = `Command: ${completedCmd.command} (${cmdOk ? "completed" : "FAILED"})\nExit code: ${completedCmd.exitCode ?? "unknown"}\n\n--- STDOUT ---\n${completedCmd.stdout}\n${completedCmd.stderr?.trim() ? `--- STDERR ---\n${completedCmd.stderr}\n` : ""}`;
         appendMessage(sessionId, {
           role: "user",
           content: `[System: Background command completed]\n${resultContent}`,
@@ -580,8 +593,13 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         live.messages
           .filter((m) => m.role !== "system")
           .reduce((sum, m) => sum + estimateMessageTokens(m, byok.model), 0);
+      // Mirror the main agent: prefer the provider-measured value tracked by
+      // the last model response when available — the BPE estimate alone
+      // overstates real usage and compacts before the context limit.
+      const lastMeasuredTokens = live.lastPromptTokensEstimated === false ? (live.lastPromptTokens ?? 0) : 0;
+      const triggerTokens = Math.max(preCompactionTokens, lastMeasuredTokens);
       const compactionTrigger = shouldTriggerCompaction({
-        currentInputTokens: preCompactionTokens,
+        currentInputTokens: triggerTokens,
         contextWindow: modelLimits.contextWindow,
         maxOutputTokens: modelLimits.maxOutput,
         systemTokens: compactionSystemTokens,
@@ -627,7 +645,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         }
       }
 
-      const currentMessages = internalGet(sessionId)?.messages ?? live.messages;
+      let currentMessages = internalGet(sessionId)?.messages ?? live.messages;
 
       updateSessionIfLive(sessionId, { status: "thinking" });
       appendProgress(sessionId, `Iteration ${iter + 1}: thinking`);
@@ -728,6 +746,9 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             toolCallId?: string;
             toolCalls?: Array<{ id: string; name: string; arguments: string }>;
           }
+          // Re-read the session messages at each attempt: background-command
+          // completions or mailbox messages can land between retries.
+          currentMessages = internalGet(sessionId)?.messages ?? currentMessages;
           const truncationMsgs: SubagentTruncationMsg[] = currentMessages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -1047,6 +1068,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
         checkpointId: session.checkpointId,
         signal: sessionAbort.signal,
         rootDir: subagentRootDir,
+        workspace: toolWs,
+        agentMode: session.agentMode,
         contextConfig: session.contextConfig,
         allowedMcpServerIds: session.allowedMcpServerIds,
       };
@@ -1282,9 +1305,11 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             }
             sigCounts.set(doomSig, priorRuns + 1);
             subagentDoomTracker.set(sessionId, sigCounts);
-            const ctx = entry.userAllowedOutsideWorkspace
-              ? { ...toolCtx, userAllowedOutsideWorkspace: true }
-              : toolCtx;
+            const ctx = {
+              ...toolCtx,
+              toolCallId: tc.id,
+              ...(entry.userAllowedOutsideWorkspace ? { userAllowedOutsideWorkspace: true } : {}),
+            };
             const result = await runTool(tc.name, parsedArgs, ctx);
 
             // Duplicate Read Interceptor: detect and annotate repeated reads of identical ranges.
@@ -1323,15 +1348,18 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               typeof (result.result as { dataUrl?: unknown }).dataUrl === "string"
             ) {
               const dataUrl = (result.result as { dataUrl: string }).dataUrl;
-              if (parseImageDataUrl(dataUrl)) {
+              const parsed = parseImageDataUrl(dataUrl);
+              if (parsed && parsed.base64.length * 0.75 <= SUBAGENT_IMAGE_BYTE_CAP) {
                 recordSubagentImages(sessionId, tc.id, [dataUrl]);
                 content = JSON.stringify({
                   ok: true,
                   screenshotCaptured: true,
                   note: "Screenshot image attached for visual inspection.",
                 });
-              } else {
+              } else if (!parsed) {
                 content = formatResult(result.result);
+              } else {
+                content = JSON.stringify({ ok: true, screenshotCaptured: false, note: "Screenshot exceeded subagent image byte cap and was not recorded." });
               }
             } else if (
               tc.name === "office_inspect" &&
@@ -1345,13 +1373,16 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               const pages = rawObj.renderedPages as Array<Record<string, unknown>>;
               const urls: string[] = [];
               const sanitizedPages = pages.map((p) => {
-                if (p && typeof p === "object" && typeof p.dataUrl === "string" && parseImageDataUrl(p.dataUrl)) {
-                  urls.push(p.dataUrl);
-                  const { dataUrl: _omit, ...rest } = p;
-                  void _omit;
-                  return { ...rest, imageAttached: true };
+                if (p && typeof p === "object" && typeof p.dataUrl === "string") {
+                  const parsed = parseImageDataUrl(p.dataUrl);
+                  if (parsed && parsed.base64.length * 0.75 <= SUBAGENT_IMAGE_BYTE_CAP) {
+                    urls.push(p.dataUrl);
+                    const { dataUrl: _omit, ...rest } = p;
+                    void _omit;
+                    return { ...rest, imageAttached: true };
+                  }
+                  return p;
                 }
-                return p;
               });
               if (urls.length > 0) {
                 recordSubagentImages(sessionId, tc.id, urls);
@@ -1974,10 +2005,7 @@ export async function compactSubagentHistory(opts: {
     // Native tool calls live outside content — render them in for the summarizer.
     messages: dropped.map((m) => ({
       role: m.role,
-      content: m.toolCalls?.length
-        ? m.content +
-          m.toolCalls.map((tc) => `\n[TOOLCALL ${tc.name} ${tc.arguments ?? ""}]`).join("")
-        : m.content,
+      content: m.content + formatToolCallsForTranscript(m.toolCalls),
       ...(m.createdAt ? { createdAt: new Date(m.createdAt) } : {}),
     })),
     contextConfig: opts.contextConfig,
@@ -3032,7 +3060,7 @@ async function* streamAnthropic(
       }
       const rawImgs = supportsVision ? imageByToolCallId?.get(m.toolCallId) : undefined;
       const imgUrls = typeof rawImgs === "string" ? [rawImgs] : Array.isArray(rawImgs) ? rawImgs : [];
-      const parsedImgs = imgUrls.map((u) => parseImageDataUrl(u)).filter((x): x is { mediaType: string; data: string } => x !== null);
+      const parsedImgs = imgUrls.map((u) => parseImageDataUrl(u)).filter((x): x is { mediaType: string; base64: string } => x !== null);
       const toolResultContent: unknown = parsedImgs.length > 0
         ? [
             { type: "text", text: m.content },
@@ -3041,7 +3069,7 @@ async function* streamAnthropic(
               source: {
                 type: "base64",
                 media_type: parsedImg.mediaType,
-                data: parsedImg.data,
+                data: parsedImg.base64,
               },
             })),
           ]
@@ -3324,7 +3352,13 @@ export async function awaitSubagents(
       timeoutPromise,
     ]);
   } catch {
-    // Timeout or abort — check individual subagent statuses before marking pending subagents as failed
+    // Timeout or abort — record outcomes for all pending sessions first, then
+    // cancel the workers so they don't keep spending tokens / executing tools
+    // after the caller gave up (orphaned loops). Recording first matters: the
+    // cancellation triggers the session-update subscription, which removes
+    // entries from `pending` before this loop would otherwise see them.
+    // Re-check the live status: a worker may have settled after the race was
+    // lost but before its update event was dispatched.
     for (const [id, session] of pending) {
       const latest = internalGet(id);
       if (latest?.status === "completed") {
@@ -3332,7 +3366,16 @@ export async function awaitSubagents(
       } else if (latest?.status === "failed" || latest?.status === "cancelled") {
         out.push({ id, name: latest.name ?? session.name, status: "failed", report: null, error: latest.error ?? "Unknown failure" });
       } else {
-        out.push({ id, name: session.name, status: "failed", report: null, error: "Timeout or aborted" });
+        out.push({ id, name: latest?.name ?? session.name, status: "failed", report: null, error: "Timeout or aborted" });
+      }
+    }
+    for (const id of pending.keys()) {
+      const latest = internalGet(id);
+      if (latest && isTerminalSubagentStatus(latest.status)) continue;
+      try {
+        cancelSubagent(userId, id);
+      } catch {
+        /* best-effort cancellation */
       }
     }
   } finally {

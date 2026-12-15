@@ -97,7 +97,7 @@ vi.mock("@/app/api/_lib/helpers", () => ({
 }));
 
 // Import the mocked module handle and the DB functions AFTER mocks are set up.
-const { __resetMockDb } = (await import("@/lib/db")) as { __resetMockDb: () => void };
+const { __resetMockDb } = (await import("@/lib/db")) as unknown as { __resetMockDb: () => void };
 const {
   getPermissions,
   setPermissions,
@@ -483,7 +483,7 @@ describe("DEFAULT_PERMISSIONS", () => {
       const rule = DEFAULT_PERMISSIONS.rules.find((r) => r.action === action);
       expect(rule, `${action} must carry an explicit rule`).toBeDefined();
       expect(rule!.mode).toBe("allow");
-      expect(evaluatePermission(DEFAULT_PERMISSIONS, action)).toBe(rule!.mode);
+      expect(evaluatePermission(DEFAULT_PERMISSIONS, action as PermissionAction)).toBe(rule!.mode);
     }
   });
 
@@ -792,7 +792,7 @@ describe("setPermissions — DB-backed (mocked)", () => {
       where: { userId: "user-set-perms", name: PERMISSIONS_PLUGIN_NAME },
     });
     expect(row).not.toBeNull();
-    const parsed = JSON.parse(row!.config);
+    const parsed = JSON.parse(row!.config ?? "{}");
     expect(parsed.v).toBe(4);
     expect(parsed.rules[0]).toEqual({ action: "file.read", mode: "deny" });
   });
@@ -813,7 +813,7 @@ describe("setPermissions — DB-backed (mocked)", () => {
     const row = await db.plugin.findFirst({
       where: { userId: "user-set-bad-perms", name: PERMISSIONS_PLUGIN_NAME },
     });
-    const parsed = JSON.parse(row!.config);
+    const parsed = JSON.parse(row!.config ?? "{}");
     expect(parsed.rules.length).toBe(1);
   });
 

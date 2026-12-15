@@ -72,7 +72,7 @@ describe("RightPanel dynamic dock and keep-alive", () => {
         untracked: [],
       },
       subagents: [],
-      backgroundCommands: { running: [], recentCompleted: [] },
+      backgroundCommands: { running: [], recentCompleted: [], hydrated: true, serverBootId: null },
       messages: [],
       skills: [],
     });
@@ -250,6 +250,8 @@ describe("RightPanel dynamic dock and keep-alive", () => {
             },
           ],
           recentCompleted: [],
+          hydrated: true,
+          serverBootId: "boot-1",
         },
         messages: [
           {

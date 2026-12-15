@@ -20,14 +20,12 @@ import {
   syncNativeSessionUrl,
   unbindNativeSession,
 } from "@/lib/browser";
-import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
+import { resolveRequestBrowserKey, BROWSER_RATE } from "@/app/api/browser/_lib";
 
 export const dynamic = "force-dynamic";
 
 // Same budget as the other browser routes: covers panel polling without
 // starving live interactions.
-const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
-
 const nativeActionSchema = z.object({
   action: z.enum(["capabilities", "targets", "bind", "unbind", "url"]),
   targetId: z.string().trim().min(1).max(64).optional(),

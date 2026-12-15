@@ -52,8 +52,6 @@ export const CONTEXT_PERCENT_BOUNDS = {
  */
 export const TOOL_OUTPUT_CLEARED = "[Old tool result content cleared — re-run tool if needed]";
 
-/** Fraction of the context window treated as usable input when no input limit is declared. */
-export const CONTEXT_WINDOW_INPUT_RATIO = 0.9;
 /** Auto-compact fires when measured input reaches this fraction of the effective budget. */
 export const COMPACTION_TRIGGER_RATIO = 0.9;
 /** Auto-compact targets this fraction of the effective budget after the cut. */

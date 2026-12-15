@@ -281,6 +281,54 @@ describe("command-delivery — background tool wake-up architecture", () => {
     });
   });
 
+  it("reconcileRunningCommandToolCalls finds a running card buried beyond the recent-15 window", async () => {
+    const buried = {
+      id: "asst-buried",
+      role: "assistant",
+      toolCalls: JSON.stringify([
+        {
+          id: "tc-bg",
+          name: "run_command",
+          status: "running",
+          result: { status: "running", running: true, commandId: "u1:conv1:exec_buried", command: "npm run dev" },
+        },
+      ]),
+    };
+    const fillers = Array.from({ length: 17 }, (_, i) => ({
+      id: `asst-filler-${i}`,
+      role: "assistant",
+      toolCalls: JSON.stringify([{ id: `tc-${i}`, name: "read_file", status: "done" }]),
+    }));
+    // Simulated DB: rows newest-first; honors the `contains` filter + `take`.
+    // The buried card is 18th newest — outside the legacy recent-15 window.
+    const descRows = [...fillers, buried];
+    vi.spyOn(db.message, "findMany").mockImplementation(((args: {
+      where?: { toolCalls?: { contains?: string } };
+      take?: number;
+    }) => {
+      let rows = descRows;
+      const needle = args?.where?.toolCalls?.contains;
+      if (needle) rows = rows.filter((r) => r.toolCalls.includes(needle));
+      if (args?.take) rows = rows.slice(0, args.take);
+      return Promise.resolve(rows);
+    }) as never);
+    const mockUpdate = vi.spyOn(db.message, "update").mockResolvedValue({} as any);
+
+    const updated = await reconcileRunningCommandToolCalls("conv1", {
+      commandId: "u1:conv1:exec_buried",
+      execId: "exec_buried",
+      command: "npm run dev",
+      status: "completed",
+      exitCode: 0,
+      stdout: "done",
+      stderr: "",
+    });
+
+    expect(updated).toBe(true);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect((mockUpdate.mock.calls[0][0] as { where: { id: string } }).where.id).toBe("asst-buried");
+  });
+
   it("reconcileDeadBackgroundCommands skips live commands and settles dead/reaped commands", async () => {
     vi.spyOn(db.message, "findMany").mockResolvedValueOnce([
       {

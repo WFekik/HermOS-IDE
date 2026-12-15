@@ -4,6 +4,18 @@ import { unauthorized, apiError, withErrorHandler } from "@/app/api/_lib/helpers
 import { withRateLimit } from "@/lib/rate-limit";
 import { subscribeTodoUpdates, loadAgentTodosForConversation } from "@/lib/todo-pubsub";
 
+const MAX_TODOS_STREAM_CONNS_PER_USER = 4;
+
+interface ActiveTodoConn {
+  id: string;
+}
+
+const g = globalThis as unknown as {
+  __hermosTodoStreamConns?: Map<string, ActiveTodoConn[]>;
+};
+
+const activeTodoConnsByUser = (g.__hermosTodoStreamConns ??= new Map<string, ActiveTodoConn[]>());
+
 /**
  * GET /api/todos/stream?conversationId=<id>
  *
@@ -52,6 +64,17 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
   });
   if (limited) return limited;
 
+  // SSE connection cap: at most MAX_TODOS_STREAM_CONNS_PER_USER concurrent
+  // streams per user. Reject with 429 + Retry-After when the cap is hit.
+  // Entries are removed in cancel(), so the stored length is the live count.
+  const userConns = activeTodoConnsByUser.get(user.id);
+  if (userConns && userConns.length >= MAX_TODOS_STREAM_CONNS_PER_USER) {
+    return new Response("Too many todo-stream connections", {
+      status: 429,
+      headers: { "Retry-After": "5" },
+    });
+  }
+
   const url = new URL(req.url);
   const conversationId = url.searchParams.get("conversationId") || "";
   if (!conversationId) return apiError("Missing conversationId query.", 400);
@@ -72,9 +95,14 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
   let unsubscribe: () => void = () => {};
 
   let cleanup: (() => void) | null = null;
+  let activeConnId: string | null = null;
 
   const stream = new ReadableStream({
     async start(controller) {
+      activeConnId = crypto.randomUUID();
+      const conns = activeTodoConnsByUser.get(user.id) ?? [];
+      conns.push({ id: activeConnId });
+      activeTodoConnsByUser.set(user.id, conns);
       const send = (event: string, data: unknown) => {
         const payload =
           `event: ${event}\n` +
@@ -119,6 +147,14 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
       };
     },
     cancel() {
+      if (activeConnId) {
+        const conns = activeTodoConnsByUser.get(user.id);
+        if (conns) {
+          const idx = conns.findIndex((c) => c.id === activeConnId);
+          if (idx >= 0) conns.splice(idx, 1);
+        }
+        activeConnId = null;
+      }
       try {
         if (cleanup) cleanup();
       } catch {

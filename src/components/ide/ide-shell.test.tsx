@@ -323,6 +323,7 @@ describe("IdeShell", () => {
           toolCallId: "tc-1",
           toolName: "run_command",
           action: "command.run",
+          createdAt: Date.now(),
           target: "npm test",
           conversationId: "conv-1",
         },

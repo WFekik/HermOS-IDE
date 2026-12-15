@@ -64,8 +64,8 @@ describe("scrubPromptString", () => {
 
 describe("scrubHistoryForWire", () => {
   const history: ScrubMessageLike[] = [
-    { role: "user", content: `config: ${SECRET_KEY}`, thinking: "db postgres://u:p@host/x" },
-    { role: "assistant", content: "no secrets here", thinking: undefined },
+    { content: `config: ${SECRET_KEY}`, thinking: "db postgres://u:p@host/x" },
+    { content: "no secrets here", thinking: undefined },
   ];
 
   it("redacts content and thinking without mutating the source rows", () => {

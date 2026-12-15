@@ -156,14 +156,14 @@ describe("Browser Session Registry", () => {
   it("rejects snapshot when no session exists for that specific user", async () => {
     const res = await browserSnapshot("user_uninitialized");
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("No active browser session");
+    if (!res.ok) expect(res.error).toContain("No active browser session");
   });
 
   it("rejects SSRF on private/loopback address in browserOpen", async () => {
     mockCheckUrlHost.mockResolvedValue("Requests to link-local, metadata, or unspecified addresses are not allowed.");
     const res = await browserOpen("http://169.254.169.254/latest/meta-data", "user_A");
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("Requests to link-local, metadata, or unspecified addresses are not allowed.");
+    if (!res.ok) expect(res.error).toContain("Requests to link-local, metadata, or unspecified addresses are not allowed.");
   });
 
   it("rejects invalid characters in session key and sanitizes correctly", async () => {
@@ -341,7 +341,7 @@ describe("Browser session target hijack recovery", () => {
   }
 
   it("re-opens the session page when the browser lands on its new-tab feed", async () => {
-    const state = { url: "", calls: [] as string[] };
+    const state = { url: "", calls: [] as string[], failOpen: false };
     mockReloadedBrowser(state);
 
     const opened = await browserOpen(APP_URL, "user_hijack_open");
@@ -361,7 +361,7 @@ describe("Browser session target hijack recovery", () => {
   });
 
   it("keeps the session bound to its page instead of adopting the new-tab feed", async () => {
-    const state = { url: "", calls: [] as string[] };
+    const state = { url: "", calls: [] as string[], failOpen: false };
     mockReloadedBrowser(state);
 
     await browserOpen(APP_URL, "user_hijack_sync");
@@ -375,7 +375,7 @@ describe("Browser session target hijack recovery", () => {
   });
 
   it("keeps the session URL when the restore itself fails", async () => {
-    const state = { url: "", calls: [] as string[] };
+    const state = { url: "", calls: [] as string[], failOpen: false };
     mockReloadedBrowser(state);
 
     await browserOpen(APP_URL, "user_hijack_failed");
@@ -390,7 +390,7 @@ describe("Browser session target hijack recovery", () => {
   });
 
   it("re-binds the session before clicking when the tab binding was lost", async () => {
-    const state = { url: "", calls: [] as string[] };
+    const state = { url: "", calls: [] as string[], failOpen: false };
     mockReloadedBrowser(state);
 
     await browserOpen(APP_URL, "user_hijack_click");
@@ -409,7 +409,7 @@ describe("Browser session target hijack recovery", () => {
   });
 
   it("extracts the session page text instead of the new-tab feed", async () => {
-    const state = { url: "", calls: [] as string[] };
+    const state = { url: "", calls: [] as string[], failOpen: false };
     mockReloadedBrowser(state);
 
     await browserOpen(APP_URL, "user_hijack_extract");
@@ -696,7 +696,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     const custom = "C:\\custom\\chromium.exe";
     const r = resolveBrowserExecutablePath({
       platform: "win32",
-      env: { AGENT_BROWSER_EXECUTABLE_PATH: custom },
+      env: { AGENT_BROWSER_EXECUTABLE_PATH: custom } as any,
       exists: (p) => p === custom,
       readdir: () => [],
     });
@@ -709,7 +709,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     const edgeExe = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
     const r = resolveBrowserExecutablePath({
       platform: "win32",
-      env: { "PROGRAMFILES(X86)": "C:\\Program Files (x86)" },
+      env: { "PROGRAMFILES(X86)": "C:\\Program Files (x86)" } as any,
       homeDir: "C:\\Users\\dev",
       exists: (p) => p === managedDir || p === path.join(managedDir, "chromium-1234") || p === managedExe || p === edgeExe,
       readdir: (p) => (p === managedDir ? ["chromium-1234"] : p === path.join(managedDir, "chromium-1234") ? ["chrome.exe"] : []),
@@ -728,7 +728,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
         "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
         PROGRAMFILES: "C:\\Program Files",
         LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
-      },
+      } as any,
       homeDir: "C:\\Users\\dev",
       exists: (p) =>
         p === edgeExe ||
@@ -749,7 +749,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     const windowsArgs = buildBrowserLaunchArgs({
       sessionKey: "user_edge",
       platform: "win32",
-      env: {},
+      env: {} as any,
     });
     expect(windowsArgs).toContain("--do-not-de-elevate");
     expect(windowsArgs).toContain("--disable-blink-features=AutomationControlled");
@@ -757,7 +757,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     const existingArgs = buildBrowserLaunchArgs({
       sessionKey: "user_edge",
       platform: "win32",
-      env: { AGENT_BROWSER_ARGS: "--do-not-de-elevate,--disable-features=msDownloadsHub" },
+      env: { AGENT_BROWSER_ARGS: "--do-not-de-elevate,--disable-features=msDownloadsHub" } as any,
     });
     expect(existingArgs.filter((a) => a === "--do-not-de-elevate")).toHaveLength(1);
     expect(existingArgs.filter((a) => a === "--disable-features=msDownloadsHub")).toHaveLength(1);
@@ -765,7 +765,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
     const linuxArgs = buildBrowserLaunchArgs({
       sessionKey: "user_linux",
       platform: "linux",
-      env: {},
+      env: {} as any,
     });
     expect(linuxArgs).not.toContain("--do-not-de-elevate");
   });
@@ -782,7 +782,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
         "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
         PROGRAMFILES: "C:\\Program Files",
         LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
-      },
+      } as any,
       homeDir: "C:\\Users\\dev",
       exists: (p) =>
         p === msPlaywrightDir ||
@@ -805,7 +805,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
   it("auto-detects system Chromium on Linux and returns none when absent", () => {
     const rFound = resolveBrowserExecutablePath({
       platform: "linux",
-      env: {},
+      env: {} as any,
       homeDir: "/home/dev",
       exists: (p) => p === "/usr/bin/chromium",
       readdir: () => [],
@@ -814,7 +814,7 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
 
     const rMissing = resolveBrowserExecutablePath({
       platform: "linux",
-      env: {},
+      env: {} as any,
       homeDir: "/home/dev",
       exists: () => false,
       readdir: () => [],
@@ -985,15 +985,15 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
         wsRoot,
         "escape-dir/out.txt",
         useSimulatedRealpath
-          ? {
+          ? ({
               lstat,
-              realpath: async (p) => {
+              realpath: async (p: string) => {
                 if (path.resolve(String(p)) === path.resolve(linkParent)) {
                   return outsideDir;
                 }
                 return realpath(p);
               },
-            }
+            } as any)
           : undefined,
       );
       expect(res.ok).toBe(false);
@@ -1230,7 +1230,7 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
       getOsDownloadsDir({
         platform: "win32",
         homeDir: "C:\\Users\\Alice",
-        env: { USERPROFILE: "C:\\Users\\Alice" },
+        env: { USERPROFILE: "C:\\Users\\Alice" } as any,
         exists: (p) => p === "C:\\Users\\Alice\\Downloads",
       }),
     ).toBe("C:\\Users\\Alice\\Downloads");
@@ -1239,7 +1239,7 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
       getOsDownloadsDir({
         platform: "win32",
         homeDir: "C:\\Users\\Alice",
-        env: { USERPROFILE: "C:\\Users\\Alice", OneDrive: "C:\\Users\\Alice\\OneDrive" },
+        env: { USERPROFILE: "C:\\Users\\Alice", OneDrive: "C:\\Users\\Alice\\OneDrive" } as any,
         exists: (p) => p === "C:\\Users\\Alice\\OneDrive\\Downloads",
       }),
     ).toBe("C:\\Users\\Alice\\OneDrive\\Downloads");
@@ -1248,7 +1248,7 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
       getOsDownloadsDir({
         platform: "darwin",
         homeDir: "/Users/alice",
-        env: {},
+        env: {} as any,
       }),
     ).toBe(path.join("/Users/alice", "Downloads"));
 
@@ -1256,7 +1256,7 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
       getOsDownloadsDir({
         platform: "linux",
         homeDir: "/home/alice",
-        env: {},
+        env: {} as any,
         exists: (p) => p === path.join("/home/alice", ".config", "user-dirs.dirs"),
         readFileSync: () => 'XDG_DOWNLOAD_DIR="$HOME/CustomDownloads"\n',
       }),

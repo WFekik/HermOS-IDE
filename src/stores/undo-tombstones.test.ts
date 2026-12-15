@@ -77,7 +77,7 @@ describe("undo tombstones (no resurrection of undone messages)", () => {
 
     let resolveStale!: (v: unknown) => void;
     mockApiGet.mockImplementationOnce(
-      () => new Promise((r) => { resolveStale = r; }) as Promise<never>,
+      () => new Promise((r) => { resolveStale = r as (value: unknown) => void; }) as Promise<never>,
     );
 
     const staleRefresh = useAppStore.getState().refreshMessages(convId);

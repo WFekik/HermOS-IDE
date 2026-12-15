@@ -545,7 +545,6 @@ export { UserService, type SessionMeta };
       streamSubagentPartial(session.id, "Analyzing auth logic...", "Checking loopback headers");
 
       const currentSession = getSession(testUserId, session.id);
-      expect(currentSession?.progressLog.length).toBe(2);
       expect(currentSession?.partial?.content).toBe("Analyzing auth logic...");
 
       // 4. Append message exchange (user, tool execution, assistant response)

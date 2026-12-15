@@ -77,7 +77,7 @@ describe("subagent report delivery after the main turn ended", () => {
         }),
       );
     });
-    const row = messageCreate.mock.calls[0][0] as { data: Record<string, string> };
+    const row = messageCreate.mock.calls[0][0] as unknown as { data: Record<string, string> };
     expect(row.data.content).toContain("## Summary");
     expect(row.data.content).toContain("Found the bug");
     await vi.waitFor(() => expect(hasPendingWakeGrant(USER, CONV)).toBe(true));
@@ -100,7 +100,7 @@ describe("subagent report delivery after the main turn ended", () => {
         }),
       );
     });
-    const row = messageCreate.mock.calls[0][0] as { data: Record<string, string> };
+    const row = messageCreate.mock.calls[0][0] as unknown as { data: Record<string, string> };
     expect(row.data.content).toContain("Provider timeout");
     await vi.waitFor(() => expect(hasPendingWakeGrant(USER, CONV)).toBe(true));
   });
@@ -185,7 +185,7 @@ describe("subagent report delivery after the main turn ended", () => {
 
     await vi.waitFor(() => {
       const posts = messageCreate.mock.calls
-        .map((c) => (c[0] as { data: Record<string, string> }).data.content)
+        .map((c) => (c[0] as unknown as { data: Record<string, string> }).data.content)
         .filter((c) => c.includes("second"));
       expect(posts).toHaveLength(1);
     });
@@ -210,7 +210,9 @@ describe("subagent report delivery after the main turn ended", () => {
 
     messageCreate
       .mockImplementationOnce(() => firstPromise as never)
-      .mockImplementationOnce(async (args: { data: Record<string, unknown> }) => ({ id: "m-2", ...args.data }));
+      .mockImplementationOnce(
+        (async (args: { data: Record<string, unknown> }) => ({ id: "m-2", ...args.data })) as never,
+      );
 
     deferSubagentDelivery(USER, CONV, [a.id, b.id]);
 
@@ -269,7 +271,7 @@ describe("transcript rollback — rolled-back subagents are never reported", () 
     await vi.waitFor(() => {
       expect(messageCreate).toHaveBeenCalledTimes(1);
     });
-    const row = messageCreate.mock.calls[0][0] as { data: Record<string, string> };
+    const row = messageCreate.mock.calls[0][0] as unknown as { data: Record<string, string> };
     expect(row.data.content).toContain("kept work");
     await vi.waitFor(() => expect(hasPendingWakeGrant(USER, CONV)).toBe(true));
   });

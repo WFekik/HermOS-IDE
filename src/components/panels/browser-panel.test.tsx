@@ -7,14 +7,6 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { toast } from "sonner";
 import { BrowserPanel } from "./browser-panel";
 import { normalizeBrowserUrl, openBrowser } from "@/components/browser/types";
-import {
-  buildKeyboardInputPayload,
-  isBrowserFocusAddressBarShortcut,
-  isComposingKeyEvent,
-  isGlobalIdeShortcut,
-  isPasteShortcut,
-  resolveVirtualKeyCode,
-} from "@/components/browser/keyboard";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet, apiPost } from "@/lib/api-client";
 
@@ -565,10 +557,6 @@ describe("BrowserPanel Unified Live Preview", () => {
     });
   });
 
-
-
-
-
   it("displays real OS Downloads directory, live SSE download toast, and quick actions (open / open folder / copy path / copy to workspace)", async () => {
     const { subscribeBrowserEvents } = await import("@/lib/browser-client");
     let emitBrowserEvent: ((ev: MessageEvent) => void) | null = null;
@@ -691,67 +679,6 @@ describe("BrowserPanel Unified Live Preview", () => {
     });
   });
 
-
-});
-
-
-
-describe("browser keyboard helpers", () => {
-  it("maps Backspace, Delete, Enter, Tab, Navigation keys, Shortcuts, and AltGraph accurately", () => {
-    expect(buildKeyboardInputPayload({ key: "Backspace", code: "Backspace" }, "keyDown")).toEqual({
-      type: "input_keyboard",
-      eventType: "keyDown",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-      nativeVirtualKeyCode: 8,
-      modifiers: 0,
-    });
-    expect(buildKeyboardInputPayload({ key: "Delete", code: "Delete" }, "keyDown")).toEqual({
-      type: "input_keyboard",
-      eventType: "keyDown",
-      key: "Delete",
-      code: "Delete",
-      windowsVirtualKeyCode: 46,
-      nativeVirtualKeyCode: 46,
-      modifiers: 0,
-    });
-    expect(buildKeyboardInputPayload({ key: "Enter", code: "Enter" }, "keyDown")).toMatchObject({
-      windowsVirtualKeyCode: 13,
-      text: "\r",
-      unmodifiedText: "\r",
-    });
-    expect(buildKeyboardInputPayload({ key: "Tab", code: "Tab" }, "keyDown")).toMatchObject({
-      windowsVirtualKeyCode: 9,
-      text: "\t",
-      unmodifiedText: "\t",
-    });
-    expect(buildKeyboardInputPayload({ key: "a", code: "KeyA", ctrlKey: true }, "keyDown")).toEqual({
-      type: "input_keyboard",
-      eventType: "keyDown",
-      key: "a",
-      code: "KeyA",
-      windowsVirtualKeyCode: 65,
-      nativeVirtualKeyCode: 65,
-      modifiers: 2,
-    });
-    expect(
-      buildKeyboardInputPayload({ key: "@", code: "Digit0", ctrlKey: true, altKey: true }, "keyDown"),
-    ).toMatchObject({
-      text: "@",
-      unmodifiedText: "@",
-      modifiers: 3,
-    });
-    expect(resolveVirtualKeyCode("ArrowLeft", "ArrowLeft")).toBe(37);
-    expect(resolveVirtualKeyCode("Escape", "Escape")).toBe(27);
-    expect(isGlobalIdeShortcut({ key: "k", ctrlKey: true })).toBe(true);
-    expect(isGlobalIdeShortcut({ key: "a", ctrlKey: true })).toBe(false);
-    expect(isBrowserFocusAddressBarShortcut({ key: "l", ctrlKey: true })).toBe(true);
-    expect(isBrowserFocusAddressBarShortcut({ key: "l", ctrlKey: true, shiftKey: true })).toBe(false);
-    expect(isPasteShortcut({ key: "v", ctrlKey: true })).toBe(true);
-    expect(isPasteShortcut({ key: "Insert", shiftKey: true })).toBe(true);
-    expect(isComposingKeyEvent({ key: "Process", code: "KeyA", isComposing: false })).toBe(true);
-  });
 });
 
 describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
@@ -760,9 +687,6 @@ describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
-
-
-
 
   it("normalizes :port shorthands and opens initialUrl localhost:<port> even when stale edge://newtab session exists", async () => {
     expect(normalizeBrowserUrl(":5173")).toBe("http://localhost:5173");

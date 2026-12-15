@@ -93,11 +93,11 @@ async function hasSubsequentAssistantResponse(
 export const POST = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
 
-  const body = await parseJson<unknown>(req);
-  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
-
   const limited = await withRateLimit(req, `chat:${user.id}`, RATE_LIMITS.chat);
   if (limited) return limited;
+
+  const body = await parseJson<unknown>(req);
+  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
 
   const parsed = queueMessageSchema.safeParse(body);
   if (!parsed.success) {
@@ -174,11 +174,11 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
  */
 export const PATCH = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
-  const body = await parseJson<unknown>(req);
-  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
-
   const limited = await withRateLimit(req, `chat:${user.id}`, RATE_LIMITS.chat);
   if (limited) return limited;
+
+  const body = await parseJson<unknown>(req);
+  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
 
   const parsed = queueEditSchema.safeParse(body);
   if (!parsed.success) {
@@ -242,11 +242,11 @@ export const PATCH = withErrorHandler(async (req: NextRequest) => {
  */
 export const DELETE = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
-  const body = await parseJson<unknown>(req);
-  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
-
   const limited = await withRateLimit(req, `chat:${user.id}`, RATE_LIMITS.chat);
   if (limited) return limited;
+
+  const body = await parseJson<unknown>(req);
+  if (!body || typeof body !== "object") return apiError("Invalid JSON body.", 400);
 
   const parsed = queueCancelSchema.safeParse(body);
   if (!parsed.success) {

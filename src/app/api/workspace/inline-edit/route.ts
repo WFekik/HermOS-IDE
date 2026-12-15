@@ -3,7 +3,15 @@ import { z } from "zod";
 import path from "path";
 import { requireUser } from "@/lib/session";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
-import { parseJson, apiError, unauthorized, ok, withErrorHandler } from "@/app/api/_lib/helpers";
+import {
+  parseJson,
+  apiError,
+  unauthorized,
+  ok,
+  withErrorHandler,
+  readResponseBodyCapped,
+  MAX_PROVIDER_RESPONSE_BYTES,
+} from "@/app/api/_lib/helpers";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import { db } from "@/lib/db";
 import { PROVIDERS, getProvider } from "@/lib/ai/providers";
@@ -238,7 +246,7 @@ ${code}`;
       signal: AbortSignal.timeout(30_000),
     });
     if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
+      const errBody = await readResponseBodyCapped(res, MAX_PROVIDER_RESPONSE_BYTES);
       const detail = describeProviderError(res.status, errBody, providerId);
       throw new InlineEditHttpError(
         detail.message || `Anthropic inline edit failed (HTTP ${res.status}).`,
@@ -246,7 +254,9 @@ ${code}`;
         "UPSTREAM_ERROR",
       );
     }
-    const data = (await res.json()) as { content?: Array<{ type: string; text?: string }> };
+    const data = JSON.parse(await readResponseBodyCapped(res, MAX_PROVIDER_RESPONSE_BYTES)) as {
+      content?: Array<{ type: string; text?: string }>;
+    };
     const text = data?.content?.find((c) => c.type === "text")?.text;
     if (text === undefined) {
       throw new InlineEditHttpError("Anthropic returned an empty inline edit response.", 502, "EMPTY_RESPONSE");
@@ -350,7 +360,7 @@ ${code}`;
     );
   }
 
-  const fullBody = await res.text();
+  const fullBody = await readResponseBodyCapped(res, MAX_PROVIDER_RESPONSE_BYTES);
   const parsed = parseNonStreamingResponse(fullBody);
   const text = parsed?.content;
   if (text === undefined) {

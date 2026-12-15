@@ -90,7 +90,7 @@ vi.mock("@/lib/db", () => {
 });
 
 const mockRequireUser = vi.mocked(requireUser);
-const mockDb = vi.mocked(db);
+const mockDb = vi.mocked(db) as any;
 const mockCancelPendingForConversation = vi.mocked(cancelPendingForConversation);
 const mockClearSubagentsRolledBack = vi.mocked(clearSubagentsRolledBack);
 const mockDropQueuedReports = vi.mocked(dropQueuedReports);

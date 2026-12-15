@@ -122,6 +122,7 @@ import {
   COMPACTION_SYSTEM_PROMPT,
   planCompactionCut,
   compactionPrefixKey,
+  formatToolCallsForTranscript,
   type ContextConfig,
   type CompactionVia,
 } from "./context";
@@ -382,6 +383,9 @@ export function clearConversationCache(conversationId: string): void {
   clearToolsRejectedCache(conversationId);
   sessionReadTracker.delete(conversationId);
   clearBrowserUseSessionForConversation(conversationId);
+  // Abandon any in-flight compaction for a deleted conversation so the worker
+  // promise is released and the map doesn't grow unboundedly (M-12).
+  heldCompactions.delete(conversationId);
 }
 
 /** Conversation session read tracker to catch repeated reads of identical line ranges. */
@@ -494,15 +498,6 @@ interface CachedRow {
   attachments: string | null;
   createdAt: Date;
   _mapped?: LoadedMessage;
-}
-
-/** Extract the inline text of a `<context_summary>` marker, or null. */
-function compactionSummaryText(content: string): string | null {
-  if (!isCompactionMarker(content)) return null;
-  const match = /<context_summary(?:\s+[^>]*)?>([\s\S]*?)(?:<\/context_summary>|$)/i.exec(content);
-  if (!match) return null;
-  const inner = match[1].trim();
-  return inner || null;
 }
 
 /**
@@ -2673,6 +2668,49 @@ async function handleCommand(opts: {
 }): Promise<void> {
   const { user, conversationId, command, req, emit, startedAt, contextConfig, signal } = opts;
 
+  // Persist the user's command row first, mirroring the normal turn path:
+  // the client appends an optimistic bubble with `req.messageId` and the
+  // end-of-stream refresh replaces local state with server rows, so without
+  // a server row the bubble vanishes when the turn ends. `/compact` excludes
+  // this row from its window below; `/clear` deletes it with the history.
+  let persistedUserId: string | undefined;
+  if (req.autoWake !== true) {
+    if (req.editMessageId) {
+      persistedUserId = req.editMessageId;
+      try {
+        await db.message.update({
+          where: { id: req.editMessageId },
+          data: { content: req.message },
+        });
+      } catch {
+        await db.message
+          .create({
+            data: { id: req.editMessageId, conversationId, role: "user", content: req.message },
+          })
+          .catch(() => {});
+      }
+    } else {
+      persistedUserId = req.messageId ?? safeRandomUUID();
+      try {
+        await db.message.create({
+          data: { id: persistedUserId, conversationId, role: "user", content: req.message },
+        });
+      } catch (err) {
+        const e = err as { code?: string };
+        if (e?.code === "P2002" && req.messageId) {
+          const existing = await db.message.findUnique({ where: { id: req.messageId } });
+          if (!existing) throw err;
+          if (existing.conversationId !== conversationId) {
+            emit({ type: "error", message: "Message belongs to another conversation.", code: "CONFLICT" });
+            return;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
   // Create an assistant message bubble for the confirmation.
   const cmdMsg = await db.message.create({
     data: {
@@ -2706,7 +2744,9 @@ async function handleCommand(opts: {
       // Same planning pipeline as auto-compact: applyCompactionWindow keeps
       // [anchor, latest marker, recent…]; planCompactionCut sizes the marker
       // into the tail budget and anchors incrementally on its text.
-      const window = applyCompactionWindow(allMessages).filter((m) => m.id !== cmdMsg.id);
+      const window = applyCompactionWindow(allMessages).filter(
+        (m) => m.id !== cmdMsg.id && m.id !== persistedUserId,
+      );
 
       const conv = await db.conversation.findUnique({ where: { id: conversationId } }).catch(() => null);
       const summaryProvider = conv?.provider ?? req.provider;
@@ -2963,7 +3003,7 @@ async function summarizeTranscript(opts: {
     role: string;
     content?: string | null;
     createdAt?: Date;
-    toolCalls?: Array<{ name?: string; arguments?: string }> | string | null;
+    toolCalls?: unknown;
   }>;
   previousSummary?: string;
   buildPrompt?: (transcript: string) => string;
@@ -3162,12 +3202,7 @@ async function summarizeTranscript(opts: {
       // Native tool calls live outside `content` — render them into the
       // transcript so the summarizer (and its Timeline) can see commands,
       // paths, and arguments instead of empty narration.
-      let content = m.content ?? "";
-      if (Array.isArray(m.toolCalls)) {
-        for (const tc of m.toolCalls) {
-          if (tc?.name) content += `\n[TOOLCALL ${tc.name} ${tc.arguments ?? ""}]`;
-        }
-      }
+      const content = (m.content ?? "") + formatToolCallsForTranscript(m.toolCalls);
       return { role: m.role, content, createdAt: m.createdAt };
     }),
     previousSummary,
@@ -5001,13 +5036,40 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           nativeToolCalls = [];
           iterMeasured = undefined;
           lastFinishReason = undefined;
+          let liveGeneratedEst = 0;
+          let lastLiveUsageAt = 0;
           const expectToolBlocks =
             openaiTools.length > 0 || anthropicTools.length > 0 || (mode !== "chat" && !toolsRejected);
           const tcBuffer = new BufferedToolCallStream(expectToolBlocks);
           const deltaSanitizer = new StreamingDeltaSanitizer();
 
+          // Live context-meter updates during a long single generation:
+          // providers only report measured usage at iteration end, so emit a
+          // throttled estimate (prompt + generated-so-far) to keep the ring moving.
+          const maybeEmitLiveUsage = (): void => {
+            const now = Date.now();
+            if (now - lastLiveUsageAt < 250) return;
+            lastLiveUsageAt = now;
+            const wt = windowTokens();
+            emit({
+              type: "usage",
+              tokensIn: wt.tokensIn,
+              tokensOut: wt.tokensOut + liveGeneratedEst,
+              promptTokens: lastPromptTokens + liveGeneratedEst,
+              contextWindow: modelContextWindow,
+              maxInputTokens: effectiveInputBudget > 0 ? Math.round(effectiveInputBudget) : undefined,
+              cacheWrites: measuredCacheWrites,
+              cacheReads: measuredCacheReads,
+              model: req.model,
+              provider: req.provider,
+              estimated: true,
+            });
+          };
+
           const pushCleanDelta = (cleaned: string): void => {
             if (!cleaned) return;
+            liveGeneratedEst += estimateTokens(cleaned);
+            maybeEmitLiveUsage();
             emit({ type: "delta", content: cleaned });
             const lastSeg = segments[segments.length - 1];
             if (lastSeg && lastSeg.kind === "text") {
@@ -5040,6 +5102,8 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               if (chunk.type === "thinking") {
                 iterThinking += chunk.text;
                 fullThinking += chunk.text;
+                liveGeneratedEst += estimateTokens(chunk.text);
+                maybeEmitLiveUsage();
                 emit({ type: "thinking", content: chunk.text });
                 const lastSeg = segments[segments.length - 1];
                 // Append only to THIS iteration's thinking segment; never
@@ -7317,8 +7381,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       const finalWindow = windowTokens();
       const finalTokensIn = finalWindow.tokensIn;
       const finalTokensOut = finalWindow.tokensOut;
-      // Use provider-measured prompt tokens when available; fallback to last measured or 0.
-      const finalPromptTokens = lastPromptTokensEstimated ? lastMeasuredPromptTokens : lastPromptTokens;
+      // Use provider-measured prompt tokens when available; otherwise the
+      // final estimate (never 0 — that would erase the reading entirely).
+      const finalPromptTokens = lastPromptTokensEstimated
+        ? Math.max(lastMeasuredPromptTokens, lastPromptTokens)
+        : lastPromptTokens;
       // Persist empty rotated stubs as "(no response)" to avoid orphaned ghost bubbles.
       try {
         await db.message.update({
@@ -7365,7 +7432,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           data: {
             tokensIn: catchWindow.tokensIn,
             tokensOut: catchWindow.tokensOut,
-            promptTokens: lastPromptTokensEstimated ? lastMeasuredPromptTokens : lastPromptTokens,
+            promptTokens: lastPromptTokensEstimated
+              ? Math.max(lastMeasuredPromptTokens, lastPromptTokens)
+              : lastPromptTokens,
             cacheWrites: measuredCacheWrites,
             cacheReads: measuredCacheReads,
             latencyMs: Date.now() - startedAt,
@@ -7483,7 +7552,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     // survives only in this SSE event (the flag has no DB column) would
     // show a "~" reading here and a different value after reload — the
     // ring must not receive data that contradicts what is persisted.
-    const effPromptTokens = lastPromptTokensEstimated ? lastMeasuredPromptTokens : lastPromptTokens;
+    const effPromptTokens = lastPromptTokensEstimated
+      ? Math.max(lastMeasuredPromptTokens, lastPromptTokens)
+      : lastPromptTokens;
     try {
       emit({
         type: "usage",

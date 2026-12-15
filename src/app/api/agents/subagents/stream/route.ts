@@ -2,6 +2,7 @@ import { initCommandDelivery } from "@/lib/ai/command-delivery";
 initCommandDelivery();
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
+import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { getSubagents } from "@/lib/ai/subagents";
 import {
@@ -14,6 +15,9 @@ import { apiError, unauthorized, enforceLoopbackRequest } from "@/app/api/_lib/h
 import { hasPendingWakeGrant } from "@/lib/ai/subagent-delivery";
 
 export const dynamic = "force-dynamic";
+
+const MAX_SUBAGENT_STREAM_CONNS_PER_USER = 4;
+const activeSubagentStreamConnsByUser = new Map<string, Array<{ id: string }>>();
 
 /**
  * GET /api/agents/subagents/stream?conversationId=<id>
@@ -44,6 +48,20 @@ export async function GET(req: NextRequest): Promise<Response> {
     return unauthorized();
   }
 
+  const limited = await withRateLimit(req, `subagents-stream:${user.id}`, {
+    capacity: 60,
+    refillPerSec: 1,
+  });
+  if (limited) return limited;
+
+  const existingConns = activeSubagentStreamConnsByUser.get(user.id);
+  if (existingConns && existingConns.length >= MAX_SUBAGENT_STREAM_CONNS_PER_USER) {
+    return new Response("Too many subagent-stream connections", {
+      status: 429,
+      headers: { "Retry-After": "5" },
+    });
+  }
+
   const url = new URL(req.url);
   const conversationId = url.searchParams.get("conversationId") || "";
   if (!conversationId) return apiError("Missing conversationId query.", 400);
@@ -70,6 +88,7 @@ export async function GET(req: NextRequest): Promise<Response> {
   let updateTimer: ReturnType<typeof setTimeout> | null = null;
   let partialTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
+  let activeConnId: string | null = null;
 
   const teardown = () => {
     if (closed) return;
@@ -80,10 +99,22 @@ export async function GET(req: NextRequest): Promise<Response> {
     cleanupPartials?.();
     cleanupWake?.();
     if (heartbeatInterval) { clearInterval(heartbeatInterval); heartbeatInterval = undefined; }
+    if (activeConnId) {
+      const conns = activeSubagentStreamConnsByUser.get(user.id);
+      if (conns) {
+        const idx = conns.findIndex((c) => c.id === activeConnId);
+        if (idx >= 0) conns.splice(idx, 1);
+      }
+      activeConnId = null;
+    }
   };
 
   const stream = new ReadableStream({
     start(controller) {
+      activeConnId = crypto.randomUUID();
+      const conns = activeSubagentStreamConnsByUser.get(user.id) ?? [];
+      conns.push({ id: activeConnId });
+      activeSubagentStreamConnsByUser.set(user.id, conns);
       const send = (event: string, data: unknown) => {
         if (closed) return;
         try {

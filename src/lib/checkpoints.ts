@@ -84,12 +84,6 @@ function assertInsideUndoBoundary(
   }
 }
 
-export function assertInsideWorkspace(rootDir: string, p: string): void {
-  if (!isInsideDir(rootDir, p)) {
-    throw new Error(`Refusing undo outside the workspace: ${p}`);
-  }
-}
-
 const manifestLocks = new Map<string, Promise<unknown>>();
 
 /**

@@ -48,7 +48,7 @@ vi.mock("@/lib/db", () => {
             if (existing) {
               const merged = { ...existing, ...update, config: update.config ?? existing.config };
               store.set(key, merged);
-              return { id: existing.id, ...merged };
+              return merged;
             }
             const row: MockPluginRow = {
               id: `p${nextId++}`,

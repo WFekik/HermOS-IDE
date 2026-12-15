@@ -341,7 +341,7 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
 
     await runTool("browser_open", { url: "https://example.com/1" }, sub1Ctx);
     await runTool("browser_open", { url: "https://example.com/2" }, sub2Ctx);
-    await runTool("browser_open", { url: "https://example.com/default" }, { userId: "u-sub" });
+    await runTool("browser_open", { url: "https://example.com/default" }, { userId: "u-sub", conversationId: "c-sub" });
 
     expect(openSpy).toHaveBeenNthCalledWith(1, "https://example.com/1", "u-sub:sa:sub-1");
     expect(openSpy).toHaveBeenNthCalledWith(2, "https://example.com/2", "u-sub:sa:sub-2");
@@ -378,9 +378,8 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
     });
     const waitSpy = vi.spyOn(workspaceMod, "waitForCommandCompletion").mockResolvedValueOnce(null);
     vi.spyOn(workspaceMod, "getRunningCommand").mockReturnValueOnce({
-      commandId: "u-w2:conv-w2:exec-dev",
       command: "npm run dev",
-      startTime: Date.now(),
+      elapsed: Date.now(),
       stdout: "ready in 220 ms\nLocal: http://127.0.0.1:4321/\n",
       stderr: "",
     });

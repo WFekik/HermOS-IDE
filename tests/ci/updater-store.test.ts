@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import type { UpdateCheckResult } from "@/lib/updater";
 
 const WINDOWS_TAURI = () => {
   vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
@@ -42,9 +43,10 @@ describe("Windows Store-distributed updater behavior", () => {
     const result = await checkForUpdates(false);
 
     expect(result.status).toBe("available");
-    expect(result.releaseUrl).toBe(MSSTORE_URL);
-    expect(result.latestVersion).toBe("1.2.0");
-    expect(result.source).toBe("msstore");
+    const available = result as Extract<UpdateCheckResult, { status: "available" }>;
+    expect(available.releaseUrl).toBe(MSSTORE_URL);
+    expect(available.latestVersion).toBe("1.2.0");
+    expect(available.source).toBe("msstore");
   });
 
   it("checkForUpdates on Windows reports a failed check when the Store catalog is unreachable", async () => {

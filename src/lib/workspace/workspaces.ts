@@ -300,20 +300,6 @@ export async function listUserWorkspaces(
   return rows.map(toWorkspaceListItem);
 }
 
-/** Return user's N most-recently-updated workspaces (default 5, clamped 1–50). */
-export async function getRecentWorkspaces(
-  userId: string,
-  limit = 5,
-): Promise<WorkspaceListItem[]> {
-  const clamped = Math.max(1, Math.min(50, Math.floor(limit) || 5));
-  const rows = await db.workspace.findMany({
-    where: { userId },
-    orderBy: { updatedAt: "desc" },
-    take: clamped,
-  });
-  return rows.map(toWorkspaceListItem);
-}
-
 /** Switch active workspace to `workspaceId`, updating active pointer and timestamps. */
 export async function switchWorkspace(
   userId: string,

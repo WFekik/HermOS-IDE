@@ -88,6 +88,9 @@ describe("FileEditor", () => {
         onRetry={vi.fn()}
         onSave={vi.fn()}
         onLoadFull={onLoadFull}
+        range={null}
+        onLoadRange={vi.fn()}
+        onLoadDefault={vi.fn()}
       />,
     );
 
@@ -122,6 +125,10 @@ describe("FileEditor", () => {
         onRetry={vi.fn()}
         onSave={onSave}
         onExternalChange={onExternalChange}
+        range={null}
+        onLoadFull={vi.fn()}
+        onLoadRange={vi.fn()}
+        onLoadDefault={vi.fn()}
       />,
     );
 
@@ -157,6 +164,10 @@ describe("FileEditor", () => {
         error={null}
         onRetry={vi.fn()}
         onSave={vi.fn()}
+        range={null}
+        onLoadFull={vi.fn()}
+        onLoadRange={vi.fn()}
+        onLoadDefault={vi.fn()}
       />,
     );
 

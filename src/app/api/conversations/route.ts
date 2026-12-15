@@ -16,6 +16,8 @@ export const dynamic = "force-dynamic";
 
 export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
+  const limited = await withRateLimit(req, `conv-list:${user.id}`, { capacity: 60, refillPerSec: 1 });
+  if (limited) return limited;
   const { searchParams } = new URL(req.url);
   const workspaceId = searchParams.get("workspaceId");
   const limitParam = searchParams.get("limit");

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { getActiveWorkspace, ensureDefaultWorkspace } from "@/lib/workspace";
 import { shellSchema } from "@/lib/validation";
 import { runWorkspaceCommandResponse } from "@/lib/terminal-sse";
-import { parseJson, apiError, unauthorized, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
+import { parseJson, apiError, unauthorized, withErrorHandler } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -16,8 +16,6 @@ const schema = z.object({
 });
 
 export const POST = withErrorHandler(async (req: NextRequest): Promise<Response> => {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
   let user;
   try {
     user = await requireUser();

@@ -5,6 +5,23 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.4.0" || tag === "1.4.0") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Compaction Keeps the Tool Record**: Compaction transcripts now render native tool calls (commands, file paths, artifact locations) into summaries instead of silently dropping them — resumed agents keep canonical artifact paths and command history across compactions.
+- **Subagent Isolation Fixes**: Subagents can no longer overwrite or auto-clear the parent conversation's todo list; subagent timeout reporting now reflects actual worker outcomes, and long-running background command cards reconcile regardless of age.
+- **Live Context Meter**: The context ring updates during generation via throttled estimated usage (previously frozen until iteration end), and unmeasured providers no longer reset the reading to zero at turn end.
+- **Stream Lifecycle Hardening**: Fixed a stop→send race that could freeze a fresh stream, capped every SSE endpoint per user (429 + Retry-After), deduped subagent refreshes, and removed the duplicate detached-run polling that re-downloaded full transcripts every 5 seconds.
+- **Bounded Memory Everywhere**: Multipart uploads, provider responses, and downloads are now size-capped/streamed instead of buffered whole into heap; remaining GET endpoints gained rate limits; chat stop verifies conversation ownership.
+- **Large-File Editor Performance**: Incremental line splicing instead of full re-splits per keystroke, caret math from pre-split lines, plain-text overlay during fast scrolls with highlight on settle, reduced virtualization overscan, instant minimap dragging, and a debounced stage-width scan — scrolling and typing in 10k-line files stay smooth.
+- **Dead-Code Sweep**: Removed orphaned modules, dead store actions, and duplicated route/model-config logic (~1,400+ lines), leaving the tree leaner for the next release cycle.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.3.0" || tag === "1.3.0") {
     return `### HermOS IDE ${tag}
 
@@ -271,13 +288,7 @@ All installer binaries and signatures are signed with the HermOS Tauri release k
 100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
 
 #### 🚀 What's New in ${tag}
-- **🔐 Automated Authenticode Code Signing**: Integrated automated SignPath signing in the multi-platform release pipeline, producing verified, trusted Windows installer binaries.
-- **🛡️ SSRF & Loopback Security Perimeter**: Enforced strict port allowlisting on loopback interfaces (\`80, 443, 1234, 2242, 3000, 5000, 5173, 8000, 8080, 8081, 11434\`), shielding local databases (Redis, Postgres), SSH, and Docker daemon endpoints from SSRF.
-- **⚡ Command Execution Hardening**: Switched Windows browser opener to direct \`rundll32 url.dll,FileProtocolHandler\` invocation to eliminate shell expansion risks, and added sanitization for plugin CLI parameters.
-- **🔒 AES-256-GCM Cryptographic Storage**: Enforced 16-byte authentication tags and 12-byte IV verification on AES-256-GCM decryption, with transparent encryption at rest for MCP server secrets and credentials.
-- **🛡️ Agent Prompt-Injection Defense**: Configured \`web.fetch\` to \`ask\` mode by default, preventing autonomous agents from exfiltrating data via outbound network requests without explicit approval.
-- **🌊 Resilient Stream Lifecycle & Diagnostics**: Fixed module-level animation frame flush timer cancellation across multi-consumer views, and upgraded silent catch blocks to structured diagnostic warnings.
-- **📦 Dependabot Lockstep Hardening**: Pinned Dependabot target branch to \`main\` and added version protection rules to preserve SQLite and Tauri crate stability.
+See the commit history for this tag for detailed changes.
 
 #### 📦 Downloads & Verification
 All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;

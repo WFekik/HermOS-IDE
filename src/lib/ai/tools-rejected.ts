@@ -45,7 +45,3 @@ export function clearToolsRejectedCache(conversationId: string): void {
   }
 }
 
-/** Test hook: reset the cache. */
-export function __resetToolsRejectedForTests(): void {
-  toolsRejectedCache.clear();
-}

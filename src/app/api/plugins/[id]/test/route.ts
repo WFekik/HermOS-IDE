@@ -72,7 +72,8 @@ export const POST = withErrorHandler(
       });
       return ok({ ok: true, tool: target.name, result: output });
     } catch (err) {
-      return apiError(err instanceof Error ? err.message : "Tool execution failed.", 400);
+      console.error("[plugins/test] tool execution failed:", err instanceof Error ? err.message : err);
+      return apiError("Tool execution failed.", 400);
     }
   },
 );

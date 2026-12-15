@@ -30,6 +30,16 @@ const fromFolderSchema = z.object({
 export async function POST(req: NextRequest): Promise<Response> {
   const blocked = enforceLoopbackRequest(req);
   if (blocked) return blocked;
+  // Deployment kill switch: opening an arbitrary folder as a workspace hands
+  // the file/terminal API that directory (and its siblings via run_command).
+  // Allowed by default (core desktop flow); set HERMOS_ALLOW_FROM_FOLDER=false
+  // to disable on a deployment.
+  if (process.env.HERMOS_ALLOW_FROM_FOLDER === "false") {
+    return apiError(
+      "Opening arbitrary folders as workspaces is disabled on this deployment (set HERMOS_ALLOW_FROM_FOLDER=true to enable).",
+      403,
+    );
+  }
   let user;
   try {
     user = await requireUser();

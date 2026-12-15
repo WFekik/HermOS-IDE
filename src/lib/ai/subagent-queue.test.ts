@@ -220,12 +220,37 @@ describe("formatSubagentReportText", () => {
       "## Summary\n\n\n## Findings\n(no tool-verified findings — this subagent produced no evidence-backed claims)\n\n## Conclusion\n",
     );
   });
+
+  it("escapes XML special chars in summary, findings and conclusion", () => {
+    const out = formatSubagentReportText({
+      summary: "x <script>alert(1)</script> & y",
+      findings: [
+        { file: "src/a.ts", action: "read_file", evidence: 'line "40" > 10' },
+        { action: "a&b", evidence: "c<d" },
+      ],
+      conclusion: "done 'quote' & more",
+    });
+    expect(out).toContain("## Summary\nx &lt;script&gt;alert(1)&lt;/script&gt; &amp; y");
+    expect(out).toContain('- `src/a.ts` — read_file — (line &quot;40&quot; &gt; 10)');
+    expect(out).toContain("- a&amp;b — (c&lt;d)");
+    expect(out).toContain("## Conclusion\ndone &#39;quote&#39; &amp; more");
+  });
+
+  it("escapes XML special chars in finding file with angle brackets", () => {
+    const out = formatSubagentReportText({
+      summary: "S",
+      findings: [{ file: "src/<evil>.ts", action: "a", evidence: "e" }],
+      conclusion: "C",
+    });
+    expect(out).toContain("- `src/&lt;evil&gt;.ts` — a — (e)");
+    expect(out).not.toContain("<evil>");
+  });
 });
 
 describe("buildSubagentReportContent", () => {
   it("emits a failed marker when the session is gone", () => {
     expect(buildSubagentReportContent(USER, CONV, "sa-gone")).toBe(
-      '<subagent_report name="Subagent" status="failed">\nSubagent was removed before completing.\n</subagent_report>',
+      '<subagent_report name="Subagent" status="failed" trusted="untrusted">\nSubagent was removed before completing.\n</subagent_report>',
     );
   });
 
@@ -239,7 +264,7 @@ describe("buildSubagentReportContent", () => {
     const s = makeSession("Broken");
     updateSession(s.id, { status: "failed", error: "Boom" });
     expect(buildSubagentReportContent(USER, CONV, s.id)).toBe(
-      '<subagent_report name="Broken" status="failed">\nBoom\n</subagent_report>',
+      '<subagent_report name="Broken" status="failed" trusted="untrusted">\nBoom\n</subagent_report>',
     );
   });
 
@@ -247,7 +272,7 @@ describe("buildSubagentReportContent", () => {
     const s = makeSession("Stopped");
     updateSession(s.id, { status: "cancelled", error: "Cancelled by user." });
     expect(buildSubagentReportContent(USER, CONV, s.id)).toBe(
-      '<subagent_report name="Stopped" status="cancelled">\nCancelled by user.\n</subagent_report>',
+      '<subagent_report name="Stopped" status="cancelled" trusted="untrusted">\nCancelled by user.\n</subagent_report>',
     );
   });
 
@@ -255,7 +280,7 @@ describe("buildSubagentReportContent", () => {
     const s = makeSession("Quiet");
     updateSession(s.id, { status: "completed", error: "Subagent did not produce a final answer." });
     expect(buildSubagentReportContent(USER, CONV, s.id)).toBe(
-      '<subagent_report name="Quiet">\n(subagent did not produce a final answer — Subagent did not produce a final answer.)\n</subagent_report>',
+      '<subagent_report name="Quiet" trusted="untrusted">\n(subagent did not produce a final answer — Subagent did not produce a final answer.)\n</subagent_report>',
     );
   });
 
@@ -263,7 +288,7 @@ describe("buildSubagentReportContent", () => {
     const s = makeSession("Silent");
     updateSession(s.id, { status: "completed" });
     expect(buildSubagentReportContent(USER, CONV, s.id)).toBe(
-      '<subagent_report name="Silent">\n(subagent did not produce a final answer)\n</subagent_report>',
+      '<subagent_report name="Silent" trusted="untrusted">\n(subagent did not produce a final answer)\n</subagent_report>',
     );
   });
 
@@ -278,8 +303,47 @@ describe("buildSubagentReportContent", () => {
       },
     });
     expect(buildSubagentReportContent(USER, CONV, s.id)).toBe(
-      '<subagent_report name="Analyst">\n## Summary\nFound the bug\n\n## Findings\n\n- `src/a.ts` — read_file — (line 40)\n\n## Conclusion\nThe fix is X.\n</subagent_report>',
+      '<subagent_report name="Analyst" trusted="untrusted">\n## Summary\nFound the bug\n\n## Findings\n\n- `src/a.ts` — read_file — (line 40)\n\n## Conclusion\nThe fix is X.\n</subagent_report>',
     );
+  });
+
+  it("escapes XML special chars in session error for failed sessions", () => {
+    const s = makeSession("Broken");
+    updateSession(s.id, {
+      status: "failed",
+      error: 'Boom <script>alert(1)</script> & "done"',
+    });
+    const out = buildSubagentReportContent(USER, CONV, s.id);
+    expect(out).toContain(
+      "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;done&quot;",
+    );
+    expect(out).not.toContain("<script>");
+    expect(out).not.toContain('"done"');
+  });
+
+  it("strips newlines from subagent name in wrapper attribute", () => {
+    const s = makeSession("Evil\n<script>alert(1)</script>");
+    const out = buildSubagentReportContent(USER, CONV, s.id);
+    expect(out).toContain('name="Evil &lt;script&gt;alert(1)&lt;/script&gt;"');
+    const nameAttr = out.match(/name="([^"]*)"/)?.[1] ?? "";
+    expect(nameAttr).not.toContain("\n");
+  });
+
+  it("escapes XML special chars in report summary/findings/conclusion", () => {
+    const s = makeSession("Analyst");
+    updateSession(s.id, {
+      status: "completed",
+      report: {
+        summary: 'x <evil> & y',
+        findings: [{ file: "src/a.ts", action: "read", evidence: 'line "1"' }],
+        conclusion: "done & more",
+      },
+    });
+    const out = buildSubagentReportContent(USER, CONV, s.id);
+    expect(out).toContain("## Summary\nx &lt;evil&gt; &amp; y");
+    expect(out).toContain('(line &quot;1&quot;)');
+    expect(out).toContain("## Conclusion\ndone &amp; more");
+    expect(out).not.toContain("<evil>");
   });
 });
 

@@ -14,7 +14,7 @@ import {
   resolveWorkspace,
   switchWorkspace,
 } from "@/lib/workspace";
-import { parseJson, apiError, unauthorized, ok, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
+import { parseJson, apiError, unauthorized, ok, withErrorHandler } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
 
@@ -52,8 +52,6 @@ const openSchema = z.object({
  * implementation, since this is the most-called workspace endpoint.
  */
 export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> => {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
   let user;
   try {
     user = await requireUser();
@@ -80,8 +78,6 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
 });
 
 export const POST = withErrorHandler(async (req: NextRequest): Promise<Response> => {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
   let user;
   try {
     user = await requireUser();

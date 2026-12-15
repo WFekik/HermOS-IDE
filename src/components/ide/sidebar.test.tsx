@@ -17,7 +17,7 @@ describe("Sidebar", () => {
     useAppStore.setState({
       language: "en",
       workspaces: [
-        { id: "ws-1", name: "Alpha", path: "/alpha", isDefault: true, lastOpenedAt: new Date().toISOString() },
+        { id: "ws-1", name: "Alpha", rootDir: "/alpha", isActive: true },
       ],
       conversations: [
         {
@@ -26,6 +26,8 @@ describe("Sidebar", () => {
           workspaceId: "ws-1",
           mode: "agent",
           pinned: false,
+          provider: "openai",
+          model: "gpt-4o",
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         },
@@ -35,6 +37,8 @@ describe("Sidebar", () => {
           workspaceId: null,
           mode: "agent",
           pinned: false,
+          provider: "openai",
+          model: "gpt-4o",
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         },

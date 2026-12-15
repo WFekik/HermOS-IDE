@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   isPartialWorkspaceFile,
   offsetToLineCol,
+  offsetToLineColFromLines,
+  spliceLines,
   lineColToOffset,
   getSelectionSlice,
   spliceTextRange,
@@ -35,6 +37,38 @@ describe("editor-utils", () => {
       expect(lineColToOffset(text, 2, 6)).toBe(11);
       expect(lineColToOffset(text, 102, 6, 100)).toBe(11);
       expect(lineColToOffset(text, 1, 999)).toBe(5);
+    });
+  });
+
+  describe("offsetToLineColFromLines", () => {
+    it("matches offsetToLineCol for every offset", () => {
+      const text = "alpha\n\nbeta gamma\ndelta\n";
+      const lines = text.split("\n");
+      for (let o = 0; o <= text.length; o++) {
+        expect(offsetToLineColFromLines(lines, o)).toEqual(offsetToLineCol(text, o));
+        expect(offsetToLineColFromLines(lines, o, 100)).toEqual(offsetToLineCol(text, o, 100));
+      }
+      expect(offsetToLineColFromLines([], 0)).toEqual({ line: 1, col: 1 });
+    });
+  });
+
+  describe("spliceLines", () => {
+    it("reproduces split(next) across edit shapes and returns the same array when unchanged", () => {
+      const cases: Array<[string, string]> = [
+        ["", "hello"],
+        ["hello", ""],
+        ["a\nb\nc", "a\nB\nc"],
+        ["a\nb\nc", "a\nx\ny\nc"],
+        ["one\ntwo\nthree", "one\nthree"],
+        ["no newline at all", "no newline at all!"],
+        ["trailing\n", "trailing\nline"],
+        ["keep\nold1\nold2\nkeep2", "keep\nnew1\nnew2\nnew3\nkeep2"],
+      ];
+      for (const [prev, next] of cases) {
+        expect(spliceLines(prev.split("\n"), prev, next)).toEqual(next.split("\n"));
+      }
+      const prevLines = "l1\nl2\nl3".split("\n");
+      expect(spliceLines(prevLines, "l1\nl2\nl3", "l1\nl2\nl3")).toBe(prevLines);
     });
   });
 

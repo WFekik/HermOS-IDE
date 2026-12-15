@@ -46,19 +46,28 @@ describe("helpers.ts — adversarial tests", () => {
   describe("withErrorHandler", () => {
     it("passes through the handler's response on success", async () => {
       const { withErrorHandler, ok } = await getHelpers();
-      const handler = withErrorHandler(async () => ok({ data: "success" }));
-      const r = await handler();
+      const handler = withErrorHandler(async (_req: Request) => ok({ data: "success" }));
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       const body = await r.json();
       expect(body.data).toBe("success");
       expect(r.status).toBe(200);
     });
 
+    it("fails closed (403) when no Request is passed to the handler", async () => {
+      const { withErrorHandler, ok } = await getHelpers();
+      const handler = withErrorHandler(async () => ok({ data: "should not run" }));
+      const r = await handler();
+      expect(r.status).toBe(403);
+    });
+
     it("returns 401 for 'UNAUTHORIZED' Error", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async () => {
+      const handler = withErrorHandler(async (_req: Request) => {
         throw new Error("UNAUTHORIZED");
       });
-      const r = await handler();
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       expect(r.status).toBe(401);
       const body = await r.json();
       expect(body.code).toBe("UNAUTHORIZED");
@@ -66,10 +75,11 @@ describe("helpers.ts — adversarial tests", () => {
 
     it("returns 500 for arbitrary Errors", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async () => {
+      const handler = withErrorHandler(async (_req: Request) => {
         throw new Error("db connection failed");
       });
-      const r = await handler();
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       expect(r.status).toBe(500);
       const body = await r.json();
       expect(body.code).toBe("INTERNAL");
@@ -77,37 +87,41 @@ describe("helpers.ts — adversarial tests", () => {
 
     it("returns 500 for non-Error throws (string)", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async () => {
+      const handler = withErrorHandler(async (_req: Request) => {
         throw "something went wrong";
       });
-      const r = await handler();
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       expect(r.status).toBe(500);
     });
 
     it("returns 500 for non-Error throws (null)", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async () => {
+      const handler = withErrorHandler(async (_req: Request) => {
         throw null;
       });
-      const r = await handler();
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       expect(r.status).toBe(500);
     });
 
     it("returns 500 for non-Error throws (number)", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async () => {
+      const handler = withErrorHandler(async (_req: Request) => {
         throw 42;
       });
-      const r = await handler();
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       expect(r.status).toBe(500);
     });
 
     it("passes arguments through to the handler", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async (a: string, b: number) => {
+      const handler = withErrorHandler(async (_req: Request, a: string, b: number) => {
         return NextResponse.json({ a, b });
       });
-      const r = await handler("hello", 42);
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req, "hello", 42);
       const body = await r.json();
       expect(body.a).toBe("hello");
       expect(body.b).toBe(42);
@@ -115,10 +129,11 @@ describe("helpers.ts — adversarial tests", () => {
 
     it("does not catch errors thrown after the response is sent", async () => {
       const { withErrorHandler } = await getHelpers();
-      const handler = withErrorHandler(async () => {
+      const handler = withErrorHandler(async (_req: Request) => {
         return NextResponse.json({ ok: true });
       });
-      const r = await handler();
+      const req = new Request("http://localhost/api/test");
+      const r = await handler(req);
       expect(r.status).toBe(200);
     });
   });
@@ -133,6 +148,37 @@ describe("helpers.ts — adversarial tests", () => {
       });
       const result = await parseJson<{ foo: string; num: number }>(req);
       expect(result).toEqual({ foo: "bar", num: 42 });
+    });
+
+    it("parses chunked JSON without a content-length header", async () => {
+      const { parseJson } = await getHelpers();
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"foo":'));
+          controller.enqueue(encoder.encode('"bar"}'));
+          controller.close();
+        },
+      });
+      const req = { headers: new Headers(), body } as unknown as Request;
+      expect(await parseJson<{ foo: string }>(req)).toEqual({ foo: "bar" });
+    });
+
+    it("rejects oversized chunked bodies without a content-length header", async () => {
+      const { parseJson, MAX_REQUEST_BODY_BYTES } = await getHelpers();
+      const chunk = new Uint8Array(1024 * 1024);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          let sent = 0;
+          while (sent <= MAX_REQUEST_BODY_BYTES) {
+            controller.enqueue(chunk);
+            sent += chunk.byteLength;
+          }
+          controller.close();
+        },
+      });
+      const req = { headers: new Headers(), body } as unknown as Request;
+      expect(await parseJson(req)).toBeNull();
     });
 
     it("returns null for empty body", async () => {
@@ -405,41 +451,6 @@ describe("helpers.ts — adversarial tests", () => {
         updatedAt: new Date(),
       });
       expect(r.title).toBe(longTitle);
-    });
-  });
-
-  describe("createGuardedHandler", () => {
-    it("handles valid body and unauthenticated route option", async () => {
-      const { createGuardedHandler, ok } = await getHelpers();
-      const handler = createGuardedHandler(
-        { requireAuth: false },
-        async ({ body }) => ok({ received: body }),
-      );
-      const req = new Request("http://localhost/api/test", {
-        method: "POST",
-        body: JSON.stringify({ hello: "world" }),
-      });
-      const res = await handler(req);
-      expect(res.status).toBe(200);
-    });
-
-    it("rejects invalid JSON when schema is provided", async () => {
-      const { createGuardedHandler } = await getHelpers();
-      const mockSchema = {
-        safeParse: (data: unknown) => ({ success: false, error: { issues: [{ message: "Field required" }] } }),
-      };
-      const handler = createGuardedHandler(
-        { requireAuth: false, schema: mockSchema as any },
-        async () => new Response("ok"),
-      );
-      const req = new Request("http://localhost/api/test", {
-        method: "POST",
-        body: JSON.stringify({ invalid: true }),
-      });
-      const res = await handler(req);
-      expect(res.status).toBe(400);
-      const data = await res.json();
-      expect(data.error).toBe("Field required");
     });
   });
 

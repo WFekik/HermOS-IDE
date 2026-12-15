@@ -74,21 +74,14 @@ export function deferSubagentDelivery(
   let entry = registry.get(key);
   if (!entry) {
     if (registry.size >= MAX_DELIVERY_CONVERSATIONS) {
-      // Evict the oldest entry that has nothing left to deliver (or any
-      // entry as a last resort) to keep memory bounded.
+      // Evict the oldest entry that has nothing left to deliver. Entries with
+      // pending reports are never force-evicted — overflow is allowed so a
+      // deferred report always gets posted/woken.
       for (const [k, e] of registry) {
         if (e.pending.size === 0) {
           e.unsub?.();
           registry.delete(k);
           break;
-        }
-      }
-      if (registry.size >= MAX_DELIVERY_CONVERSATIONS) {
-        const oldestKey = registry.keys().next().value;
-        if (oldestKey !== undefined) {
-          const oldest = registry.get(oldestKey);
-          oldest?.unsub?.();
-          registry.delete(oldestKey);
         }
       }
     }

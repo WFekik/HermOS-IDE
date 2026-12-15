@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   fetchWithSsrf: vi.fn(),
   update: vi.fn(),
   audit: vi.fn(),
-  lookupModelInRegistry: vi.fn(async () => ({})),
+  lookupModelInRegistry: vi.fn(async (..._args: unknown[]) => ({})),
 }));
 
 vi.mock("@/lib/session", () => ({

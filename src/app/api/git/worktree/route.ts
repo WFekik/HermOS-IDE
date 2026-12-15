@@ -15,9 +15,9 @@ import {
   apiError,
   unauthorized,
   ok,
-  audit,
   enforceLoopbackRequest,
 } from "@/app/api/_lib/helpers";
+import { auditGitOp, resolveGitMutationRequest } from "../_shared";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -94,29 +94,9 @@ export async function GET(req: NextRequest): Promise<Response> {
 }
 
 export async function POST(req: NextRequest): Promise<Response> {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
-  let user;
-  try {
-    user = await requireUser();
-  } catch {
-    return unauthorized();
-  }
-  const limited = await withRateLimit(req, `git-worktree-add:${user.id}`, {
-    capacity: 10,
-    refillPerSec: 10 / 60,
-  });
-  if (limited) return limited;
-
-  let ws = await getActiveWorkspace(user.id);
-  if (!ws) ws = await ensureDefaultWorkspace(user.id);
-
-  const isRepo = await gitIsRepo(ws.rootDir);
-  if (!isRepo) {
-    return apiError("Active workspace is not a git repository.", 400, {
-      isRepo: false,
-    });
-  }
+  const resolved = await resolveGitMutationRequest(req, "git-worktree-add", 10);
+  if ("error" in resolved) return resolved.error;
+  const ctx = resolved.ctx;
 
   const body = await parseJson<unknown>(req);
   const parsed = addSchema.safeParse(body);
@@ -126,22 +106,12 @@ export async function POST(req: NextRequest): Promise<Response> {
 
   const { branch, path: rawPath, createBranch } = parsed.data;
 
-  const normalizedPath = normalizeWorktreePath(ws.rootDir, rawPath);
+  const normalizedPath = normalizeWorktreePath(ctx.rootDir, rawPath);
 
-  const result = await gitWorktreeAdd(ws.rootDir, branch, normalizedPath, {
+  const result = await gitWorktreeAdd(ctx.rootDir, branch, normalizedPath, {
     createBranch,
   });
-  await audit(
-    user.id,
-    "git_worktree_add",
-    JSON.stringify({
-      branch,
-      path: result.path,
-      ok: result.ok,
-      workspace: ws.name,
-    }),
-    getClientIp(req),
-  );
+  await auditGitOp(ctx, "git_worktree_add", { branch, path: result.path, ok: result.ok });
 
   if (!result.ok) {
     return apiError(
@@ -155,29 +125,9 @@ export async function POST(req: NextRequest): Promise<Response> {
 }
 
 export async function DELETE(req: NextRequest): Promise<Response> {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
-  let user;
-  try {
-    user = await requireUser();
-  } catch {
-    return unauthorized();
-  }
-  const limited = await withRateLimit(req, `git-worktree-rm:${user.id}`, {
-    capacity: 10,
-    refillPerSec: 10 / 60,
-  });
-  if (limited) return limited;
-
-  let ws = await getActiveWorkspace(user.id);
-  if (!ws) ws = await ensureDefaultWorkspace(user.id);
-
-  const isRepo = await gitIsRepo(ws.rootDir);
-  if (!isRepo) {
-    return apiError("Active workspace is not a git repository.", 400, {
-      isRepo: false,
-    });
-  }
+  const resolved = await resolveGitMutationRequest(req, "git-worktree-rm", 10);
+  if ("error" in resolved) return resolved.error;
+  const ctx = resolved.ctx;
 
   const url = new URL(req.url);
   const rawPath = url.searchParams.get("path");
@@ -186,19 +136,9 @@ export async function DELETE(req: NextRequest): Promise<Response> {
   }
   const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
 
-  const normalizedPath = normalizeWorktreePath(ws.rootDir, rawPath);
-  const result = await gitWorktreeRemove(ws.rootDir, normalizedPath, force);
-  await audit(
-    user.id,
-    "git_worktree_remove",
-    JSON.stringify({
-      path: normalizedPath,
-      force,
-      ok: result.ok,
-      workspace: ws.name,
-    }),
-    getClientIp(req),
-  );
+  const normalizedPath = normalizeWorktreePath(ctx.rootDir, rawPath);
+  const result = await gitWorktreeRemove(ctx.rootDir, normalizedPath, force);
+  await auditGitOp(ctx, "git_worktree_remove", { path: normalizedPath, force, ok: result.ok });
 
   if (!result.ok) {
     return apiError(

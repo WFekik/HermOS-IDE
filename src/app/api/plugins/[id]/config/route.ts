@@ -22,8 +22,13 @@ const updateConfigSchema = z.object({
 });
 
 export const GET = withErrorHandler(
-  async (_req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
+  async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
     const user = await requireUser();
+    const limited = await withRateLimit(req, `plugins-config:${user.id}`, {
+      capacity: 30,
+      refillPerSec: 0.5,
+    });
+    if (limited) return limited;
     const { id } = await params;
     const systemId = await getSystemUserId();
     const row = await db.plugin.findUnique({ where: { id } });

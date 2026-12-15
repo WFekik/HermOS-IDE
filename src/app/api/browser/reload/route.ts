@@ -3,11 +3,9 @@ import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { parseJson, withErrorHandler, ok, apiError, unauthorized } from "@/app/api/_lib/helpers";
 import { browserReload } from "@/lib/browser";
-import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
+import { resolveRequestBrowserKey, BROWSER_RATE } from "@/app/api/browser/_lib";
 
 export const dynamic = "force-dynamic";
-
-const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
 export const POST = withErrorHandler(async (req: NextRequest) => {
   let user;

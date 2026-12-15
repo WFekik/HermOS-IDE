@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import path from "path";
 import fs from "fs/promises";
-import { createReadStream } from "fs";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { resolveWorkspace, ensureDefaultWorkspace, safePath } from "@/lib/workspace";
 import { apiError, unauthorized, withErrorHandler } from "@/app/api/_lib/helpers";
+import { parseByteRange, fileReadStream } from "@/app/api/_lib/http-cache";
 
 export const dynamic = "force-dynamic";
 
@@ -32,61 +32,6 @@ function sanitizeContentDispositionFilename(rawName: string): {
     `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
   return { ascii, encoded };
-}
-
-function parseByteRange(
-  rangeHeader: string | null,
-  totalSize: number,
-): { start: number; end: number } | "invalid" | null {
-  if (!rangeHeader) return null;
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
-  if (!match) return "invalid";
-  const [, rawStart, rawEnd] = match;
-  if (!rawStart && !rawEnd) return "invalid";
-  if (totalSize === 0) return "invalid";
-
-  if (!rawStart) {
-    const suffixLen = Number.parseInt(rawEnd, 10);
-    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return "invalid";
-    const start = Math.max(0, totalSize - suffixLen);
-    return { start, end: totalSize - 1 };
-  }
-
-  const start = Number.parseInt(rawStart, 10);
-  const end = rawEnd ? Math.min(totalSize - 1, Number.parseInt(rawEnd, 10)) : totalSize - 1;
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= totalSize) {
-    return "invalid";
-  }
-  return { start, end };
-}
-
-function streamFileRange(absPath: string, start: number, end: number): ReadableStream<Uint8Array> {
-  const nodeStream = createReadStream(absPath, { start, end, autoClose: true });
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      nodeStream.on("data", (chunk: Buffer | string) => {
-        const bytes = typeof chunk === "string" ? Buffer.from(chunk) : new Uint8Array(chunk);
-        controller.enqueue(bytes);
-      });
-      nodeStream.on("end", () => {
-        try {
-          controller.close();
-        } catch {
-          /* already closed */
-        }
-      });
-      nodeStream.on("error", (err) => {
-        try {
-          controller.error(err);
-        } catch {
-          /* already errored */
-        }
-      });
-    },
-    cancel() {
-      nodeStream.destroy();
-    },
-  });
 }
 
 export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> => {
@@ -178,7 +123,7 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
   };
 
   const parsedRange = parseByteRange(rangeHeader, stat.size);
-  if (parsedRange === "invalid") {
+  if (parsedRange && !parsedRange.ok) {
     return new NextResponse(null, {
       status: 416,
       headers: {
@@ -195,7 +140,7 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
       "Content-Length": String(chunkLen),
       "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${stat.size}`,
     });
-    const stream = streamFileRange(abs, parsedRange.start, parsedRange.end);
+    const stream = fileReadStream(abs, { start: parsedRange.start, end: parsedRange.end });
     return new NextResponse(stream, { status: 206, headers });
   }
 
@@ -212,6 +157,6 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
     ...baseHeaders,
     "Content-Length": String(stat.size),
   });
-  const stream = streamFileRange(abs, 0, Math.max(0, stat.size - 1));
+  const stream = fileReadStream(abs);
   return new NextResponse(stream, { status: 200, headers });
 });

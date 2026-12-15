@@ -42,7 +42,7 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
       tokenHeader,
     );
   } catch (error) {
-    const msg = error instanceof Error ? error.message : "Health check failed";
-    return apiError(msg, 503, { status: "unhealthy" });
+    console.error("[health] DB check failed:", error instanceof Error ? error.message : error);
+    return apiError("Health check failed", 503, { status: "unhealthy" });
   }
 });

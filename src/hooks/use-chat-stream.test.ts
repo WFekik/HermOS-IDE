@@ -176,7 +176,7 @@ describe("useChatStream — M3 Adversarial Tests", () => {
 
       hook.stop(convId);
 
-      controllerRef?.close();
+      (controllerRef as any)?.close();
       await streamPromise;
 
       expect(apiClient.apiPost).toHaveBeenCalledWith("/api/agents/chat/stop", { conversationId: convId });
@@ -203,8 +203,8 @@ describe("useChatStream — M3 Adversarial Tests", () => {
 
       hook.stop(convId);
 
-      streamController?.enqueue(new TextEncoder().encode('data: {"type":"delta","content":"LATE TEXT"}\n\n'));
-      streamController?.close();
+      (streamController as any)?.enqueue(new TextEncoder().encode('data: {"type":"delta","content":"LATE TEXT"}\n\n'));
+      (streamController as any)?.close();
       await streamPromise;
 
       const messages = useAppStore.getState().messagesByConversation[convId] || [];

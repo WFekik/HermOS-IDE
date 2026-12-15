@@ -11,6 +11,7 @@ import { Composer } from "@/components/ide/composer";
 import { EmptyState } from "@/components/ide/empty-state";
 import { useAppStore, isPendingConversationId, hasRealAssistantResponseAfter } from "@/stores/app-store";
 import { useChatStreamActions } from "@/hooks/use-chat-stream";
+import { probeServerRun } from "@/lib/run-reattach";
 import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import { apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
 import { ConfirmUndoDialog, type UndoConfirmState } from "@/components/ide/confirm-undo-dialog";
@@ -396,14 +397,25 @@ export const ChatView = React.memo(function ChatView() {
   React.useEffect(() => {
     if (!activeConversationId || !isConversationStreaming || liveStreamingMessageId) return;
 
-    const interval = setInterval(() => {
+    let stopped = false;
+    const tick = async () => {
       if (typeof document !== "undefined" && document.hidden) return;
-      void useAppStore.getState().refreshMessages(activeConversationId);
-      void useAppStore.getState().recoverQuestionPrompt(activeConversationId);
-      void useAppStore.getState().recoverPermissionPrompt(activeConversationId);
-    }, 5000);
+      const st = useAppStore.getState();
+      void st.recoverQuestionPrompt(activeConversationId);
+      void st.recoverPermissionPrompt(activeConversationId);
+      // Cheap take=1 probe first; only a settled (idle) server run warrants
+      // the full-transcript refresh, which also flips streaming off.
+      const probe = await probeServerRun(activeConversationId);
+      if (!stopped && probe === "idle") {
+        void useAppStore.getState().refreshMessages(activeConversationId);
+      }
+    };
+    const interval = setInterval(() => void tick(), 5000);
 
-    return () => clearInterval(interval);
+    return () => {
+      stopped = true;
+      clearInterval(interval);
+    };
   }, [activeConversationId, isConversationStreaming, liveStreamingMessageId]);
 
   const handleSend = React.useCallback(
@@ -543,6 +555,11 @@ export const ChatView = React.memo(function ChatView() {
           if (after.rateLimitRetry?.conversationId === convId) {
             break;
           }
+          // stream() swallows run errors into an assistant error bubble —
+          // only mark answered when a real reply landed, else leave queued.
+          const afterMsgs =
+            after.messagesByConversation[convId] ?? (convId === after.activeConversationId ? after.messages : []);
+          if (!hasRealAssistantResponseAfter(afterMsgs, p.id)) break;
           after.markQueuedAnswered(convId, [p.id]);
         } catch {
           break;
@@ -716,8 +733,7 @@ function CompactionSummaryRow({ content }: { content: string }) {
   const { t } = useTranslation();
   const summaryText = extractCompactionSummary(content);
 
-  const copySummary = async (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const copySummary = async () => {
     try {
       await navigator.clipboard.writeText(summaryText);
       setCopied(true);
@@ -730,11 +746,13 @@ function CompactionSummaryRow({ content }: { content: string }) {
 
   return (
     <div className="my-3 rounded-2xl border border-border/70 bg-card/60 shadow-xs overflow-hidden transition-all text-start">
-      <div
-        className="flex items-center justify-between gap-2 px-4 py-2.5 bg-muted/30 cursor-pointer select-none border-b border-border/40 hover:bg-muted/50 transition-colors"
-        onClick={() => setExpanded(!expanded)}
-      >
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-muted/30 border-b border-border/40">
+        <button
+          className="flex items-center gap-2 min-w-0 flex-1 select-none text-left hover:opacity-80 transition-opacity"
+          onClick={() => setExpanded(!expanded)}
+          aria-expanded={expanded}
+          type="button"
+        >
           <Layers className="size-4 text-brand shrink-0" />
           <span className="font-medium text-xs text-foreground/90 truncate">
             {t("context_compacted", { defaultValue: "Context Compacted" })}
@@ -742,22 +760,20 @@ function CompactionSummaryRow({ content }: { content: string }) {
           <span className="text-[10px] text-muted-foreground bg-muted px-1.5 py-0.5 rounded font-mono">
             {t("summary", { defaultValue: "Summary" })}
           </span>
-        </div>
-        <div className="flex items-center gap-1 shrink-0">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-            onClick={copySummary}
-            type="button"
-            title={t("copy")}
-          >
-            {copied ? <Check className="size-3 text-brand" /> : <Copy className="size-3" />}
-          </Button>
-          <div className="text-muted-foreground/70 p-0.5">
+          <span className="ms-auto text-muted-foreground/70 p-0.5">
             {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-          </div>
-        </div>
+          </span>
+        </button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-6 w-6 p-0 shrink-0 text-muted-foreground hover:text-foreground"
+          onClick={copySummary}
+          type="button"
+          title={t("copy")}
+        >
+          {copied ? <Check className="size-3 text-brand" /> : <Copy className="size-3" />}
+        </Button>
       </div>
       {expanded && (
         <div className="px-4 py-3.5 text-xs leading-relaxed text-foreground/80 font-sans space-y-2 [&_h2]:text-xs [&_h2]:font-semibold [&_h3]:text-xs [&_h3]:font-semibold [&_p]:my-1.5 [&_ul]:my-1.5 [&_ol]:my-1.5">
@@ -1300,14 +1316,17 @@ function RateLimitRetryBanner({ onStop }: { onStop: (conversationId: string) => 
       ? s.streamingStateByConversation[activeConversationId]?.isStreaming ?? false
       : false,
   );
-  const [, setTick] = React.useState(0);
+  // Render must stay pure — seed from the recorded start time and let the
+  // interval drive the countdown.
+  const [nowMs, setNowMs] = React.useState(() => rateLimitRetry?.startedAt ?? 0);
 
   React.useEffect(() => {
     if (!rateLimitRetry) return;
+    setNowMs(Date.now());
     const interval = setInterval(() => {
-      setTick((t) => t + 1);
-      const elapsed = Date.now() - rateLimitRetry.startedAt;
-      if (elapsed > rateLimitRetry.retryAfterMs + 6000) {
+      const now = Date.now();
+      setNowMs(now);
+      if (now - rateLimitRetry.startedAt > rateLimitRetry.retryAfterMs + 6000) {
         useAppStore.getState().setRateLimitRetry(null);
       }
     }, 1000);
@@ -1316,7 +1335,7 @@ function RateLimitRetryBanner({ onStop }: { onStop: (conversationId: string) => 
 
   if (!rateLimitRetry || !isStreaming || rateLimitRetry.conversationId !== activeConversationId) return null;
 
-  const elapsedMs = Date.now() - rateLimitRetry.startedAt;
+  const elapsedMs = nowMs >= rateLimitRetry.startedAt ? nowMs - rateLimitRetry.startedAt : 0;
   const remainingSec = Math.max(0, Math.ceil((rateLimitRetry.retryAfterMs - elapsedMs) / 1000));
 
   return (

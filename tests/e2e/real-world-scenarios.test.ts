@@ -263,6 +263,7 @@ console.log('PASS: 6 * 7 = 42');
       const progressChunks: string[] = [];
       const result = await runner.executeCommand(
         {
+          userId: testUser.id,
           command: "node test.js",
           cwd: wsRoot,
           timeoutMs: 15000,
@@ -290,6 +291,7 @@ process.exit(1);
 
       const runner = new LocalSandboxRunner();
       const result = await runner.executeCommand({
+        userId: testUser.id,
         command: "node fail-test.js",
         cwd: wsRoot,
       });
@@ -462,6 +464,7 @@ export function farewell(name) { return 'Goodbye ' + name; }
       // 3. Execute tool via LocalSandboxRunner
       const runner = new LocalSandboxRunner();
       const execResult = await runner.executeCommand({
+        userId: testUser.id,
         command: "node -e \"console.log('PASS: 0 ISSUES')\"",
         cwd: testTempRoot,
       });
@@ -557,7 +560,7 @@ export function farewell(name) { return 'Goodbye ' + name; }
       const drained = drainSubagentReports(testUser.id, parentConvId);
       expect(drained.length).toBe(1);
       expect(drained[0].subagentId).toBe(subagent.id);
-      expect(drained[0].content).toContain("<subagent_report name=\"ArchitectSubagent\">");
+      expect(drained[0].content).toContain('<subagent_report name="ArchitectSubagent" trusted="untrusted">');
       expect(drained[0].content).toContain("Refactoring plan approved.");
       expect(drained[0].content).toContain("</subagent_report>");
 
@@ -920,6 +923,7 @@ console.log('OFFLINE COMPUTED SUM:', sum);
 
       const runner = new LocalSandboxRunner();
       const res = await runner.executeCommand({
+        userId: testUser.id,
         command: "node compute.js",
         cwd: wsRoot,
       });
@@ -1001,6 +1005,7 @@ console.log("BASELINE SUITE PASSED");
     it("5.1: verifies baseline test passes before refactoring starts", async () => {
       const runner = new LocalSandboxRunner();
       const res = await runner.executeCommand({
+        userId: testUser.id,
         command: "node tests/test-runner.js",
         cwd: wsRoot,
       });
@@ -1055,6 +1060,7 @@ module.exports = { formatOutput };
 
       // Step 4: Run test suite — expect regression failure
       const failRun = await runner.executeCommand({
+        userId: testUser.id,
         command: "node tests/test-runner.js",
         cwd: wsRoot,
       });
@@ -1084,6 +1090,7 @@ module.exports = { formatOutput };
 
       // Step 7: Re-run test suite on restored workspace — expect 100% pass
       const passRun = await runner.executeCommand({
+        userId: testUser.id,
         command: "node tests/test-runner.js",
         cwd: wsRoot,
       });

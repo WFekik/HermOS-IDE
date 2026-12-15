@@ -276,7 +276,7 @@ describe('updater', () => {
       );
       vi.spyOn(toast, 'loading').mockImplementation(() => 'x' as unknown as string & { id: string });
       vi.spyOn(toast, 'error').mockImplementation(() => 'x' as unknown as string & { id: string });
-      vi.spyOn(toast, 'dismiss').mockImplementation(() => {});
+      vi.spyOn(toast, 'dismiss').mockImplementation(() => '');
     });
 
     afterEach(() => {

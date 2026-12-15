@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { useAppStore, DEFAULT_SYSTEM_PROMPT, type LiveToolCall } from "@/stores/app-store";
+import { useAppStore, DEFAULT_SYSTEM_PROMPT, type LiveToolCall, type UIMessage } from "@/stores/app-store";
 import { apiGet, apiPost, apiPatch, apiDelete, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
 import {
@@ -268,11 +268,11 @@ describe("useAppStore Unit Test Suite", () => {
 
       const realConv: ConversationDTO = {
         id: "conv-real-1",
-        userId: "u1",
         title: "New conversation",
         provider: "openai",
         model: "gpt-4o",
         mode: "agent",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -298,11 +298,11 @@ describe("useAppStore Unit Test Suite", () => {
       // 2. Navigate to an existing conversation.
       const convB: ConversationDTO = {
         id: "conv-B",
-        userId: "u1",
         title: "B",
         provider: "openai",
         model: "gpt-4o",
         mode: "agent",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -327,21 +327,21 @@ describe("useAppStore Unit Test Suite", () => {
 
       const convA: ConversationDTO = {
         id: "conv-A",
-        userId: "u1",
         title: "A",
         provider: "openai",
         model: "gpt-4o",
         mode: "agent",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
       const convB: ConversationDTO = {
         id: "conv-B",
-        userId: "u1",
         title: "B",
         provider: "openai",
         model: "gpt-4o",
         mode: "agent",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -366,35 +366,33 @@ describe("useAppStore Unit Test Suite", () => {
     it("caches previous messages and resets transient state on selectConversation", async () => {
       const convA: ConversationDTO = {
         id: "conv-A",
-        userId: "u1",
         title: "A",
         provider: "openai",
         model: "gpt-4o",
         mode: "agent",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
       const convB: ConversationDTO = {
         id: "conv-B",
-        userId: "u1",
         title: "B",
         provider: "anthropic",
         model: "claude-3-5-sonnet",
         mode: "architect",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
 
       const msgA: MessageDTO = {
         id: "msg-1",
-        conversationId: "conv-A",
         role: "user",
         content: "Hello from A",
         createdAt: new Date().toISOString(),
       };
       const msgB: MessageDTO = {
         id: "msg-2",
-        conversationId: "conv-B",
         role: "user",
         content: "Hello from B",
         createdAt: new Date().toISOString(),
@@ -434,11 +432,11 @@ describe("useAppStore Unit Test Suite", () => {
     it("cleans up conversation state on deleteConversation", async () => {
       const conv: ConversationDTO = {
         id: "conv-to-delete",
-        userId: "u1",
         title: "Delete me",
         provider: "openai",
         model: "gpt-4o",
         mode: "agent",
+        pinned: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -446,8 +444,8 @@ describe("useAppStore Unit Test Suite", () => {
       useAppStore.setState({
         conversations: [conv],
         activeConversationId: "conv-to-delete",
-        messages: [{ id: "m1", conversationId: "conv-to-delete", role: "user", content: "hi", createdAt: "" }],
-        messagesByConversation: { "conv-to-delete": [{ id: "m1", conversationId: "conv-to-delete", role: "user", content: "hi", createdAt: "" }] },
+        messages: [{ id: "m1", role: "user", content: "hi", createdAt: "" }],
+        messagesByConversation: { "conv-to-delete": [{ id: "m1", role: "user", content: "hi", createdAt: "" }] },
         streamingStateByConversation: { "conv-to-delete": { isStreaming: true, streamingMessageId: "m1" } },
         activeTodosByConversation: { "conv-to-delete": [] },
         thinkingExpanded: { "conv-to-delete": true },
@@ -480,17 +478,17 @@ describe("useAppStore Unit Test Suite", () => {
         question: "Deploy to prod?",
         options: ["Yes", "No"],
         isMultiSelect: false,
-        createdAt: new Date().toISOString(),
+        createdAt: Date.now(),
       });
 
       expect(useAppStore.getState().questionPrompt?.id).toBe("q-1");
 
       mockApiPost.mockResolvedValueOnce({ ok: true });
-      await useAppStore.getState().resolveQuestionPrompt("q-1", { answers: ["Yes"] });
+      await useAppStore.getState().resolveQuestionPrompt("q-1", { answers: [{ text: "Yes" }] });
 
       expect(mockApiPost).toHaveBeenCalledWith("/api/agents/questions/pending", {
         id: "q-1",
-        answers: ["Yes"],
+        answers: [{ text: "Yes" }],
       });
       expect(useAppStore.getState().questionPrompt).toBeNull();
 
@@ -523,7 +521,7 @@ describe("useAppStore Unit Test Suite", () => {
       });
 
       mockApiPost.mockRejectedValueOnce(new ApiRequestError("Server busy", "INTERNAL", 500));
-      const okFirst = await useAppStore.getState().resolveQuestionPrompt("q-err", { selectedOptions: ["Yes"] });
+      const okFirst = await useAppStore.getState().resolveQuestionPrompt("q-err", { answers: [{ selectedOptions: ["Yes"] }] });
 
       expect(okFirst).toBe(false);
       expect(toast.error).toHaveBeenCalled();
@@ -531,7 +529,7 @@ describe("useAppStore Unit Test Suite", () => {
       expect(useAppStore.getState().questionPromptsByConversation["conv-1"]?.id).toBe("q-err");
 
       mockApiPost.mockResolvedValueOnce({ ok: true });
-      const okRetry = await useAppStore.getState().resolveQuestionPrompt("q-err", { selectedOptions: ["Yes"] });
+      const okRetry = await useAppStore.getState().resolveQuestionPrompt("q-err", { answers: [{ selectedOptions: ["Yes"] }] });
 
       expect(okRetry).toBe(true);
       expect(useAppStore.getState().questionPrompt).toBeNull();
@@ -570,7 +568,7 @@ describe("useAppStore Unit Test Suite", () => {
         createdAt: Date.now(),
       });
       mockApiPost.mockResolvedValueOnce({ ok: true });
-      await useAppStore.getState().resolveQuestionPrompt("q-race", { selectedOptions: ["A"] });
+      await useAppStore.getState().resolveQuestionPrompt("q-race", { answers: [{ selectedOptions: ["A"] }] });
 
       // Stale GET returns the already-answered question — must NOT resurrect it
       resolveGet({
@@ -654,8 +652,8 @@ describe("useAppStore Unit Test Suite", () => {
           }),
       );
 
-      const p1 = useAppStore.getState().resolveQuestionPrompt("q-coal", { selectedOptions: ["Yes"] });
-      const p2 = useAppStore.getState().resolveQuestionPrompt("q-coal", { selectedOptions: ["Yes"] });
+      const p1 = useAppStore.getState().resolveQuestionPrompt("q-coal", { answers: [{ selectedOptions: ["Yes"] }] });
+      const p2 = useAppStore.getState().resolveQuestionPrompt("q-coal", { answers: [{ selectedOptions: ["Yes"] }] });
       expect(mockApiPost).toHaveBeenCalledTimes(1);
 
       resolvePost({ ok: true });
@@ -842,7 +840,6 @@ describe("useAppStore Unit Test Suite", () => {
     it("resolves permission prompt with deny and updates live tool call error optimistically", async () => {
       const initialMessage: MessageDTO = {
         id: "msg-1",
-        conversationId: "conv-1",
         role: "assistant",
         content: "Running tool...",
         createdAt: new Date().toISOString(),
@@ -1185,7 +1182,7 @@ describe("useAppStore Unit Test Suite", () => {
           createdAt: new Date().toISOString(),
         },
       ];
-      const bgMsgs: MessageDTO[] = [
+      const bgMsgs: UIMessage[] = [
         {
           id: "m-bg",
           role: "assistant",
@@ -1195,7 +1192,7 @@ describe("useAppStore Unit Test Suite", () => {
             {
               id: "tc-123",
               name: "file_write",
-              arguments: "{}",
+              args: "{}",
               status: "running",
             },
           ],
@@ -1241,7 +1238,7 @@ describe("useAppStore Unit Test Suite", () => {
         messages: [{ id: "m1", role: "user", content: "hi", createdAt: new Date().toISOString() }],
         checkpoints: [{ id: "cp-1", label: "Initial" } as any],
         subagents: [{ id: "sa-1", name: "Researcher" } as any],
-        questionPrompt: { id: "qp-1", conversationId: "conv-active", toolCallId: "tc-1", questions: [] },
+        questionPrompt: { id: "qp-1", conversationId: "conv-active", toolCallId: "tc-1", questions: [], createdAt: Date.now() },
         permissionPrompt: { id: "pp-1", action: "cmd", target: "ls", createdAt: Date.now() },
       });
 
@@ -1507,6 +1504,7 @@ describe("useAppStore Unit Test Suite", () => {
           "conv-2": {
             id: "quest-2",
             conversationId: "conv-2",
+            toolCallId: "tc-2",
             questions: [{ question: "Deploy now?", options: ["Yes", "No"] }],
             createdAt: Date.now(),
           },
@@ -1538,7 +1536,9 @@ describe("useAppStore Unit Test Suite", () => {
 
       // Streaming events arriving for background conversation
       useAppStore.getState().appendAssistantPlaceholder("m-bg-assistant", "conv-bg");
-      useAppStore.getState().appendSegmentText("m-bg-assistant", "Background text delta", "conv-bg");
+      useAppStore.getState().flushStreamingBatch({
+        text: [{ id: "m-bg-assistant", text: "Background text delta", convId: "conv-bg" }],
+      });
       useAppStore.getState().startToolCall("tc-bg-1", "edit_file", "conv-bg");
       useAppStore.getState().finishToolCall("tc-bg-1", { path: "src/test.ts" }, true, "conv-bg");
 
@@ -1588,18 +1588,18 @@ describe("useAppStore Unit Test Suite", () => {
     it("clears prompts globally across all sessions when prompt is null without conversationId", () => {
       useAppStore.setState({
         activeConversationId: "conv-1",
-        permissionPrompt: { id: "p1", conversationId: "conv-1", action: "test", createdAt: 1 },
-        questionPrompt: { id: "q1", conversationId: "conv-1", questions: [], createdAt: 1 },
+        permissionPrompt: { id: "p1", conversationId: "conv-1", action: "test", target: "echo", createdAt: 1 },
+        questionPrompt: { id: "q1", conversationId: "conv-1", toolCallId: "tc-1", questions: [], createdAt: 1 },
         permissionPromptsByConversation: {
-          "conv-1": { id: "p1", conversationId: "conv-1", action: "test", createdAt: 1 },
-          "conv-2": { id: "p2", conversationId: "conv-2", action: "test2", createdAt: 2 },
+          "conv-1": { id: "p1", conversationId: "conv-1", action: "test", target: "echo", createdAt: 1 },
+          "conv-2": { id: "p2", conversationId: "conv-2", action: "test2", target: "echo2", createdAt: 2 },
         },
         permissionPromptQueue: {
-          "conv-3": [{ id: "p3", conversationId: "conv-3", action: "test3", createdAt: 3 }],
+          "conv-3": [{ id: "p3", conversationId: "conv-3", action: "test3", target: "echo3", createdAt: 3 }],
         },
         questionPromptsByConversation: {
-          "conv-1": { id: "q1", conversationId: "conv-1", questions: [], createdAt: 1 },
-          "conv-2": { id: "q2", conversationId: "conv-2", questions: [], createdAt: 2 },
+          "conv-1": { id: "q1", conversationId: "conv-1", toolCallId: "tc-1", questions: [], createdAt: 1 },
+          "conv-2": { id: "q2", conversationId: "conv-2", toolCallId: "tc-2", questions: [], createdAt: 2 },
         },
       });
 
@@ -1618,18 +1618,18 @@ describe("useAppStore Unit Test Suite", () => {
     it("clears prompt for specific background session without disturbing active session", () => {
       useAppStore.setState({
         activeConversationId: "conv-1",
-        permissionPrompt: { id: "p1", conversationId: "conv-1", action: "test", createdAt: 1 },
-        questionPrompt: { id: "q1", conversationId: "conv-1", questions: [], createdAt: 1 },
+        permissionPrompt: { id: "p1", conversationId: "conv-1", action: "test", target: "echo", createdAt: 1 },
+        questionPrompt: { id: "q1", conversationId: "conv-1", toolCallId: "tc-1", questions: [], createdAt: 1 },
         permissionPromptsByConversation: {
-          "conv-1": { id: "p1", conversationId: "conv-1", action: "test", createdAt: 1 },
-          "conv-2": { id: "p2", conversationId: "conv-2", action: "test2", createdAt: 2 },
+          "conv-1": { id: "p1", conversationId: "conv-1", action: "test", target: "echo", createdAt: 1 },
+          "conv-2": { id: "p2", conversationId: "conv-2", action: "test2", target: "echo2", createdAt: 2 },
         },
         permissionPromptQueue: {
-          "conv-2": [{ id: "p2b", conversationId: "conv-2", action: "test2b", createdAt: 2 }],
+          "conv-2": [{ id: "p2b", conversationId: "conv-2", action: "test2b", target: "echo2b", createdAt: 2 }],
         },
         questionPromptsByConversation: {
-          "conv-1": { id: "q1", conversationId: "conv-1", questions: [], createdAt: 1 },
-          "conv-2": { id: "q2", conversationId: "conv-2", questions: [], createdAt: 2 },
+          "conv-1": { id: "q1", conversationId: "conv-1", toolCallId: "tc-1", questions: [], createdAt: 1 },
+          "conv-2": { id: "q2", conversationId: "conv-2", toolCallId: "tc-2", questions: [], createdAt: 2 },
         },
       });
 
@@ -1741,7 +1741,7 @@ describe("useAppStore Unit Test Suite", () => {
     it("dedupes concurrent snapshot fetches for the same conversation", async () => {
       let resolveGet: ((value: unknown) => void) | undefined;
       mockApiGet.mockImplementationOnce(
-        () => new Promise((resolve) => { resolveGet = resolve; }) as Promise<never>,
+        () => new Promise((resolve) => { resolveGet = resolve as (value: unknown) => void; }) as Promise<never>,
       );
 
       const first = useAppStore.getState().refreshMessages("conv-dedupe");
@@ -1757,6 +1757,42 @@ describe("useAppStore Unit Test Suite", () => {
       });
       await useAppStore.getState().refreshMessages("conv-dedupe");
       expect(mockApiGet).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps a preserved local-only user message in send order instead of appending it after server rows", async () => {
+      const localUser = {
+        id: "m-local-cmd",
+        role: "user" as const,
+        content: "/help",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      useAppStore.setState({
+        activeConversationId: "conv-order",
+        messages: [localUser],
+        messagesByConversation: { "conv-order": [localUser] },
+      });
+
+      // Server snapshot lacks the user row (e.g. /clear deleted it, or a
+      // command turn persisted only the assistant confirmation).
+      mockApiGet.mockResolvedValueOnce({
+        conversation: {
+          id: "conv-order",
+          isAgentRunning: false,
+          messages: [
+            {
+              id: "m-confirm",
+              role: "assistant",
+              content: "Conversation cleared.",
+              createdAt: "2026-01-01T00:00:05.000Z",
+            },
+          ],
+        },
+      });
+
+      await useAppStore.getState().refreshMessages("conv-order");
+
+      const msgs = useAppStore.getState().messagesByConversation["conv-order"];
+      expect(msgs?.map((m) => m.id)).toEqual(["m-local-cmd", "m-confirm"]);
     });
   });
 
@@ -2217,10 +2253,10 @@ describe("useAppStore Unit Test Suite", () => {
       const { createDockTabForPanel, LAUNCHER_TAB_ID } = await import("@/lib/dock-tabs");
       useAppStore.setState({
         workspaces: [
-          { id: "ws-1", name: "ws1", rootDir: "/ws1", isActive: true, createdAt: "2026-11-28T00:00:00.000Z" },
-          { id: "ws-2", name: "ws2", rootDir: "/ws2", isActive: false, createdAt: "2026-11-28T00:00:00.000Z" },
+          { id: "ws-1", name: "ws1", rootDir: "/ws1", isActive: true },
+          { id: "ws-2", name: "ws2", rootDir: "/ws2", isActive: false },
         ],
-        activeWorkspace: { id: "ws-1", name: "ws1", rootDir: "/ws1", isDefault: true },
+        activeWorkspace: { id: "ws-1", name: "ws1", rootDir: "/ws1", isActive: true },
         selectedProjectId: "ws-1",
         activeConversationId: "conv-1",
         rightPanelTab: "files",

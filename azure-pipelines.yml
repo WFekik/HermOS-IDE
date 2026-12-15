@@ -70,6 +70,8 @@ jobs:
         displayName: "npm ci (with network retry)"
       - script: npm run typecheck
         displayName: "TypeCheck"
+      - script: npm run lint
+        displayName: "Lint (warn-only until rules fully re-enabled)"
       - script: npm test
         displayName: "Run tests"
       - script: node scripts/version.mjs check

@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { SettingsDialog } from "./settings-dialog";
 import { useAppStore, DEFAULT_SYSTEM_PROMPT } from "@/stores/app-store";
+// @ts-ignore
 import splashControlsJs from "../../../public/tauri-window-controls.js?raw";
 
 vi.mock("@/components/settings/permissions-settings", () => ({
@@ -35,6 +36,7 @@ describe("SettingsDialog — Agent tools & macOS splash chrome", () => {
         {
           id: "openai",
           name: "OpenAI",
+          description: "OpenAI provider",
           free: false,
           requiresKey: true,
           models: [{ id: "gpt-4o", name: "GPT-4o" }],
@@ -54,6 +56,7 @@ describe("SettingsDialog — Agent tools & macOS splash chrome", () => {
           id: "plg-1",
           name: "Formatter",
           type: "plugin",
+          createdAt: new Date().toISOString(),
           version: "1.0.0",
           source: "local",
           enabled: true,

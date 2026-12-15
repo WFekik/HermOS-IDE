@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { TopBar } from "./top-bar";
 import { useAppStore } from "@/stores/app-store";
+// @ts-ignore
 import topBarSource from "./top-bar.tsx?raw";
 
 beforeEach(() => {

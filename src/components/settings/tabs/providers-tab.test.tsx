@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   refreshProviders: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
-  toastLoading: vi.fn(() => "toast-id"),
+  toastLoading: vi.fn((_msg: string) => "toast-id"),
   toastDismiss: vi.fn(),
   providerKeys: [] as ProviderKeyDTO[],
   providers: [] as ProviderInfo[],
@@ -34,12 +34,12 @@ vi.mock("@/hooks/use-translation", () => ({
 }));
 
 vi.mock("sonner", () => ({
-  toast: {
-    success: (...args: unknown[]) => mocks.toastSuccess(...args),
-    error: (...args: unknown[]) => mocks.toastError(...args),
-    loading: (...args: unknown[]) => mocks.toastLoading(...args),
-    dismiss: (...args: unknown[]) => mocks.toastDismiss(...args),
-  },
+    toast: {
+      success: (msg: string) => mocks.toastSuccess(msg),
+      error: (msg: string) => mocks.toastError(msg),
+      loading: (msg: string) => mocks.toastLoading(msg),
+      dismiss: (id?: string | number) => mocks.toastDismiss(id),
+    },
 }));
 
 vi.mock("@/components/settings/provider-models", () => ({

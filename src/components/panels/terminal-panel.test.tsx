@@ -154,7 +154,7 @@ describe("TerminalPanel", () => {
   });
 
   it("discovers HTML+CSS+Python tasks from tree, handles empty repos without Next.js assumptions, and supports custom user tasks", async () => {
-    vi.mocked(apiGet).mockImplementation(async (url: string, opts?: { query?: Record<string, string> }) => {
+    vi.mocked(apiGet).mockImplementation(async (url: string, opts?: { query?: Record<string, unknown> }) => {
       if (url === "/api/workspace/tree") {
         return {
           workspace: { id: "ws-1", name: "Demo" },

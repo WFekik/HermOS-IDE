@@ -483,10 +483,12 @@ function stopChatStream(conversationId?: string): void {
   useAppStore.getState().setQuestionPrompt(null);
   useAppStore.getState().setPermissionPrompt(null);
   if (activeId && !stoppedIds.includes(activeId)) stoppedIds.push(activeId);
-  setTimeout(() => {
+  const timer = setTimeout(() => {
+    stopRefreshTimers.delete("__global__");
     const st = useAppStore.getState();
     for (const cid of stoppedIds) void st.refreshMessages(cid);
   }, 2500);
+  stopRefreshTimers.set("__global__", timer);
 }
 
 export function useChatStreamActions(): UseChatStreamActionsReturn {
@@ -1262,12 +1264,17 @@ function useChatStreamActionsInternal(
         streamCompleted = true;
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, convId);
-        st.setRateLimitRetry(null);
-        // The abort may have come from an unmount/remount cleanup rather
-        // than stop() (which clears streaming itself) — end the streaming
-        // state here so the composer can't stay stuck on Stop.
-        st.setStreaming(false, convId);
-        st.setStreamingMessageId(null, convId);
+        // Only clear shared streaming state if this controller is still the
+        // registered one — a newer run may already have replaced it, and the
+        // old run's cleanup must not clobber the new run's flags.
+        if (activeStreamControllers.get(convId) === controller) {
+          st.setRateLimitRetry(null);
+          // The abort may have come from an unmount/remount cleanup rather
+          // than stop() (which clears streaming itself) — end the streaming
+          // state here so the composer can't stay stuck on Stop.
+          st.setStreaming(false, convId);
+          st.setStreamingMessageId(null, convId);
+        }
         return;
       }
       const msg = e instanceof Error ? e.message : "Stream failed";
@@ -1310,10 +1317,11 @@ function useChatStreamActionsInternal(
         }
       }
     } finally {
-      activeStreamControllers.delete(convId);
+      const isCurrentController = activeStreamControllers.get(convId) === controller;
+      if (isCurrentController) activeStreamControllers.delete(convId);
       clearBrowserActivityForConversation(convId);
       const st = useAppStore.getState();
-      st.clearCompaction(convId);
+      if (isCurrentController) st.clearCompaction(convId);
       if (!streamCompleted) {
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, convId);
@@ -1425,14 +1433,17 @@ function useChatStreamActionsInternal(
           }
         }
       } finally {
-        activeStreamControllers.delete(conversationId);
+        const isCurrentController = activeStreamControllers.get(conversationId) === controller;
+        if (isCurrentController) activeStreamControllers.delete(conversationId);
         clearBrowserActivityForConversation(conversationId);
         const st = useAppStore.getState();
         const id = fallback.id;
         if (id) st.finalizeStreamingMessage(id, conversationId);
-        if (!reattached) st.setStreaming(false, conversationId);
-        st.setStreamingMessageId(null, conversationId);
-        if (!rateLimited) st.setRateLimitRetry(null);
+        if (isCurrentController) {
+          if (!reattached) st.setStreaming(false, conversationId);
+          st.setStreamingMessageId(null, conversationId);
+        }
+        if (!rateLimited && isCurrentController) st.setRateLimitRetry(null);
         try { await st.refreshConversations(); } catch { /* ignore */ }
       }
     },

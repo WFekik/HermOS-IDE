@@ -15,6 +15,7 @@ import {
 } from "@/app/api/_lib/helpers";
 import {
   parseModelsColumn as parseProviderModelsColumn,
+  resolveModelWindowFields,
   type ProviderModelConfig,
 } from "@/lib/provider-models";
 import type { ProviderId, ProviderKeyDTO } from "@/lib/types";
@@ -43,8 +44,10 @@ function toProviderKeyDTOWithModels(r: {
   };
 }
 
-export const GET = withErrorHandler(async () => {
+export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
+  const limited = await withRateLimit(req, `provider-keys-list:${user.id}`, { capacity: 60, refillPerSec: 1 });
+  if (limited) return limited;
   const rows = await db.providerKey.findMany({
     where: { userId: user.id },
     orderBy: { createdAt: "asc" },
@@ -84,21 +87,11 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
       if (typeof m === "string") {
         return { id: m, enabled: true, thinkingLevel: "default" };
       }
-      const serverCap = m.serverContextWindow;
-      let targetCw = m.contextWindow;
-      if (typeof targetCw === "number" && typeof serverCap === "number" && serverCap > 0) {
-        targetCw = Math.min(targetCw, serverCap);
-      }
       return {
         id: m.id,
         enabled: m.enabled !== false,
         thinkingLevel: m.thinkingLevel ?? "default",
-        contextWindow: targetCw ?? serverCap,
-        serverContextWindow: serverCap,
-        contextWindowSource:
-          m.contextWindow !== undefined && (serverCap === undefined || targetCw !== serverCap)
-            ? "user"
-            : undefined,
+        ...resolveModelWindowFields(undefined, m),
       };
     });
     modelsJson = JSON.stringify(cfg);

@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
+import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { seedIfNeeded } from "@/lib/seed";
 import { getActiveWorkspace } from "@/lib/workspace";
@@ -14,8 +15,10 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export const GET = withErrorHandler(async (_req: NextRequest) => {
+export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
+  const limited = await withRateLimit(req, `skills:${user.id}`, { capacity: 30, refillPerSec: 30 / 60 });
+  if (limited) return limited;
   await seedIfNeeded();
   const systemId = await getSystemUserId();
   const rows = await db.plugin.findMany({

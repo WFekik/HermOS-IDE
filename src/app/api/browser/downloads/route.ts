@@ -17,12 +17,10 @@ import {
   revealBrowserDownload,
 } from "@/lib/browser";
 import { getActiveWorkspace } from "@/lib/workspace";
-import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
+import { resolveRequestBrowserKey, BROWSER_RATE } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
-
-const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
 
 const postSchema = z.discriminatedUnion("action", [
   z.object({

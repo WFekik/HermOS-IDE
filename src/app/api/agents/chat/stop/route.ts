@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
+import { db } from "@/lib/db";
 import { abortAgentStream } from "@/lib/agent-abort";
 import { cancelPendingForConversation } from "@/lib/permissions-prompt";
 import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
@@ -40,6 +41,12 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   if (!parsed.success) return apiError("Invalid payload.", 400, { details: parsed.error.flatten() });
 
   const { conversationId } = parsed.data;
+
+  const conv = await db.conversation.findUnique({
+    where: { id: conversationId },
+    select: { userId: true },
+  });
+  if (!conv || conv.userId !== user.id) return apiError("Conversation not found.", 404);
 
   const aborted = abortAgentStream(conversationId);
 

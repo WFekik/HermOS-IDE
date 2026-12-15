@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import {
   estimateMessageTokens,
-  findCompactionCutIndex,
+  selectCompactionTail,
   truncateHistory,
   pruneOldToolOutputs,
   compactConversation,
@@ -89,15 +89,15 @@ describe("perf: agent core — compaction cuts", () => {
   beforeAll(warmBpe);
   const toolHistory = mkToolHistory(640); // ~1922 messages
 
-  it("findCompactionCutIndex on a ~1900-message tool-heavy history", () => {
+  it("selectCompactionTail on a ~1900-message tool-heavy history", () => {
     const sample = measure(() => {
-      const cut = findCompactionCutIndex(toolHistory, 8_000);
+      const cut = selectCompactionTail(toolHistory, 8_000, { tailTurns: 2 }) ?? 0;
       // Preserving only 8k tokens from a ~400k-token history must cut deep
       // into the middle while still keeping the most recent messages.
       if (!(cut > 100 && cut < toolHistory.length - 1)) throw new Error(`cut out of range: ${cut}`);
     });
-    assertFast(sample, 1500, "findCompactionCutIndex");
-    rows.record("compaction", "findCompactionCutIndex ~1900 msgs", sample, 1500);
+    assertFast(sample, 1500, "selectCompactionTail");
+    rows.record("compaction", "selectCompactionTail ~1900 msgs", sample, 1500);
   });
 });
 

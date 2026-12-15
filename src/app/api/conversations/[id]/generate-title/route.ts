@@ -23,6 +23,8 @@ import {
   notFound,
   ok,
   parseJson,
+  readResponseBodyCapped,
+  MAX_PROVIDER_RESPONSE_BYTES,
 } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
@@ -89,12 +91,18 @@ ${preview}`;
       signal: AbortSignal.timeout(10000),
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
+      const text = await readResponseBodyCapped(res, MAX_PROVIDER_RESPONSE_BYTES);
       const err = new Error(`Anthropic title generation failed: ${res.status} ${text.slice(0, 200)}`);
       (err as Error & { status?: number }).status = res.status;
       throw err;
     }
-    const data = (await res.json().catch(() => null)) as { content?: Array<{ type?: string; text?: string }> } | null;
+    const dataText = await readResponseBodyCapped(res, MAX_PROVIDER_RESPONSE_BYTES);
+    let data: { content?: Array<{ type?: string; text?: string }> } | null = null;
+    try {
+      data = JSON.parse(dataText) as { content?: Array<{ type?: string; text?: string }> };
+    } catch {
+      data = null;
+    }
     let raw = "";
     if (Array.isArray(data?.content)) {
       for (const block of data.content) {
@@ -201,7 +209,7 @@ ${preview}`;
     throw err;
   }
 
-  const fullBody = await res.text();
+  const fullBody = await readResponseBodyCapped(res, MAX_PROVIDER_RESPONSE_BYTES);
   const parsed = parseNonStreamingResponse(fullBody);
   let raw = (parsed?.content ?? "").trim();
   if (!raw && parsed?.thinking) {

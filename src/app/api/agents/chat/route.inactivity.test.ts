@@ -238,7 +238,7 @@ describe("SSE inactivity timeout counts stream_heartbeat as activity", () => {
         const finishTimer = setTimeout(() => {
           clearInterval(hb);
           emit({ type: "delta", content: "local-ok" });
-          emit({ type: "done", final: true });
+          emit({ type: "done", messageId: "msg-1", final: true });
           resolve();
         }, 3_600_000);
 

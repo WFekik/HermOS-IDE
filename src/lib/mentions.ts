@@ -133,15 +133,5 @@ export function parseCommands(text: string): ParsedCommand | null {
   return { command, args, raw };
 }
 
-/** Strip leading slash command line from text, returning remaining content. */
-export function stripCommand(text: string): string {
-  if (!text) return "";
-  // Remove the first line if it's a command. Keep everything after the first
-  // newline (the rest of the message after the command).
-  const nl = text.indexOf("\n");
-  if (nl === -1) return "";
-  return text.slice(nl + 1).trim();
-}
-
 // Silence the unused-import lint for ID_STOP (kept for documentation / future use).
 void ID_STOP;

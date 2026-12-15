@@ -1,6 +1,10 @@
 import type { NextRequest } from "next/server";
 import { resolveScopedBrowserKey } from "@/lib/browser";
 
+/** Shared browser-route rate limit (stop uses a tighter one). */
+export const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
+export const BROWSER_STOP_RATE = { capacity: 20, refillPerSec: 4 };
+
 /**
  * Resolve an isolated per-user browser session key from an optional `sessionKey`
  * request body field or `?sessionKey=` query parameter. Defaults to `userId`.

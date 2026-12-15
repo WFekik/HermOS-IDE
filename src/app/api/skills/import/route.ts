@@ -13,6 +13,7 @@ import {
 import {
   withErrorHandler,
   parseJson,
+  readRequestBodyBytesCapped,
   toPluginDTO,
   ok,
   apiError,
@@ -50,7 +51,13 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
 
   const contentType = req.headers.get("content-type") ?? "";
   if (contentType.includes("multipart/form-data")) {
-    const form = await req.formData();
+    const uploadBytes = await readRequestBodyBytesCapped(req, MAX_SKILL_UPLOAD_BYTES + 1_000_000);
+    if (!uploadBytes) return apiError("Uploaded skill archive exceeds 5MB limit.", 413);
+    const form = await new Request("http://localhost/upload", {
+      method: "POST",
+      headers: req.headers,
+      body: uploadBytes,
+    }).formData();
     const file = form.get("file");
     const name = typeof form.get("name") === "string" ? String(form.get("name")) : undefined;
     if (!(file instanceof File)) {
@@ -122,6 +129,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     });
     return ok({ skill: toPluginDTO(res.row) });
   } catch (err) {
-    return apiError(err instanceof Error ? err.message : "Skill import failed.", 400);
+    console.error("[skills/import] failed:", err instanceof Error ? err.message : err);
+    return apiError("Skill import failed.", 400);
   }
 });

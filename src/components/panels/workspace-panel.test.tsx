@@ -122,7 +122,7 @@ describe("WorkspacePanel dock mode layout", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useAppStore.setState({
-      activeWorkspace: { id: "ws-1", name: "walid", rootDir: "/ws/walid", isDefault: false },
+      activeWorkspace: { id: "ws-1", name: "walid", rootDir: "/ws/walid", isActive: true },
       openFiles: ["README.md"],
       activeFileTab: "README.md",
       dirtyFileTabs: [],

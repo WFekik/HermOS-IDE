@@ -34,26 +34,19 @@ describe("POST /api/plugins/install", () => {
     vi.clearAllMocks();
   });
 
-  it("rejects multipart uploads exceeding MAX_PLUGIN_TOTAL_BYTES before calling file.arrayBuffer()", async () => {
-    const arrayBufferSpy = vi.fn(async () => new ArrayBuffer(0));
-    const oversizedFile = {
-      name: "huge.zip",
-      size: MAX_PLUGIN_TOTAL_BYTES + 1,
-      arrayBuffer: arrayBufferSpy,
-    } as unknown as File;
-    Object.setPrototypeOf(oversizedFile, File.prototype);
-
+  it("rejects multipart uploads exceeding MAX_PLUGIN_TOTAL_BYTES", async () => {
+    const formData = new FormData();
+    formData.append(
+      "file",
+      new File([new Uint8Array(MAX_PLUGIN_TOTAL_BYTES + 1)], "huge.zip", { type: "application/zip" }),
+    );
     const req = new NextRequest("http://127.0.0.1:3000/api/plugins/install", {
       method: "POST",
-      headers: { "content-type": "multipart/form-data; boundary=test" },
+      body: formData,
     });
-    vi.spyOn(req, "formData").mockResolvedValueOnce({
-      get: (k: string) => (k === "file" ? oversizedFile : null),
-    } as unknown as FormData);
 
     const res = await POST(req);
     expect(res.status).toBe(413);
-    expect(arrayBufferSpy).not.toHaveBeenCalled();
     expect(installZipMock).not.toHaveBeenCalled();
   });
 

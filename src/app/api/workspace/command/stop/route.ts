@@ -3,7 +3,7 @@ import { requireUser } from "@/lib/session";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { stopRunningCommand } from "@/lib/workspace";
 import { noNulBytes } from "@/lib/validation";
-import { parseJson, apiError, unauthorized, ok, enforceLoopbackRequest, withErrorHandler } from "@/app/api/_lib/helpers";
+import { parseJson, apiError, unauthorized, ok, withErrorHandler } from "@/app/api/_lib/helpers";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -16,8 +16,6 @@ const schema = z.object({
 
 /** POST /api/workspace/command/stop — kill the conversation's running command. */
 export const POST = withErrorHandler(async (req: NextRequest): Promise<Response> => {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
   let user;
   try {
     user = await requireUser();

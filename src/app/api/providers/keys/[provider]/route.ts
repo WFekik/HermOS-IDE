@@ -8,9 +8,10 @@ import {
   notFound,
   apiError,
   audit,
+  parseJson,
 } from "@/app/api/_lib/helpers";
 import { providerIdSchema, thinkingLevelSchema } from "@/lib/validation";
-import { parseModelsColumn as parseProviderModelsColumn, type ProviderModelConfig } from "@/lib/provider-models";
+import { parseModelsColumn as parseProviderModelsColumn, resolveModelWindowFields, type ProviderModelConfig } from "@/lib/provider-models";
 import { isKeylessProvider } from "@/lib/ai/providers";
 import { encrypt } from "@/lib/encryption";
 import { z } from "zod";
@@ -69,9 +70,7 @@ export const PATCH = withErrorHandler(
       }
     }
 
-    const body = await req
-      .json()
-      .catch(() => null) as unknown;
+    const body = await parseJson(req);
     if (!body) return apiError("Invalid JSON body.", 400);
     const parsedBody = patchSchema.safeParse(body);
     if (!parsedBody.success) {
@@ -84,23 +83,11 @@ export const PATCH = withErrorHandler(
     const existingById = new Map(existing.map((m) => [m.id, m]));
     const config: ProviderModelConfig[] = parsedBody.data.models.map((m) => {
       const prev = existingById.get(m.id);
-      // The stored cap is server-authoritative: a UI save may refine the
-      // effective window, but it must never shrink or invent the provider's
-      // maximum (a stale client cap would otherwise become the hard limit).
-      const serverCap = prev?.serverContextWindow ?? m.serverContextWindow;
-      let targetCw = m.contextWindow ?? prev?.contextWindow;
-      if (typeof targetCw === "number" && typeof serverCap === "number" && serverCap > 0) {
-        targetCw = Math.min(targetCw, serverCap);
-      }
-      const isUserOverride =
-        m.contextWindow !== undefined && (serverCap === undefined || targetCw !== serverCap);
       return {
         id: m.id,
         enabled: m.enabled !== false,
         thinkingLevel: m.thinkingLevel ?? "default",
-        contextWindow: targetCw ?? serverCap,
-        serverContextWindow: serverCap,
-        contextWindowSource: isUserOverride ? "user" : prev?.contextWindowSource,
+        ...resolveModelWindowFields(prev, m),
         // Live-fetched fields (maxOutput/pricing/reasoning caps) are not part
         // of this patch's body — carry them over from the stored row so a
         // "Save model config" never silently drops the reasoning surface.

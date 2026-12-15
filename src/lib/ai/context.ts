@@ -11,7 +11,6 @@ export {
   DEFAULT_CONTEXT_CONFIG,
   CONTEXT_PERCENT_BOUNDS,
   TOOL_OUTPUT_CLEARED,
-  CONTEXT_WINDOW_INPUT_RATIO,
   COMPACTION_TRIGGER_RATIO,
   DEFAULT_TARGET_RATIO,
   PRESERVE_RECENT_RATIO,
@@ -301,23 +300,6 @@ export function selectCompactionTail<T extends CompactionCutMessage>(
     break;
   }
   return tailStart;
-}
-
-/**
- * Find the index of the first message to keep verbatim for the given
- * preserve budget (see {@link selectCompactionTail}).
- */
-export function findCompactionCutIndex<T extends CompactionCutMessage>(
-  messages: T[],
-  preserveRecentTokens: number,
-  estimateMessageTokensFn?: (m: T) => number,
-): number {
-  return (
-    selectCompactionTail(messages, preserveRecentTokens, {
-      tailTurns: DEFAULT_CONTEXT_CONFIG.tailTurns,
-      estimateMessageTokensFn,
-    }) ?? 0
-  );
 }
 
 export interface ContextManagementOptions {
@@ -845,6 +827,59 @@ interface ExtractedToolCall {
   args: Record<string, unknown> | null;
 }
 
+const TRANSCRIPT_DROPPED_ARG_KEYS = new Set(["content", "newContent", "oldContent", "text"]);
+
+/**
+ * Renders stored native tool calls into the `{"tool":…,"args":…}` shape the
+ * fallback extractor understands, so compaction summaries keep commands,
+ * paths, and artifact locations. Handles both in-memory arrays and the JSON
+ * string persisted on DB rows. Content-sized args are dropped (they bloat the
+ * transcript; the surrounding prose carries the substance); the result's
+ * canonical `path` replaces the model-supplied relative one.
+ */
+export function formatToolCallsForTranscript(toolCalls: unknown): string {
+  let list: Array<Record<string, unknown>> | null = null;
+  if (Array.isArray(toolCalls)) {
+    list = toolCalls as Array<Record<string, unknown>>;
+  } else if (typeof toolCalls === "string" && toolCalls.trim()) {
+    try {
+      const parsed = JSON.parse(toolCalls) as unknown;
+      if (Array.isArray(parsed)) list = parsed as Array<Record<string, unknown>>;
+    } catch {
+      return "";
+    }
+  }
+  if (!list) return "";
+  let out = "";
+  for (const tc of list) {
+    if (!tc || typeof tc !== "object") continue;
+    const name = typeof tc.name === "string" ? tc.name : typeof tc.tool === "string" ? tc.tool : "";
+    if (!name) continue;
+    let args: Record<string, unknown> = {};
+    const rawArgs = tc.args;
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      args = { ...(rawArgs as Record<string, unknown>) };
+    } else if (typeof rawArgs === "string" && rawArgs.trim()) {
+      try {
+        const p = JSON.parse(rawArgs) as unknown;
+        if (p && typeof p === "object" && !Array.isArray(p)) args = p as Record<string, unknown>;
+      } catch {
+        /* keep {} */
+      }
+    }
+    for (const k of Object.keys(args)) {
+      if (TRANSCRIPT_DROPPED_ARG_KEYS.has(k)) delete args[k];
+    }
+    const result = tc.result;
+    if (result && typeof result === "object" && !Array.isArray(result)) {
+      const rp = (result as Record<string, unknown>).path;
+      if (typeof rp === "string" && rp) args.path = rp;
+    }
+    out += `\n{"tool":${JSON.stringify(name)},"args":${JSON.stringify(args)}}`;
+  }
+  return out;
+}
+
 function extractToolCalls(content: string): ExtractedToolCall[] {
   const out: ExtractedToolCall[] = [];
   const re = new RegExp(TOOL_CALL_JSON_RE.source, "gi");
@@ -1236,77 +1271,6 @@ export function planCompactionCut<T extends CompactionCutMessage>(
     .filter((m) => !isCompactionMarker(m.content))
     .reduce((s, m) => s + opts.estimate(m), 0);
   return { cutIndex, tailStart, droppedMsgs, previousSummary, tokensBefore };
-}
-
-export interface CompactionPlan<T extends CompactionCutMessage> {
-  prunedMessages: T[];
-  pruneTokensFreed: number;
-  cutIndex: number;
-  droppedMessages: T[];
-  keptTailMessages: T[];
-  previousSummary?: string;
-  tokensBefore: number;
-  preserveRecentTokens: number;
-  budget?: ContextBudget;
-}
-
-/**
- * Plan a two-stage compaction (tool-output pruning + preserved-tail cut)
- * for a conversation window, using reserve-adjusted budgets.
- * Returns `null` when fewer than 2 compactable messages exist before the cut.
- */
-export function planCompaction<T extends CompactionCutMessage>(opts: {
-  messages: T[];
-  contextWindow?: number;
-  maxInputTokens?: number;
-  maxOutputTokens?: number;
-  systemTokens?: number;
-  contextConfig?: Partial<ContextConfig>;
-  estimateMessageTokensFn?: (m: T) => number;
-}): CompactionPlan<T> | null {
-  const { messages, contextConfig, estimateMessageTokensFn } = opts;
-  if (messages.length < 2) return null;
-
-  const budget = computeContextBudget({
-    contextWindow: opts.contextWindow,
-    maxInputTokens: opts.maxInputTokens,
-    maxOutputTokens: opts.maxOutputTokens,
-    systemTokens: opts.systemTokens,
-    contextConfig,
-  });
-
-  const pruneResult = pruneOldToolOutputs(
-    messages,
-    { ...contextConfig, contextWindow: opts.contextWindow },
-    estimateMessageTokensFn,
-  );
-  const prunedMessages = pruneResult.messages;
-  const estimate = estimateMessageTokensFn ?? ((m: T) => estimateMessageTokens(m));
-  const tokensBefore = prunedMessages.reduce((s, m) => s + estimate(m), 0);
-
-  // Unknown window: preserve the same configured share of the history itself.
-  const preserveRecentTokens = budget
-    ? budget.preserveRecentTokens
-    : Math.round(tokensBefore * PRESERVE_RECENT_RATIO);
-  const tailTurns = contextConfig?.tailTurns ?? DEFAULT_CONTEXT_CONFIG.tailTurns;
-
-  const plan = planCompactionCut(prunedMessages, preserveRecentTokens, {
-    tailTurns,
-    estimate,
-  });
-  if (plan.cutIndex <= 0 || plan.droppedMsgs.length < 2) return null;
-
-  return {
-    prunedMessages,
-    pruneTokensFreed: pruneResult.tokensFreed,
-    cutIndex: plan.cutIndex,
-    droppedMessages: plan.droppedMsgs,
-    keptTailMessages: prunedMessages.slice(plan.cutIndex),
-    previousSummary: plan.previousSummary,
-    tokensBefore: plan.tokensBefore,
-    preserveRecentTokens,
-    budget,
-  };
 }
 
 export interface FitCompactionPromptOptions {

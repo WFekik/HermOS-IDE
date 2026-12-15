@@ -64,7 +64,7 @@ describe("useSubagentPermissionStream", () => {
     globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
     useAppStore.setState({
       activeConversationId: "conv-active",
-      conversations: [{ id: "conv-bg", title: "Background chat" }],
+      conversations: [{ id: "conv-bg", title: "Background chat", provider: "openai", model: "gpt-4o", mode: "agent", pinned: false, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }],
       pendingConversations: [],
       permissionPrompt: null,
       permissionPromptsByConversation: {},

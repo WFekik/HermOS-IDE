@@ -71,6 +71,67 @@ export function offsetToLineCol(
   };
 }
 
+/**
+ * Line/col from a char offset using pre-split lines: walks line lengths
+ * (≤ line count additions) instead of scanning every char.
+ */
+export function offsetToLineColFromLines(
+  lines: string[],
+  offset: number,
+  lineOffset = 0,
+): LineCol {
+  if (lines.length === 0) return { line: 1 + lineOffset, col: 1 };
+  let remaining = Math.max(0, offset);
+  for (let i = 0; i < lines.length; i++) {
+    const len = lines[i]!.length + 1; // +1 for the "\n" separator
+    if (remaining < len) {
+      return { line: i + 1 + lineOffset, col: remaining + 1 };
+    }
+    remaining -= len;
+  }
+  const last = lines[lines.length - 1] ?? "";
+  return { line: lines.length + lineOffset, col: last.length + 1 };
+}
+
+/**
+ * Incremental line splice: given the previous text/lines and the next text,
+ * reuse unchanged line strings around the edited region instead of
+ * re-splitting the whole file per keystroke.
+ */
+export function spliceLines(prevLines: string[], prevText: string, nextText: string): string[] {
+  if (prevText === nextText) return prevLines;
+  if (prevLines.length === 0) return nextText.split("\n");
+  const minLen = Math.min(prevText.length, nextText.length);
+  let start = 0;
+  while (start < minLen && prevText.charCodeAt(start) === nextText.charCodeAt(start)) start++;
+  let prevEnd = prevText.length;
+  let nextEnd = nextText.length;
+  while (
+    prevEnd > start &&
+    nextEnd > start &&
+    prevText.charCodeAt(prevEnd - 1) === nextText.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd--;
+    nextEnd--;
+  }
+  const locate = (at: number): { idx: number; lineStart: number } => {
+    let lineStart = 0;
+    for (let i = 0; i < prevLines.length; i++) {
+      const lineEnd = lineStart + prevLines[i]!.length;
+      if (at <= lineEnd) return { idx: i, lineStart };
+      lineStart = lineEnd + 1;
+    }
+    const lastIdx = prevLines.length - 1;
+    return { idx: lastIdx, lineStart: prevText.length - (prevLines[lastIdx]?.length ?? 0) };
+  };
+  const s = locate(start);
+  const e = locate(prevEnd);
+  const prefix = prevLines[s.idx]!.slice(0, start - s.lineStart);
+  const suffix = prevLines[e.idx]!.slice(prevEnd - e.lineStart);
+  const middle = (prefix + nextText.slice(start, nextEnd) + suffix).split("\n");
+  return [...prevLines.slice(0, s.idx), ...middle, ...prevLines.slice(e.idx + 1)];
+}
+
 export function lineColToOffset(
   text: string,
   line: number,

@@ -4,6 +4,7 @@ import {
   toOpenAIMessages,
   readChunkWithIdleTimeout,
   awaitSubagents,
+  resolveSubagentAllowedTools,
 } from "./subagent-executor";
 import {
   createSession,
@@ -23,6 +24,16 @@ describe("subagent-executor reliability & multimodal outputs", () => {
       deleteSession("user-sa-test", id);
     }
     createdIds.length = 0;
+  });
+
+  it("resolveSubagentAllowedTools excludes todo tools scoped to the parent conversation", () => {
+    const agentTools = resolveSubagentAllowedTools({});
+    expect(agentTools).not.toContain("todo_write");
+    expect(agentTools).not.toContain("todo_read");
+    expect(agentTools).not.toContain("todo_clear");
+    // An explicit allowlist can never re-add them.
+    expect(resolveSubagentAllowedTools({ allowedTools: ["todo_write", "read_file"] })).toEqual(["read_file"]);
+    expect(resolveSubagentAllowedTools({ readOnly: true })).not.toContain("todo_write");
   });
 
   it("buildReport preserves verified findings across all turns (not clipped to last 6 turns / 12 calls)", () => {
@@ -57,7 +68,6 @@ describe("subagent-executor reliability & multimodal outputs", () => {
       allowedTools: ["read_file"],
       status: "completing",
       messages,
-      progressLog: [],
       revives: 0,
       agentMode: "agent",
       createdAt: Date.now(),

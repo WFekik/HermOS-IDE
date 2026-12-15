@@ -11,6 +11,7 @@ import {
 import {
   withErrorHandler,
   parseJson,
+  readRequestBodyBytesCapped,
   toPluginDTO,
   ok,
   apiError,
@@ -38,7 +39,13 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
 
   const contentType = req.headers.get("content-type") ?? "";
   if (contentType.includes("multipart/form-data")) {
-    const form = await req.formData();
+    const uploadBytes = await readRequestBodyBytesCapped(req, MAX_PLUGIN_TOTAL_BYTES + 1_000_000);
+    if (!uploadBytes) return apiError("Plugin archive exceeds 10MB limit.", 413);
+    const form = await new Request("http://localhost/upload", {
+      method: "POST",
+      headers: req.headers,
+      body: uploadBytes,
+    }).formData();
     const file = form.get("file");
     const expectedSha256 =
       typeof form.get("expectedSha256") === "string"
@@ -65,7 +72,8 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
       });
       return ok({ plugin: toPluginDTO(res.row), capabilities: res.capabilities });
     } catch (err) {
-      return apiError(err instanceof Error ? err.message : "Plugin archive install failed.", 400);
+      console.error("[plugins/install] archive install failed:", err instanceof Error ? err.message : err);
+      return apiError("Plugin archive install failed.", 400);
     }
   }
 
@@ -99,6 +107,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
     });
     return ok({ plugin: toPluginDTO(res.row), capabilities: res.capabilities });
   } catch (err) {
-    return apiError(err instanceof Error ? err.message : "Plugin installation failed.", 400);
+    console.error("[plugins/install] installation failed:", err instanceof Error ? err.message : err);
+    return apiError("Plugin installation failed.", 400);
   }
 });

@@ -12,14 +12,26 @@ import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
+const MAX_BROWSER_EVENT_CONNS_PER_USER = 4;
+const activeBrowserEventConnsByUser = new Map<string, Array<{ id: string }>>();
+
 export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
 
   const limited = await withRateLimit(req, `browser-events:${user.id}`, RATE_LIMITS.chat);
   if (limited) return limited;
 
+  const existingConns = activeBrowserEventConnsByUser.get(user.id);
+  if (existingConns && existingConns.length >= MAX_BROWSER_EVENT_CONNS_PER_USER) {
+    return new Response("Too many browser-event connections", {
+      status: 429,
+      headers: { "Retry-After": "5" },
+    });
+  }
+
   const encoder = new TextEncoder();
   let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let activeConnId: string | null = null;
   let onChange: ((payload?: { sessionKey?: string; session?: BrowserSession | null }) => void) | null = null;
   let onActivity: ((payload?: BrowserActivityEvent) => void) | null = null;
   let onCursor: ((payload?: BrowserCursorEvent) => void) | null = null;
@@ -56,10 +68,22 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
       clearInterval(heartbeat);
       heartbeat = null;
     }
+    if (activeConnId) {
+      const conns = activeBrowserEventConnsByUser.get(user.id);
+      if (conns) {
+        const idx = conns.findIndex((c) => c.id === activeConnId);
+        if (idx >= 0) conns.splice(idx, 1);
+      }
+      activeConnId = null;
+    }
   };
 
   const stream = new ReadableStream({
     start(controller) {
+      activeConnId = crypto.randomUUID();
+      const conns = activeBrowserEventConnsByUser.get(user.id) ?? [];
+      conns.push({ id: activeConnId });
+      activeBrowserEventConnsByUser.set(user.id, conns);
       const enqueueJson = (obj: Record<string, unknown>) => {
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));

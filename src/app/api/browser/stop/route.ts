@@ -9,13 +9,12 @@ import {
   unauthorized,
   withErrorHandler,
 } from "@/app/api/_lib/helpers";
+import { BROWSER_STOP_RATE } from "@/app/api/browser/_lib";
 import { stopBrowserControl } from "@/lib/browser";
 import { getSubagent } from "@/lib/ai/subagents";
 import { db } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
-
-const BROWSER_RATE = { capacity: 20, refillPerSec: 4 };
 
 async function resolveActivityScope(
   req: NextRequest,
@@ -59,7 +58,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   } catch {
     return unauthorized();
   }
-  const limited = await withRateLimit(req, `browser:${user.id}`, BROWSER_RATE);
+  const limited = await withRateLimit(req, `browser:${user.id}`, BROWSER_STOP_RATE);
   if (limited) return limited;
 
   const body = await parseJson<unknown>(req).catch(() => null);

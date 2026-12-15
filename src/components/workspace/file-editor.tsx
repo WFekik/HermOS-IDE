@@ -84,7 +84,8 @@ import {
   getSelectionSlice,
   isPartialWorkspaceFile,
   lineColToOffset,
-  offsetToLineCol,
+  offsetToLineColFromLines,
+  spliceLines,
   spliceTextRange,
   type LineCol,
   type SelectionSlice,
@@ -92,7 +93,7 @@ import {
 import { DiffViewer } from "@/components/ide/diff-viewer";
 import { ApiRequestError } from "@/lib/api-client";
 import { subscribeWatch } from "@/lib/watch-client";
-import { Minimap, type MinimapViewport } from "@/components/workspace/minimap";
+import { Minimap } from "@/components/workspace/minimap";
 import { BreadcrumbBar } from "@/components/workspace/breadcrumb-bar";
 import { InlineAiLens } from "@/components/ide/inline-ai-lens";
 import { MediaPanel } from "@/components/panels/media-panel";
@@ -177,6 +178,7 @@ const HighlightedCodeOverlay = React.memo(function HighlightedCodeOverlay({
   language,
   isDark,
   hasMinifiedLongLine,
+  plain,
   topPx,
   paddingLeftPx,
 }: {
@@ -184,6 +186,8 @@ const HighlightedCodeOverlay = React.memo(function HighlightedCodeOverlay({
   language: string;
   isDark: boolean;
   hasMinifiedLongLine: boolean;
+  /** Fast-scroll mode: skip Prism tokenization until scroll settles. */
+  plain?: boolean;
   topPx: number;
   paddingLeftPx: number;
 }) {
@@ -197,7 +201,7 @@ const HighlightedCodeOverlay = React.memo(function HighlightedCodeOverlay({
         paddingRight: "16px",
       }}
     >
-      {hasMinifiedLongLine ? (
+      {hasMinifiedLongLine || plain ? (
         <pre
           className="m-0 font-mono text-[12px] leading-[20px] whitespace-pre text-foreground/90"
           style={MINIFIED_PRE_STYLE}
@@ -285,8 +289,8 @@ export function FileEditor({
     null,
   );
 
-  const [minimapViewport, setMinimapViewport] =
-    React.useState<MinimapViewport | null>(null);
+  const minimapViewportRef = React.useRef<HTMLDivElement | null>(null);
+  const [isFastScrolling, setFastScrolling] = React.useState(false);
 
   // LSP state
   const [diagnostics, setDiagnostics] = React.useState<LspDiagnostic[]>([]);
@@ -348,10 +352,16 @@ export function FileEditor({
     !isBinaryFile &&
     draft !== baseContentRef.current;
 
-  const lines = React.useMemo(
-    () => (activeContent ? activeContent.split("\n") : [""]),
-    [activeContent],
-  );
+  const linesCacheRef = React.useRef<{ content: string; lines: string[] } | null>(null);
+  const lines = React.useMemo(() => {
+    const prev = linesCacheRef.current;
+    const next =
+      prev && prev.content !== activeContent
+        ? spliceLines(prev.lines, prev.content, activeContent)
+        : activeContent.split("\n");
+    linesCacheRef.current = { content: activeContent, lines: next };
+    return next;
+  }, [activeContent]);
   const totalLines = file?.totalLines ?? (activeContent ? lines.length : 0);
   const visibleStart = file?.startLine ?? range?.start ?? 1;
   const lineOffset = Math.max(0, visibleStart - 1);
@@ -501,7 +511,7 @@ export function FileEditor({
     count: lines.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => EDITOR_LINE_HEIGHT_PX,
-    overscan: 25,
+    overscan: 10,
     initialRect: { width: 800, height: 600 },
   });
 
@@ -511,19 +521,33 @@ export function FileEditor({
     virtualItems[virtualItems.length - 1]?.index ??
     Math.min(lines.length - 1, 59);
 
-  // Sync minimap viewport from scrollRef (rAF-throttled)
+  // Sync minimap viewport + fast-scroll detection from scrollRef (rAF-throttled).
+  // The viewport rect is mutated directly on its DOM node (no per-frame
+  // setState); fast scrolling flips the highlight overlay to plain text and
+  // settles back to Prism ~100ms after the last fast frame.
   React.useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !file) {
-      setMinimapViewport(null);
       return;
     }
     let rafId: number | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastTop = scroller.scrollTop;
+    let lastTs = performance.now();
     const update = () => {
       rafId = null;
       const top = scroller.scrollTop;
       const h = scroller.clientHeight;
-      if (h <= 0) return;
+      const now = performance.now();
+      const velocity = Math.abs(top - lastTop) / Math.max(1, now - lastTs);
+      lastTop = top;
+      lastTs = now;
+      if (velocity > 3) {
+        setFastScrolling(true);
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => setFastScrolling(false), 100);
+      }
+      if (h <= 0 || lines.length === 0) return;
       const localStart = Math.max(
         1,
         Math.floor((top - EDITOR_PADDING_TOP_PX) / EDITOR_LINE_HEIGHT_PX) + 1,
@@ -532,13 +556,11 @@ export function FileEditor({
         localStart,
         Math.floor((top + h - EDITOR_PADDING_TOP_PX) / EDITOR_LINE_HEIGHT_PX) + 1,
       );
-      const startLine = lineOffset + localStart;
-      const endLine = lineOffset + localEnd;
-      setMinimapViewport((prev) =>
-        prev && prev.startLine === startLine && prev.endLine === endLine
-          ? prev
-          : { startLine, endLine },
-      );
+      const vpEl = minimapViewportRef.current;
+      if (vpEl) {
+        vpEl.style.top = `${((localStart - 1) / lines.length) * 100}%`;
+        vpEl.style.height = `max(${((localEnd - localStart + 1) / lines.length) * 100}%, 6px)`;
+      }
     };
     const scheduleUpdate = () => {
       if (rafId !== null) return;
@@ -555,6 +577,7 @@ export function FileEditor({
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
+      if (settleTimer) clearTimeout(settleTimer);
       scroller.removeEventListener("scroll", scheduleUpdate);
       window.removeEventListener("resize", scheduleUpdate);
     };
@@ -745,14 +768,14 @@ export function FileEditor({
 
   // Scroll + highlight + optional caret placement
   const scrollToLine = React.useCallback(
-    (lineNo: number, col?: number) => {
+    (lineNo: number, col?: number, opts?: { instant?: boolean }) => {
       const localLine = Math.max(1, lineNo - lineOffset);
       const scroller = scrollRef.current;
       if (scroller) {
         const targetY =
           EDITOR_PADDING_TOP_PX + (localLine - 1) * EDITOR_LINE_HEIGHT_PX;
         const centered = Math.max(0, targetY - scroller.clientHeight / 3);
-        scroller.scrollTo({ top: centered, behavior: "smooth" });
+        scroller.scrollTo({ top: centered, behavior: opts?.instant ? "auto" : "smooth" });
       }
       setHighlightedLine(lineNo);
       if (highlightTimer.current) clearTimeout(highlightTimer.current);
@@ -782,7 +805,7 @@ export function FileEditor({
   }, [file, loading, visibleStart, visibleEnd, scrollToLine]);
 
   const navigateToLine = React.useCallback(
-    (lineNo: number, col?: number) => {
+    (lineNo: number, col?: number, opts?: { instant?: boolean }) => {
       const needRangeLoad =
         !!path && (lineNo < visibleStart || lineNo > visibleEnd);
       if (needRangeLoad) {
@@ -793,7 +816,7 @@ export function FileEditor({
         onLoadRange(newStart, newEnd);
         return;
       }
-      scrollToLine(lineNo, col);
+      scrollToLine(lineNo, col, opts);
     },
     [path, visibleStart, visibleEnd, totalLines, onLoadRange, scrollToLine],
   );
@@ -1019,14 +1042,14 @@ export function FileEditor({
 
   // Caret sync & LSP completion trigger helpers
   const syncCursorFromTextarea = React.useCallback(
-    (ta: HTMLTextAreaElement, textValue = ta.value) => {
-      const pos = offsetToLineCol(textValue, ta.selectionStart ?? 0, lineOffset);
+    (ta: HTMLTextAreaElement, _textValue = ta.value) => {
+      const pos = offsetToLineColFromLines(lines, ta.selectionStart ?? 0, lineOffset);
       setCursor((prev) =>
         prev.line === pos.line && prev.col === pos.col ? prev : pos,
       );
       return pos;
     },
-    [lineOffset],
+    [lineOffset, lines],
   );
 
   const compAbortRef = React.useRef<AbortController | null>(null);
@@ -1043,7 +1066,7 @@ export function FileEditor({
       if (compTimerRef.current) clearTimeout(compTimerRef.current);
       if (compAbortRef.current) compAbortRef.current.abort();
 
-      const before = textVal.slice(0, caretOffset);
+      const before = textVal.slice(Math.max(0, caretOffset - 64), caretOffset);
       const wordMatch = before.match(/[a-zA-Z0-9_$]+$/);
       const prefixLen = wordMatch ? wordMatch[0].length : 0;
       const shouldQuery =
@@ -1053,7 +1076,7 @@ export function FileEditor({
         return;
       }
 
-      const pos = offsetToLineCol(textVal, caretOffset, lineOffset);
+      const pos = offsetToLineColFromLines(lines, caretOffset, lineOffset);
       const ac = new AbortController();
       compAbortRef.current = ac;
 
@@ -1085,7 +1108,7 @@ export function FileEditor({
           });
       }, immediate ? 0 : COMPLETIONS_DEBOUNCE_MS);
     },
-    [path, readOnly, isPartialFile, lineOffset],
+    [path, readOnly, isPartialFile, lineOffset, lines],
   );
 
   const applyCompletionItem = React.useCallback(
@@ -1379,13 +1402,20 @@ export function FileEditor({
     );
   };
 
-  const maxCols = React.useMemo(() => {
+  const maxColsRaw = React.useMemo(() => {
     let m = 80;
     for (const l of lines) {
       if (l.length > m) m = l.length;
     }
     return m;
   }, [lines]);
+  // Stage width derives from maxCols — debounce so per-keystroke rescans
+  // don't resize the stage mid-typing (brief staleness is invisible).
+  const [maxCols, setMaxCols] = React.useState(80);
+  React.useEffect(() => {
+    const t = setTimeout(() => setMaxCols(maxColsRaw), 250);
+    return () => clearTimeout(t);
+  }, [maxColsRaw]);
 
   const { hasMinifiedLongLine, visibleCodeChunk } = React.useMemo(() => {
     const end = Math.min(lines.length, lastRenderedIdx + 1);
@@ -2195,6 +2225,7 @@ export function FileEditor({
                       language={prismLang}
                       isDark={isDark}
                       hasMinifiedLongLine={hasMinifiedLongLine}
+                      plain={isFastScrolling}
                       topPx={EDITOR_PADDING_TOP_PX + firstRenderedIdx * EDITOR_LINE_HEIGHT_PX}
                       paddingLeftPx={EDITOR_PADDING_LEFT_PX}
                     />
@@ -2366,9 +2397,9 @@ export function FileEditor({
                   content={activeContent}
                   lines={lines}
                   lineOffset={lineOffset}
-                  onScrollTo={navigateToLine}
+                  onScrollTo={(line) => navigateToLine(line, undefined, { instant: true })}
                   activeLine={highlightedLine ?? cursor.line}
-                  viewport={minimapViewport}
+                  viewportRef={minimapViewportRef}
                   className="static"
                 />
               )}

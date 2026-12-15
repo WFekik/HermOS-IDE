@@ -530,7 +530,6 @@ export interface AppState {
   setActiveSubagentId: (id: string | null) => void;
   refreshSubagents: (conversationId: string) => Promise<void>;
   /** Set subagents directly from SSE data (no API call). */
-  setSubagents: (conversationId: string, list: Subagent[]) => void;
   /** Store-action replacement for direct setState in subagents panel (HMR-safe). */
   setSubagentsForConversation: (conversationId: string, list: Subagent[]) => void;
   /** Apply snapshot, update, or partial events from the multiplexed SSE stream. */
@@ -697,8 +696,6 @@ export interface AppState {
   deleteConversation: (id: string) => Promise<boolean>;
 
   /* streaming mutations */
-  appendDelta: (messageId: string, delta: string, conversationId?: string) => void;
-  setThinking: (messageId: string, content: string, conversationId?: string) => void;
   resetThinking: (messageId: string, conversationId?: string) => void;
   startToolCall: (toolCallId: string, name: string, conversationId?: string) => void;
   appendToolCallArgs: (toolCallId: string, delta: string, conversationId?: string) => void;
@@ -708,8 +705,6 @@ export interface AppState {
   appendCommandOutput: (toolCallId: string, text: string, running: boolean, conversationId?: string) => void;
 
   /** Segment-aware streaming mutations updating chronological message segments. */
-  appendSegmentText: (messageId: string, delta: string, conversationId?: string) => void;
-  appendSegmentThinking: (messageId: string, delta: string, conversationId?: string) => void;
   pushSegmentToolCall: (messageId: string, toolCallId: string, conversationId?: string) => void;
   /** Flush buffered text, thinking, and compaction deltas in a single Zustand store update per frame. */
   flushStreamingBatch: (batch: {
@@ -731,12 +726,6 @@ export interface AppState {
       droppedCount?: number;
       tokensBefore?: number;
     },
-  ) => void;
-  appendCompactionDelta: (
-    conversationId: string,
-    compactionId: string,
-    delta: string,
-    phase?: "pruning" | "summarizing",
   ) => void;
   finishCompaction: (
     conversationId: string,
@@ -880,6 +869,9 @@ export interface AppState {
   /* Hydration of selected provider/model defaults from active conversation */
   syncSelectionFromActive: () => void;
 }
+
+/** In-flight refreshSubagents GETs per conversation — dedupes per-tool-result bursts. */
+const subagentsRefreshInFlight = new Map<string, Promise<void>>();
 
 export const useAppStore = create<AppState>((set, get) => ({
   currentUser: DEFAULT_LOCAL_USER,
@@ -2032,6 +2024,24 @@ export const useAppStore = create<AppState>((set, get) => ({
         const matchedLocalIds = new Set<string>();
 
         const localAssistantMsgs = existing.filter((e) => e.role === "assistant" && e.liveToolCalls?.length);
+        // O(1) match indexes (earliest local wins, preserving scan semantics).
+        const localAssistantByToolCallId = new Map<string, UIMessage>();
+        const localAssistantIndexByToolCallId = new Map<string, number>();
+        localAssistantMsgs.forEach((msg, idx) => {
+          for (const ltc of msg.liveToolCalls ?? []) {
+            if (!localAssistantByToolCallId.has(ltc.id)) {
+              localAssistantByToolCallId.set(ltc.id, msg);
+              localAssistantIndexByToolCallId.set(ltc.id, idx);
+            }
+          }
+        });
+        const localUsersByContent = new Map<string, UIMessage[]>();
+        for (const e of existing) {
+          if (e.role !== "user") continue;
+          const bucket = localUsersByContent.get(e.content) ?? [];
+          bucket.push(e);
+          localUsersByContent.set(e.content, bucket);
+        }
 
         for (const m of withToolCalls) {
           if (seen.has(m.id)) continue;
@@ -2039,10 +2049,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           let local = localByServerId.get(m.id);
           
           if (!local && m.role === "assistant") {
-            // Match assistant message by matching tool call ID or position
-            local = localAssistantMsgs.find(
-              (l) => !matchedLocalIds.has(l.id) && l.liveToolCalls?.some((ltc) => m.toolCalls?.some((stc) => stc.id === ltc.id))
-            );
+            // Match assistant message by tool call ID (earliest local wins).
+            let bestIdx = Number.POSITIVE_INFINITY;
+            for (const stc of m.toolCalls ?? []) {
+              const candidate = localAssistantByToolCallId.get(stc.id);
+              if (!candidate || matchedLocalIds.has(candidate.id)) continue;
+              const idx = localAssistantIndexByToolCallId.get(stc.id) ?? Number.POSITIVE_INFINITY;
+              if (idx < bestIdx) {
+                bestIdx = idx;
+                local = candidate;
+              }
+            }
           }
 
           if (local) {
@@ -2086,7 +2103,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               }
             }
             const mergedLive = mergedTc.length > 0 ? mergedTc : (local.liveToolCalls ?? m.liveToolCalls);
-            merged.push({
+            const mergedMsg = {
               ...m,
               content: (m.content && m.content.trim().length > 0) ? m.content : (local.content || m.content),
               thinking: (m.thinking && m.thinking.trim().length > 0) ? m.thinking : (local.thinking ?? m.thinking),
@@ -2096,17 +2113,32 @@ export const useAppStore = create<AppState>((set, get) => ({
               // time; keep the client-measured value instead of clobbering it
               // (otherwise completed turns relabel to "Worked for 0ms").
               latencyMs: (m.latencyMs ?? 0) > 0 ? m.latencyMs : local.latencyMs,
+              // Same guard for token counts: providers that never report usage
+              // persist 0, which would clobber the live estimate.
+              promptTokens: (m.promptTokens ?? 0) > 0 ? m.promptTokens : local.promptTokens,
+              promptTokensEstimated:
+                (m.promptTokens ?? 0) > 0 ? m.promptTokensEstimated : local.promptTokensEstimated,
               liveToolCalls: toolCallsEquivalent(mergedLive, local.liveToolCalls)
                 ? local.liveToolCalls
                 : mergedLive,
-            });
+            };
+            // Reuse the local row object when nothing changed so memoized
+            // message rows keep identity across refreshes.
+            const unchanged =
+              local.id === m.id &&
+              mergedMsg.content === local.content &&
+              mergedMsg.thinking === local.thinking &&
+              mergedMsg.streaming === (local.streaming ?? false) &&
+              mergedMsg.segments === local.segments &&
+              mergedMsg.latencyMs === local.latencyMs &&
+              mergedMsg.promptTokens === local.promptTokens &&
+              mergedMsg.promptTokensEstimated === local.promptTokensEstimated &&
+              mergedMsg.liveToolCalls === local.liveToolCalls;
+            merged.push(unchanged ? local : mergedMsg);
           } else if (m.role === "user") {
             // Match local user message by content to preserve local state
-            const localUser = existing.find(
-              (e) =>
-                e.role === "user" &&
-                e.content === m.content &&
-                !matchedLocalIds.has(e.id),
+            const localUser = (localUsersByContent.get(m.content) ?? []).find(
+              (e) => !matchedLocalIds.has(e.id),
             );
             if (localUser) {
               matchedLocalIds.add(localUser.id);
@@ -2132,6 +2164,14 @@ export const useAppStore = create<AppState>((set, get) => ({
             merged.push(local);
           }
         }
+        // Keep the transcript chronological: preserved local-only messages
+        // were appended after the server rows regardless of send time, which
+        // rendered an optimistic user bubble below the assistant reply.
+        const timeOf = (d?: string) => {
+          const v = d ? Date.parse(d) : Number.NaN;
+          return Number.isFinite(v) ? v : 0;
+        };
+        merged.sort((a, b) => timeOf(a.createdAt) - timeOf(b.createdAt));
         const detectedArtifacts: string[] = [];
         for (const m of merged) {
           const calls: any[] = [];
@@ -2837,42 +2877,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  appendDelta: (messageId, delta, conversationId?) => {
-    set((s) => {
-      const convId = conversationId ?? s.activeConversationId ?? "";
-      const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = updateMessageById(msgs, messageId, (m) => {
-        let nextContent = (m.content ?? "") + delta;
-        if (nextContent.length > MAX_SEGMENT_CHARS) {
-          nextContent = TRUNC_PREFIX + nextContent.slice(-MAX_SEGMENT_CHARS);
-        }
-        return { ...m, content: nextContent };
-      });
-      if (updated === msgs) return s;
-      const patch: Partial<AppState> = {
-        messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
-      };
-      if (convId === s.activeConversationId) patch.messages = updated;
-      return patch as Partial<AppState>;
-    });
-  },
 
-  setThinking: (messageId, content, conversationId?) => {
-    set((s) => {
-      const convId = conversationId ?? s.activeConversationId ?? "";
-      const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = updateMessageById(msgs, messageId, (m) => ({
-        ...m,
-        thinking: (m.thinking ?? "") + content,
-      }));
-      if (updated === msgs) return s;
-      const patch: Partial<AppState> = {
-        messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
-      };
-      if (convId === s.activeConversationId) patch.messages = updated;
-      return patch;
-    });
-  },
 
   resetThinking: (messageId, conversationId?) => {
     set((s) => {
@@ -3105,33 +3110,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   /* Segment-aware streaming: maintains interleaved thinking, text, and tool call segments in message state. */
 
-  appendSegmentText: (messageId, delta, conversationId?) => {
-    set((s) => {
-      const convId = conversationId ?? s.activeConversationId ?? "";
-      const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = updateMessageById(msgs, messageId, (msg) => applySegmentTextToMsg(msg, delta));
-      if (updated === msgs) return s;
-      const patch: Partial<AppState> = {
-        messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
-      };
-      if (convId === s.activeConversationId) patch.messages = updated;
-      return patch;
-    });
-  },
 
-  appendSegmentThinking: (messageId, delta, conversationId?) => {
-    set((s) => {
-      const convId = conversationId ?? s.activeConversationId ?? "";
-      const msgs = s.messagesByConversation[convId] ?? (convId === s.activeConversationId ? s.messages : []);
-      const updated = updateMessageById(msgs, messageId, (msg) => applySegmentThinkingToMsg(msg, delta));
-      if (updated === msgs) return s;
-      const patch: Partial<AppState> = {
-        messagesByConversation: { ...s.messagesByConversation, [convId]: updated },
-      };
-      if (convId === s.activeConversationId) patch.messages = updated;
-      return patch;
-    });
-  },
 
   pushSegmentToolCall: (messageId, toolCallId, conversationId?) => {
     set((s) => {
@@ -3257,42 +3236,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  appendCompactionDelta: (conversationId, compactionId, delta, phase) => {
-    if (!delta && !phase) return;
-    set((s) => {
-      const cur = s.compactionByConversation[conversationId];
-      if (!cur || (compactionId && cur.compactionId !== compactionId)) {
-        return {
-          compactionByConversation: {
-            ...s.compactionByConversation,
-            [conversationId]: {
-              compactionId: compactionId || `compact-${Date.now()}`,
-              active: true,
-              via: cur?.via ?? "auto",
-              phase: phase ?? cur?.phase ?? "summarizing",
-              summaryText: delta,
-              startedAt: cur?.startedAt ?? Date.now(),
-            },
-          },
-        };
-      }
-      let nextSummary = cur.summaryText + delta;
-      if (nextSummary.length > MAX_SEGMENT_CHARS) {
-        nextSummary = TRUNC_PREFIX + nextSummary.slice(-MAX_SEGMENT_CHARS);
-      }
-      return {
-        compactionByConversation: {
-          ...s.compactionByConversation,
-          [conversationId]: {
-            ...cur,
-            active: true,
-            phase: phase ?? cur.phase,
-            summaryText: nextSummary,
-          },
-        },
-      };
-    });
-  },
 
   finishCompaction: (conversationId, compactionId, result) => {
     set((s) => {
@@ -3358,7 +3301,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...m,
         tokensIn,
         tokensOut,
-        promptTokens,
+        // Never clobber a live reading with a 0/undefined report.
+        promptTokens: promptTokens && promptTokens > 0 ? promptTokens : m.promptTokens,
         cacheWrites,
         cacheReads,
         model,
@@ -4728,33 +4672,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  /** Set subagents directly from SSE data (no API call). */
-  setSubagents: (conversationId, list) => {
-    if (get().subagentsConversationId === conversationId) {
-      const sorted = list.slice().sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-      );
-      set((s) => {
-        const subagentsById: Record<string, Subagent> = {};
-        const nextPartials: Record<string, SubagentPartial> = {};
-        for (const item of sorted) {
-          subagentsById[item.id] = item;
-          const isTerminal =
-            item.status === "completed" || item.status === "failed" || item.status === "cancelled";
-          if (!isTerminal && s.subagentPartialsById[item.id]) {
-            nextPartials[item.id] = s.subagentPartialsById[item.id];
-          }
-        }
-        return {
-          subagents: sorted,
-          subagentsById,
-          subagentPartialsById: nextPartials,
-          subagentsLoading: false,
-          subagentsError: null,
-        };
-      });
-    }
-  },
 
   setSubagentsForConversation: (conversationId, list) => {
     const sorted = list.slice().sort(
@@ -4828,6 +4745,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshSubagents: async (conversationId) => {
+    const inFlight = subagentsRefreshInFlight.get(conversationId);
+    if (inFlight) return inFlight;
+    let release!: () => void;
+    const claimed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    subagentsRefreshInFlight.set(conversationId, claimed);
     // Track target conversation to ignore stale responses
     set({ subagentsLoading: true, subagentsConversationId: conversationId });
     try {
@@ -4869,6 +4793,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             e instanceof ApiRequestError ? e.message : "Failed to load subagents",
         });
       }
+    } finally {
+      if (subagentsRefreshInFlight.get(conversationId) === claimed) {
+        subagentsRefreshInFlight.delete(conversationId);
+      }
+      release();
     }
   },
 

@@ -164,10 +164,10 @@ describe("Tool lock keys (per-path concurrency control)", () => {
 describe("Empirical Stress-Test: formatZodError & Tool Zod Validation", () => {
   it("formats Zod errors correctly with path and message", () => {
     const TestSchema = z.object({
-      path: z.string({ required_error: "Path is required" }),
-      count: z.number({ required_error: "Count is required" }),
+      path: z.string(),
+      count: z.number(),
       nested: z.object({
-        field: z.string({ required_error: "Nested field is required" }),
+        field: z.string(),
       }),
     });
 

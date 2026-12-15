@@ -116,7 +116,11 @@ export function markSubagentReportDelivered(
 ): void {
   const key = queueKey(userId, conversationId);
   let bucket = state.deliveredReports.get(key);
-  if (!bucket) {
+  if (bucket) {
+    // Refresh recency so an active conversation's bucket is evicted last.
+    state.deliveredReports.delete(key);
+    state.deliveredReports.set(key, bucket);
+  } else {
     if (state.deliveredReports.size >= MAX_DELIVERED_REPORTS_KEY) {
       const oldestKey = state.deliveredReports.keys().next().value;
       if (oldestKey !== undefined) state.deliveredReports.delete(oldestKey);
@@ -222,17 +226,17 @@ export function formatSubagentReportText(report: {
   conclusion: string;
 }): string {
   const parts: string[] = [];
-  parts.push(`## Summary\n${report.summary}`);
+  parts.push(`## Summary\n${escapeXmlText(report.summary)}`);
   if (report.findings.length > 0) {
     parts.push("## Findings");
     for (const f of report.findings) {
-      const filePart = f.file ? `\`${f.file}\`` : null;
-      parts.push(`- ${[filePart, f.action, `(${f.evidence})`].filter(Boolean).join(" — ")}`);
+      const filePart = f.file ? `\`${escapeXmlText(f.file)}\`` : null;
+      parts.push(`- ${[filePart, escapeXmlText(f.action), `(${escapeXmlText(f.evidence)})`].filter(Boolean).join(" — ")}`);
     }
   } else {
     parts.push("## Findings\n(no tool-verified findings — this subagent produced no evidence-backed claims)");
   }
-  parts.push(`## Conclusion\n${report.conclusion}`);
+  parts.push(`## Conclusion\n${escapeXmlText(report.conclusion)}`);
   return parts.join("\n\n");
 }
 
@@ -246,29 +250,53 @@ export function buildSubagentReportContent(
   try {
     const session = internalGet(subagentId);
     const name = session?.name ? escapeName(session.name) : "Subagent";
+    const trustedAttr = ' trusted="untrusted"';
     if (!session) {
-      return `<subagent_report name="${name}" status="failed">\nSubagent was removed before completing.\n</subagent_report>`;
+      return `<subagent_report name="${name}" status="failed"${trustedAttr}>\nSubagent was removed before completing.\n</subagent_report>`;
     }
     if (session.status === "cancelled") {
-      return `<subagent_report name="${name}" status="cancelled">\n${session.error ?? "Subagent was cancelled by the user."}\n</subagent_report>`;
+      return `<subagent_report name="${name}" status="cancelled"${trustedAttr}>\n${escapeXmlText(session.error ?? "Subagent was cancelled by the user.")}\n</subagent_report>`;
     }
     if (session.status === "failed") {
-      return `<subagent_report name="${name}" status="failed">\n${session.error ?? "Subagent failed without an error message."}\n</subagent_report>`;
+      return `<subagent_report name="${name}" status="failed"${trustedAttr}>\n${escapeXmlText(session.error ?? "Subagent failed without an error message.")}\n</subagent_report>`;
     }
     if (session.status === "completed" && session.report && session.report.summary) {
-      return `<subagent_report name="${name}">\n${formatSubagentReportText(session.report)}\n</subagent_report>`;
+      return `<subagent_report name="${name}"${trustedAttr}>\n${formatSubagentReportText(session.report)}\n</subagent_report>`;
     }
     if (session.status === "completed") {
-      return `<subagent_report name="${name}">\n(subagent did not produce a final answer${session.error ? ` — ${session.error}` : ""})\n</subagent_report>`;
+      return `<subagent_report name="${name}"${trustedAttr}>\n(subagent did not produce a final answer${session.error ? ` — ${escapeXmlText(session.error)}` : ""})\n</subagent_report>`;
     }
-    return `<subagent_report name="${name}" status="failed">\n${session.error ?? "Subagent failed without an error message."}\n</subagent_report>`;
+    return `<subagent_report name="${name}" status="failed"${trustedAttr}>\n${escapeXmlText(session.error ?? "Subagent failed without an error message.")}\n</subagent_report>`;
   } catch {
-    return '<subagent_report name="Subagent" status="failed">\nSubagent failed without an error message.\n</subagent_report>';
+    return '<subagent_report name="Subagent" status="failed" trusted="untrusted">\nSubagent failed without an error message.\n</subagent_report>';
   }
 }
 
+/**
+ * XML-escape text content. Escapes &, <, >, ", ' so model-generated report
+ * bodies cannot break out of the surrounding <subagent_report> element or
+ * inject sibling elements/attributes. Called on summary, findings, conclusion
+ * and error text — never on attribute values (use escapeXmlAttribute for those).
+ */
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * XML-escape an attribute value. Same as escapeXmlText plus newline/CR
+ * stripping so a multi-line value cannot inject new attributes or elements.
+ */
+function escapeXmlAttribute(value: string): string {
+  return escapeXmlText(value.replace(/\r\n/g, " ").replace(/\n/g, " ").replace(/\r/g, " "));
+}
+
 function escapeName(name: string): string {
-  return name.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return escapeXmlAttribute(name);
 }
 
 // Sweep a deleted session's mailbox so per-session state can't leak for the

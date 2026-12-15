@@ -2622,10 +2622,6 @@ registerOfficeCacheInvalidator((absPath?: string) => {
   }
 });
 
-export function invalidateOfficeCache(absPath?: string): void {
-  notifyOfficeFileMutated(absPath);
-}
-
 function estimateOfficeViewBytes(view: OfficeRealView, fallbackSize: number): number {
   if (view.kind === "xlsx") {
     let cellCount = 0;

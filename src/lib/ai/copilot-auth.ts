@@ -6,7 +6,6 @@ import { assertUrlAllowed } from "@/lib/ssrf";
 export const GITHUB_COPILOT_CLIENT_ID = "Iv1.b507a08c87ecfe98";
 export const GITHUB_COPILOT_EDITOR_VERSION = "vscode/1.99.0";
 export const GITHUB_COPILOT_PLUGIN_VERSION = "copilot-chat/0.26.0";
-export const GITHUB_COPILOT_INTEGRATION_ID = "vscode-chat";
 export const GITHUB_COPILOT_USER_AGENT = "GitHubCopilotChat/0.26.0";
 export const DEFAULT_COPILOT_API_BASE_URL = "https://api.individual.githubcopilot.com";
 

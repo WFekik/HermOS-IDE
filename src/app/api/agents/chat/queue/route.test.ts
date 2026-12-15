@@ -61,11 +61,11 @@ describe("/api/agents/chat/queue", () => {
     clearQueuedUserTurns(userId, convId);
     mockRequireUser.mockResolvedValue({ id: userId } as never);
     mockIsRunActive.mockReturnValue(false);
-    mockDb.conversation.findUnique.mockResolvedValue({ userId } as never);
+    (mockDb.conversation.findUnique as any).mockResolvedValue({ userId } as never);
   });
 
   it("POST queues a new user turn and records it in user-queue", async () => {
-    mockDb.message.create.mockResolvedValueOnce({ id: msgId } as never);
+    (mockDb.message.create as any).mockResolvedValueOnce({ id: msgId } as never);
     const req = new NextRequest("http://localhost/api/agents/chat/queue", {
       method: "POST",
       body: JSON.stringify({ conversationId: convId, message: "Next step", messageId: msgId }),
@@ -78,15 +78,15 @@ describe("/api/agents/chat/queue", () => {
   it("PATCH edits a still-queued turn and returns 409 if the running executor already drained it", async () => {
     enqueueUserTurn(userId, convId, msgId);
     mockIsRunActive.mockReturnValue(true);
-    mockDb.message.findUnique.mockResolvedValue({
+    (mockDb.message.findUnique as any).mockResolvedValue({
       id: msgId,
       conversationId: convId,
       role: "user",
       attachments: null,
       createdAt: new Date(1000),
-    } as never);
-    mockDb.message.findMany.mockResolvedValue([] as never);
-    mockDb.message.update.mockResolvedValue({} as never);
+    });
+    (mockDb.message.findMany as any).mockResolvedValue([]);
+    (mockDb.message.update as any).mockResolvedValue({});
 
     const okReq = new NextRequest("http://localhost/api/agents/chat/queue", {
       method: "PATCH",
@@ -108,14 +108,14 @@ describe("/api/agents/chat/queue", () => {
   it("DELETE cancels a still-queued turn and returns 409 if already picked up by running agent", async () => {
     enqueueUserTurn(userId, convId, msgId);
     mockIsRunActive.mockReturnValue(true);
-    mockDb.message.findUnique.mockResolvedValue({
+    (mockDb.message.findUnique as any).mockResolvedValue({
       id: msgId,
       conversationId: convId,
       role: "user",
       createdAt: new Date(1000),
-    } as never);
-    mockDb.message.findMany.mockResolvedValue([] as never);
-    mockDb.message.delete.mockResolvedValue({} as never);
+    });
+    (mockDb.message.findMany as any).mockResolvedValue([]);
+    (mockDb.message.delete as any).mockResolvedValue({});
 
     const okReq = new NextRequest("http://localhost/api/agents/chat/queue", {
       method: "DELETE",

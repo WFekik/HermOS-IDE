@@ -718,7 +718,7 @@ describe("executeChat background command teardown drain & wake", () => {
     const uid = `u-td-${Date.now()}`;
     const convId = `conv-td-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "Test", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "Test", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Teardown test", mode: "agent" },
@@ -804,7 +804,7 @@ describe("executeChat background command teardown drain & wake", () => {
     const events: Array<{ type: string; [k: string]: unknown }> = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "Test", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "Test", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "check status",
@@ -905,7 +905,7 @@ describe("executeChat multimodal retry fallback and cachedByok proactive refresh
     const uid = `u-vis-${Date.now()}`;
     const convId = `conv-vis-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "Vision", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "Vision", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Vision fallback", mode: "agent" },
@@ -985,7 +985,7 @@ describe("executeChat multimodal retry fallback and cachedByok proactive refresh
     const events: Array<{ type: string; [k: string]: unknown }> = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "Vision", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "Vision", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "take a screenshot",
@@ -1025,7 +1025,7 @@ describe("executeChat multimodal retry fallback and cachedByok proactive refresh
     const uid = `u-bigshot-${Date.now()}`;
     const convId = `conv-bigshot-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "BigShot", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "BigShot", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Big screenshot", mode: "agent" },
@@ -1089,7 +1089,7 @@ describe("executeChat multimodal retry fallback and cachedByok proactive refresh
 
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "BigShot", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "BigShot", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "take large screenshot",
@@ -1125,7 +1125,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     const uid = `u-brw-${Date.now()}`;
     const convId = `conv-brw-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "BrowserUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "BrowserUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Browser session perm", mode: "agent" },
@@ -1178,7 +1178,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     const permissionEvents: Array<{ approvalId?: string; action?: string }> = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "BrowserUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "BrowserUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "open example.com and click button",
@@ -1219,7 +1219,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     const uid = `u-brw-loop-${Date.now()}`;
     const convId = `conv-brw-loop-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "LoopbackUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Browser loopback perm", mode: "agent" },
@@ -1276,7 +1276,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
       let fetchSpy = makeOpenAiFetch();
       const deniedPrompts: string[] = [];
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com` as any, name: "LoopbackUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "open localhost",
@@ -1299,7 +1299,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
       fetchSpy = makeOpenAiFetch();
       const approvedOncePrompts: string[] = [];
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com` as any, name: "LoopbackUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "open localhost again",
@@ -1326,7 +1326,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
       fetchSpy = makeOpenAiFetch();
       const rePromptAfterSave: string[] = [];
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com` as any, name: "LoopbackUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "open localhost after saving ask",
@@ -1353,7 +1353,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
       fetchSpy = makeOpenAiFetch();
       const allowPrompts: string[] = [];
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com` as any, name: "LoopbackUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "open localhost with allow",
@@ -1378,7 +1378,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
       fetchSpy = makeOpenAiFetch();
       const denyPrompts: string[] = [];
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LoopbackUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com` as any, name: "LoopbackUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "open localhost with deny",
@@ -1408,7 +1408,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     const uid = `u-thk-${Date.now()}`;
     const convId = `conv-thk-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "ThinkUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "ThinkUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Thinking recovery", mode: "chat" },
@@ -1462,7 +1462,7 @@ describe("executeChat unified browser.use session approval & thinking-only recov
     const deltas: string[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "ThinkUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "ThinkUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "explain briefly",

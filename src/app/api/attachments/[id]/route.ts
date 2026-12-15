@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import path from "path";
 import { requireUser } from "@/lib/session";
+import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { apiError, notFound, enforceLoopbackRequest } from "@/app/api/_lib/helpers";
 import {
@@ -11,7 +12,7 @@ import {
   fileReadStream,
 } from "@/app/api/_lib/http-cache";
 import { UPLOADS_ROOT } from "@/lib/paths";
-import { isSubpathOrEqual } from "@/lib/workspace";
+import { isAbsoluteInsideBase } from "@/lib/workspace/paths";
 
 export const dynamic = "force-dynamic";
 
@@ -34,6 +35,9 @@ export async function GET(
     return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
   }
 
+  const limited = await withRateLimit(req, `attachments:${user.id}`, { capacity: 60, refillPerSec: 1 });
+  if (limited) return limited;
+
   const id = (await params).id;
 
   const attachment = await db.attachment.findUnique({
@@ -50,7 +54,7 @@ export async function GET(
   // before any existence check, so out-of-root paths never leak existence.
   const absPath = path.resolve(/* turbopackIgnore: true */ filePath ?? "");
   const absUploads = path.resolve(/* turbopackIgnore: true */ UPLOADS_ROOT);
-  if (!filePath || !isSubpathOrEqual(absPath, absUploads)) {
+  if (!filePath || !isAbsoluteInsideBase(absPath, absUploads)) {
     return apiError("Access denied: Attachment path outside uploads root.", 403);
   }
 

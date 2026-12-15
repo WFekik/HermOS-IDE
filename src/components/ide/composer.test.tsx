@@ -57,6 +57,7 @@ describe("Composer", () => {
           name: "Formatter",
           type: "plugin",
           version: "1.0.0",
+          createdAt: new Date().toISOString(),
           source: "local",
           enabled: true,
           manifest: { tools: [{ name: "format_repo", description: "Format" }] },

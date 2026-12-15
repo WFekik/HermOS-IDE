@@ -33,10 +33,10 @@ describe("trimMessagesToBudget", () => {
     const result = trimMessagesToBudget(messages, 4_500);
     const kept = result.messages;
     expect(result.messages.every((m) => m !== undefined)).toBe(true);
-    expect(kept.some((m) => m.role === "system" && m.content.startsWith("SYSTEM"))).toBe(true);
-    expect(kept.some((m) => m.role === "user" && m.content.startsWith("ANCHOR"))).toBe(true);
-    expect(kept.some((m) => m.role === "user" && m.content.includes("<context_summary"))).toBe(true);
-    expect(kept.some((m) => m.role === "user" && m.content.startsWith("RECENT"))).toBe(true);
+    expect(kept.some((m: TokenBudgetMessage) => m.role === "system" && typeof m.content === "string" && m.content.startsWith("SYSTEM"))).toBe(true);
+    expect(kept.some((m: TokenBudgetMessage) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("ANCHOR"))).toBe(true);
+    expect(kept.some((m: TokenBudgetMessage) => m.role === "user" && typeof m.content === "string" && m.content.includes("<context_summary"))).toBe(true);
+    expect(kept.some((m: TokenBudgetMessage) => m.role === "user" && typeof m.content === "string" && m.content.startsWith("RECENT"))).toBe(true);
     expect(kept[kept.length - 1]?.content).toBe("RECENT-" + "x".repeat(800));
   });
 

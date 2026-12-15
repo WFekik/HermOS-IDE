@@ -70,9 +70,8 @@ describe("validation.ts — adversarial property tests", () => {
     it("never throws on arbitrary objects", () => {
       fc.assert(
         fc.property(
-          fc.dictionary(fc.string(), fc.anything()),
-          fc.anything(),
-          (obj) => {
+          fc.tuple(fc.dictionary(fc.string(), fc.anything()), fc.anything()),
+          ([dict, obj]) => {
             expect(() => chatRequestSchema.safeParse(obj)).not.toThrow();
           },
         ),

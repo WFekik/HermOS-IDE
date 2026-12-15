@@ -25,9 +25,7 @@ export function proxy(request: NextRequest) {
     "base-uri 'self'",
     "form-action 'self'",
     isProd ? "img-src 'self' data: blob:" : "img-src 'self' data: blob: https:",
-    isProd
-      ? "connect-src 'self' ws: wss:"
-      : "connect-src 'self' ws://localhost:* ws://127.0.0.1:* ws://[::1]:* http://localhost:* http://127.0.0.1:* http://[::1]:*",
+    "connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:* http://127.0.0.1:* http://localhost:* http://[::1]:*",
     "font-src 'self' data:",
     // Inline style attributes (SSR panels, framer-motion) still require
     // 'unsafe-inline' for styles; script-src is the locked-down directive.

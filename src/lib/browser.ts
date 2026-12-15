@@ -215,20 +215,6 @@ export function getSessionLaunchDpr(sessionKey = "default"): number {
   return dprBySession.get(getCleanSessionKey(sessionKey)) ?? 2;
 }
 
-export function getSessionViewport(sessionKey = "default"): {
-  width: number;
-  height: number;
-  deviceScaleFactor: number;
-} {
-  const key = getCleanSessionKey(sessionKey);
-  const vp = viewportBySession.get(key);
-  return {
-    width: vp?.width ?? DEFAULT_VIEWPORT_SIZE.width,
-    height: vp?.height ?? DEFAULT_VIEWPORT_SIZE.height,
-    deviceScaleFactor: vp?.deviceScaleFactor ?? getSessionLaunchDpr(key),
-  };
-}
-
 const lastCursorBySession: Map<string, { x: number; y: number }> =
   browserGlobal.__hermosBrowserLastCursor ??
   (() => {

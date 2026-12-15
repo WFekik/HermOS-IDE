@@ -8,7 +8,7 @@ describe("API Client", () => {
 
   beforeEach(() => {
     mockFetch = vi.fn();
-    globalThis.fetch = mockFetch;
+    globalThis.fetch = mockFetch as unknown as typeof fetch;
   });
 
   afterEach(() => {
@@ -144,9 +144,9 @@ describe("API Client", () => {
         expect.fail("Should have thrown");
       } catch (e) {
         expect(e).toBeInstanceOf(ApiRequestError);
-        expect((e as ApiRequestError).message).toBe("Not found");
-        expect((e as ApiRequestError).code).toBe("NOT_FOUND");
-        expect((e as ApiRequestError).status).toBe(404);
+        expect((e as InstanceType<typeof ApiRequestError>).message).toBe("Not found");
+        expect((e as InstanceType<typeof ApiRequestError>).code).toBe("NOT_FOUND");
+        expect((e as InstanceType<typeof ApiRequestError>).status).toBe(404);
       }
     });
 
@@ -158,7 +158,7 @@ describe("API Client", () => {
         expect.fail("Should have thrown");
       } catch (e) {
         expect(e).toBeInstanceOf(ApiRequestError);
-        expect((e as ApiRequestError).message).toContain("Invalid JSON");
+        expect((e as InstanceType<typeof ApiRequestError>).message).toContain("Invalid JSON");
       }
     });
 

@@ -2305,7 +2305,12 @@ async function runToolImpl(
               ? oldContent.split(parsed.data.find).join(parsed.data.replace)
               : oldContent.replace(parsed.data.find, parsed.data.replace);
           }
-          const diff = capDiffLines(computeDiff(oldContent, newContent));
+          const fullDiff = computeDiff(oldContent, newContent);
+          const diff = capDiffLines(fullDiff);
+          const diffStats = {
+            additions: fullDiff.filter((l) => l.type === "add").length,
+            deletions: fullDiff.filter((l) => l.type === "del").length,
+          };
           const cappedOld = capContent(oldContent);
           const cappedNew = capContent(newContent);
           return {
@@ -2317,6 +2322,7 @@ async function runToolImpl(
               oldContent: cappedOld,
               newContent: cappedNew,
               diff,
+              diffStats,
             },
           };
         } catch (e) {

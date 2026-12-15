@@ -8,6 +8,7 @@ import {
   resolveSchemeId,
   SCHEMES,
 } from "./index";
+import type { ModelReasoningCapabilities, ThinkingLevel } from "./types";
 import { isBehavioralScheme } from "./learn";
 
 describe("normalizeThinkingLevel", () => {
@@ -134,7 +135,7 @@ describe("anthropicBudgetTokens", () => {
     expect(anthropicBudgetTokens("medium", 1_000)).toBeNull();
     expect(anthropicBudgetTokens("medium", undefined)).toBeNull();
     expect(anthropicBudgetTokens("off", 100_000)).toBeNull();
-    expect(anthropicBudgetTokens("auto", 100_000)).toBeNull();
+    expect(anthropicBudgetTokens("auto" as ThinkingLevel, 100_000)).toBeNull();
   });
 });
 

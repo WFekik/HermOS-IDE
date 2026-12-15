@@ -266,7 +266,11 @@ export function withErrorHandler<T extends unknown[]>(
       // flows through this wrapper is covered (auth, providers, mcp, agents, …).
       // Includes runtime check that the server is actually bound to loopback
       // (HOSTNAME) and, where trustworthy, that the remote IP itself is loopback.
-      const blocked = enforceLoopbackRequest(findRequest(args));
+      // Fail closed: if we cannot locate the incoming Request among the handler
+      // args, refuse the request rather than silently bypassing the loopback gate.
+      const req = findRequest(args);
+      if (!req) return apiError("Request unavailable", 403);
+      const blocked = enforceLoopbackRequest(req);
       if (blocked) return blocked;
       return await fn(...args);
     } catch (e) {
@@ -279,43 +283,6 @@ export function withErrorHandler<T extends unknown[]>(
       return apiError("Internal server error", 500, { code: "INTERNAL" });
     }
   };
-}
-
-export interface GuardedRouteOptions<TBody> {
-  schema?: { safeParse: (data: unknown) => { success: true; data: TBody } | { success: false; error: { issues: Array<{ message: string }> } } };
-  rateLimit?: { keyPrefix: string; config: { capacity: number; refillPerSec: number } };
-  requireAuth?: boolean;
-}
-
-/** Composable typed route handler encapsulating auth, rate-limiting, JSON parsing, and validation. */
-export function createGuardedHandler<TBody = unknown>(
-  options: GuardedRouteOptions<TBody>,
-  handler: (ctx: { user: UserDTO; body: TBody; req: Request }) => Promise<Response | NextResponse>,
-): (req: Request) => Promise<Response | NextResponse> {
-  return withErrorHandler(async (req: Request) => {
-    let user: UserDTO | undefined;
-    if (options.requireAuth !== false) {
-      const { requireUser } = await import("@/lib/session");
-      user = await requireUser();
-    }
-    if (options.rateLimit) {
-      const { withRateLimit } = await import("@/lib/rate-limit");
-      const key = user ? `${options.rateLimit.keyPrefix}:${user.id}` : `${options.rateLimit.keyPrefix}:anon`;
-      const limited = await withRateLimit(req as any, key, options.rateLimit.config);
-      if (limited) return limited;
-    }
-    let parsedBody = undefined as unknown as TBody;
-    if (options.schema) {
-      const raw = await parseJson(req);
-      if (!raw) return apiError("Invalid JSON body.", 400);
-      const parsed = options.schema.safeParse(raw);
-      if (!parsed.success) {
-        return apiError(parsed.error.issues[0]?.message || "Validation failed.", 400);
-      }
-      parsedBody = parsed.data;
-    }
-    return handler({ user: user!, body: parsedBody, req });
-  });
 }
 
 export function toMessageDTO(r: {
@@ -596,14 +563,135 @@ export async function audit(
   }
 }
 
-export async function parseJson<T = unknown>(req: Request): Promise<T | null> {
-  let text: string;
+// Upper bound on request bodies parsed by parseJson: prevents a client from
+// buffering an arbitrarily large body into heap before zod schemas run.
+export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
+
+/**
+ * Reads the request body while enforcing the byte cap, so chunked requests
+ * (no `content-length`) cannot bypass it.
+ */
+async function readBodyCapped(req: Request, maxBytes: number): Promise<string | null> {
+  if (!req.body) return "";
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let total = 0;
   try {
-    text = await req.text();
+    const reader = req.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        console.warn(`[api:parseJson] request body too large (>${maxBytes} bytes)`);
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join("");
   } catch (e) {
     console.warn("[api:parseJson] body read failed", e instanceof Error ? e.message : e);
     return null;
   }
+}
+
+/**
+ * Reads a request body as bytes while enforcing a byte cap (for multipart
+ * uploads, where the body must be replayed into `formData()` — reading via
+ * `req.formData()` directly would buffer unbounded input first). Returns
+ * null when the cap is exceeded or the body cannot be read.
+ */
+export async function readRequestBodyBytesCapped(
+  req: Request,
+  maxBytes: number,
+): Promise<ArrayBuffer | null> {
+  if (!req.body) return new ArrayBuffer(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    const reader = req.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const buf = Buffer.concat(chunks);
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+/** Upper bound for provider-response bodies read by API routes (models/title/inline-edit). */
+export const MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Reads a (possibly hostile/slow-drip) response body up to `maxBytes`, then
+ * cancels the reader — avoids buffering unbounded payloads from
+ * user-configured provider endpoints. Returns "" past the cap.
+ */
+export async function readResponseBodyCapped(resp: Response, maxBytes: number): Promise<string> {
+  const len = Number(resp.headers?.get?.("content-length") ?? "0");
+  if (Number.isFinite(len) && len > maxBytes) {
+    await resp.body?.cancel().catch(() => {});
+    return "";
+  }
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    // Bodyless response-like (e.g. mocked fetch results): fall back to the
+    // text/json surface, still length-capped.
+    try {
+      if (typeof resp.text === "function") {
+        const t = await resp.text();
+        return t.length > maxBytes ? t.slice(0, maxBytes) : t;
+      }
+      if (typeof resp.json === "function") {
+        const t = JSON.stringify(await resp.json());
+        return t.length > maxBytes ? t.slice(0, maxBytes) : t;
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    const reader = resp.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+  } catch {
+    return "";
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export async function parseJson<T = unknown>(req: Request): Promise<T | null> {
+  const contentLength = req.headers.get("content-length");
+  if (contentLength) {
+    const len = Number(contentLength);
+    if (!Number.isFinite(len) || len > MAX_REQUEST_BODY_BYTES) {
+      console.warn(`[api:parseJson] request body too large: ${len} bytes`);
+      return null;
+    }
+  }
+  const text = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
   if (!text) return null;
   const parsed = safeJsonParse<T>(text);
   if (parsed === undefined) {

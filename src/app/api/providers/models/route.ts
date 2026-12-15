@@ -7,6 +7,8 @@ import {
   ok,
   apiError,
   audit,
+  readResponseBodyCapped,
+  MAX_PROVIDER_RESPONSE_BYTES,
 } from "@/app/api/_lib/helpers";
 import { encrypt } from "@/lib/encryption";
 import { PROVIDERS, getProvider, isKeylessProvider, isLocalProvider } from "@/lib/ai/providers";
@@ -14,7 +16,7 @@ import { ProviderAuthError, resolveProviderAuth, type ResolvedProviderAuth } fro
 import { db } from "@/lib/db";
 import { z } from "zod";
 import { providerIdSchema, thinkingLevelSchema } from "@/lib/validation";
-import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, shouldPersistFetchedModels, type ModelRate, type ProviderModelConfig } from "@/lib/provider-models";
+import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, resolveModelWindowFields, shouldPersistFetchedModels, type ModelRate, type ProviderModelConfig } from "@/lib/provider-models";
 import { extractCapabilities, extractPricing, extractReasoningCapabilities, resolveLocalContextWindows } from "@/lib/provider-fetch";
 import { normalizeThinkingLevel } from "@/lib/reasoning";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
@@ -177,7 +179,9 @@ async function fetchProviderModels(
             ? { ok: true, models: [] }
             : { ok: false, error: `Provider returned HTTP ${resp.status}.` };
         }
-        const json = (await resp.json()) as { models?: Array<any> };
+        const json = JSON.parse(await readResponseBodyCapped(resp, MAX_PROVIDER_RESPONSE_BYTES)) as {
+          models?: Array<any>;
+        };
         const rawList = json.models ?? [];
         const models: FetchedModel[] = rawList
           .filter((m: any) => {
@@ -218,7 +222,9 @@ async function fetchProviderModels(
             ? { ok: true, models: [] }
             : { ok: false, error: `Provider returned HTTP ${resp.status}.` };
         }
-        const json = (await resp.json()) as { data?: Array<any> };
+        const json = JSON.parse(await readResponseBodyCapped(resp, MAX_PROVIDER_RESPONSE_BYTES)) as {
+          data?: Array<any>;
+        };
         const rawList = json.data || [];
         const activeList = rawList.filter(isDynamicActiveChatModel);
         const ids = activeList
@@ -281,13 +287,17 @@ async function fetchProviderModels(
         // truthful. Any other non-OK is transient — fail instead of
         // returning [] that the caller would persist over stored config.
         if (resp.status === 404) return { ok: true, models: [] };
-        const detail = describeProviderError(resp.status, await resp.text().catch(() => ""), provider);
+        const detail = describeProviderError(
+          resp.status,
+          await readResponseBodyCapped(resp, MAX_PROVIDER_RESPONSE_BYTES),
+          provider,
+        );
         return {
           ok: false,
           error: detail.message || `Provider returned HTTP ${resp.status}.`,
         };
       }
-      const json = (await resp.json()) as {
+      const json = JSON.parse(await readResponseBodyCapped(resp, MAX_PROVIDER_RESPONSE_BYTES)) as {
         data?: Array<any>;
         models?: Array<any>;
       };
@@ -561,22 +571,11 @@ export const PUT = withErrorHandler(async (req: NextRequest) => {
   const existingById = new Map(existing.map((m) => [m.id, m]));
   const config: ProviderModelConfig[] = parsed.data.models.map((m) => {
     const prev = existingById.get(m.id);
-    // Stored cap wins: the UI forwards the catalog value, but a stale/derived
-    // cap must never overwrite what the server already established.
-    const serverCap = prev?.serverContextWindow ?? m.serverContextWindow;
-    let targetCw = m.contextWindow ?? prev?.contextWindow;
-    if (typeof targetCw === "number" && typeof serverCap === "number" && serverCap > 0) {
-      targetCw = Math.min(targetCw, serverCap);
-    }
-    const isUserOverride =
-      m.contextWindow !== undefined && (serverCap === undefined || targetCw !== serverCap);
     return {
       id: m.id,
       enabled: m.enabled !== false,
       thinkingLevel: m.thinkingLevel ?? "default",
-      contextWindow: targetCw ?? serverCap,
-      serverContextWindow: serverCap,
-      contextWindowSource: isUserOverride ? "user" : prev?.contextWindowSource,
+      ...resolveModelWindowFields(prev, m),
       maxOutput: prev?.maxOutput,
       pricing: m.pricing ?? prev?.pricing,
       reasoning: prev?.reasoning,

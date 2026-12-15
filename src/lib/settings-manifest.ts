@@ -11,7 +11,6 @@ import { CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
 
 export const FONT_SIZE_MIN = 12;
 export const FONT_SIZE_MAX = 18;
-export const FONT_SIZE_DEFAULT = 15;
 
 export const fontSizeSchema = z.number().int().min(FONT_SIZE_MIN).max(FONT_SIZE_MAX);
 
@@ -54,11 +53,6 @@ export function sanitizeContextPatch(
   const parsed = contextConfigSchema.partial().safeParse(input);
   if (!parsed.success) return null;
   return parsed.data;
-}
-
-/** True when every present known key is in range (unknown keys stripped). */
-export function isValidContextPatch(input: Partial<ContextConfig>): boolean {
-  return sanitizeContextPatch(input) !== null;
 }
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;

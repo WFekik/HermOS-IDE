@@ -20,14 +20,14 @@ import {
 describe("Microsoft Store submission helper (publish-to-msstore.mjs)", () => {
   describe("validateConfig", () => {
     it("skips gracefully when RELEASE_TAG is not set", () => {
-      const res = validateConfig({});
+      const res = validateConfig({} as any);
       expect(res.valid).toBe(false);
       expect(res.skip).toBe(true);
       expect(res.reason).toContain("RELEASE_TAG is not set");
     });
 
     it("skips gracefully on non-semver tags (e.g. branch or custom build tags)", () => {
-      const res = validateConfig({ RELEASE_TAG: "beta-build-1" });
+      const res = validateConfig({ RELEASE_TAG: "beta-build-1" } as any);
       expect(res.valid).toBe(false);
       expect(res.skip).toBe(true);
       expect(res.reason).toContain("not a semver tag");
@@ -38,7 +38,7 @@ describe("Microsoft Store submission helper (publish-to-msstore.mjs)", () => {
         RELEASE_TAG: "v1.2.0",
         MSSTORE_TENANT_ID: "test-tenant",
         // missing CLIENT_ID, CLIENT_SECRET, PRODUCT_ID
-      };
+      } as any;
       const res = validateConfig(incomplete);
       expect(res.valid).toBe(false);
       expect(res.skip).toBe(true);
@@ -54,7 +54,7 @@ describe("Microsoft Store submission helper (publish-to-msstore.mjs)", () => {
         MSSTORE_CLIENT_ID: "$(MSSTORE_CLIENT_ID)",
         MSSTORE_CLIENT_SECRET: "secret-789",
         MSSTORE_PRODUCT_ID: "9NJXKNSS00WQ",
-      });
+      } as any);
       expect(res.valid).toBe(false);
       expect(res.skip).toBe(true);
       expect(res.reason).toContain("Missing MSSTORE_* credentials");
@@ -69,13 +69,15 @@ describe("Microsoft Store submission helper (publish-to-msstore.mjs)", () => {
         MSSTORE_CLIENT_ID: "client-456",
         MSSTORE_CLIENT_SECRET: "secret-789",
         MSSTORE_PRODUCT_ID: "9NXXXXXXXXXX",
-      };
+      } as any;
       const res = validateConfig(full);
       expect(res.valid).toBe(true);
       expect(res.skip).toBe(false);
-      expect(res.config.tag).toBe("v1.2.0");
-      expect(res.config.productId).toBe("9NXXXXXXXXXX");
-      expect(res.config.tenantId).toBe("tenant-123");
+      expect(res.config).toBeTruthy();
+      const cfg = res.config!;
+      expect(cfg.tag).toBe("v1.2.0");
+      expect(cfg.productId).toBe("9NXXXXXXXXXX");
+      expect(cfg.tenantId).toBe("tenant-123");
     });
   });
 

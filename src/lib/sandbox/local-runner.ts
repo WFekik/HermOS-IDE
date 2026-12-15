@@ -52,6 +52,14 @@ function killProcess(pid?: number, child?: ReturnType<typeof spawn>): void {
       return;
     }
   }
+  // POSIX: kill the entire process group (grandchildren included).
+  // `detached: true` at spawn makes this child a process group leader,
+  // so -pid addresses the whole group, not just the wrapper shell.
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    /* process group may already be dead; fall through to direct-child kill */
+  }
   fallbackKill();
 }
 
@@ -135,6 +143,10 @@ export class LocalSandboxRunner implements ISandboxRunner {
               env: spawnEnv as NodeJS.ProcessEnv,
               shell: "/bin/sh",
               windowsHide: true,
+              // detached: true makes the child a process group leader on POSIX
+              // so we can kill the whole process tree (grandchildren included)
+              // via process.kill(-pid, ...) instead of only the direct child.
+              detached: true,
             });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);

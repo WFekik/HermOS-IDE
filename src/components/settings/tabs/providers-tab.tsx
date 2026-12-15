@@ -415,6 +415,10 @@ function ProviderActions({
       } else {
         toast.error(t("provider_test_failed", { error: r.error ?? t("unknown_error") }));
       }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : t("unknown_error");
+      setTestResult({ ok: false, error: msg });
+      toast.error(t("provider_test_failed", { error: msg }));
     } finally {
       setTesting(false);
     }

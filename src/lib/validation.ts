@@ -337,10 +337,6 @@ export const idParamSchema = z.object({
   id: z.string().trim().min(1).max(64),
 });
 
-export const providerParamSchema = z.object({
-  provider: providerIdSchema,
-});
-
 export const createPresetSchema = z.object({
   name: SAFE_STRING(120),
   description: z.string().trim().max(2000).optional(),

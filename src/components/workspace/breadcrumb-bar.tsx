@@ -45,7 +45,7 @@ export interface BreadcrumbBarProps {
   className?: string;
 }
 
-export function BreadcrumbBar({ path, onSegmentClick, inline = false, className }: BreadcrumbBarProps) {
+export const BreadcrumbBar = React.memo(function BreadcrumbBar({ path, onSegmentClick, inline = false, className }: BreadcrumbBarProps) {
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
   const copyTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -179,4 +179,4 @@ export function BreadcrumbBar({ path, onSegmentClick, inline = false, className 
       </div>
     </div>
   );
-}
+});

@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
+import { withRateLimit } from "@/lib/rate-limit";
 import { listProviders } from "@/lib/ai/providers";
 import { db } from "@/lib/db";
 import { withErrorHandler, ok } from "@/app/api/_lib/helpers";
@@ -11,8 +12,10 @@ import type { ProviderId, ModelInfo } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-export const GET = withErrorHandler(async () => {
+export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
+  const limited = await withRateLimit(req, `providers:${user.id}`, { capacity: 60, refillPerSec: 1 });
+  if (limited) return limited;
   const keys = await db.providerKey.findMany({
     where: { userId: user.id, isActive: true },
   });

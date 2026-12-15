@@ -249,7 +249,7 @@ describe("getSandboxRunner factory", () => {
     delete process.env.SANDBOX_SERVICE_URL;
     delete process.env.HERMOS_DESKTOP;
     delete process.env.HERMOS_CLOUD_BUILD;
-    process.env.NODE_ENV = "production";
+    (process.env as Record<string, string>).NODE_ENV = "production";
     const runner = getSandboxRunner();
     expect(runner.mode).toBe("local");
   });

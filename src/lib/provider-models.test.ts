@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, shouldPersistFetchedModels, type ProviderModelConfig } from "./provider-models";
+import type { RegistryReasoningInfo } from "@/lib/reasoning/registry-caps";
 
 describe("shouldPersistFetchedModels (never wipe stored config on empty fetch)", () => {
   it("persists when the fetch listed models", () => {
@@ -209,7 +210,9 @@ describe("mergeReasoningCapability", () => {
     // Entries resolved purely for context/max-output carry no reasoning
     // facts and must not disturb persisted caps.
     const prev = { interleavedField: "reasoning_content" as const };
-    expect(mergeReasoningCapability(undefined, prev, { contextWindow: 262144 })).toEqual(prev);
+    expect(
+      mergeReasoningCapability(undefined, prev, { contextWindow: 262144 } as RegistryReasoningInfo),
+    ).toEqual(prev);
   });
 });
 

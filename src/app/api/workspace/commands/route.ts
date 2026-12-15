@@ -2,7 +2,6 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import {
   apiError,
-  enforceLoopbackRequest,
   ok,
   parseJson,
   unauthorized,
@@ -101,8 +100,6 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
  * body { action: "stop" | "stop_all" | "clear_recent", commandId?, conversationId? }
  */
 export const POST = withErrorHandler(async (req: NextRequest) => {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
 
   let user;
   try {

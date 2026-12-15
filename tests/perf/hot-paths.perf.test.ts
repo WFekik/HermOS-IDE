@@ -249,7 +249,7 @@ describe("perf: render pipeline (message-renderer)", () => {
   });
 
   it("groupSegmentItems on 600 mixed segments", () => {
-    const segs = [];
+    const segs: any[] = [];
     const byId = new Map<string, LiveToolCall>();
     for (let i = 0; i < 600; i++) {
       const mod = i % 6;
@@ -269,7 +269,7 @@ describe("perf: render pipeline (message-renderer)", () => {
   });
 
   it("mergeSegments on 400 raw segments with 100 live tool calls", () => {
-    const raw = [];
+    const raw: any[] = [];
     const byId = new Map<string, LiveToolCall>();
     for (let i = 0; i < 400; i++) {
       if (i % 4 === 0) {
@@ -342,7 +342,7 @@ describe("perf: store streaming pipeline (appendSegment* flush)", () => {
     const streamingId = makeConversation(200, convId);
     const ms = measureBest(() => {
       for (let i = 0; i < 600; i++) {
-        useAppStore.getState().appendSegmentText(streamingId, "delta-" + i + " ", convId);
+        useAppStore.getState().flushStreamingBatch({ text: [{ id: streamingId, text: "delta-" + i + " ", convId }] });
         useAppStore.getState().appendToolCallArgs("perf-tool", JSON.stringify({ i }), convId);
         useAppStore.getState().appendCommandOutput("perf-tool", "line\n", true, convId);
       }
@@ -360,7 +360,9 @@ describe("perf: store streaming pipeline (appendSegment* flush)", () => {
       const streamingId = makeConversation(size, convId);
       const t0 = performance.now();
       for (let i = 0; i < 600; i++) {
-        useAppStore.getState().appendSegmentText(streamingId, `delta-${nonce}-${i} `, convId);
+        useAppStore.getState().flushStreamingBatch({
+          text: [{ id: streamingId, text: `delta-${nonce}-${i} `, convId }],
+        });
         useAppStore.getState().appendToolCallArgs(`tool-${nonce}`, JSON.stringify({ i }), convId);
         useAppStore.getState().appendCommandOutput(`tool-${nonce}`, "line\n", true, convId);
       }

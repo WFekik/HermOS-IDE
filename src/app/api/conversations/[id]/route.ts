@@ -5,6 +5,7 @@ import { withRateLimit } from "@/lib/rate-limit";
 import { db } from "@/lib/db";
 import { clearConversationCache } from "@/lib/ai/executor";
 import { clearConversationDelivery } from "@/lib/ai/subagent-delivery";
+import { releaseCompletionClaimsForConversation } from "@/lib/ai/command-delivery";
 import { clearConversationSubagents } from "@/lib/ai/subagent-session";
 import { abortAgentStream } from "@/lib/agent-abort";
 import { cancelPendingForConversation } from "@/lib/permissions-prompt";
@@ -29,6 +30,11 @@ export const dynamic = "force-dynamic";
 export const GET = withErrorHandler(
   async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
     const user = await requireUser();
+    const limited = await withRateLimit(req, `conv-get:${user.id}`, {
+      capacity: 60,
+      refillPerSec: 1,
+    });
+    if (limited) return limited;
     const { id } = await params;
     const url = new URL(req.url);
     const takeParam = Number(url.searchParams.get("take") ?? "");
@@ -131,6 +137,7 @@ export const DELETE = withErrorHandler(
     clearConversationCache(id);
     invalidateResolvedWsCache(user.id, id);
     clearConversationDelivery(user.id, id);
+    releaseCompletionClaimsForConversation(user.id, id);
     await deleteConversationCheckpoints(user.id, id);
     // Unlink uploaded files (realpath-containment-checked inside uploads root).
     deleteAttachmentFiles(attachments.map((a) => a.path));

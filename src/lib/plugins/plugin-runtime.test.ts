@@ -173,7 +173,7 @@ describe("plugins/plugin-runtime", () => {
         command: "node",
         args: ["run.js"],
         inputSchema: {},
-      },
+      } as unknown as Parameters<typeof executePluginTool>[0],
       { target: "src" },
       { config: { PLUGIN_TOKEN: "tok_123", NODE_OPTIONS: "bad" } },
     );

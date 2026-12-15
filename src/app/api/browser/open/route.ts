@@ -10,7 +10,7 @@ import {
   audit,
 } from "@/app/api/_lib/helpers";
 import { browserOpen } from "@/lib/browser";
-import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
+import { resolveRequestBrowserKey, BROWSER_RATE } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -18,8 +18,6 @@ export const dynamic = "force-dynamic";
 // Sustained 8 req/s with a 40 burst — must comfortably cover the panel's
 // live-polling fallback plus user interactions, or the bucket starves and
 // the "realtime" view stalls with 429s exactly while the agent works.
-const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
-
 const openSchema = z.object({
   url: z.string().trim().min(1).max(2000),
   ignoreHttpsErrors: z.boolean().optional(),

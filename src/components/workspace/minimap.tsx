@@ -26,19 +26,14 @@ import { useTranslation } from "@/hooks/use-translation";
  *  - onScrollTo: called with a 1-based line number when the user clicks.
  *  - activeLine: 1-based line number of the current cursor / highlight
  *                (or null when none).
- *  - viewport:   { startLine, endLine } describing the currently-visible
- *                range (1-based, inclusive). Used to draw the viewport
- *                rectangle. Optional — when omitted, no rect is drawn.
+ *  - viewportRef: ref attached to the viewport rectangle, mutated directly
+ *                by the parent per scroll frame. Optional — when omitted,
+ *                no rect is drawn.
  *  - className:  optional extra classes for the root element.
  *
  * The component is designed to fill its parent (absolute right edge of the
  * editor body). The parent must be `position: relative`.
  * -------------------------------------------------------------------------- */
-
-export interface MinimapViewport {
-  startLine: number;
-  endLine: number;
-}
 
 export interface MinimapProps {
   content: string;
@@ -46,7 +41,9 @@ export interface MinimapProps {
   lines?: string[];
   onScrollTo: (line: number) => void;
   activeLine?: number | null;
-  viewport?: MinimapViewport | null;
+  /** Ref attached to the viewport rectangle; the parent mutates its
+   * top/height directly per scroll frame (no React state churn). */
+  viewportRef?: React.RefObject<HTMLDivElement | null>;
   /** 0-based document line offset when `content` is a ranged slice. */
   lineOffset?: number;
   className?: string;
@@ -176,7 +173,7 @@ export const Minimap = React.memo(function Minimap({
   lines: linesProp,
   onScrollTo,
   activeLine,
-  viewport,
+  viewportRef,
   lineOffset = 0,
   className,
 }: MinimapProps) {
@@ -190,6 +187,7 @@ export const Minimap = React.memo(function Minimap({
   const rootRef = React.useRef<HTMLDivElement | null>(null);
   const trackRef = React.useRef<HTMLDivElement | null>(null);
   const draggingRef = React.useRef(false);
+  const trackRectRef = React.useRef<DOMRect | null>(null);
   const handledPointerDownRef = React.useRef(false);
   const [maxBars, setMaxBars] = React.useState(DEFAULT_MAX_BARS);
 
@@ -222,7 +220,7 @@ export const Minimap = React.memo(function Minimap({
     (clientY: number) => {
       const target = trackRef.current ?? rootRef.current;
       if (!target || lineCount === 0) return;
-      const rect = target.getBoundingClientRect();
+      const rect = trackRectRef.current ?? target.getBoundingClientRect();
       if (rect.height <= 0) return;
       const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
       const localLine = Math.max(1, Math.min(lineCount, Math.round(ratio * (lineCount - 1)) + 1));
@@ -248,6 +246,8 @@ export const Minimap = React.memo(function Minimap({
       draggingRef.current = true;
       handledPointerDownRef.current = true;
       e.currentTarget.setPointerCapture?.(e.pointerId);
+      const trackEl = trackRef.current ?? rootRef.current;
+      if (trackEl) trackRectRef.current = trackEl.getBoundingClientRect();
       scrollToClientY(e.clientY);
     },
     [lineCount, scrollToClientY],
@@ -263,20 +263,9 @@ export const Minimap = React.memo(function Minimap({
 
   const handlePointerEnd = React.useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     draggingRef.current = false;
+    trackRectRef.current = null;
     e.currentTarget.releasePointerCapture?.(e.pointerId);
   }, []);
-
-  const viewportStyle = React.useMemo<React.CSSProperties | null>(() => {
-    if (!viewport || lineCount === 0) return null;
-    const localStart = Math.max(1, Math.min(lineCount, viewport.startLine - lineOffset));
-    const localEnd = Math.max(localStart, Math.min(lineCount, viewport.endLine - lineOffset));
-    const topPct = ((localStart - 1) / lineCount) * 100;
-    const heightPct = ((localEnd - localStart + 1) / lineCount) * 100;
-    return {
-      top: `${topPct}%`,
-      height: `max(${heightPct}%, 6px)`,
-    };
-  }, [viewport, lineCount, lineOffset]);
 
   const minDocLine = lineOffset + 1;
   const maxDocLine = lineOffset + Math.max(1, lineCount);
@@ -330,11 +319,11 @@ export const Minimap = React.memo(function Minimap({
       >
         <MinimapBars bars={bars} activeBarIdx={activeBarIdx} />
 
-        {viewportStyle && (
+        {viewportRef && (
           <div
+            ref={viewportRef}
             aria-hidden
             className="pointer-events-none absolute inset-x-0 rounded-sm border border-brand/30 bg-brand/10"
-            style={viewportStyle}
           />
         )}
       </div>

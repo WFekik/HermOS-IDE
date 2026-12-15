@@ -5,7 +5,8 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
-import { withErrorHandler, parseJson, ok, apiError } from "@/app/api/_lib/helpers";
+import { withErrorHandler, parseJson, readResponseBodyCapped, ok, apiError } from "@/app/api/_lib/helpers";
+import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -30,7 +31,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   const t0 = Date.now();
 
   try {
-    const resp = await fetch("https://text.pollinations.ai/openai/chat/completions", {
+    const resp = await fetchWithSsrf("https://text.pollinations.ai/openai/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -44,11 +45,16 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
       }),
     });
     result.status = resp.status;
+    // Size cap on the diagnostic response body so a large/malicious payload
+    // cannot exhaust the local process memory.
+    const DIAGNOSE_MAX_BODY_BYTES = 256 * 1024;
     if (!resp.ok) {
-      const text = await resp.text().catch(() => "");
+      const text = await readResponseBodyCapped(resp, DIAGNOSE_MAX_BODY_BYTES).catch(() => "");
       result.error = `HTTP ${resp.status}: ${text.slice(0, 500)}`;
     } else {
-      const data = await resp.json();
+      const data = await readResponseBodyCapped(resp, DIAGNOSE_MAX_BODY_BYTES)
+        .then((t) => JSON.parse(t || "{}"))
+        .catch(() => ({}));
       result.content = (data?.choices?.[0]?.message?.content ?? "").slice(0, 1000);
     }
   } catch (e) {

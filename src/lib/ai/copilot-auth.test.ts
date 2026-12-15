@@ -10,7 +10,7 @@ vi.mock("@/lib/ai/ssrf-fetch", () => ({
 }));
 
 vi.mock("@/lib/ssrf", () => ({
-  assertUrlAllowed: (...args: unknown[]) => mocks.assertUrlAllowed(...args),
+  assertUrlAllowed: () => mocks.assertUrlAllowed(),
 }));
 
 import {

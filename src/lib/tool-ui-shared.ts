@@ -80,16 +80,35 @@ export function computeDiffStats(
   args: Record<string, unknown> | undefined,
 ): { add: number; del: number } | null {
   if (result && typeof result === "object") {
-    const r = result as { oldContent?: string; newContent?: string; created?: boolean; diff?: { additions?: number; deletions?: number } };
+    const r = result as {
+      oldContent?: string;
+      newContent?: string;
+      created?: boolean;
+      diff?: unknown;
+      diffStats?: { additions?: number; deletions?: number };
+    };
+    // Server-computed uncapped counts win: capped old/new strings can be
+    // identical past the cap even for a real change.
+    if (typeof r.diffStats?.additions === "number" && typeof r.diffStats.deletions === "number") {
+      return { add: r.diffStats.additions, del: r.diffStats.deletions };
+    }
+    if (Array.isArray(r.diff)) {
+      let add = 0;
+      let del = 0;
+      for (const line of r.diff) {
+        if (!line || typeof line !== "object") continue;
+        const t = (line as { type?: unknown }).type;
+        if (t === "add") add++;
+        else if (t === "del") del++;
+      }
+      if (add > 0 || del > 0) return { add, del };
+    }
     if (typeof r.oldContent === "string" && typeof r.newContent === "string") {
       if (r.oldContent === r.newContent) return { add: 0, del: 0 };
       return countDiffLines(r.oldContent, r.newContent);
     }
     if (r.created && typeof r.newContent === "string") {
       return { add: r.newContent.split("\n").length, del: 0 };
-    }
-    if (r.diff && typeof r.diff.additions === "number" && typeof r.diff.deletions === "number") {
-      return { add: r.diff.additions, del: r.diff.deletions };
     }
   }
   if (args && typeof args === "object") {

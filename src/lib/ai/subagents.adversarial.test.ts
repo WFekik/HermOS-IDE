@@ -142,6 +142,7 @@ describe("Subagent Orchestration — M3 Adversarial Tests", () => {
       expect(results).toHaveLength(1);
       expect(results[0].status).toBe("failed");
       expect(results[0].error).toBe("Timeout or aborted");
+      expect(getSession(userId, s.id)?.status).toBe("cancelled");
     });
 
     it("aborts when AbortSignal is triggered", async () => {

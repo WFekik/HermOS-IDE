@@ -140,7 +140,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const uid = `u-cmp-${Date.now()}`;
     const convId = `conv-cmp-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "CompactUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "CompactUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Compact Stream", mode: "chat", provider: "ollama", model: "qwen3:8b" },
@@ -194,7 +194,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const events: ChatStreamEvent[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "CompactUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "CompactUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "/compact",
@@ -231,6 +231,212 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     }
   });
 
+  it("renders native tool calls into the /compact transcript with the canonical result path", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-tc-${Date.now()}`;
+    const convId = `conv-tc-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com` as any, name: "TcUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Tc Stream", mode: "chat", provider: "ollama", model: "qwen3:8b" },
+    });
+    const baseTs = Date.now() - 10_000;
+    for (let i = 0; i < 6; i++) {
+      await db.message.create({
+        data: {
+          conversationId: convId,
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `Turn ${i} substantive message details ${"word ".repeat(30)}`,
+          createdAt: new Date(baseTs + i * 100),
+          ...(i === 2
+            ? {
+                toolCalls: JSON.stringify([
+                  {
+                    id: "tc-artifact",
+                    name: "create_artifact",
+                    args: { path: "plan.md", content: "SECRET CONTENT SHOULD NOT LEAK" },
+                    status: "done",
+                    result: { path: "/data/artifacts/u1/conv/plan.md", isArtifact: true },
+                  },
+                ]),
+              }
+            : {}),
+        },
+      });
+    }
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-tc",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:8b", enabled: true, serverContextWindow: 16384 }]),
+        isActive: true,
+      } as never,
+    });
+
+    let capturedBody = "";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/chat")) {
+        capturedBody = typeof init?.body === "string" ? init.body : "";
+        const lines = [
+          JSON.stringify({ message: { role: "assistant", content: "Summary part. " }, done: false }) + "\n",
+          JSON.stringify({ message: { role: "assistant", content: "More summary." }, done: true }) + "\n",
+        ];
+        const stream = new ReadableStream({
+          start(controller) {
+            for (const l of lines) controller.enqueue(new TextEncoder().encode(l));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "TcUser", role: "user" } as any,
+        req: {
+          conversationId: convId,
+          message: "/compact",
+          provider: "ollama",
+          model: "qwen3:8b",
+          mode: "chat",
+        },
+        emit: () => {},
+      });
+
+      // The summarizer transcript must carry the tool call with the canonical
+      // absolute result path (not the model-supplied relative args.path)…
+      expect(capturedBody).toContain("create_artifact");
+      expect(capturedBody).toContain("/data/artifacts/u1/conv/plan.md");
+      // …and content-sized args must be dropped, not leaked into the summary.
+      expect(capturedBody).not.toContain("SECRET CONTENT SHOULD NOT LEAK");
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("persists the user row for slash commands so the optimistic bubble survives the end-of-stream refresh", async () => {
+    const { db } = await import("@/lib/db");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-cmd-${Date.now()}`;
+    const convId = `conv-cmd-${Date.now()}`;
+    const userMsgId = `msg-cmd-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com` as any, name: "CmdUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Cmd Stream", mode: "chat", provider: "ollama", model: "qwen3:8b" },
+    });
+
+    const events: ChatStreamEvent[] = [];
+    await executeChat({
+      user: { id: uid, email: `${uid}@example.com`, name: "CmdUser", role: "user" } as any,
+      req: {
+        conversationId: convId,
+        message: "/help",
+        messageId: userMsgId,
+        provider: "ollama",
+        model: "qwen3:8b",
+        mode: "chat",
+      },
+      emit: (e) => events.push(e),
+    });
+
+    const rows = await db.message.findMany({ where: { conversationId: convId }, orderBy: { createdAt: "asc" } });
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ id: userMsgId, role: "user", content: "/help" });
+    expect(rows[1].role).toBe("assistant");
+    expect(rows[1].content).toContain("/clear");
+    expect(events.some((e) => e.type === "done")).toBe(true);
+  });
+
+  it("emits throttled estimated usage during a long generation so the context meter moves live", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-live-${Date.now()}`;
+    const convId = `conv-live-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com` as any, name: "LiveUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Live Stream", mode: "chat", provider: "ollama", model: "qwen3:8b" },
+    });
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-live",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:8b", enabled: true, serverContextWindow: 16384 }]),
+        isActive: true,
+      } as never,
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/chat")) {
+        const stream = new ReadableStream({
+          start(controller) {
+            const line = (content: string, done: boolean) =>
+              controller.enqueue(new TextEncoder().encode(JSON.stringify({ message: { role: "assistant", content }, done }) + "\n"));
+            line("word ".repeat(20), false);
+            setTimeout(() => line("word ".repeat(20), false), 300);
+            setTimeout(() => {
+              line(" final", true);
+              controller.close();
+            }, 600);
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+      }
+      return new Response("unexpected", { status: 404 });
+    });
+
+    const events: ChatStreamEvent[] = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "LiveUser", role: "user" } as any,
+        req: { conversationId: convId, message: "hello", provider: "ollama", model: "qwen3:8b", mode: "chat" },
+        emit: (e) => events.push(e),
+      });
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+
+    const usages = events.filter((e): e is Extract<ChatStreamEvent, { type: "usage" }> => e.type === "usage");
+    // Pre-stream estimate plus at least one live intra-generation estimate.
+    expect(usages.length).toBeGreaterThanOrEqual(2);
+    const live = usages.filter((u) => u.estimated === true);
+    expect(live.length).toBeGreaterThanOrEqual(2);
+    // Mid-generation estimates grow past the pre-stream reading…
+    expect(Math.max(...live.map((u) => u.promptTokens))).toBeGreaterThan(live[0]!.promptTokens);
+    // …and the settled final reading is the estimate itself, never 0.
+    expect(live[live.length - 1]!.promptTokens).toBeGreaterThan(0);
+  });
+
   it("does not block local ollama execution on refreshProviderModels and passes runtime num_ctx to /api/chat", async () => {
     const { db } = await import("@/lib/db");
     const providerAuth = await import("@/lib/ai/provider-auth");
@@ -245,7 +451,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const uid = `u-loc-${Date.now()}`;
     const convId = `conv-loc-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "LocalUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "LocalUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Local NumCtx", mode: "chat" },
@@ -289,7 +495,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const events: ChatStreamEvent[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LocalUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "LocalUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "hello local",
@@ -328,7 +534,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const convId = `conv-q-${Date.now()}`;
     const queuedId = `msg-q-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "QueueUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "QueueUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Queued Turn", mode: "chat" },
@@ -382,7 +588,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const events: ChatStreamEvent[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "QueueUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "QueueUser", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "hello local",
@@ -400,7 +606,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
       // The queued text must actually be in the model call body — consumption
       // is defined by inclusion in truncatedHistory, not just cache presence.
       expect(seenBodies.some((b) => b.includes("queued follow-up question"))).toBe(true);
-      const done = events.find((e): e is Extract<ChatStreamEvent, { type: "done" }> => e.type === "done" && e.final);
+      const done = events.find((e): e is Extract<ChatStreamEvent, { type: "done" }> => e.type === "done" && !!e.final);
       expect(done?.queuedAnsweredIds).toContain(queuedId);
     } finally {
       fetchSpy.mockRestore();
@@ -422,7 +628,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const uid = `u-len-${Date.now()}`;
     const convId = `conv-len-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "LenUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "LenUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Length Continuation", mode: "chat" },
@@ -471,7 +677,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
 
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "LenUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "LenUser", role: "user" } as any,
         req: { conversationId: convId, message: "write a long thing", provider: "ollama", model: "qwen3:14b", mode: "chat" },
         emit: () => {},
       });
@@ -506,7 +712,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const uid = `u-held-${Date.now()}`;
     const convId = `conv-held-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "HeldUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "HeldUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Held Swap", mode: "chat", provider: "ollama", model: "qwen3:8b" },
@@ -534,8 +740,8 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     }
 
     // Compute the exact plan the manual handler will compute, then seed held.
-    // (The "/compact" command itself is not persisted as a user row, so the
-    // handler window is exactly the seeded history.)
+    // (The handler persists the "/compact" user row but excludes it from the
+    // window, so the handler window is exactly the seeded history.)
     const seeded = await db.message.findMany({ where: { conversationId: convId }, orderBy: { createdAt: "asc" } });
     const window = applyCompactionWindow(seeded as never);
     const estimate = (m: (typeof window)[number]): number =>
@@ -599,7 +805,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const events: ChatStreamEvent[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "HeldUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "HeldUser", role: "user" } as any,
         req: { conversationId: convId, message: "/compact", provider: "ollama", model: "qwen3:8b", mode: "chat" },
         emit: (e) => events.push(e),
       });
@@ -625,7 +831,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const uid = `u-retry-${Date.now()}`;
     const convId = `conv-retry-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "RetryUser", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "RetryUser", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Retry Summary", mode: "chat", provider: "ollama", model: "qwen3:8b" },
@@ -680,7 +886,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const events: ChatStreamEvent[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "RetryUser", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "RetryUser", role: "user" } as any,
         req: { conversationId: convId, message: "/compact", provider: "ollama", model: "qwen3:8b", mode: "chat" },
         emit: (e) => events.push(e),
       }, );
@@ -711,7 +917,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const uid = `u-auto-${Date.now()}`;
     const convId = `conv-auto-${Date.now()}`;
     await db.user.create({
-      data: { id: uid, email: `${uid}@example.com`, name: "AutoCompact", role: "user" },
+      data: { id: uid, email: `${uid}@example.com` as any, name: "AutoCompact", role: "user" },
     });
     await db.conversation.create({
       data: { id: convId, userId: uid, title: "Auto Compact", mode: "chat" },
@@ -768,7 +974,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     const events: ChatStreamEvent[] = [];
     try {
       await executeChat({
-        user: { id: uid, email: `${uid}@example.com`, name: "AutoCompact", role: "user" },
+        user: { id: uid, email: `${uid}@example.com`, name: "AutoCompact", role: "user" } as any,
         req: {
           conversationId: convId,
           message: "continue working",

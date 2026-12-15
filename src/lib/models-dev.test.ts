@@ -7,6 +7,7 @@ import {
   lookupModelInRegistry,
   reasoningCapsFromRegistryEntry,
   resetRegistryCache,
+  type RegistryReasoningInfo,
 } from "./models-dev";
 
 beforeEach(() => {
@@ -48,7 +49,7 @@ describe("normalizeModelId", () => {
 describe("reasoningCapsFromRegistryEntry", () => {
   it("returns undefined for absent entries", () => {
     expect(reasoningCapsFromRegistryEntry(undefined)).toBeUndefined();
-    expect(reasoningCapsFromRegistryEntry({ contextWindow: 128000 })).toBeUndefined();
+    expect(reasoningCapsFromRegistryEntry({ contextWindow: 128000 } as RegistryReasoningInfo)).toBeUndefined();
     // Bare `reasoning: true` carries no narrowing facts → unknown → the
     // provider scheme stays intact.
     expect(reasoningCapsFromRegistryEntry({ reasoning: true })).toBeUndefined();

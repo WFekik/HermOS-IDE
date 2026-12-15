@@ -34,6 +34,29 @@ export interface ProviderModelConfig {
   reasoning?: ModelReasoningCapabilities;
 }
 
+/**
+ * Resolves the persisted context-window triple for a model-config save. The
+ * stored server cap is authoritative: a client-supplied window may refine
+ * the effective value but never shrink or invent the provider maximum.
+ */
+export function resolveModelWindowFields(
+  prev: Pick<ProviderModelConfig, "contextWindow" | "serverContextWindow" | "contextWindowSource"> | undefined,
+  incoming: Pick<ProviderModelConfig, "contextWindow" | "serverContextWindow">,
+): Pick<ProviderModelConfig, "contextWindow" | "serverContextWindow" | "contextWindowSource"> {
+  const serverCap = prev?.serverContextWindow ?? incoming.serverContextWindow;
+  let targetCw = incoming.contextWindow ?? prev?.contextWindow;
+  if (typeof targetCw === "number" && typeof serverCap === "number" && serverCap > 0) {
+    targetCw = Math.min(targetCw, serverCap);
+  }
+  const isUserOverride =
+    incoming.contextWindow !== undefined && (serverCap === undefined || targetCw !== serverCap);
+  return {
+    contextWindow: targetCw ?? serverCap,
+    serverContextWindow: serverCap,
+    contextWindowSource: isUserOverride ? "user" : prev?.contextWindowSource,
+  };
+}
+
 /** Parses `ProviderKey.models` JSON into configured model array, normalizing legacy thinking levels. */
 export function parseModelsColumn(raw: string | null | undefined): ProviderModelConfig[] {
   if (!raw) return [];

@@ -16,13 +16,6 @@ export function isWindowsPlatform(): boolean {
   return /Win/.test(platform) || /Windows/.test(ua);
 }
 
-export function isLinuxPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const platform = (navigator as unknown as { platform?: string }).platform ?? "";
-  const ua = navigator.userAgent ?? "";
-  return /Linux/.test(platform) || /X11/.test(ua);
-}
-
 export type PlatformShell = "bash" | "pwsh" | "cmd" | "zsh";
 
 export interface ShellOption {

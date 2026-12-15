@@ -7,6 +7,7 @@ import { db } from "@/lib/db";
 import { ARTIFACTS_DIR } from "@/lib/paths";
 import { isSubpathOrEqual } from "@/lib/workspace";
 import { withErrorHandler, notFound, ok } from "@/app/api/_lib/helpers";
+import { withRateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -23,8 +24,13 @@ export interface ArtifactItemDTO {
 const ARTIFACT_FILENAMES = new Set(["implementation_plan.md", "walkthrough.md", "task.md"]);
 
 export const GET = withErrorHandler(
-  async (_req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
+  async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
     const user = await requireUser();
+    const limited = await withRateLimit(req, `conv-artifacts:${user.id}`, {
+      capacity: 60,
+      refillPerSec: 1,
+    });
+    if (limited) return limited;
     const { id } = await params;
 
     const conv = await db.conversation.findUnique({
@@ -49,7 +55,7 @@ export const GET = withErrorHandler(
             seenNames.add(entry.name.toLowerCase());
             artifacts.push({
               name: entry.name,
-              path: fullPath,
+              path: entry.name,
               size: st.size,
               updatedAt: st.mtime.toISOString(),
               conversationId: id,
@@ -111,7 +117,7 @@ export const GET = withErrorHandler(
                 }
                 artifacts.push({
                   name: base,
-                  path: p,
+                  path: base,
                   size,
                   updatedAt: updatedAt.toISOString(),
                   conversationId: id,

@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
-import { apiError, ok, withErrorHandler } from "@/app/api/_lib/helpers";
+import { apiError, ok, parseJson, withErrorHandler } from "@/app/api/_lib/helpers";
 import { CopilotAuthError, startCopilotDeviceFlow } from "@/lib/ai/copilot-auth";
 
 export const dynamic = "force-dynamic";
@@ -22,15 +22,7 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   });
   if (limited) return limited;
 
-  const rawBody = await req.text();
-  let parsedBody: unknown = undefined;
-  if (rawBody.trim()) {
-    try {
-      parsedBody = JSON.parse(rawBody);
-    } catch {
-      return apiError("Invalid JSON body.", 400);
-    }
-  }
+  const parsedBody = (await parseJson(req)) ?? undefined;
 
   const parsed = deviceRequestSchema.safeParse(parsedBody);
   if (!parsed.success) {

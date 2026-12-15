@@ -6,7 +6,7 @@ import { ChatView } from "./chat-view";
 import { isInternalAgentMessage, isInternalBackgroundCommandMessage } from "@/lib/ai/internal-messages";
 import { useAppStore } from "@/stores/app-store";
 
-const subStreamSpy = vi.fn(() => () => {});
+const subStreamSpy = vi.fn((..._args: unknown[]) => () => {});
 const scrollToOffsetSpy = vi.fn();
 
 vi.mock("@/lib/subagent-stream-client", () => ({

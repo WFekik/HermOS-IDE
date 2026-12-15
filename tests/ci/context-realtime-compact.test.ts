@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   computeContextBudget,
+  estimateMessageTokens,
   fitCompactionPrompt,
-  planCompaction,
+  planCompactionCut,
   runStreamingCompaction,
   shouldTriggerCompaction,
 } from "@/lib/ai/context";
@@ -68,21 +69,21 @@ describe("Realtime streaming compaction & reserve-budget contracts", () => {
     });
     expect(decision.shouldCompact).toBe(true);
 
-    const plan = planCompaction({
-      messages: [
+    const plan = planCompactionCut(
+      [
         { role: "user", content: "Anchor" },
         { role: "assistant", content: "work 1" },
         { role: "tool", content: "x".repeat(4000) },
         { role: "user", content: "recent 1" },
         { role: "assistant", content: "recent 2" },
       ],
-      contextWindow: 8192,
-      systemTokens: 600,
-    });
-    expect(plan).not.toBeNull();
+      budget!.preserveRecentTokens,
+      { tailTurns: 2, estimate: (m) => estimateMessageTokens(m) },
+    );
+    expect(plan.droppedMsgs.length).toBeGreaterThanOrEqual(2);
 
     const fitted = fitCompactionPrompt({
-      messages: plan!.droppedMessages,
+      messages: plan.droppedMsgs,
       maxPromptTokens: budget!.usableInputBudget,
     });
     expect(fitted.estimatedTokens).toBeLessThanOrEqual(budget!.usableInputBudget);
@@ -91,7 +92,7 @@ describe("Realtime streaming compaction & reserve-budget contracts", () => {
     const chunks: string[] = [];
     const result = await runStreamingCompaction({
       via: "auto",
-      messages: plan!.droppedMessages,
+      messages: plan.droppedMsgs,
       maxPromptTokens: budget!.usableInputBudget,
       callbacks: {
         onStart: (e) => phases.push(`start:${e.phase}`),

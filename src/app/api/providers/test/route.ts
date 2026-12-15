@@ -5,7 +5,7 @@ import { testProvider } from "@/lib/ai/executor";
 import { PROVIDERS, getProvider } from "@/lib/ai/providers";
 import { ProviderAuthError, resolveProviderAuth } from "@/lib/ai/provider-auth";
 import { parseJson, withErrorHandler, apiError, unauthorized, ok } from "@/app/api/_lib/helpers";
-import type { ProviderId } from "@/lib/types";
+import { providerIdSchema } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -29,7 +29,13 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<NextRespo
   const body = await parseJson<unknown>(req);
   if (!body) return apiError("Invalid JSON body.", 400);
 
-  const { provider } = body as { provider: ProviderId };
+  const providerParsed = providerIdSchema.safeParse(
+    typeof body === "object" && body !== null && "provider" in body ? (body as { provider: unknown }).provider : undefined,
+  );
+  if (!providerParsed.success) {
+    return apiError("Invalid provider.", 400, { details: providerParsed.error.flatten() });
+  }
+  const provider = providerParsed.data;
   const info = getProvider(provider) ?? PROVIDERS[provider];
 
   let auth;

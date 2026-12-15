@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
+import { withRateLimit } from "@/lib/rate-limit";
 import {
   subscribeUserSubagentPermissions,
   getPendingPermissionSessions,
@@ -8,6 +9,9 @@ import {
 import { unauthorized, enforceLoopbackRequest } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
+
+const MAX_PERMISSION_STREAM_CONNS_PER_USER = 4;
+const activePermissionStreamConnsByUser = new Map<string, Array<{ id: string }>>();
 
 /**
  * GET /api/agents/subagents/permissions/stream
@@ -33,12 +37,40 @@ export async function GET(req: NextRequest): Promise<Response> {
     return unauthorized();
   }
 
+  const limited = await withRateLimit(req, `subagent-permissions:${user.id}`, {
+    capacity: 60,
+    refillPerSec: 1,
+  });
+  if (limited) return limited;
+
+  const existingConns = activePermissionStreamConnsByUser.get(user.id);
+  if (existingConns && existingConns.length >= MAX_PERMISSION_STREAM_CONNS_PER_USER) {
+    return new Response("Too many permission-stream connections", {
+      status: 429,
+      headers: { "Retry-After": "5" },
+    });
+  }
+
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let heartbeatInterval: ReturnType<typeof setInterval> | undefined;
+  let activeConnId: string | null = null;
+  const releaseConn = () => {
+    if (!activeConnId) return;
+    const conns = activePermissionStreamConnsByUser.get(user.id);
+    if (conns) {
+      const idx = conns.findIndex((c) => c.id === activeConnId);
+      if (idx >= 0) conns.splice(idx, 1);
+    }
+    activeConnId = null;
+  };
 
   const stream = new ReadableStream({
     start(controller) {
+      activeConnId = crypto.randomUUID();
+      const conns = activePermissionStreamConnsByUser.get(user.id) ?? [];
+      conns.push({ id: activeConnId });
+      activePermissionStreamConnsByUser.set(user.id, conns);
       const send = (event: string, data: unknown) => {
         try {
           controller.enqueue(
@@ -82,12 +114,14 @@ export async function GET(req: NextRequest): Promise<Response> {
       }, 15_000);
 
       req.signal.addEventListener("abort", () => {
+        releaseConn();
         unsubscribe?.();
         if (heartbeatInterval) clearInterval(heartbeatInterval);
         try { controller.close(); } catch { /* ignore */ }
       });
     },
     cancel() {
+      releaseConn();
       unsubscribe?.();
       if (heartbeatInterval) clearInterval(heartbeatInterval);
     },

@@ -205,7 +205,7 @@ describe("Security Stress — Encryption, Rate Limit, Permissions & Subagents", 
       expect(browserRule?.mode).toBe("allow");
 
       const row = await db.plugin.findFirst({ where: { userId, name: PERMISSIONS_PLUGIN_NAME } });
-      const parsed = JSON.parse(row!.config);
+      const parsed = JSON.parse(row!.config ?? "{}");
       expect(parsed.v).toBe(4);
     });
   });
@@ -251,7 +251,7 @@ describe("Security Stress — Encryption, Rate Limit, Permissions & Subagents", 
 
       const res2 = results.find((r) => r.id === session2.id);
       expect(res2?.status).toBe("failed");
-      expect(res2?.error).toMatch(/Timeout/);
+      expect(res2?.error).toBe("Timeout or aborted");
     });
   });
 

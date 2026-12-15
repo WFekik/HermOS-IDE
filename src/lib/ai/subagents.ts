@@ -201,14 +201,29 @@ export function getSubagentMessages(
   }));
 }
 
-function sessionToSubagent(session: SubagentSession): Subagent {
-  let result: string | undefined;
-  if (session.formattedResultCache?.messageCount === session.messages.length) {
-    result = session.formattedResultCache.text;
-  } else {
-    result = formatMessagesChronological(session.messages);
-    session.formattedResultCache = { messageCount: session.messages.length, text: result };
+function getFormattedResult(session: SubagentSession): string | undefined {
+  const count = session.messages.length;
+  const cache = session.formattedResultCache;
+  if (cache?.messageCount === count) return cache.text;
+  if (cache && count > cache.messageCount) {
+    // Append-only growth: format just the new suffix and concat.
+    const suffix = formatMessagesChronological(session.messages.slice(cache.messageCount));
+    const text =
+      cache.text === undefined
+        ? suffix
+        : suffix === undefined
+          ? cache.text
+          : `${cache.text}\n\n---\n\n${suffix}`;
+    session.formattedResultCache = { messageCount: count, text };
+    return text;
   }
+  const text = formatMessagesChronological(session.messages);
+  session.formattedResultCache = { messageCount: count, text };
+  return text;
+}
+
+function sessionToSubagent(session: SubagentSession): Subagent {
+  const result = getFormattedResult(session);
   return {
     id: session.id,
     conversationId: session.parentConversationId,

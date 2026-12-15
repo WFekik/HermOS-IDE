@@ -104,4 +104,40 @@ describe("GET /api/events", () => {
     ac.abort();
     await reader.cancel();
   });
+
+  it("caps concurrent event streams per user and frees slots on disconnect", async () => {
+    const controllers: AbortController[] = [];
+    const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
+
+    for (let i = 0; i < 4; i++) {
+      const ac = new AbortController();
+      controllers.push(ac);
+      const req = new NextRequest("http://127.0.0.1:3000/api/events", {
+        headers: { host: "127.0.0.1:3000" },
+        signal: ac.signal,
+      });
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      readers.push(res.body!.getReader());
+    }
+
+    const capped = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/events", {
+        headers: { host: "127.0.0.1:3000" },
+      }),
+    );
+    expect(capped.status).toBe(429);
+    expect(capped.headers.get("Retry-After")).toBe("5");
+
+    for (const ac of controllers) ac.abort();
+    for (const reader of readers) await reader.cancel();
+
+    const after = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/events", {
+        headers: { host: "127.0.0.1:3000" },
+      }),
+    );
+    expect(after.status).toBe(200);
+    await after.body!.cancel();
+  });
 });

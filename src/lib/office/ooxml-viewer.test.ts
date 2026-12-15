@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import AdmZip from "adm-zip";
 import os from "os";
 import path from "path";
@@ -1028,7 +1028,7 @@ describe("ooxml-viewer", () => {
     expect(pdfView.kind).toBe("pdf");
     if (pdfView.kind === "pdf") {
       expect(pdfView.title).toBe("Report");
-      expect(pdfView.pages.map((p) => p.text)).toEqual(["First Page", "Second Page"]);
+      expect(pdfView.pages!.map((p) => p.text)).toEqual(["First Page", "Second Page"]);
     }
 
     // 2. DOCX with docDefaults, rStyle, w:ins tracked change, and w:gridBefore

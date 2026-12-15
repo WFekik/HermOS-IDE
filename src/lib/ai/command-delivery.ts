@@ -59,6 +59,14 @@ export function releaseCompletionClaim(userId: string, conversationId: string, e
   completionClaims.delete(`${userId}:${conversationId}:${execId ?? ""}`);
 }
 
+/** Release all completion claims for a conversation (called on conversation delete/reset). */
+export function releaseCompletionClaimsForConversation(userId: string, conversationId: string): void {
+  const prefix = `${userId}:${conversationId}:`;
+  for (const key of completionClaims.keys()) {
+    if (key.startsWith(prefix)) completionClaims.delete(key);
+  }
+}
+
 export function resetCommandDeliveryForTest(): void {
   const state = getCommandDeliveryState();
   state.unsubscribe?.();
@@ -174,7 +182,17 @@ export function applyBackgroundCommandUpdateToToolCalls(
   return true;
 }
 
-async function loadRecentAssistantMessages(conversationId: string) {
+async function loadRecentAssistantMessages(conversationId: string, toolCallsContains?: string) {
+  if (toolCallsContains) {
+    // Targeted lookup first: a running card buried beyond the recent window
+    // is still found by its unique exec/command id (or running status).
+    const targeted = await db.message.findMany({
+      where: { conversationId, role: "assistant", toolCalls: { contains: toolCallsContains } },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    });
+    if (Array.isArray(targeted) && targeted.length > 0) return targeted;
+  }
   const rows = await db.message.findMany({
     where: { conversationId, role: "assistant" },
     orderBy: { createdAt: "desc" },
@@ -197,7 +215,10 @@ export async function reconcileRunningCommandToolCalls(
   conversationId: string,
   update: BackgroundCommandReconcileUpdate,
 ): Promise<boolean> {
-  const rows = await loadRecentAssistantMessages(conversationId);
+  const rows = await loadRecentAssistantMessages(
+    conversationId,
+    update.execId ?? update.commandId,
+  );
   for (const row of rows) {
     if (!row.toolCalls) continue;
     let tcs: Array<Record<string, unknown>>;
@@ -230,7 +251,7 @@ export async function reconcileDeadBackgroundCommands(
   userId: string,
   conversationId: string,
 ): Promise<BackgroundCommandStatusItem[]> {
-  const rows = await loadRecentAssistantMessages(conversationId);
+  const rows = await loadRecentAssistantMessages(conversationId, '"status":"running"');
   const parsedRows: Array<{ id: string; tcs: Array<Record<string, unknown>> }> = [];
   let hasAnyRunning = false;
 

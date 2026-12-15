@@ -843,23 +843,6 @@ function mapLspSymbolKind(kind?: number): string {
  *  Unified Workspace LSP Facade (TS Embedded + Stdio Language Servers)       *
  * -------------------------------------------------------------------------- */
 
-export async function syncLspBuffer(
-  workspaceRoot: string,
-  relPath: string,
-  content: string,
-): Promise<{ synced: boolean; source: string }> {
-  if (tsService.isTsSupportedFile(relPath)) {
-    const synced = tsService.updateBuffer(workspaceRoot, relPath, content);
-    return { synced, source: "ts" };
-  }
-  const def = findServerDefForFile(relPath);
-  if (!def) return { synced: false, source: "none" };
-  const client = await getOrStartStdioClient(workspaceRoot, def);
-  if (!client) return { synced: false, source: def.id };
-  const doc = await syncStdioDocument(client, relPath, content);
-  return { synced: Boolean(doc), source: def.id };
-}
-
 export function notifyLspFileChanged(
   workspaceRoot: string,
   relPath: string,

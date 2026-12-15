@@ -5,6 +5,7 @@ import { NextRequest } from "next/server";
 import { requireUser } from "@/lib/session";
 import { db } from "@/lib/db";
 import { unauthorized, enforceLoopbackRequest } from "@/app/api/_lib/helpers";
+import { withRateLimit } from "@/lib/rate-limit";
 import {
   browserEvents,
   type BrowserActivityEvent,
@@ -13,9 +14,6 @@ import {
   type BrowserSession,
 } from "@/lib/browser";
 import {
-  getSubagents,
-} from "@/lib/ai/subagents";
-import {
   subscribeUserSubagentPermissions,
   getPendingPermissionSessions,
   subscribeSubagentUpdates,
@@ -23,6 +21,7 @@ import {
   subscribeSubagentWake,
   getSession,
 } from "@/lib/ai/subagent-session";
+import { getSubagents } from "@/lib/ai/subagents";
 import { hasPendingWakeGrant } from "@/lib/ai/subagent-delivery";
 import { subscribeTodoUpdates, loadAgentTodosForConversation } from "@/lib/todo-pubsub";
 import { getActiveWorkspace, ensureDefaultWorkspace } from "@/lib/workspace";
@@ -46,9 +45,18 @@ const ALLOWED_CHANNELS = new Set([
   "todos",
 ]);
 
+const MAX_EVENTS_CONNS_PER_USER = 4;
+
+interface ActiveEventConn {
+  id: string;
+}
+
 const g = globalThis as unknown as {
+  __hermosEventConns?: Map<string, ActiveEventConn[]>;
   __hermosLspWatchHooked?: boolean;
 };
+
+const activeEventConnsByUser = (g.__hermosEventConns ??= new Map<string, ActiveEventConn[]>());
 
 if (!g.__hermosLspWatchHooked) {
   g.__hermosLspWatchHooked = true;
@@ -105,6 +113,24 @@ export async function GET(req: NextRequest): Promise<Response> {
     return unauthorized();
   }
 
+  const limited = await withRateLimit(req, `events:${user.id}`, {
+    capacity: 60,
+    refillPerSec: 1,
+  });
+  if (limited) return limited;
+
+  // SSE connection cap: at most MAX_EVENTS_CONNS_PER_USER concurrent
+  // streams per user. Reject with 429 + Retry-After when the cap is hit.
+  // Entries are removed by the stream teardown, so the stored length is the
+  // live connection count.
+  const userConns = activeEventConnsByUser.get(user.id);
+  if (userConns && userConns.length >= MAX_EVENTS_CONNS_PER_USER) {
+    return new Response("Too many event-stream connections", {
+      status: 429,
+      headers: { "Retry-After": "5" },
+    });
+  }
+
   const url = new URL(req.url);
   const channels = parseChannels(url.searchParams.get("channels"));
   const requestedConvIds = parseConversationIds(url.searchParams.get("conversationIds"));
@@ -133,6 +159,7 @@ export async function GET(req: NextRequest): Promise<Response> {
   const timers: Array<ReturnType<typeof setTimeout>> = [];
   let heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   let closed = false;
+  let activeConnId: string | null = null;
 
   const teardown = () => {
     if (closed) return;
@@ -149,10 +176,22 @@ export async function GET(req: NextRequest): Promise<Response> {
         /* ignore */
       }
     }
+    if (activeConnId) {
+      const userConns = activeEventConnsByUser.get(user.id);
+      if (userConns) {
+        const idx = userConns.findIndex((c) => c.id === activeConnId);
+        if (idx >= 0) userConns.splice(idx, 1);
+      }
+      activeConnId = null;
+    }
   };
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      activeConnId = crypto.randomUUID();
+      const conns = activeEventConnsByUser.get(user.id) ?? [];
+      conns.push({ id: activeConnId });
+      activeEventConnsByUser.set(user.id, conns);
       const send = (event: string, data: unknown) => {
         if (closed) return;
         try {

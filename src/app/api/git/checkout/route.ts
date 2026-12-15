@@ -1,17 +1,8 @@
 import { NextRequest } from "next/server";
-import { requireUser } from "@/lib/session";
-import { withRateLimit, getClientIp } from "@/lib/rate-limit";
 import { z } from "zod";
-import { getActiveWorkspace, ensureDefaultWorkspace } from "@/lib/workspace";
-import { gitCheckout, gitIsRepo } from "@/lib/git";
-import {
-  parseJson,
-  apiError,
-  unauthorized,
-  ok,
-  audit,
-  enforceLoopbackRequest,
-} from "@/app/api/_lib/helpers";
+import { gitCheckout } from "@/lib/git";
+import { parseJson, apiError, ok } from "@/app/api/_lib/helpers";
+import { auditGitOp, resolveGitMutationRequest } from "../_shared";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -36,29 +27,9 @@ const checkoutSchema = z.object({
  * Audit-logged as `git_checkout`.
  */
 export async function POST(req: NextRequest): Promise<Response> {
-  const blocked = enforceLoopbackRequest(req);
-  if (blocked) return blocked;
-  let user;
-  try {
-    user = await requireUser();
-  } catch {
-    return unauthorized();
-  }
-  const limited = await withRateLimit(req, `git-checkout:${user.id}`, {
-    capacity: 10,
-    refillPerSec: 10 / 60,
-  });
-  if (limited) return limited;
-
-  let ws = await getActiveWorkspace(user.id);
-  if (!ws) ws = await ensureDefaultWorkspace(user.id);
-
-  const isRepo = await gitIsRepo(ws.rootDir);
-  if (!isRepo) {
-    return apiError("Active workspace is not a git repository.", 400, {
-      isRepo: false,
-    });
-  }
+  const resolved = await resolveGitMutationRequest(req, "git-checkout", 10);
+  if ("error" in resolved) return resolved.error;
+  const ctx = resolved.ctx;
 
   const body = await parseJson<unknown>(req);
   const parsed = checkoutSchema.safeParse(body);
@@ -67,18 +38,8 @@ export async function POST(req: NextRequest): Promise<Response> {
   }
 
   const { branch } = parsed.data;
-  const result = await gitCheckout(ws.rootDir, branch);
-  await audit(
-    user.id,
-    "git_checkout",
-    JSON.stringify({
-      branch,
-      ok: result.ok,
-      reason: result.reason ?? null,
-      workspace: ws.name,
-    }),
-    getClientIp(req),
-  );
+  const result = await gitCheckout(ctx.rootDir, branch);
+  await auditGitOp(ctx, "git_checkout", { branch, ok: result.ok, reason: result.reason ?? null });
 
   if (!result.ok) {
     switch (result.reason) {

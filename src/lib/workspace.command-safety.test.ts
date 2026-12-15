@@ -6,7 +6,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest
 import path from "path";
 import os from "os";
 import fs from "fs/promises";
-import { existsSync } from "fs";
+import { existsSync, mkdtempSync } from "fs";
 import {
   resolveCommandSafety,
   startBackgroundCommand,
@@ -629,7 +629,7 @@ describe("HERMOS_ENABLE_COMMANDS gate", () => {
 
   it("commands run when the gate is open or unset", async () => {
     vi.stubEnv("HERMOS_ENABLE_COMMANDS", "true");
-    const { __setMockActiveWs } = (await import("@/lib/db")) as {
+    const { __setMockActiveWs } = (await import("@/lib/db")) as unknown as {
       __setMockActiveWs: (ws: { id: string; name: string; rootDir: string } | null) => void;
     };
     __setMockActiveWs({ id: "ws-1", name: "ws1", rootDir: base });
@@ -849,7 +849,7 @@ describe("runCommandWs — sandbox enforcement", () => {
   });
 
   it("returns a blocked result for an escaping cd (never runs it)", async () => {
-    const { __setMockActiveWs } = (await import("@/lib/db")) as {
+    const { __setMockActiveWs } = (await import("@/lib/db")) as unknown as {
       __setMockActiveWs: (ws: { id: string; name: string; rootDir: string } | null) => void;
     };
     __setMockActiveWs({ id: "ws-1", name: "ws1", rootDir: base });
@@ -864,7 +864,7 @@ describe("runCommandWs — sandbox enforcement", () => {
   it("returns a blocked result when the resolved cwd is missing (fallback path is dead)", async () => {
     const appData = path.join(os.tmpdir(), "hermos-dead-ws-" + rand());
     vi.stubEnv("HERMOS_APP_DATA_DIR", appData);
-    const { __setMockActiveWs } = (await import("@/lib/db")) as {
+    const { __setMockActiveWs } = (await import("@/lib/db")) as unknown as {
       __setMockActiveWs: (ws: { id: string; name: string; rootDir: string } | null) => void;
     };
     __setMockActiveWs(null);
@@ -952,7 +952,7 @@ describe("persistent default workspaces (WORKSPACES_ROOT, not os.tmpdir)", () =>
 
 describe("Wave 1 resolveCommandSafety permission-gated outside_workspace classification", () => {
   it("classifies cd expansion/flag refusals with isOutsideWorkspace=true and allows safe powershell inline commands", () => {
-    const dir = fs.mkdtempSync ? "" : "";
+    const dir = "";
     void dir;
     if (process.platform === "win32") {
       const flagRes = resolveCommandSafety("sl -Path C:\\Windows", "C:\\Projects");

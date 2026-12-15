@@ -9,14 +9,12 @@ import {
   unauthorized,
 } from "@/app/api/_lib/helpers";
 import { browserScroll } from "@/lib/browser";
-import { resolveRequestBrowserKey } from "@/app/api/browser/_lib";
+import { resolveRequestBrowserKey, BROWSER_RATE } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
 
 // See open/route.ts — sized to cover live polling without 429 starvation.
-const BROWSER_RATE = { capacity: 40, refillPerSec: 8 };
-
 const scrollSchema = z.object({
   direction: z.enum(["up", "down", "left", "right"]).default("down"),
   px: z.number().int().min(1).max(10000).optional(),

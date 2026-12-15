@@ -52,19 +52,19 @@ describe("key-rotation helpers", () => {
 
   it("mirrors the desktop/dev app-data gate", () => {
     const home = path.join("C:", "Users", "tester");
-    expect(resolveAppDataDir({ HERMOS_APP_DATA_DIR: "D:/custom" }, "win32", home)).toBe("D:/custom");
-    expect(resolveAppDataDir({ HERMOS_DESKTOP: "true", APPDATA: "C:/Roaming" }, "win32", home)).toBe(
+    expect(resolveAppDataDir({ HERMOS_APP_DATA_DIR: "D:/custom" } as any, "win32", home)).toBe("D:/custom");
+    expect(resolveAppDataDir({ HERMOS_DESKTOP: "true", APPDATA: "C:/Roaming" } as any, "win32", home)).toBe(
       path.join("C:/Roaming", "com.hermos.ide"),
     );
-    expect(resolveAppDataDir({ HERMOS_DESKTOP: "true", HOME: "/Users/tester" }, "darwin", "/Users/tester")).toBe(
+    expect(resolveAppDataDir({ HERMOS_DESKTOP: "true", HOME: "/Users/tester" } as any, "darwin", "/Users/tester")).toBe(
       path.join("/Users/tester", "Library", "Application Support", "com.hermos.ide"),
     );
-    expect(resolveAppDataDir({ HERMOS_DESKTOP: "true", HOME: "/home/tester" }, "linux", "/home/tester")).toBe(
+    expect(resolveAppDataDir({ HERMOS_DESKTOP: "true", HOME: "/home/tester" } as any, "linux", "/home/tester")).toBe(
       path.join("/home/tester", ".local", "share", "com.hermos.ide"),
     );
-    expect(resolveAppDataDir({}, "win32", home)).toBe(path.join(home, ".hermos"));
+    expect(resolveAppDataDir({} as any, "win32", home)).toBe(path.join(home, ".hermos"));
     // Anything other than the literal string "true" is dev mode.
-    expect(resolveAppDataDir({ HERMOS_DESKTOP: "1" }, "win32", home)).toBe(path.join(home, ".hermos"));
+    expect(resolveAppDataDir({ HERMOS_DESKTOP: "1" } as any, "win32", home)).toBe(path.join(home, ".hermos"));
   });
 
   it("resolves DATABASE_URL like db.ts, keeping absolute file URLs", () => {

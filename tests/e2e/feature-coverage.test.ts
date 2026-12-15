@@ -232,7 +232,7 @@ describe("Feature Coverage E2E Suite", () => {
         expect(preset?.systemPrompt).toBeTruthy();
         expect(preset?.systemPrompt.length).toBeGreaterThan(20);
 
-        const tools = JSON.parse(preset!.tools);
+        const tools = JSON.parse(preset!.tools!);
         expect(Array.isArray(tools)).toBe(true);
         expect(tools.length).toBeGreaterThan(0);
         expect(tools.includes("read_file") || tools.includes("run_command") || tools.includes("generate_ppt")).toBe(true);
@@ -280,7 +280,7 @@ describe("Feature Coverage E2E Suite", () => {
         const fetched = await db.plugin.findUnique({ where: { id: created.id } });
         expect(fetched).not.toBeNull();
         expect(fetched?.enabled).toBe(true);
-        const manifest = JSON.parse(fetched!.manifest);
+        const manifest = JSON.parse(fetched!.manifest!);
         expect(manifest.instructions).toBe(parsedSkill.instructions);
       } finally {
         await db.plugin.delete({ where: { id: created.id } });

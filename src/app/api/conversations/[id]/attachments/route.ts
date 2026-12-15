@@ -12,7 +12,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
 } from "@/lib/validation";
 import crypto from "crypto";
-import { enforceLoopbackRequest } from "@/app/api/_lib/helpers";
+import { enforceLoopbackRequest, readRequestBodyBytesCapped } from "@/app/api/_lib/helpers";
 
 export const dynamic = "force-dynamic";
 
@@ -56,9 +56,20 @@ export async function POST(
     return new Response(JSON.stringify({ error: "Conversation not found" }), { status: 404 });
   }
 
+  const uploadBytes = await readRequestBodyBytesCapped(
+    req,
+    MAX_ATTACHMENTS_PER_MESSAGE * MAX_ATTACHMENT_BYTES + 1_000_000,
+  );
+  if (!uploadBytes) {
+    return new Response(JSON.stringify({ error: "Upload exceeds size limit." }), { status: 413 });
+  }
   let formData: FormData;
   try {
-    formData = await req.formData();
+    formData = await new Request("http://localhost/upload", {
+      method: "POST",
+      headers: req.headers,
+      body: uploadBytes,
+    }).formData();
   } catch {
     return new Response(JSON.stringify({ error: "Invalid multipart body" }), { status: 400 });
   }

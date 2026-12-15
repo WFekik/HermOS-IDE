@@ -48,9 +48,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
     const cleanupLinks = setupGlobalLinkInterceptor();
     let updaterTimeout: ReturnType<typeof setTimeout> | undefined;
     let idleHandle: number | undefined;
+    let mounted = true;
 
     import("@/lib/updater")
       .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, isStoreDistributed, openMicrosoftStorePage, isMsixPackage, startMicrosoftStoreUpdate }) => {
+        if (!mounted) return;
         // Verify-on-launch: if a previous update was staged but we are still
         // on the old version, the installer did not apply — say so loudly
         // with retry + manual fallback instead of failing silently again.
@@ -145,6 +147,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
       .catch(console.error);
 
     return () => {
+      mounted = false;
       cleanupLinks();
       if (updaterTimeout) clearTimeout(updaterTimeout);
       if (idleHandle !== undefined) {
@@ -166,4 +169,3 @@ export function Providers({ children }: { children: React.ReactNode }) {
     </QueryClientProvider>
   );
 }
-
