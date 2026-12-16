@@ -13,7 +13,7 @@ import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
 import { stopRunningCommand, invalidateResolvedWsCache } from "@/lib/workspace";
 import { rmSync } from "fs";
 import path from "path";
-import { CHECKPOINTS_DIR } from "@/lib/paths";
+import { ARTIFACTS_DIR, CHECKPOINTS_DIR } from "@/lib/paths";
 import { deleteAttachmentFiles } from "@/lib/provision-db";
 import { deleteConversationCheckpoints } from "@/lib/checkpoints";
 import {
@@ -139,6 +139,13 @@ export const DELETE = withErrorHandler(
     clearConversationDelivery(user.id, id);
     releaseCompletionClaimsForConversation(user.id, id);
     await deleteConversationCheckpoints(user.id, id);
+    // Remove the conversation's on-disk artifact folder (create_artifact
+    // output + legacy flat artifacts) so nothing is orphaned on session delete.
+    try {
+      rmSync(path.join(ARTIFACTS_DIR, user.id, id), { recursive: true, force: true });
+    } catch {
+      /* ignore if folder did not exist */
+    }
     // Unlink uploaded files (realpath-containment-checked inside uploads root).
     deleteAttachmentFiles(attachments.map((a) => a.path));
     return ok({ ok: true });
