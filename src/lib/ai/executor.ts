@@ -3962,7 +3962,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
     let emptyRetried = false;
     let emptyBarePromptTried = false;
     let thinkingOnlyNudged = false;
-    let proseFinalNudged = false;
     let forceLowThinking = false;
     // Completion-integrity nag (unresolved tool failures): injected into the
     // prompt before the model streams, so no duplicate "final answer" is
@@ -6244,40 +6243,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               /* ignore persist errors */
             }
             continue;
-          }
-
-          // Prose-only finish with incomplete integrity: the model narrated
-          // intent without acting, or declared done despite failures /
-          // unverified edits. Nudge once and continue instead of ending.
-          if (cleaned.trim() && !proseFinalNudged && !waitingOnSubagents) {
-            const { unverifiedPaths: pendingUnverified } = findUnverifiedWorkspaceEdits(
-              allToolCalls,
-              deniedToolCallIds,
-            );
-            const pendingFailures = findUnresolvedFailures(allToolCalls, deniedToolCallIds);
-            if (pendingFailures.length > 0 || pendingUnverified.length > 0) {
-              try {
-                await db.message.create({
-                  data: {
-                    conversationId: conversation.id,
-                    role: "user",
-                    content:
-                      "You ended the turn without finishing: earlier steps still have unresolved failures or unverified edits (see the system integrity note). Continue with the necessary tools now, or confirm completion explicitly if the work is actually done.",
-                  },
-                });
-                proseFinalNudged = true;
-                // Mirror current assistant state into the run cache so the
-                // next iteration's history includes the prose just emitted.
-                pendingRowUpdates.set(assistantMsg.id, {
-                  content: fullContent,
-                  thinking: fullThinking || null,
-                  segments: segments.length ? JSON.stringify(segments) : null,
-                });
-              } catch {
-                /* persist failed — do not consume the one-shot nudge */
-              }
-              continue;
-            }
           }
 
           if (!cleaned.trim() && iterThinking.trim()) {
