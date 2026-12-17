@@ -261,11 +261,21 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   // Inspector drawer (optional dev view — Elements & Console)
   const [inspectorOpen, setInspectorOpen] = React.useState(false);
   const [inspectorTab, setInspectorTab] = React.useState<InspectorTab>("elements");
+  // Refs so the shared SSE subscription below doesn't churn on every inspector
+  // toggle — resubscribing drops events in the gap and re-reconciles the
+  // EventSource URL. The handler reads live values from these refs instead.
+  const inspectorOpenRef = React.useRef(inspectorOpen);
+  const inspectorTabRef = React.useRef(inspectorTab);
+  React.useEffect(() => {
+    inspectorOpenRef.current = inspectorOpen;
+    inspectorTabRef.current = inspectorTab;
+  }, [inspectorOpen, inspectorTab]);
   const [selectedRef, setSelectedRef] = React.useState<string | null>(null);
   const [busyRef, setBusyRef] = React.useState<string | null>(null);
   const [refDraft, setRefDraft] = React.useState("");
   const [textDraft, setTextDraft] = React.useState("");
-  const [consoleFeed, setConsoleFeed] = React.useState<string[]>([]);
+  const [consoleFeed, setConsoleFeed] = React.useState<Array<{ id: number; line: string }>>([]);
+  const consoleEntryIdRef = React.useRef(0);
   const [shotOpen, setShotOpen] = React.useState(false);
   const [liveDownloadsDir, setLiveDownloadsDir] = React.useState<string | undefined>(undefined);
   const [viewportFocused, setViewportFocused] = React.useState(false);
@@ -303,7 +313,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       return;
     }
     lastConsoleEntryRef.current = { source, line, at: now };
-    setConsoleFeed((list) => [...list.slice(-199), line]);
+    // Stable ids: the feed is a shifting slice(-199) list, so index keys would
+    // re-render/reposition every row on each new entry.
+    setConsoleFeed((list) => [...list.slice(-199), { id: ++consoleEntryIdRef.current, line }]);
   }, []);
 
     // Reset all per-tab refs & state cleanly if normalizedSessionKey switches on a live instance
@@ -494,14 +506,14 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           }
         }
         void queryClient.invalidateQueries({ queryKey: sessionKeySet.session });
-        if (inspectorOpen && inspectorTab === "elements") {
+        if (inspectorOpenRef.current && inspectorTabRef.current === "elements") {
           void queryClient.invalidateQueries({ queryKey: sessionKeySet.snapshot });
         }
       },
       setSseConnected,
     );
     return unsub;
-  }, [queryClient, inspectorOpen, inspectorTab, normalizedSessionKey, sessionKeySet, appendConsoleEntry]);
+  }, [queryClient, normalizedSessionKey, sessionKeySet, appendConsoleEntry]);
 
   // Resolve native-pane support once (Tauri + WebView2 CDP room).
   React.useEffect(() => {
@@ -1869,9 +1881,9 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                 )}
                 {consoleFeed.length > 0 && (
                   <div className="space-y-0.5 text-muted-foreground">
-                    {consoleFeed.map((line, i) => (
-                      <div key={i} className="truncate">
-                        {line}
+                    {consoleFeed.map((entry) => (
+                      <div key={entry.id} className="truncate">
+                        {entry.line}
                       </div>
                     ))}
                   </div>

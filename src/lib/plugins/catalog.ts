@@ -1,4 +1,5 @@
 import type { HermosPluginManifest } from "@/lib/plugins/installer";
+import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 
 export interface PluginCatalogEntry {
   id: string;
@@ -307,7 +308,9 @@ export async function getPluginCatalog(opts?: {
 
   if (!inCooldown) {
     try {
-      const resp = await fetch(remoteUrl, {
+      // SSRF-gated like every other outbound fetch: remoteUrl is
+      // operator/user-configurable and must not reach internal endpoints.
+      const resp = await fetchWithSsrf(remoteUrl, {
         headers: { Accept: "application/json" },
         signal: AbortSignal.timeout(opts?.timeoutMs ?? PLUGIN_CATALOG_TIMEOUT_MS),
       });

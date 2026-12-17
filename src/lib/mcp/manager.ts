@@ -8,6 +8,7 @@ import { commandsDisabledMessage } from "@/lib/workspace";
 import { tryDecryptJson } from "@/lib/encryption";
 import { db } from "@/lib/db";
 import { bumpIntegrationsVersion } from "@/lib/integrations-cache";
+import { BLOCKED_INJECT_ENV_KEYS } from "@/lib/plugins/plugin-runtime";
 import type { McpTool } from "@/lib/types";
 
 export const MCP_CONNECT_TIMEOUT_MS = 30_000;
@@ -152,7 +153,13 @@ function buildSafeStdioEnv(
       typeof rawEnv === "string" ? tryDecryptJson<Record<string, string>>(rawEnv) : rawEnv;
     if (parsedEnv && typeof parsedEnv === "object") {
       for (const [k, v] of Object.entries(parsedEnv)) {
-        if (typeof k === "string" && typeof v === "string") {
+        // User/config-supplied env must not smuggle child-process injection
+        // keys (NODE_OPTIONS, LD_PRELOAD, …) past the host-env allowlist above.
+        if (
+          typeof k === "string" &&
+          typeof v === "string" &&
+          !BLOCKED_INJECT_ENV_KEYS.has(k.toUpperCase())
+        ) {
           envObj[k] = v;
         }
       }

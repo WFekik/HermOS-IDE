@@ -18,8 +18,10 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export const GET = withErrorHandler(async () => {
+export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
+  const limited = await withRateLimit(req, `mcp-servers-list:${user.id}`, { capacity: 60, refillPerSec: 1 });
+  if (limited) return limited;
   await seedIfNeeded();
   // Surface both the user's MCP servers AND the global sample (system user) ones
   const systemId = await getSystemUserId();

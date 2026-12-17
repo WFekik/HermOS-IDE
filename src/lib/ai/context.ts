@@ -634,10 +634,9 @@ export function truncateHistory<T extends HistoryMessage>(
   const cfg = { ...DEFAULT_CONTEXT_CONFIG, ...options.contextConfig };
 
   const systemTokens = options.systemTokens ?? estimateTokens(systemPrompt);
-  const maxOutputTokens = options.maxOutputTokens ?? 0;
   const usableBudget = Math.max(
     0,
-    resolveUsableInputTokens(contextWindow, maxOutputTokens, options.contextConfig) - systemTokens,
+    resolveUsableInputTokens(contextWindow, options.maxOutputTokens, options.contextConfig) - systemTokens,
   );
 
   // OpenCode: preserve tailTurns (default 2) of user+assistant pairs
@@ -1578,6 +1577,8 @@ export interface StreamingCompactionOptions {
   signal?: AbortSignal;
   /** Caller context-governance settings — honored by the pre-summary prune. */
   contextConfig?: Partial<ContextConfig>;
+  /** Resolved model context window — scopes the pre-summary protection window. */
+  contextWindow?: number;
   streamSummary: (prompt: string, onDelta: (chunk: string) => void) => Promise<string>;
 }
 
@@ -1660,7 +1661,10 @@ export async function runStreamingCompaction(
     phase: "pruning",
   });
 
-  const pruned = pruneOldToolOutputs(opts.messages, { ...opts.contextConfig });
+  const pruned = pruneOldToolOutputs(opts.messages, {
+    ...opts.contextConfig,
+    contextWindow: opts.contextWindow,
+  });
   const promptInfo = fitCompactionPrompt({
     messages: pruned.messages,
     previousSummary: opts.previousSummary,

@@ -95,10 +95,13 @@ describe("toOpenAIMessagesWithTools — segment-ordered emission", () => {
     const out = toOpenAIMessagesWithTools("sys", history as never, undefined, false, false);
     const wire = out.slice(1); // drop system
     expect(wire.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"]);
-    expect(String(wire[1].content)).toContain("first reasoning");
+    // Reasoning is never inlined into assistant content (it would leak into
+    // the rendered transcript); only the chunk structure and tool calls ride
+    // the OpenAI wire.
+    expect(String(wire[1].content ?? "")).not.toContain("reasoning");
     expect(wire[1].tool_calls?.[0]?.function.name).toBe("read_file");
     expect(wire[2].content).toContain("result one");
-    expect(String(wire[3].content)).toContain("second reasoning");
+    expect(String(wire[3].content ?? "")).not.toContain("reasoning");
     expect(wire[4].content).toContain("result two");
   });
 

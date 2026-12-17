@@ -1984,6 +1984,31 @@ function ContextTab() {
 
         <div className="grid gap-2">
           <div className="flex items-center justify-between">
+            <Label className="text-xs">{t("output_token_cap")}</Label>
+            <span className="text-xs font-mono text-muted-foreground">{draftCfg.outputTokenCapPercent}%</span>
+          </div>
+          <p className="text-[11px] text-muted-foreground -mt-1">
+            {t("output_token_cap_desc")}
+          </p>
+          <Slider
+            min={CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.min}
+            max={CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.max}
+            step={1}
+            value={[draftCfg.outputTokenCapPercent]}
+            onValueChange={(v) => scheduleSliderCommit({ outputTokenCapPercent: v[0]! })}
+            onValueCommit={(v) => commitSliderNow({ outputTokenCapPercent: v[0]! })}
+          />
+          <div className="flex justify-between text-[10px] text-muted-foreground">
+            <span>{CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.min}%</span>
+            <span>{DEFAULT_CONTEXT_CONFIG.outputTokenCapPercent}% {t("default")}</span>
+            <span>{CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.max}%</span>
+          </div>
+        </div>
+
+        <Separator />
+
+        <div className="grid gap-2">
+          <div className="flex items-center justify-between">
             <Label className="text-xs">{t("tail_turns")}</Label>
             <span className="text-xs font-mono text-muted-foreground">{draftCfg.tailTurns}</span>
           </div>

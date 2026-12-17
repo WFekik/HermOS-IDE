@@ -166,7 +166,7 @@ fn fail_startup(handle: &tauri::AppHandle, msg: &str) -> ! {
 
   let owned = msg.to_string();
   let dialog_handle = handle.clone();
-  std::thread::spawn(move || {
+  let dialog_thread = std::thread::spawn(move || {
     use tauri_plugin_dialog::DialogExt;
     let _ = dialog_handle
       .dialog()
@@ -175,9 +175,34 @@ fn fail_startup(handle: &tauri::AppHandle, msg: &str) -> ! {
       .blocking_show();
     std::process::exit(1);
   });
-  // Give the dialog thread time to render before tearing the app down.
-  std::thread::sleep(Duration::from_secs(8));
+  // Wait for the user to acknowledge the dialog, bounded — a headless host
+  // may never render one. The previous fixed 8s sleep killed the dialog
+  // underneath anyone reading the crash-log tail, which is the primary
+  // debugging evidence this message exists to surface.
+  let deadline = std::time::Instant::now() + Duration::from_secs(120);
+  while !dialog_thread.is_finished() && std::time::Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(250));
+  }
   std::process::exit(1);
+}
+
+/// Reads at most the last `max_bytes` of a file (dropping the leading partial
+/// line) so crash diagnostics never load an unbounded log into memory.
+fn read_file_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+  use std::io::{Read, Seek, SeekFrom};
+  let mut file = std::fs::File::open(path)?;
+  let len = file.seek(SeekFrom::End(0))?;
+  let start = len.saturating_sub(max_bytes);
+  file.seek(SeekFrom::Start(start))?;
+  let mut buf = Vec::new();
+  file.read_to_end(&mut buf)?;
+  let mut text = String::from_utf8_lossy(&buf).into_owned();
+  if start > 0 {
+    if let Some(nl) = text.find('\n') {
+      text = text[nl + 1..].to_string();
+    }
+  }
+  Ok(text)
 }
 
 /// Kill the Node child and (on Windows) its whole process tree, then WAIT for
@@ -1038,8 +1063,28 @@ fn sweep_legacy_installations(app: &tauri::AppHandle) {
     } else {
       let cleaned = uninstall_string.trim_matches('"').trim();
       let path = PathBuf::from(cleaned);
-      if path.is_file() {
+      // HKCU is user-writable: never execute a registry-supplied path
+      // blindly. Only run uninstallers that sit inside a known legacy
+      // install directory and carry the NSIS uninstaller name — anything
+      // else (a planted key pointing at an arbitrary exe, a custom path)
+      // is logged and skipped.
+      let name_ok = path
+        .file_name()
+        .map(|n| {
+          let lower = n.to_string_lossy().to_ascii_lowercase();
+          lower.starts_with("uninstall ") && lower.ends_with(".exe")
+        })
+        .unwrap_or(false);
+      if path.is_file()
+        && name_ok
+        && legacy_dirs.iter().any(|dir| path_is_under_legacy(&path, dir))
+      {
         run_silent_uninstaller(&path);
+      } else if path.is_file() {
+        log::info!(
+          "Skipping registry uninstaller outside known legacy dirs: {:?}",
+          path
+        );
       }
     }
   }
@@ -1095,7 +1140,20 @@ fn sweep_legacy_installations(app: &tauri::AppHandle) {
 fn sweep_legacy_installations(_app: &tauri::AppHandle) {}
 
 struct NodeProcess(Mutex<Option<Child>>);
-struct SplashBackendUrl(Mutex<Option<String>>);
+pub(crate) struct SplashBackendUrl(Mutex<Option<String>>);
+
+/// The booted sidecar's port once boot stored it — the main-window
+/// navigation gate pins http(s) navigations to it so other loopback services
+/// can never occupy the shell window and inherit its IPC capability grant.
+pub(crate) fn backend_expected_port(app: &tauri::AppHandle) -> Option<u16> {
+  let url_str = app
+    .try_state::<SplashBackendUrl>()?
+    .0
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .clone()?;
+  tauri::Url::parse(&url_str).ok()?.port()
+}
 
 /// Tauri command: returns the ready backend URL once the sidecar is booted, so
 /// `splash.html` can immediately redirect via `window.location.replace(...)`
@@ -1166,6 +1224,14 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
   let mut final_server_url = String::new();
 
   let node_log_path = app_data_dir.join("node-debug.log");
+  // Rotate an oversized log instead of appending forever: the sidecar's
+  // stdout/stderr share this handle for the whole session.
+  const NODE_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+  if let Ok(meta) = std::fs::metadata(&node_log_path) {
+    if meta.len() > NODE_LOG_MAX_BYTES {
+      let _ = std::fs::rename(&node_log_path, app_data_dir.join("node-debug.log.1"));
+    }
+  }
   let node_log_file = std::fs::OpenOptions::new()
     .create(true)
     .append(true)
@@ -1346,7 +1412,9 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
 
   if !server_ready {
     let log_path = app_data_dir.join("node-debug.log");
-    let tail = std::fs::read_to_string(&log_path)
+    // Bounded tail read: the log can be megabytes large, and the old
+    // read_to_string loaded the whole file just to show 40 lines.
+    let tail = read_file_tail(&log_path, 256 * 1024)
       .map(|s| {
         let lines: Vec<&str> = s.lines().collect();
         let start = lines.len().saturating_sub(40);

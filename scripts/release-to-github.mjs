@@ -175,9 +175,11 @@ async function uploadTextAsset(releaseId, existingByName, name, content, content
   // Streamed hashing: bundle installers can exceed available RAM, so hash
   // chunk-by-chunk instead of readFileSync.
   const lines = [];
+  const currentNames = new Set();
   for (const file of files) {
     const name = path.basename(file);
     if (name.startsWith(".")) continue;
+    currentNames.add(name);
     const hash = await new Promise((resolve, reject) => {
       const h = crypto.createHash("sha256");
       const stream = fs.createReadStream(file);
@@ -186,6 +188,34 @@ async function uploadTextAsset(releaseId, existingByName, name, content, content
       stream.on("error", reject);
     });
     lines.push(`SHA256 (${name}) = ${hash}`);
+  }
+  // Merge with the existing manifest instead of replacing it: each platform
+  // job runs this script against the same release, and a per-job replace
+  // leaves the last job's manifest missing every other platform's files.
+  // Only this job's own lines are swapped; other platforms' lines survive.
+  const existingSums = existing.get("SHA256SUMS");
+  if (existingSums) {
+    try {
+      const sumRes = await fetch(
+        `${API}/repos/${OWNER}/${REPO}/releases/assets/${existingSums}`,
+        {
+          headers: { ...headers, Accept: "application/octet-stream" },
+          signal: AbortSignal.timeout(15000),
+        },
+      );
+      if (sumRes.ok) {
+        const prevLines = (await sumRes.text())
+          .split("\n")
+          .filter((l) => l.trim().length > 0)
+          .filter((l) => {
+            const m = /^SHA256 \((.+)\) = /.exec(l);
+            return !(m && currentNames.has(m[1]));
+          });
+        lines.push(...prevLines);
+      }
+    } catch (e) {
+      console.warn("Could not merge existing SHA256SUMS; publishing this job's lines only:", e.message);
+    }
   }
   lines.sort();
   await uploadTextAsset(release.id, existing, "SHA256SUMS", lines.join("\n") + "\n", "text/plain");
@@ -275,6 +305,32 @@ async function updateLatestJson(releaseId) {
   const refreshed = await ghJson("GET", `/repos/${OWNER}/${REPO}/releases/${releaseId}`);
   const assets = refreshed.assets || [];
 
+  // Seed from the existing manifest so sequential/overlapping publisher jobs
+  // MERGE instead of clobbering: each job only sees the .sig assets uploaded
+  // before it fetched the release list, and a from-scratch rebuild would
+  // silently drop the other platform's updater entry.
+  const priorLatest = assets.find((a) => a.name === "latest.json");
+  if (priorLatest) {
+    try {
+      const priorRes = await fetch(priorLatest.browser_download_url, {
+        headers: { Authorization: `Bearer ${TOKEN}`, Accept: "application/octet-stream", "User-Agent": "hermos-release" },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (priorRes.ok) {
+        const prev = JSON.parse(await priorRes.text());
+        if (prev && typeof prev === "object" && prev.platforms && typeof prev.platforms === "object") {
+          latest.platforms = { ...prev.platforms };
+        }
+      }
+    } catch (e) {
+      console.warn("Could not read existing latest.json; proceeding without merge:", e.message);
+    }
+  }
+
+  // Platforms this job actually publishes. Scoped per run so a re-run can
+  // refresh its own entries while other platforms' seeded entries survive.
+  const published = new Set();
+
   for (const asset of assets) {
     if (!asset.name.endsWith(".sig")) continue;
 
@@ -302,19 +358,24 @@ async function updateLatestJson(releaseId) {
       }
       const downloadUrl = binaryAsset.browser_download_url;
       for (const platform of mapAssetToPlatforms(baseName)) {
-        // Never overwrite an arch-specific entry with an ambiguous universal fallback.
-        if (
-          platform === "darwin-universal" &&
-          (latest.platforms["darwin-x86_64"] || latest.platforms["darwin-aarch64"])
-        ) {
+        const entry = { signature, url: downloadUrl };
+        if (platform === "darwin-universal") {
+          // Never overwrite an arch-specific entry published by THIS job with
+          // an ambiguous universal fallback. Seeded entries from a prior run
+          // are not a signal: a re-run must be able to replace its stale sigs.
+          if (published.has("darwin-x86_64") || published.has("darwin-aarch64")) continue;
+          latest.platforms["darwin-x86_64"] = entry;
+          latest.platforms["darwin-aarch64"] = entry;
+          published.add("darwin-x86_64");
+          published.add("darwin-aarch64");
           continue;
         }
-        // Prefer first-seen arch-specific; universal explicitly overwrites both.
-        if (platform === "darwin-universal") {
-          latest.platforms["darwin-x86_64"] ??= { signature, url: downloadUrl };
-          latest.platforms["darwin-aarch64"] ??= { signature, url: downloadUrl };
-        }
-        latest.platforms[platform] ??= { signature, url: downloadUrl };
+        // First asset this job maps to a platform wins (e.g. one of
+        // deb/rpm/AppImage for linux-x86_64) — but a seeded entry from a
+        // prior run is always replaced, never kept over the fresh signature.
+        if (published.has(platform)) continue;
+        latest.platforms[platform] = entry;
+        published.add(platform);
       }
     } catch (e) {
       console.warn(`Could not read signature for ${asset.name}:`, e.message);

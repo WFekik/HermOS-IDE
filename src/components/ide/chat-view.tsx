@@ -29,12 +29,7 @@ const userDotCache = new WeakMap<UIMessage, { isDot: boolean; preview: string }>
 function resolveUserDot(m: UIMessage): { isDot: boolean; preview: string } {
   const cached = userDotCache.get(m);
   if (cached) return cached;
-  const raw = (m.content ?? "").trim();
-  if (
-    SUBAGENT_REPORT_RE.test(raw) ||
-    raw.startsWith("[Subagent results]") ||
-    raw.startsWith("[Subagent failed]")
-  ) {
+  if (parseSubagentResult(m.content ?? "")) {
     const entry = { isDot: false, preview: "" };
     userDotCache.set(m, entry);
     return entry;
@@ -228,6 +223,12 @@ export const ChatView = React.memo(function ChatView() {
   // Restore the saved scroll offset once per conversation switch, waiting
   // until uncached messages actually hydrate (`visibleMessages.length > 0`).
   const lastRestoredConvRef = React.useRef<string | null>(null);
+  // Reset on every conversation switch: the ref must not carry the previous
+  // conversation's id across an intermediate EMPTY conversation (new/pending),
+  // or returning to the earlier one would skip its scroll restore.
+  React.useEffect(() => {
+    lastRestoredConvRef.current = null;
+  }, [activeConversationId]);
   React.useEffect(() => {
     const vl = virtualizer;
     if (!activeConversationId || visibleMessages.length === 0) return;
@@ -705,21 +706,55 @@ export const ChatView = React.memo(function ChatView() {
 // still update; only identical-props parent renders are skipped.
 const MemoComposer = React.memo(Composer);
 
-const SUBAGENT_REPORT_RE = /^<subagent_report name="([^"]*)"(?: status="([^"]*)")?>[\s\S]*?<\/subagent_report>\s*$/;
+// Delivered reports carry optional status and trusted attributes (see
+// subagent-queue.ts buildReportMessage); all variants must render as result
+// lines, never as raw XML user messages.
+type SubagentResultStatus = "ok" | "failed" | "cancelled";
+
+const SUBAGENT_REPORT_RE = /^<subagent_report\s+([^>]*)>[\s\S]*?<\/subagent_report>\s*$/;
+// Legal legacy prefixes carry an optional worker name on the same line:
+// `[Subagent results] name: ...`, `[Subagent results] (name)`, ...
+const LEGACY_SUBAGENT_RE =
+  /^\[Subagent (results|failed)\](?:[ \t]+(?:\(([^)\r\n]{1,80})\)|([^\r\n:]{1,60}):))?/;
 
 function decodeEntities(s: string): string {
   return s.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 
-function SubagentResultLine({ content }: { content: string }) {
-  const match = SUBAGENT_REPORT_RE.exec(content.trim());
-  const isFailed = content.startsWith("[Subagent failed]") || match?.[2] === "failed";
-  const name = match?.[1] ? decodeEntities(match[1]) : null;
-  const label = isFailed
-    ? `messaged from ${name ?? "subagent"} — failed`
-    : `messaged from ${name ?? "subagent"}`;
+function readReportAttr(attrs: string, attr: string): string | null {
+  const m = new RegExp(`(?:^|\\s)${attr}="([^"]*)"`).exec(attrs);
+  return m ? decodeEntities(m[1]) : null;
+}
+
+function parseSubagentResult(content: string): { name: string | null; status: SubagentResultStatus } | null {
+  const trimmed = content.trim();
+  const report = SUBAGENT_REPORT_RE.exec(trimmed);
+  if (report) {
+    const status = readReportAttr(report[1], "status");
+    return {
+      name: readReportAttr(report[1], "name") || null,
+      status: status === "failed" ? "failed" : status === "cancelled" ? "cancelled" : "ok",
+    };
+  }
+  const legacy = LEGACY_SUBAGENT_RE.exec(trimmed);
+  if (!legacy) return null;
+  const legacyName = legacy[2] ?? legacy[3];
+  return {
+    name: legacyName?.trim() || null,
+    status: legacy[1] === "failed" ? "failed" : "ok",
+  };
+}
+
+function SubagentResultLine({ result }: { result: { name: string | null; status: SubagentResultStatus } }) {
+  const subject = result.name ?? "subagent";
+  const label =
+    result.status === "ok" ? `messaged from ${subject}` : `messaged from ${subject} — ${result.status}`;
   return (
-    <div aria-hidden className="my-4 flex items-center gap-3 text-[11px] font-mono text-muted-foreground/60 select-none">
+    <div
+      role="separator"
+      aria-label={label}
+      className="my-4 flex items-center gap-3 text-[11px] font-mono text-muted-foreground/60 select-none"
+    >
       <div className="h-px flex-1 bg-border/40" />
       <span className="min-w-0 truncate">{label}</span>
       <div className="h-px flex-1 bg-border/40" />
@@ -793,11 +828,8 @@ function MessageRow({ message }: { message: UIMessage; index: number }) {
   }
 
   const isCompaction = isCompactionMarker(message.content);
-  const isSubagentResult =
-    message.role === "user" &&
-    (SUBAGENT_REPORT_RE.test(message.content.trim()) ||
-      message.content.startsWith("[Subagent results]") ||
-      message.content.startsWith("[Subagent failed]"));
+  const subagentResult = message.role === "user" ? parseSubagentResult(message.content) : null;
+  const isSubagentResult = subagentResult !== null;
   const isUser = message.role === "user" && !isSubagentResult && !isCompaction;
   const isAssistant = message.role === "assistant";
 
@@ -809,10 +841,10 @@ function MessageRow({ message }: { message: UIMessage; index: number }) {
     );
   }
 
-  if (isSubagentResult) {
+  if (subagentResult) {
     return (
       <div className="scroll-mt-24" data-message-id={message.id}>
-        <SubagentResultLine content={message.content} />
+        <SubagentResultLine result={subagentResult} />
       </div>
     );
   }

@@ -15,9 +15,9 @@
 export interface ContextConfig {
   /** Share of the model window whose recent tool outputs stay verbatim before pruning. @default 20 */
   pruneProtectPercent: number;
-  /** Share of the model window reserved as headroom below the compaction trigger. @default 10 */
+  /** Share of the model window reserved as headroom below the compaction trigger. @default 5 */
   compactionBufferPercent: number;
-  /** Share of the model window a single completion may reserve for its output. @default 15 */
+  /** Share of the model window a single completion may reserve for its output. @default 10 */
   outputTokenCapPercent: number;
   /** Number of recent conversation turns (user+assistant pairs) to ALWAYS preserve. @default 2 */
   tailTurns: number;
@@ -25,8 +25,8 @@ export interface ContextConfig {
 
 export const DEFAULT_CONTEXT_CONFIG: ContextConfig = {
   pruneProtectPercent: 20,
-  compactionBufferPercent: 10,
-  outputTokenCapPercent: 15,
+  compactionBufferPercent: 5,
+  outputTokenCapPercent: 10,
   tailTurns: 2,
 };
 
@@ -52,8 +52,18 @@ export const CONTEXT_PERCENT_BOUNDS = {
  */
 export const TOOL_OUTPUT_CLEARED = "[Old tool result content cleared — re-run tool if needed]";
 
-/** Auto-compact fires when measured input reaches this fraction of the effective budget. */
-export const COMPACTION_TRIGGER_RATIO = 0.9;
+/**
+ * Auto-compact fires when measured input reaches this fraction of the effective budget.
+ *
+ * The effective budget already subtracts the reply reserve and the compaction
+ * buffer from the real model window, so this ratio is the last safety margin
+ * on top of those reserves (estimator drift, tool output arriving between
+ * iterations). With the default reserves (10% reply + 5% buffer) the usable
+ * budget is 85% of the real window, so compaction starts at ~81% of the real
+ * window — the same headroom OpenCode keeps with its default 15% compaction
+ * buffer, instead of compacting while most of the window is still free.
+ */
+export const COMPACTION_TRIGGER_RATIO = 0.95;
 /** Auto-compact targets this fraction of the effective budget after the cut. */
 export const DEFAULT_TARGET_RATIO = 0.7;
 /** Share of the usable input budget kept verbatim after a compaction cut. */
@@ -140,17 +150,22 @@ export function resolvePruneProtectTokens(
   );
 }
 
-/** Input budget available once output and compaction reserves are subtracted. */
+/** Input budget available once output and compaction reserves are subtracted.
+ *  An unknown/zero output allowance reserves the full configured output cap —
+ *  the same reserve `computeContextBudget` (trigger/ring denominator) uses. */
 export function resolveUsableInputTokens(
   contextWindow: number,
-  maxOutputTokens = 0,
+  maxOutputTokens?: number,
   config?: Partial<ContextConfig>,
 ): number {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0;
-  const outputCap = resolveOutputCapTokens(contextWindow, config);
-  const reservedOutput = Math.max(0, Math.min(maxOutputTokens, outputCap));
-  const buffer = resolveCompactionBufferTokens(contextWindow, config);
-  return Math.max(0, contextWindow - reservedOutput - buffer);
+  return (
+    computeContextBudget({
+      contextWindow,
+      maxOutputTokens,
+      contextConfig: config,
+    })?.usableInputBudget ?? 0
+  );
 }
 
 /**
@@ -278,7 +293,7 @@ export function computeContextBudget(spec: {
 export function isContextOverflow(
   inputTokens: number,
   contextWindow: number,
-  maxOutputTokens = 0,
+  maxOutputTokens?: number,
   config?: Partial<ContextConfig>,
 ): boolean {
   if (!contextWindow || contextWindow <= 0) return false;

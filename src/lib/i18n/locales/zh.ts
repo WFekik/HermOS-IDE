@@ -755,6 +755,8 @@ export const zh: Record<string, string> = {
   "output_header": "输出",
   "output_label": "输出",
   "output_result": "输出结果",
+  "output_token_cap": "输出预留 (%)",
+  "output_token_cap_desc": "模型上下文窗口中为单次回复预留的比例。当模型输出上限未知时，该比例会从可用输入预算中扣除。",
   "paste_api_key": "粘贴您的 API 密钥",
   "paste_puter_token": "粘贴您的 Puter 认证令牌",
   "path": "路径",

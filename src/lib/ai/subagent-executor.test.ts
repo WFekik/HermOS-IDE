@@ -5,6 +5,7 @@ import {
   readChunkWithIdleTimeout,
   awaitSubagents,
   resolveSubagentAllowedTools,
+  evaluateSubagentReadNote,
 } from "./subagent-executor";
 import {
   createSession,
@@ -14,6 +15,53 @@ import {
   getSession,
   type SubagentSession,
 } from "./subagent-session";
+
+describe("evaluateSubagentReadNote (prune-aware duplicate-read guidance)", () => {
+  const fpA = "100:aaa";
+  const fpB = "200:bbb";
+
+  it("forbids re-reads while the earlier result is still in the wire view", () => {
+    const note = evaluateSubagentReadNote({
+      pathKey: "src/a.ts",
+      prevSameRangeFp: fpA,
+      wireSigs: new Set([fpA]),
+    });
+    expect(note).toContain("Do not re-read identical ranges");
+  });
+
+  it("allows recovery re-reads once pruning cleared the earlier result", () => {
+    const note = evaluateSubagentReadNote({
+      pathKey: "src/a.ts",
+      prevSameRangeFp: fpA,
+      wireSigs: new Set(),
+    });
+    expect(note).toContain("Re-reading is allowed");
+    expect(note).toContain("consolidated range");
+  });
+
+  it("nudges consolidation for fragmented reads while the earlier range is visible", () => {
+    const note = evaluateSubagentReadNote({
+      pathKey: "src/a.ts",
+      prevOtherRangeRead: { rangeKey: "1-500", fp: fpB },
+      wireSigs: new Set([fpB]),
+    });
+    expect(note).toContain("consolidated range");
+  });
+
+  it("stays silent for continuation reads after the earlier range was cleared", () => {
+    expect(
+      evaluateSubagentReadNote({
+        pathKey: "src/a.ts",
+        prevOtherRangeRead: { rangeKey: "1-500", fp: fpB },
+        wireSigs: new Set(),
+      }),
+    ).toBeNull();
+  });
+
+  it("stays silent on first reads of a file", () => {
+    expect(evaluateSubagentReadNote({ pathKey: "src/a.ts", wireSigs: new Set() })).toBeNull();
+  });
+});
 
 describe("subagent-executor reliability & multimodal outputs", () => {
   const createdIds: string[] = [];

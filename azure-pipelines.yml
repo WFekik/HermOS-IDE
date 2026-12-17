@@ -61,12 +61,19 @@ jobs:
         inputs:
           version: "$(NODE_VERSION)"
       - script: |
+          ci_failed=1
           for i in 1 2 3; do
-            npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 && break || {
-              echo "npm ci attempt $i failed, retrying in 10s..."
-              sleep 10
-            }
+            if npm ci --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000; then
+              ci_failed=0
+              break
+            fi
+            echo "npm ci attempt $i failed, retrying in 10s..."
+            sleep 10
           done
+          # Exhausted retries must fail the step — otherwise the trailing
+          # sleep reports success and downstream steps fail with no
+          # node_modules, misattributing the breakage.
+          exit $ci_failed
         displayName: "npm ci (with network retry)"
       - script: npm run typecheck
         displayName: "TypeCheck"
@@ -78,6 +85,9 @@ jobs:
         displayName: "Version lockstep check"
       - script: npm run audit:ci
         displayName: "npm audit (high+, prod deps — blocking)"
+      - script: npm audit --audit-level=high
+        displayName: "npm audit (high+, full dep tree incl. build chain — advisory)"
+        continueOnError: true
       - script: node scripts/provision-node-sidecar.mjs
         displayName: "Provision Node sidecar (for cargo check)"
       - script: cargo check --locked --manifest-path src-tauri/Cargo.toml
@@ -198,12 +208,16 @@ jobs:
         inputs:
           version: "$(NODE_VERSION)"
       - script: |
+          ci_failed=1
           for i in 1 2 3; do
-            npm ci --no-audit --no-fund --ignore-scripts=false --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 && break || {
-              echo "npm ci attempt $i failed, retrying in 10s..."
-              sleep 10
-            }
+            if npm ci --no-audit --no-fund --ignore-scripts=false --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000; then
+              ci_failed=0
+              break
+            fi
+            echo "npm ci attempt $i failed, retrying in 10s..."
+            sleep 10
           done
+          exit $ci_failed
         displayName: "npm ci (with network retry)"
       - script: node scripts/provision-node-sidecar.mjs
         displayName: "Provision Node sidecar (universal)"
@@ -267,12 +281,16 @@ jobs:
         inputs:
           version: "$(NODE_VERSION)"
       - script: |
+          ci_failed=1
           for i in 1 2 3; do
-            npm ci --no-audit --no-fund --ignore-scripts=false --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000 && break || {
-              echo "npm ci attempt $i failed, retrying in 10s..."
-              sleep 10
-            }
+            if npm ci --no-audit --no-fund --ignore-scripts=false --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000; then
+              ci_failed=0
+              break
+            fi
+            echo "npm ci attempt $i failed, retrying in 10s..."
+            sleep 10
           done
+          exit $ci_failed
         displayName: "npm ci (with network retry)"
       - script: node scripts/provision-node-sidecar.mjs
         displayName: "Provision Node sidecar"

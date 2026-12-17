@@ -14,7 +14,14 @@ const SCRIPT_TIMEOUT_MS = 15_000;
 const API_TIMEOUT_MS = 15_000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 
-const BLOCKED_INJECT_ENV_KEYS = new Set([
+/**
+ * Env keys that must never be set on a spawned child process from untrusted
+ * config — they allow code injection at child startup (NODE_OPTIONS) or
+ * binary/library hijacking (LD_PRELOAD, DYLD_*, PATH, COMSPEC…). Shared by
+ * the plugin runtime and the MCP stdio manager so both spawn paths enforce
+ * the same deny-list.
+ */
+export const BLOCKED_INJECT_ENV_KEYS = new Set([
   "PATH",
   "PATHEXT",
   "COMSPEC",

@@ -59,6 +59,7 @@ describe("compactSubagentHistory", () => {
       model: "gpt-4o",
       byok: BYOK,
       maxPromptTokens: 2_000,
+      contextWindow: 32_000,
       signal: new AbortController().signal,
       securitySettings: DEFAULT_SECURITY_SETTINGS,
     });
@@ -76,6 +77,7 @@ describe("compactSubagentHistory", () => {
     const summarized = mocks.runStreamingCompaction.mock.calls[0][0];
     expect(summarized.messages.length).toBeGreaterThanOrEqual(2);
     expect(summarized.messages[0].content).toContain("Audit every file");
+    expect(summarized.contextWindow).toBe(32_000);
     expect(result!.promptTokens).toBeGreaterThan(0);
   });
 

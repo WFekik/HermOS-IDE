@@ -586,6 +586,26 @@ export async function importSkillFromLocalPath(
   if (!isAllowed) {
     throw new Error("Local skill path must be inside the active workspace or user skills directory.");
   }
+  // Symlink-aware re-check: a lexical prefix match can be escaped by a symlink
+  // planted inside an allowed root, so re-verify against realpath'd roots.
+  let realResolved: string;
+  try {
+    realResolved = fs.realpathSync(resolved);
+  } catch {
+    throw new Error("Local skill path does not exist.");
+  }
+  const isAllowedReal = allowedRoots.some((root) => {
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(root);
+    } catch {
+      return false;
+    }
+    return realResolved === realRoot || realResolved.startsWith(realRoot + path.sep);
+  });
+  if (!isAllowedReal) {
+    throw new Error("Local skill path must be inside the active workspace or user skills directory.");
+  }
 
   const stat = fs.statSync(resolved);
   if (stat.isFile()) {

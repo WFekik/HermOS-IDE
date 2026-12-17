@@ -44,13 +44,15 @@ export const contextConfigSchema = z.object({
 
 export type ContextConfig = z.infer<typeof contextConfigSchema>;
 
+export const contextConfigPatchSchema = contextConfigSchema.partial();
+
 /** True when every present known key is in range. Unknown keys are stripped
  * (forward-compat) — only known keys participate in validation. */
 export function sanitizeContextPatch(
   input: Partial<ContextConfig>,
 ): Partial<ContextConfig> | null {
   if (typeof input !== "object" || input === null) return null;
-  const parsed = contextConfigSchema.partial().safeParse(input);
+  const parsed = contextConfigPatchSchema.safeParse(input);
   if (!parsed.success) return null;
   return parsed.data;
 }

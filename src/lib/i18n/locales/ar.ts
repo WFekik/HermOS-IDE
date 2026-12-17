@@ -751,6 +751,8 @@ export const ar: Record<string, string> = {
   "output_header": "المخرجات",
   "output_label": "إخراج",
   "output_result": "نتيجة الإخراج",
+  "output_token_cap": "احتياطي الإخراج (%)",
+  "output_token_cap_desc": "النسبة من نافذة سياق النموذج المحجوزة لرد واحد. عند عدم معرفة حد إخراج النموذج، تُخصم هذه النسبة من ميزانية الإدخال المتاحة.",
   "paste_api_key": "الصق مفتاح API الخاص بك",
   "paste_puter_token": "الصق رمز مصادقة Puter الخاص بك",
   "path": "المسار",

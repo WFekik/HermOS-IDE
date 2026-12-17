@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isIP } from "net";
 import { db } from "@/lib/db";
 import { safeJsonParse } from "@/lib/utils";
 import { normalizeThinkingLevel } from "@/lib/reasoning";
@@ -181,26 +182,58 @@ function getTrustworthyRemoteIp(req: Request): string | null {
   if (typeof anyReq.ip === "string" && anyReq.ip.trim()) return anyReq.ip.trim();
   if (process.env.TRUST_PROXY === "true") {
     const xff = req.headers.get("x-forwarded-for");
-    if (xff && xff.trim()) return xff.split(",")[0].trim();
+    if (xff && xff.trim()) {
+      // Right-most hop: entries left of it were appended by earlier hops and
+      // are fully client-forgeable (a direct peer can send any left-most value).
+      const hops = xff.split(",").map((s) => s.trim()).filter(Boolean);
+      const last = hops[hops.length - 1];
+      if (last) return last;
+    }
     const xri = req.headers.get("x-real-ip");
     if (xri && xri.trim()) return xri.trim();
   }
   return null;
 }
 
+/**
+ * Expands an IPv4-mapped IPv6 tail to dotted-quad. Handles the dotted form
+ * (`::ffff:127.0.0.1`), the compressed hex form (`::ffff:7f00:1`), the fully
+ * expanded hex form (`0:0:0:0:0:ffff:7f00:0001`), and their mixed spellings.
+ * Returns null when the tail is not a recognizable IPv4 mapping — an
+ * IPv4-mapped address carries exactly two hex groups after `ffff:`.
+ */
+function expandMappedIpv4Tail(h: string): string | null {
+  // Bare literals on purpose: the `(?:` group opener swallows one leading
+  // colon, so `(?::ffff:)` would match `:ffff:` — the two plain literals are
+  // the unambiguous form for the compressed (`::ffff:…`) and expanded
+  // (`0:0:0:0:0:ffff:…`) IPv4-mapped spellings.
+  const m = /^::ffff:(.+)$/.exec(h) ?? /^(?:0:)*ffff:(.+)$/.exec(h);
+  if (!m) return null;
+  const rest = m[1];
+  if (isIP(rest) === 4) return rest;
+  const groups = rest.split(":");
+  if (groups.length !== 2 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  const hi = parseInt(groups[0], 16);
+  const lo = parseInt(groups[1], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+/**
+ * Strict IP-level loopback check for peer addresses. Hostnames are rejected —
+ * a peer address is an IP, and accepting names here would let DNS-controlled
+ * values slip past the gate. IPv4-mapped IPv6 forms are normalized first.
+ */
 function isLoopbackRemoteIp(ip: string): boolean {
   let h = ip.trim().toLowerCase();
   if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
-  // Strip port if present (defensive, though remote IP should not include port)
-  const portIdx = h.lastIndexOf(":");
-  // Only strip if it looks like host:port and not an IPv6 literal (multiple colons)
-  if (h.includes(":") && h.indexOf(":") === h.lastIndexOf(":") && /:\d+$/.test(h)) {
-    h = h.slice(0, portIdx);
-    if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
-  }
-  if (h === "127.0.0.1" || h === "::1" || h === "::ffff:127.0.0.1" || h === "0:0:0:0:0:ffff:127.0.0.1" || h === "localhost" || h === "tauri.localhost") return true;
-  if (h.endsWith(".localhost")) return true;
-  return isLoopbackHost(h);
+  // Strip a trailing :port from IPv4 only (IPv6 literals contain colons and
+  // never arrive port-suffixed without brackets, already handled above).
+  if (h.includes(".") && /:\d+$/.test(h)) h = h.slice(0, h.lastIndexOf(":"));
+  if (isIP(h) === 4) return h.startsWith("127.");
+  if (isIP(h) !== 6) return false;
+  if (h === "::1") return true;
+  const mapped = expandMappedIpv4Tail(h);
+  return mapped !== null && mapped.startsWith("127.");
 }
 
 /** Returns a 403 NextResponse when the request violates the Host/Origin policy, else null. */
@@ -215,13 +248,17 @@ export function enforceLoopbackRequest(req: Request | null | undefined): NextRes
   // product-level multi-tenant auth design, not an env toggle.
   const bindHost = process.env.HOSTNAME?.trim();
   if (!bindHost) {
-    if (process.env.NODE_ENV === "production") {
-      return apiError(
-        "Server HOSTNAME is unset in production — refusing unauthenticated request. HermOS requires loopback binding (HOSTNAME=127.0.0.1).",
-        403,
-      );
-    }
-  } else if (!isLoopbackBind(bindHost)) {
+    // Fail closed in EVERY mode: an unset HOSTNAME means the bind cannot be
+    // verified, and `next dev` defaults to 0.0.0.0. The fallback layers below
+    // (Host header, peer IP) are spoofable or unavailable in the App Router,
+    // so an unverifiable bind must refuse rather than expose terminal/file
+    // routes to the LAN. Dev entry points (npm run dev, dev_start.*) set it.
+    return apiError(
+      "Server HOSTNAME is unset — refusing unauthenticated request. HermOS requires an explicit loopback binding (HOSTNAME=127.0.0.1; start via npm run dev or scripts/start-standalone.mjs).",
+      403,
+    );
+  }
+  if (!isLoopbackBind(bindHost)) {
     const isAllInterfaces = bindHost === "0.0.0.0" || bindHost === "::" || bindHost === "[::]" || bindHost === "0:0:0:0";
     const msg = isAllInterfaces
       ? "Server is bound to 0.0.0.0 (all interfaces) — refusing unauthenticated request. HermOS requires loopback binding (HOSTNAME=127.0.0.1)."
@@ -639,7 +676,7 @@ export const MAX_PROVIDER_RESPONSE_BYTES = 5 * 1024 * 1024;
  */
 export async function readResponseBodyCapped(resp: Response, maxBytes: number): Promise<string> {
   const len = Number(resp.headers?.get?.("content-length") ?? "0");
-  if (Number.isFinite(len) && len > maxBytes) {
+  if (Number.isFinite(len) && (len < 0 || len > maxBytes)) {
     await resp.body?.cancel().catch(() => {});
     return "";
   }
@@ -686,7 +723,7 @@ export async function parseJson<T = unknown>(req: Request): Promise<T | null> {
   const contentLength = req.headers.get("content-length");
   if (contentLength) {
     const len = Number(contentLength);
-    if (!Number.isFinite(len) || len > MAX_REQUEST_BODY_BYTES) {
+    if (!Number.isFinite(len) || len < 0 || len > MAX_REQUEST_BODY_BYTES) {
       console.warn(`[api:parseJson] request body too large: ${len} bytes`);
       return null;
     }

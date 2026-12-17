@@ -5,6 +5,25 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.5.0" || tag === "1.5.0") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Agent Context Fidelity**: Separate reasoning is no longer inlined into assistant content on OpenAI or Anthropic paths, and Anthropic replays only signed thinking blocks — no reasoning echoed back as visible text. Subagent duplicate-read notes now distinguish "still in context" from "cleared by pruning", so workers consolidate instead of endlessly re-reading after compaction.
+- **One Truth for Context Budget**: The context ring, the compaction trigger, and history truncation now share a single reserve-adjusted budget, so the meter no longer disagrees with the engine. Compaction starts near the real window limit (≈81% with the default 15% reserve, matching OpenCode's headroom) instead of while most of the window is still free, the output reserve is exposed in Settings, and regeneration runs with the same context policy as a normal turn.
+- **Reliable File Reads**: \`read_file\` reports the file length and the exact offset to continue from, accepts the common range aliases models emit, and stops cleanly at the end of a file instead of re-reading the same head range.
+- **MCP, Plugin & Skill Boundaries**: \`mcp_call\` enforces the session's server allowlist, and an empty allowlist now denies every server just like discovery. \`create_skill\` blocks non-API hook handlers, stdio MCP configs can no longer inject \`PATH\`/\`NODE_OPTIONS\`/\`LD_PRELOAD\`-style variables, catalog fetches go through the SSRF guard, and skill imports re-verify containment against real paths.
+- **Loopback & API Hardening**: The request gate fails closed when \`HOSTNAME\` is unset in every mode, the dev server launches with \`HOSTNAME=127.0.0.1\`, \`TRUST_PROXY\` uses the right-most forwarded hop, and loopback checks accept strict IPv4-mapped IPv6 forms only. Negative \`Content-Length\` values are rejected, and \`/api/auth/me\` and MCP server routes are rate-limited.
+- **Chat & UI Reliability**: Scroll position is restored correctly after switching through an empty conversation, browser-pane SSE subscriptions no longer churn when toggling the inspector, subagent reports collapse to a clean "messaged from" divider with failed/cancelled status and legacy-name handling, and terminal output caching is bounded.
+- **Editor & Panel Performance**: Fast scroll in large files now shows plain text until scrolling settles, then re-tokenizes; terminal tab closing uses pure state updates, and conversation stream frame parsing no longer recreates per render.
+- **Desktop Shell Hardening**: Main-window navigation is pinned to the booted sidecar port, health-probe tokens are checked in headers only, webview internal scrubbing runs for the full document lifetime, and startup logs are capped. Failed-boot dialogs wait for acknowledgement, and legacy uninstaller sweeps target only known install directories.
+- **Updater & Release Integrity**: The Windows orphan-node cleanup matches \`ExecutablePath\` with single-backslash PowerShell wildcards (or the sweep silently missed processes), \`latest.json\` and \`SHA256SUMS\` merge across platform jobs and re-runs replace their own stale signatures, updater check-timeout timers are cleared, and exhausted \`npm ci\` retries now fail the pipeline step. Lint runs as a warning ratchet at the current baseline.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.4.0" || tag === "1.4.0") {
     return `### HermOS IDE ${tag}
 

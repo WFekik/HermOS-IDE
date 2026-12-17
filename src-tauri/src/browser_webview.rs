@@ -449,7 +449,10 @@ fn create_browser_webview_inner(
     // window-scoped ACL would otherwise be reachable from pane pages
     // served on loopback origins. CDP attach (agent) is unaffected.
     .initialization_script(
-      "(()=>{const kill=()=>{try{delete window.__TAURI_INTERNALS__;}catch(e){}try{window.__TAURI_INTERNALS__=undefined;}catch(e){}try{window.ipc=undefined;}catch(e){}};kill();const t=setInterval(kill,50);setTimeout(()=>clearInterval(t),10000);})()",
+      // Permanent re-kill interval: a time-boxed cutoff silently eroded the
+      // defense after 10s (a page that stashed the reference kept it forever).
+      // The interval dies with the document on navigation.
+      "(()=>{const kill=()=>{try{delete window.__TAURI_INTERNALS__;}catch(e){}try{window.__TAURI_INTERNALS__=undefined;}catch(e){}try{window.ipc=undefined;}catch(e){}};kill();setInterval(kill,50);})()",
     )
     .on_navigation(move |url| {
       let allowed = should_allow_webview_navigation(url);

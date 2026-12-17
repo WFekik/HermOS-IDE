@@ -53,8 +53,3 @@ export type ToolHandler = (
   ctx?: ToolCtx,
 ) => Promise<ToolResult> | ToolResult;
 
-/** Minimal registry interface for future per-domain tool registration (fs/shell/browser/office/subagent). */
-export interface ToolRegistry {
-  register(name: string, handler: ToolHandler): void;
-  get(name: string): ToolHandler | undefined;
-}

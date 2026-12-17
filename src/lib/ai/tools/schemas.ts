@@ -27,6 +27,16 @@ export function coerceFileContent(raw: unknown): string | undefined {
   return String(raw);
 }
 
+/**
+ * Range arguments for read_file.
+ *
+ * `offset`/`limit` are canonical (offset = 0-based first line, limit = line
+ * count). Models routinely spell the same intent differently, so the common
+ * aliases are normalized here instead of being silently dropped — a dropped
+ * offset turns a continuation read into a repeat of the file head.
+ * `start_line`/`startLine`/`end_line`/`endLine` are 1-based (Cursor-style),
+ * `from` is 0-based (offset-style).
+ */
 export const readFileSchema = z
   .object({
     path: z.string().trim().max(100_000).optional(),
@@ -37,12 +47,37 @@ export const readFileSchema = z
     targetFile: z.string().trim().max(100_000).optional(),
     TargetFile: z.string().trim().max(100_000).optional(),
     offset: z.number().int().nonnegative().optional(),
+    from: z.number().int().nonnegative().optional(),
+    start_line: z.number().int().positive().optional(),
+    startLine: z.number().int().positive().optional(),
+    end_line: z.number().int().positive().optional(),
+    endLine: z.number().int().positive().optional(),
     limit: z.number().int().positive().optional(),
+    max_lines: z.number().int().positive().optional(),
+    maxLines: z.number().int().positive().optional(),
+    line_count: z.number().int().positive().optional(),
+    count: z.number().int().positive().optional(),
   })
-  .transform((data) => ({
-    ...data,
-    path: data.path || data.filePath || data.file_path || data.file || data.filename || data.targetFile || data.TargetFile || "",
-  }))
+  .transform((data) => {
+    const startLine1Based = data.start_line ?? data.startLine;
+    const endLine1Based = data.end_line ?? data.endLine;
+    const offset =
+      data.offset ??
+      data.from ??
+      (startLine1Based !== undefined ? Math.max(0, startLine1Based - 1) : undefined);
+    let limit =
+      data.limit ?? data.max_lines ?? data.maxLines ?? data.line_count ?? data.count;
+    if (limit === undefined && endLine1Based !== undefined) {
+      const firstLine = (offset ?? 0) + 1;
+      limit = Math.max(1, endLine1Based - firstLine + 1);
+    }
+    return {
+      ...data,
+      offset,
+      limit,
+      path: data.path || data.filePath || data.file_path || data.file || data.filename || data.targetFile || data.TargetFile || "",
+    };
+  })
   .refine((data) => data.path.length > 0, {
     path: ["path"],
     message: 'Missing "path" argument. Please specify the workspace-relative path of the file to read.',
@@ -84,9 +119,9 @@ export const writeFileSchema = z
     path: ["content"],
     message: 'Missing "content" argument. Please provide the text content to write into the file.',
   })
-  .refine((data) => (data.content?.length ?? 0) <= 100_000_000, {
+  .refine((data) => (data.content?.length ?? 0) <= 25_000_000, {
     path: ["content"],
-    message: "Content exceeds maximum size of 100,000,000 characters.",
+    message: "Content exceeds maximum size of 25,000,000 characters.",
   })
   .transform((data) => ({
     path: data.path,
@@ -102,11 +137,11 @@ export const editFileSchema = z
     filename: z.string().trim().max(100_000).optional(),
     targetFile: z.string().trim().max(100_000).optional(),
     TargetFile: z.string().trim().max(100_000).optional(),
-    find: z.string().max(100_000_000).optional(),
-    old_string: z.string().max(100_000_000).optional(),
-    oldText: z.string().max(100_000_000).optional(),
-    search: z.string().max(100_000_000).optional(),
-    TargetContent: z.string().max(100_000_000).optional(),
+    find: z.string().max(25_000_000).optional(),
+    old_string: z.string().max(25_000_000).optional(),
+    oldText: z.string().max(25_000_000).optional(),
+    search: z.string().max(25_000_000).optional(),
+    TargetContent: z.string().max(25_000_000).optional(),
     // Replace accepts unknown then coerces (object/number/boolean → string)
     // so structured model output writes JSON instead of failing zod.
     replace: z.unknown().optional(),
@@ -869,11 +904,11 @@ export const messageSubagentSchema = z.object({
 
 export const multiEditOpSchema = z
   .object({
-    find: z.string().max(100_000_000).optional(),
-    old_string: z.string().max(100_000_000).optional(),
-    oldText: z.string().max(100_000_000).optional(),
-    search: z.string().max(100_000_000).optional(),
-    TargetContent: z.string().max(100_000_000).optional(),
+    find: z.string().max(25_000_000).optional(),
+    old_string: z.string().max(25_000_000).optional(),
+    oldText: z.string().max(25_000_000).optional(),
+    search: z.string().max(25_000_000).optional(),
+    TargetContent: z.string().max(25_000_000).optional(),
     replace: z.unknown().optional(),
     new_string: z.unknown().optional(),
     newText: z.unknown().optional(),

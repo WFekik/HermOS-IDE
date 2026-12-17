@@ -803,6 +803,8 @@ export const en: Record<string, string> = {
   "output_header": "Output",
   "output_label": "output",
   "output_result": "OUTPUT RESULT",
+  "output_token_cap": "Output reserve (%)",
+  "output_token_cap_desc": "Share of the model's context window reserved for a single completion. When the model's output limit is unknown, this share is held back from the usable input budget.",
   "paste_api_key": "paste your API key",
   "paste_puter_token": "paste your Puter auth token",
   "path": "Path",

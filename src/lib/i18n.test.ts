@@ -4,9 +4,7 @@ import {
   LANGUAGES,
   DEFAULT_LANGUAGE,
   getDictionary,
-  getSkillDisplayName,
   getSkillDescription,
-  getSkillToolDescription,
   t,
   isRtlLanguage,
   applyLanguageDocumentDir,
@@ -435,17 +433,11 @@ describe("i18n system", () => {
       }
     });
 
-    it("honors real DB/disk skill names and descriptions without hardcoded overrides", () => {
-      expect(getSkillDisplayName("web-search")).toBe("web-search");
-      expect(getSkillDisplayName("Code Formatter")).toBe("Code Formatter");
+    it("honors real DB/disk skill descriptions without hardcoded overrides", () => {
       expect(getSkillDescription("web-search", "Live SKILL.md search instructions")).toBe(
         "Live SKILL.md search instructions",
       );
       expect(getSkillDescription("web-search", undefined)).toBe("");
-      expect(getSkillToolDescription("read_file", "Live MCP tool description")).toBe(
-        "Live MCP tool description",
-      );
-      expect(getSkillToolDescription("read_file", undefined)).toBe("");
     });
 
     it("includes new Copilot, permission, and IDE UI keys across all 9 locales", () => {

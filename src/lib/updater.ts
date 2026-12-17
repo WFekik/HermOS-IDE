@@ -565,11 +565,17 @@ export async function checkForUpdates(
 
       // Wrap Tauri check() in a strict 5-second timeout so it never hangs indefinitely
       const checkPromise = check();
-      const timeoutPromise = new Promise<null>((_, reject) =>
-        setTimeout(() => reject(new Error("Tauri updater check timed out")), 5000),
-      );
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutTimer = setTimeout(() => reject(new Error("Tauri updater check timed out")), 5000);
+      });
 
-      update = await Promise.race([checkPromise, timeoutPromise]);
+      try {
+        update = await Promise.race([checkPromise, timeoutPromise]);
+      } finally {
+        // Don't leave a pending 5s timer behind when check() wins the race.
+        clearTimeout(timeoutTimer);
+      }
     } catch (error) {
       if (!opts.quiet) toast.dismiss("app-update-progress");
       console.info("[updater] Tauri native check failed/timed out, trying GitHub API fallback:", error);

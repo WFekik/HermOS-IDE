@@ -169,8 +169,58 @@ const SUBAGENT_READ_TIMEOUT_MS = 300_000;
 /** Retain at most the last 2 screenshots per session for vision inspection without bloating session DTOs. */
 const MAX_SUBAGENT_SCREENSHOTS = 2;
 
-/** Subagent session read tracker to catch repeated reads of identical line ranges. */
-const subagentReadTracker = new Map<string, Set<string>>();
+/** Per-session read fingerprints: readKey (`path:startLine-endLine`) → stored-result fingerprint. */
+const subagentReadTracker = new Map<string, Map<string, string>>();
+/** Per-session latest read per file path (for fragmented-range consolidation nudges). */
+const subagentPathReads = new Map<
+  string,
+  Map<string, { rangeKey: string; fp: string; startLine?: number; endLine?: number }>
+>();
+/** Fingerprints of tool outputs surviving in the session's last wire view (post-prune). */
+const subagentWireSigs = new Map<string, Set<string>>();
+
+/** Cheap positional fingerprint for wire-view membership checks (no crypto). */
+function contentFingerprint(s: string): string {
+  if (s.length <= 160) return `${s.length}:${s}`;
+  const mid = Math.floor(s.length / 2);
+  return `${s.length}:${s.slice(0, 64)}:${s.slice(mid, mid + 64)}:${s.slice(-64)}`;
+}
+
+/**
+ * Decide whether a repeated read_file should carry a system note.
+ *
+ * Prune-aware: the "do not re-read" note is only truthful while the earlier
+ * result is still in the wire view the model sees. Once context pruning
+ * cleared it (TOOL_OUTPUT_CLEARED), re-reads are legitimate recovery — the
+ * note then permits the call but steers toward one consolidated range read,
+ * and fragmented continuation reads after a cleared range pass silently.
+ */
+export function evaluateSubagentReadNote(input: {
+  pathKey: string;
+  /** Fingerprint of the stored result for this exact path:range key, if seen before. */
+  prevSameRangeFp?: string;
+  /** Most recent read of the same file at a DIFFERENT range, when relevant. */
+  prevOtherRangeRead?: { rangeKey: string; fp: string; startLine?: number; endLine?: number };
+  /** Fingerprints of tool outputs surviving in the current wire view. */
+  wireSigs: ReadonlySet<string>;
+  /** 0-based offset that continues the current read (from the tool result). */
+  nextOffset?: number;
+}): string | null {
+  const continuation =
+    input.nextOffset !== undefined
+      ? ` To continue reading, call read_file with offset=${input.nextOffset}.`
+      : "";
+  if (input.prevSameRangeFp !== undefined) {
+    if (input.wireSigs.has(input.prevSameRangeFp)) {
+      return `[System Note: You have already inspected this line range of ${input.pathKey}. The content is still in your context. Do not re-read identical ranges.${continuation} Formulate your report or action now.]`;
+    }
+    return `[System Note: You previously read this range of ${input.pathKey}, but its content was cleared from your context to stay within budget. Re-reading is allowed — read one consolidated range covering everything you still need instead of repeated fragment reads.]`;
+  }
+  if (input.prevOtherRangeRead && input.wireSigs.has(input.prevOtherRangeRead.fp)) {
+    return `[System Note: You already read lines ${input.prevOtherRangeRead.rangeKey} of ${input.pathKey} and it is still in your context. Avoid fragmented re-reads — read a single consolidated range covering all remaining lines you need.]`;
+  }
+  return null;
+}
 
 /** Per-session identical tool+args execution counts (doom-loop guard). */
 const subagentDoomTracker = new Map<string, Map<string, number>>();
@@ -619,6 +669,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               byok,
               maxPromptTokens: usableBudget,
               maxTokens: modelLimits.maxOutput,
+              contextWindow: modelLimits.contextWindow,
               signal: sessionAbort.signal,
               securitySettings,
               tailTurns: session.contextConfig?.tailTurns,
@@ -768,7 +819,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
           const hasFreeContext = hasContextHeadroom({
             currentInputTokens: historyTokens + systemTokens,
             contextWindow: effectiveContextWindow,
-            maxOutputTokens: maxTokens ?? 0,
+            maxOutputTokens: maxTokens,
             systemTokens,
             contextConfig: session.contextConfig,
           });
@@ -785,8 +836,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             {
               contextWindow: effectiveContextWindow,
               systemTokens,
-              // 0 = unknown — let provider default apply without reservation.
-              maxOutputTokens: maxTokens ?? 0,
+              maxOutputTokens: maxTokens,
               contextConfig: session.contextConfig,
               estimateToken: (m) => estimateMsg(m as SubagentTruncationMsg),
             },
@@ -801,6 +851,17 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               toolCalls: (m as SubagentTruncationMsg).toolCalls,
             })),
             securitySettings,
+          );
+          // Record which tool outputs survive into the wire view so the
+          // duplicate-read interceptor can tell "still in context" (forbid
+          // re-reads) from "cleared by pruning" (re-reads are legitimate).
+          subagentWireSigs.set(
+            sessionId,
+            new Set(
+              truncatedMsgs
+                .filter((m) => m.role === "tool" && typeof m.content === "string")
+                .map((m) => contentFingerprint(m.content as string)),
+            ),
           );
 
           // Live context reading for the panel ring. Provider-measured usage
@@ -1312,7 +1373,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             };
             const result = await runTool(tc.name, parsedArgs, ctx);
 
-            // Duplicate Read Interceptor: detect and annotate repeated reads of identical ranges.
+            // Duplicate Read Interceptor: prune-aware annotation of repeated
+            // reads — see evaluateSubagentReadNote for the guidance policy.
             if (tc.name === "read_file" && result.ok && typeof result.result === "object" && result.result !== null) {
               const resObj = result.result as Record<string, unknown>;
               const pathKey = String(resObj.path ?? parsedArgs?.path ?? parsedArgs?.TargetFile ?? "");
@@ -1320,17 +1382,54 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
                 const isRangeRead = typeof resObj.startLine === "number" && typeof resObj.endLine === "number";
                 const rangeKey = isRangeRead ? `${resObj.startLine}-${resObj.endLine}` : "full";
                 const readKey = `${pathKey}:${rangeKey}`;
-                const prevReads = subagentReadTracker.get(sessionId) ?? new Set<string>();
-                if (prevReads.has(readKey) && typeof resObj.content === "string") {
-                  resObj.note = `[System Note: You have already inspected this line range of ${pathKey}. Do not re-read identical ranges. Formulate your report or action now.]`;
+                const reads = subagentReadTracker.get(sessionId) ?? new Map<string, string>();
+                const pathReads =
+                  subagentPathReads.get(sessionId) ??
+                  new Map<string, { rangeKey: string; fp: string; startLine?: number; endLine?: number }>();
+                const prevPath = pathReads.get(pathKey);
+                const startLine = typeof resObj.startLine === "number" ? resObj.startLine : undefined;
+                const endLine = typeof resObj.endLine === "number" ? resObj.endLine : undefined;
+                // A continuation read (starting after the previous range ends) is
+                // progress, not a fragmented re-read — only overlapping ranges
+                // earn the consolidation nudge.
+                const overlapsPrev =
+                  prevPath !== undefined &&
+                  prevPath.rangeKey !== rangeKey &&
+                  (typeof prevPath.startLine === "number" &&
+                  typeof prevPath.endLine === "number" &&
+                  startLine !== undefined &&
+                  endLine !== undefined
+                    ? startLine <= prevPath.endLine && endLine >= prevPath.startLine
+                    : true);
+                const note = evaluateSubagentReadNote({
+                  pathKey,
+                  prevSameRangeFp: reads.get(readKey),
+                  prevOtherRangeRead: overlapsPrev ? prevPath : undefined,
+                  wireSigs: subagentWireSigs.get(sessionId) ?? new Set<string>(),
+                  ...(typeof resObj.nextOffset === "number" ? { nextOffset: resObj.nextOffset } : {}),
+                });
+                if (note) {
+                  const existing = typeof resObj.note === "string" ? resObj.note : "";
+                  resObj.note = existing ? `${existing}\n\n${note}` : note;
                 }
-                prevReads.add(readKey);
-                subagentReadTracker.set(sessionId, prevReads);
+                // Fingerprint the exact serialization formatResult will store,
+                // so wire-view membership checks compare like with like.
+                const fp = contentFingerprint(JSON.stringify(resObj, null, 2));
+                reads.set(readKey, fp);
+                pathReads.set(pathKey, {
+                  rangeKey,
+                  fp,
+                  ...(startLine !== undefined ? { startLine } : {}),
+                  ...(endLine !== undefined ? { endLine } : {}),
+                });
+                subagentReadTracker.set(sessionId, reads);
+                subagentPathReads.set(sessionId, pathReads);
               }
             }
 
             if (isWriteTool(tc.name)) {
               subagentReadTracker.delete(sessionId);
+              subagentPathReads.delete(sessionId);
               if (result.ok) {
                 // Successful edits are progress: reset doom counters so
                 // legitimate verify-after-edit cycles never accumulate.
@@ -1498,6 +1597,8 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     clearSubagentPartial(sessionId);
     unregisterSessionAbort(sessionId, sessionAbort);
     subagentReadTracker.delete(sessionId);
+    subagentPathReads.delete(sessionId);
+    subagentWireSigs.delete(sessionId);
     subagentDoomTracker.delete(sessionId);
     subagentOutputTracker.delete(sessionId);
     subagentImages.delete(sessionId);
@@ -1857,6 +1958,7 @@ export async function compactSubagentHistory(opts: {
   byok: { baseUrl: string; apiKey: string; model: string };
   maxPromptTokens: number;
   maxTokens?: number;
+  contextWindow?: number;
   signal: AbortSignal;
   securitySettings: SecuritySettings;
   tailTurns?: number;
@@ -2008,6 +2110,7 @@ export async function compactSubagentHistory(opts: {
       content: m.content + formatToolCallsForTranscript(m.toolCalls),
       ...(m.createdAt ? { createdAt: new Date(m.createdAt) } : {}),
     })),
+    contextWindow: opts.contextWindow,
     contextConfig: opts.contextConfig,
     previousSummary,
     maxPromptTokens: opts.maxPromptTokens,
@@ -2108,15 +2211,13 @@ export function toOpenAIMessages(
     } else if (m.role === "user") {
       out.push({ role: "user", content: withTimeMarker(m.content, m.createdAt ? new Date(m.createdAt) : undefined) });
     } else if (m.role === "assistant") {
-      // Preserve thinking content for recent turns, matching main executor behavior
-      const isRecentTurn = idx >= historyLen - 4;
+      // Never inline reasoning into the assistant content: the transcript
+      // renders content verbatim, so inlined thinking text leaks into the
+      // visible answer whenever the model doesn't stream it through the
+      // reasoning channel (matches the main executor's wire policy).
       const hasThinking = !!(m.thinking && m.thinking.trim());
       // DeepSeek APIs require reasoning_content echoed back in its dedicated field.
-      const assistantContent = reasoningEcho
-        ? (m.content || null)
-        : (hasThinking && isRecentTurn)
-          ? ` thinking${m.thinking} response${m.content || ""}`
-          : m.content || null;
+      const assistantContent = m.content || null;
       const msg: OpenAIMessage = { role: "assistant", content: assistantContent };
       if (reasoningEcho && hasThinking) msg.reasoning_content = m.thinking;
       if (m.toolCalls && m.toolCalls.length > 0) {

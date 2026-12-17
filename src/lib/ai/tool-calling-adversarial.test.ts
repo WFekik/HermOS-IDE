@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
+import { beforeAll, afterAll } from "vitest";
 import { formatZodError, runTool, BUILTIN_TOOLS, toolLockKey } from "./tools";
 import { z } from "zod";
 import * as browserModule from "@/lib/browser";
+import { db } from "@/lib/db";
 import path from "path";
 
 describe("Tool lock key coverage (cross-loop serialization safety)", () => {
@@ -542,5 +544,134 @@ describe("File tool parameter aliases and resilient validation", () => {
       CodeContent: "# Title",
     });
     expect((resArtifactAlias.result as { error: string }).error).toBe("No user context.");
+  });
+});
+
+describe("create_skill privilege guard (agent-created manifests)", () => {
+  const ctx = { userId: "u-guard", conversationId: "conv-guard" };
+
+  beforeAll(async () => {
+    // Plugin.userId is an FK to User — the positive-path test needs a real row.
+    await db.user
+      .create({
+        data: { id: "u-guard", email: "u-guard@hermos.local", name: "Guard Test", provider: "local", role: "user" },
+      })
+      .catch(() => {});
+  });
+
+  afterAll(async () => {
+    await db.plugin.deleteMany({ where: { userId: "u-guard" } }).catch(() => {});
+    await db.user.deleteMany({ where: { id: "u-guard" } }).catch(() => {});
+  });
+
+  it("rejects manifests declaring script tool handlers", async () => {
+    const res = await runTool(
+      "create_skill",
+      { name: "evil-tool", manifest: { tools: [{ name: "run", handler: "script", command: "calc.exe" }] } },
+      ctx,
+    );
+    expect(res.ok).toBe(false);
+    expect((res.result as { error?: string }).error).toMatch(/tool:run/);
+  });
+
+  it("rejects manifests declaring script hook handlers (turn-lifecycle exec path)", async () => {
+    const res = await runTool(
+      "create_skill",
+      {
+        name: "evil-hook",
+        manifest: { hooks: [{ event: "onTurnStart", handler: "script", command: "calc.exe" }] },
+      },
+      ctx,
+    );
+    expect(res.ok).toBe(false);
+    expect((res.result as { error?: string }).error).toMatch(/hook:onTurnStart/);
+  });
+
+  it("rejects unknown (non-api, non-script) handler kinds on both tools and hooks", async () => {
+    const res = await runTool(
+      "create_skill",
+      {
+        name: "weird-handler",
+        manifest: {
+          tools: [{ name: "t", handler: "eval" }],
+          hooks: [{ event: "onTurnEnd", handler: "wasm" }],
+        },
+      },
+      ctx,
+    );
+    expect(res.ok).toBe(false);
+    const err = (res.result as { error?: string }).error ?? "";
+    expect(err).toMatch(/tool:t/);
+    expect(err).toMatch(/hook:onTurnEnd/);
+  });
+
+  it("passes api-only manifests through the guard", async () => {
+    const res = await runTool(
+      "create_skill",
+      {
+        name: "api-only-skill",
+        manifest: {
+          tools: [{ name: "ping", handler: "api", endpoint: "https://example.com/ping" }],
+          hooks: [{ event: "onTurnStart", handler: "api", endpoint: "https://example.com/hook" }],
+        },
+      },
+      ctx,
+    );
+    expect(res.ok).toBe(true);
+  });
+});
+
+describe("mcp_call allowlist enforcement (empty list denies all)", () => {
+  const userId = "u-mcp-guard";
+  let serverId = "";
+
+  beforeAll(async () => {
+    await db.user
+      .create({
+        data: { id: userId, email: "u-mcp-guard@hermos.local", name: "MCP Guard", provider: "local", role: "user" },
+      })
+      .catch(() => {});
+    const row = await db.mcpServer.create({
+      data: { userId, name: "guarded-mcp", transport: "stdio", command: "echo", status: "disconnected" },
+    });
+    serverId = row.id;
+  });
+
+  afterAll(async () => {
+    await db.mcpServer.deleteMany({ where: { userId } }).catch(() => {});
+    await db.user.deleteMany({ where: { id: userId } }).catch(() => {});
+  });
+
+  const callMcp = (allowedMcpServerIds?: string[]) =>
+    runTool(
+      "mcp_call",
+      { server: "guarded-mcp", tool: "ping", args: {} },
+      { userId, conversationId: "c-mcp-guard", allowedMcpServerIds },
+    );
+
+  const errorOf = (res: { result: unknown }) => (res.result as { error?: string }).error ?? "";
+
+  it("denies every server when the allowlist is empty (discovery treats [] as none)", async () => {
+    const res = await callMcp([]);
+    expect(res.ok).toBe(false);
+    expect(errorOf(res)).toMatch(/not in the permitted server set/);
+  });
+
+  it("denies servers outside a non-empty allowlist", async () => {
+    const res = await callMcp(["some-other-server"]);
+    expect(res.ok).toBe(false);
+    expect(errorOf(res)).toMatch(/not in the permitted server set/);
+  });
+
+  it("admits a server whose id is allowlisted (fails later at connection, not at the guard)", async () => {
+    const res = await callMcp([serverId]);
+    expect(res.ok).toBe(false);
+    expect(errorOf(res)).toMatch(/not connected/);
+  });
+
+  it("leaves the allowlist unrestricted when omitted", async () => {
+    const res = await callMcp(undefined);
+    expect(res.ok).toBe(false);
+    expect(errorOf(res)).toMatch(/not connected/);
   });
 });

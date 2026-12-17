@@ -7,16 +7,19 @@ import {
   resetPluginCatalogCache,
 } from "./catalog";
 
-describe("plugins/catalog offline & caching", () => {
-  let originalFetch: typeof global.fetch;
+// The catalog fetch is SSRF-gated (fetchWithSsrf validates DNS before the
+// request), so tests stub that module instead of global.fetch — the example
+// host below intentionally does not resolve.
+const { fetchWithSsrfMock } = vi.hoisted(() => ({ fetchWithSsrfMock: vi.fn() }));
+vi.mock("@/lib/ai/ssrf-fetch", () => ({ fetchWithSsrf: fetchWithSsrfMock }));
 
+describe("plugins/catalog offline & caching", () => {
   beforeEach(() => {
     resetPluginCatalogCache();
-    originalFetch = global.fetch;
+    fetchWithSsrfMock.mockReset();
   });
 
   afterEach(() => {
-    global.fetch = originalFetch;
     resetPluginCatalogCache();
   });
 
@@ -33,7 +36,7 @@ describe("plugins/catalog offline & caching", () => {
   });
 
   it("falls back to curated catalog immediately when offline without throwing", async () => {
-    global.fetch = vi.fn().mockRejectedValue(new Error("ENOTFOUND")) as unknown as typeof global.fetch;
+    fetchWithSsrfMock.mockRejectedValue(new Error("ENOTFOUND"));
 
     const res = await getPluginCatalog({ remoteUrl: "https://plugins.example.com/catalog.json" });
     expect(res.source).toBe("curated");
@@ -46,11 +49,10 @@ describe("plugins/catalog offline & caching", () => {
       id: "remote-plugin-1",
       title: "Remote Plugin One",
     };
-    const fetchMock = vi.fn().mockResolvedValueOnce({
+    fetchWithSsrfMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ plugins: [remoteEntry] }),
     });
-    global.fetch = fetchMock as unknown as typeof global.fetch;
 
     const live = await getPluginCatalog({ remoteUrl: "https://plugins.example.com/catalog.json" });
     expect(live.source).toBe("remote");
@@ -58,9 +60,9 @@ describe("plugins/catalog offline & caching", () => {
 
     const cached = await getPluginCatalog({ remoteUrl: "https://plugins.example.com/catalog.json" });
     expect(cached.source).toBe("cache");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchWithSsrfMock).toHaveBeenCalledTimes(1);
 
-    fetchMock.mockRejectedValueOnce(new Error("network offline"));
+    fetchWithSsrfMock.mockRejectedValueOnce(new Error("network offline"));
     const stale = await getPluginCatalog({
       remoteUrl: "https://plugins.example.com/catalog.json",
       forceRefresh: true,

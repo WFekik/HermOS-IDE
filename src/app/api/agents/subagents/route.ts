@@ -9,7 +9,7 @@ import {
   type Subagent,
 } from "@/lib/ai/subagents";
 import type { AgentMode } from "@/lib/types";
-import { CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
+import { contextConfigPatchSchema } from "@/lib/settings-manifest";
 import {
   withErrorHandler,
   parseJson,
@@ -36,34 +36,7 @@ const createSchema = z.object({
   name: z.string().trim().min(1).max(120),
   task: z.string().trim().min(1).max(16_000),
   systemPrompt: z.string().trim().max(16_000).optional(),
-  contextConfig: z
-    .object({
-      pruneProtectPercent: z
-        .number()
-        .int()
-        .min(CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.min)
-        .max(CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.max)
-        .optional(),
-      compactionBufferPercent: z
-        .number()
-        .int()
-        .min(CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.min)
-        .max(CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.max)
-        .optional(),
-      outputTokenCapPercent: z
-        .number()
-        .int()
-        .min(CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.min)
-        .max(CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.max)
-        .optional(),
-      tailTurns: z
-        .number()
-        .int()
-        .min(CONTEXT_PERCENT_BOUNDS.tailTurns.min)
-        .max(CONTEXT_PERCENT_BOUNDS.tailTurns.max)
-        .optional(),
-    })
-    .optional(),
+  contextConfig: contextConfigPatchSchema.optional(),
 });
 
 async function verifyConversationOwnership(

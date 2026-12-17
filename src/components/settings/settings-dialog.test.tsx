@@ -189,4 +189,43 @@ describe("SettingsDialog — Agent tools & macOS splash chrome", () => {
   it("does not unhide #chrome-mac on macOS in public/tauri-window-controls.js", () => {
     expect(splashControlsJs).not.toContain("macEl.removeAttribute");
   });
+
+  it("exposes every context-governance knob, including the output reserve", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    useAppStore.setState({
+      contextConfig: {
+        pruneProtectPercent: 20,
+        compactionBufferPercent: 10,
+        outputTokenCapPercent: 15,
+        tailTurns: 2,
+      },
+    });
+    render(
+      <SettingsDialog
+        open
+        onOpenChange={vi.fn()}
+        tab="context"
+        onTabChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Protection window (%)")).toBeTruthy();
+    expect(screen.getByText("Compaction buffer (%)")).toBeTruthy();
+    expect(screen.getByText("Output reserve (%)")).toBeTruthy();
+    expect(screen.getByText("Tail turns")).toBeTruthy();
+
+    const outputSlider = screen
+      .getAllByRole("slider")
+      .find((el) => el.getAttribute("aria-valuenow") === "15");
+    expect(outputSlider).toBeTruthy();
+    fireEvent.keyDown(outputSlider!, { key: "ArrowRight" });
+    expect(screen.getByText("16%")).toBeTruthy();
+  });
 });

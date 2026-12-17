@@ -19,14 +19,23 @@ pub(crate) fn is_splash_url(url: &tauri::Url) -> bool {
   scheme == "tauri" || scheme == "file" || host == "tauri.localhost"
 }
 
-/// Returns true when `url` targets the local Next.js backend server.
-pub(crate) fn is_backend_app_url(url: &tauri::Url) -> bool {
+/// Returns true when `url` targets the local Next.js backend server. When
+/// `expected_port` is given (the booted sidecar's port), URLs on any other
+/// port are rejected — the navigation gate uses this so no other loopback
+/// service can occupy the shell window.
+pub(crate) fn is_backend_app_url(url: &tauri::Url, expected_port: Option<u16>) -> bool {
   let scheme = url.scheme().to_ascii_lowercase();
   if scheme != "http" && scheme != "https" {
     return false;
   }
   let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-  host == "127.0.0.1" || host == "localhost"
+  if host != "127.0.0.1" && host != "localhost" {
+    return false;
+  }
+  match expected_port {
+    Some(port) => url.port() == Some(port),
+    None => true,
+  }
 }
 
 /// Pure navigation gate for the main window: once the backend app has been
@@ -34,11 +43,29 @@ pub(crate) fn is_backend_app_url(url: &tauri::Url) -> bool {
 /// return to `splash.html`. `about:blank` is never a valid shell document —
 /// automation attached to the shared CDP endpoint can otherwise blank the
 /// whole IDE by navigating the active tab.
-pub(crate) fn should_allow_main_navigation(url: &tauri::Url, has_left_splash: bool) -> bool {
+pub(crate) fn should_allow_main_navigation(
+  url: &tauri::Url,
+  has_left_splash: bool,
+  expected_port: Option<u16>,
+) -> bool {
   if url.scheme() == "about" {
     return false;
   }
-  !(has_left_splash && is_splash_url(url))
+  if has_left_splash && is_splash_url(url) {
+    return false;
+  }
+  // Once the backend shell is up, http(s) navigations must stay on the
+  // backend's own port: the capability ACL (capabilities/default.json)
+  // grants the main window's full IPC surface to any loopback origin
+  // matching its `3*` remote glob, so an unguarded navigation to another
+  // local service would hand it the bridge.
+  if has_left_splash {
+    let scheme = url.scheme().to_ascii_lowercase();
+    if scheme == "http" || scheme == "https" {
+      return is_backend_app_url(url, expected_port);
+    }
+  }
+  true
 }
 
 /// Replace `splash.html` in WebView history via `window.location.replace(...)`
@@ -80,6 +107,7 @@ pub(crate) fn create_main_window(
 ) -> Result<(), Box<dyn std::error::Error>> {
   let has_left_splash = Arc::new(AtomicBool::new(false));
   let nav_left_splash = Arc::clone(&has_left_splash);
+  let nav_app = app_handle.clone();
   let builder = WebviewWindowBuilder::new(
     app_handle,
     "main",
@@ -92,10 +120,17 @@ pub(crate) fn create_main_window(
   .resizable(true)
   .center()
   .on_navigation(move |url| {
-    if is_backend_app_url(url) {
+    // Resolved at navigation time: the sidecar picks its port during boot,
+    // so the expected port is only known once boot stored it.
+    let expected_port = crate::backend_expected_port(&nav_app);
+    if is_backend_app_url(url, expected_port) {
       nav_left_splash.store(true, Ordering::Release);
     }
-    should_allow_main_navigation(url, nav_left_splash.load(Ordering::Acquire))
+    should_allow_main_navigation(
+      url,
+      nav_left_splash.load(Ordering::Acquire),
+      expected_port,
+    )
   });
 
   #[cfg(target_os = "macos")]
@@ -311,25 +346,35 @@ mod tests {
     assert!(is_splash_url(&win_splash));
     assert!(is_splash_url(&mac_splash));
     assert!(!is_splash_url(&backend));
-    assert!(is_backend_app_url(&backend));
-    assert!(!is_backend_app_url(&win_splash));
-    assert!(!is_backend_app_url(&mac_splash));
+    assert!(is_backend_app_url(&backend, Some(3001)));
+    assert!(!is_backend_app_url(&backend, Some(3002)));
+    assert!(is_backend_app_url(&backend, None));
+    assert!(!is_backend_app_url(&win_splash, None));
+    assert!(!is_backend_app_url(&mac_splash, None));
 
     // Initial boot: splash allowed before reaching backend.
-    assert!(should_allow_main_navigation(&win_splash, false));
-    assert!(should_allow_main_navigation(&mac_splash, false));
-    assert!(should_allow_main_navigation(&backend, false));
+    assert!(should_allow_main_navigation(&win_splash, false, Some(3001)));
+    assert!(should_allow_main_navigation(&mac_splash, false, Some(3001)));
+    assert!(should_allow_main_navigation(&backend, false, Some(3001)));
 
     // Once backend app has loaded, returning to splash is blocked.
-    assert!(!should_allow_main_navigation(&win_splash, true));
-    assert!(!should_allow_main_navigation(&mac_splash, true));
-    assert!(should_allow_main_navigation(&backend, true));
+    assert!(!should_allow_main_navigation(&win_splash, true, Some(3001)));
+    assert!(!should_allow_main_navigation(&mac_splash, true, Some(3001)));
+    assert!(should_allow_main_navigation(&backend, true, Some(3001)));
+
+    // A different loopback port after the backend is reached would inherit
+    // the window's IPC capability grant — block it.
+    let other_port: tauri::Url = "http://127.0.0.1:3099/attacker".parse().unwrap();
+    assert!(!should_allow_main_navigation(&other_port, true, Some(3001)));
+    // Before the backend is reached the permissive legacy behavior stays so
+    // the boot navigation itself is never blocked.
+    assert!(should_allow_main_navigation(&other_port, false, Some(3001)));
   }
 
   #[test]
   fn main_navigation_guard_never_allows_blank_documents() {
     let about: tauri::Url = "about:blank".parse().unwrap();
-    assert!(!should_allow_main_navigation(&about, false));
-    assert!(!should_allow_main_navigation(&about, true));
+    assert!(!should_allow_main_navigation(&about, false, None));
+    assert!(!should_allow_main_navigation(&about, true, None));
   }
 }

@@ -72,7 +72,7 @@
     ; failure falls through to the previous behavior (NSIS copy errors).
     ; ($INSTDIR is passed via HERMOS_INSTDIR env var to eliminate quoting/escaping bugs.)
     System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", t "$INSTDIR")'
-    nsExec::ExecToStack "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"Get-CimInstance Win32_Process -Filter 'Name = ''node.exe'' OR Name LIKE ''node-%''' | Where-Object { ($$_.ExecutablePath -and $$_.ExecutablePath -like ('*' + $$env:HERMOS_INSTDIR + '*')) -or ($$_.CommandLine -and $$_.CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')) } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force } catch { } }; Start-Sleep -Milliseconds 800$\""
+    nsExec::ExecToStack "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"Get-CimInstance Win32_Process -Filter 'Name = ''node.exe'' OR Name LIKE ''node-%''' | Where-Object { ($$_.ExecutablePath -and ($$_.ExecutablePath -like ($$env:HERMOS_INSTDIR + '\*') -or $$_.ExecutablePath -like ('*\' + $$env:HERMOS_INSTDIR + '\*'))) -or ($$_.CommandLine -and $$_.CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')) } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force } catch { } }; Start-Sleep -Milliseconds 800$\""
     Pop $0
     Pop $0
     System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", p 0)'
@@ -116,7 +116,7 @@
   HermosPreUninstall_Clear:
     ; Same orphan sweep as install (scoped to $INSTDIR, best-effort).
     System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", t "$INSTDIR")'
-    nsExec::ExecToStack "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"Get-CimInstance Win32_Process -Filter 'Name = ''node.exe'' OR Name LIKE ''node-%''' | Where-Object { ($$_.ExecutablePath -and $$_.ExecutablePath -like ('*' + $$env:HERMOS_INSTDIR + '*')) -or ($$_.CommandLine -and $$_.CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')) } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force } catch { } }; Start-Sleep -Milliseconds 800$\""
+    nsExec::ExecToStack "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"Get-CimInstance Win32_Process -Filter 'Name = ''node.exe'' OR Name LIKE ''node-%''' | Where-Object { ($$_.ExecutablePath -and ($$_.ExecutablePath -like ($$env:HERMOS_INSTDIR + '\*') -or $$_.ExecutablePath -like ('*\' + $$env:HERMOS_INSTDIR + '\*'))) -or ($$_.CommandLine -and $$_.CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')) } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force } catch { } }; Start-Sleep -Milliseconds 800$\""
     Pop $0
     Pop $0
     System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", p 0)'

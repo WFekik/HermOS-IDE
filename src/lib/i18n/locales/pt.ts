@@ -755,6 +755,8 @@ export const pt: Record<string, string> = {
   "output_header": "Saída",
   "output_label": "saída",
   "output_result": "RESULTADO DE SAÍDA",
+  "output_token_cap": "Reserva de saída (%)",
+  "output_token_cap_desc": "Parcela da janela de contexto do modelo reservada para uma única conclusão. Quando o limite de saída do modelo é desconhecido, essa parcela é retirada do orçamento de entrada utilizável.",
   "paste_api_key": "cole sua chave de API",
   "paste_puter_token": "cole seu token de autenticação do Puter",
   "path": "Caminho",

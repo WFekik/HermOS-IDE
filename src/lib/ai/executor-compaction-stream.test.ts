@@ -357,11 +357,15 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
       emit: (e) => events.push(e),
     });
 
-    const rows = await db.message.findMany({ where: { conversationId: convId }, orderBy: { createdAt: "asc" } });
+    // Order-independent: the slash path bumps the assistant row's createdAt
+    // at the end of the turn, so createdAt ordering between the two rows is
+    // not guaranteed — assert by role/id instead.
+    const rows = await db.message.findMany({ where: { conversationId: convId } });
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ id: userMsgId, role: "user", content: "/help" });
-    expect(rows[1].role).toBe("assistant");
-    expect(rows[1].content).toContain("/clear");
+    const userRow = rows.find((r) => r.role === "user");
+    const assistantRow = rows.find((r) => r.role === "assistant");
+    expect(userRow).toMatchObject({ id: userMsgId, content: "/help" });
+    expect(assistantRow?.content).toContain("/clear");
     expect(events.some((e) => e.type === "done")).toBe(true);
   });
 

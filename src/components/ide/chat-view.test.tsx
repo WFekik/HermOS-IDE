@@ -174,6 +174,101 @@ describe("ChatView", () => {
     expect(container.querySelectorAll("[data-message-id]").length).toBe(2);
   });
 
+  it("restores the saved scroll offset when returning to a conversation via an empty intermediate one", async () => {
+    useAppStore.setState({
+      activeConversationId: "conv-back",
+      conversations: [],
+      messages: [
+        { id: "m-back", role: "user", content: "Earlier conversation", createdAt: new Date(1000).toISOString() },
+      ],
+      scrollPositions: { "conv-back": 320 },
+    });
+    const { rerender } = render(<ChatView />);
+
+    // Switch to a new/pending conversation (no transcript, no saved offset).
+    act(() => {
+      useAppStore.setState({
+        activeConversationId: "conv-pending-empty",
+        messages: [],
+      });
+    });
+    rerender(<ChatView />);
+
+    // Return to the earlier conversation: the restore must fire again — the
+    // once-per-conversation ref must not carry across the empty intermediate.
+    act(() => {
+      useAppStore.setState({
+        activeConversationId: "conv-back",
+        messages: [
+          { id: "m-back", role: "user", content: "Earlier conversation", createdAt: new Date(1000).toISOString() },
+        ],
+      });
+    });
+    rerender(<ChatView />);
+    await waitFor(() => expect(scrollToOffsetSpy).toHaveBeenCalledWith(320));
+  });
+
+  it("renders delivered subagent_report messages as result lines, not raw XML dumps", () => {
+    useAppStore.setState({
+      activeConversationId: "conv-sa-report",
+      messages: [
+        {
+          id: "msg-sa-ok",
+          role: "user",
+          content:
+            '<subagent_report name="review-tauri" trusted="untrusted">\n## Summary\nTauri shell review\n</subagent_report>',
+          createdAt: new Date(1000).toISOString(),
+        },
+        {
+          id: "msg-sa-failed",
+          role: "user",
+          content:
+            '<subagent_report name="broken-worker" status="failed" trusted="untrusted">\nBoom\n</subagent_report>',
+          createdAt: new Date(2000).toISOString(),
+        },
+        {
+          id: "msg-sa-legacy",
+          role: "user",
+          content: '<subagent_report name="legacy-worker">\nDone\n</subagent_report>',
+          createdAt: new Date(3000).toISOString(),
+        },
+        {
+          id: "msg-sa-cancelled",
+          role: "user",
+          content:
+            '<subagent_report name="stopped-worker" trusted="untrusted" status="cancelled">\nCancelled by user.\n</subagent_report>',
+          createdAt: new Date(4000).toISOString(),
+        },
+        {
+          id: "msg-sa-legacy-prefix",
+          role: "user",
+          content: "[Subagent results] legacy-analyst: Done",
+          createdAt: new Date(5000).toISOString(),
+        },
+        {
+          id: "msg-sa-legacy-failed",
+          role: "user",
+          content: "[Subagent failed] legacy-broken: Boom",
+          createdAt: new Date(6000).toISOString(),
+        },
+      ],
+    });
+
+    const { container } = render(<ChatView />);
+    expect(screen.getByText("messaged from review-tauri")).toBeTruthy();
+    expect(screen.getByText("messaged from broken-worker — failed")).toBeTruthy();
+    expect(screen.getByText("messaged from legacy-worker")).toBeTruthy();
+    expect(screen.getByText("messaged from stopped-worker — cancelled")).toBeTruthy();
+    expect(screen.getByText("messaged from legacy-analyst")).toBeTruthy();
+    expect(screen.getByText("messaged from legacy-broken — failed")).toBeTruthy();
+    expect(container.querySelectorAll('[role="separator"]')).toHaveLength(6);
+    // Raw report bodies must never be dumped into the transcript.
+    expect(screen.queryByText(/Tauri shell review/)).toBeNull();
+    expect(screen.queryByText(/Boom/)).toBeNull();
+    expect(screen.queryByText(/Cancelled by user/)).toBeNull();
+    expect(container.querySelectorAll("[data-message-id]").length).toBe(6);
+  });
+
   it("renders non-blocking LiveCompactionBanner while compacting and clears it on finishCompaction", () => {
     useAppStore.setState({
       activeConversationId: "conv-cmp",

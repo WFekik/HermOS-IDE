@@ -41,6 +41,17 @@ describe("Security Audit Remediation Regression Suite", () => {
       expect(res?.status).toBe(403);
     });
 
+    it("fails closed when HOSTNAME is unset, even outside production", () => {
+      delete process.env.HOSTNAME;
+      const req = new NextRequest("http://127.0.0.1:3000/api/terminal/run", {
+        headers: { host: "127.0.0.1:3000" },
+      });
+
+      const res = enforceLoopbackRequest(req);
+      expect(res).not.toBeNull();
+      expect(res?.status).toBe(403);
+    });
+
     it("allows local loopback binding (127.0.0.1)", () => {
       process.env.HOSTNAME = "127.0.0.1";
       const req = new NextRequest("http://127.0.0.1:3000/api/auth/me", {
@@ -49,6 +60,46 @@ describe("Security Audit Remediation Regression Suite", () => {
 
       const res = enforceLoopbackRequest(req);
       expect(res).toBeNull();
+    });
+
+    it("TRUST_PROXY honors the right-most XFF hop, not the forgeable left-most", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.TRUST_PROXY = "true";
+      try {
+        // Left-most entry claims loopback but the real peer (right-most) is external.
+        const spoofed = new NextRequest("http://127.0.0.1:3000/api/terminal/run", {
+          headers: { host: "127.0.0.1:3000", "x-forwarded-for": "127.0.0.1, 203.0.113.9" },
+        });
+        expect(enforceLoopbackRequest(spoofed)?.status).toBe(403);
+
+        // Genuine local peer behind a proxy: right-most hop is loopback.
+        const local = new NextRequest("http://127.0.0.1:3000/api/auth/me", {
+          headers: { host: "127.0.0.1:3000", "x-forwarded-for": "203.0.113.9, 127.0.0.1" },
+        });
+        expect(enforceLoopbackRequest(local)).toBeNull();
+      } finally {
+        delete process.env.TRUST_PROXY;
+      }
+    });
+
+    it("peer-IP check accepts every IPv4-mapped IPv6 loopback spelling and rejects hostnames", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.TRUST_PROXY = "true";
+      try {
+        const withXff = (ip: string) =>
+          new NextRequest("http://127.0.0.1:3000/api/auth/me", {
+            headers: { host: "127.0.0.1:3000", "x-real-ip": ip },
+          });
+        expect(enforceLoopbackRequest(withXff("::ffff:127.0.0.1"))).toBeNull();
+        expect(enforceLoopbackRequest(withXff("::ffff:7f00:1"))).toBeNull();
+        expect(enforceLoopbackRequest(withXff("0:0:0:0:0:ffff:127.0.0.1"))).toBeNull();
+        expect(enforceLoopbackRequest(withXff("evil.example"))?.status).toBe(403);
+        expect(enforceLoopbackRequest(withXff("::ffff:203.0.113.9"))?.status).toBe(403);
+        // Four tail groups is not an IPv4 mapping — must not be read as loopback.
+        expect(enforceLoopbackRequest(withXff("0:0:0:ffff:7f00:0:0:1"))?.status).toBe(403);
+      } finally {
+        delete process.env.TRUST_PROXY;
+      }
     });
   });
 

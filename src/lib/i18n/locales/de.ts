@@ -755,6 +755,8 @@ export const de: Record<string, string> = {
   "output_header": "Ausgabe",
   "output_label": "Ausgabe",
   "output_result": "AUSGABEERGEBNIS",
+  "output_token_cap": "Ausgabereserve (%)",
+  "output_token_cap_desc": "Anteil des Modell-Kontextfensters, der für eine einzelne Antwort reserviert wird. Ist das Ausgabelimit des Modells unbekannt, wird dieser Anteil vom nutzbaren Eingabebudget abgezogen.",
   "paste_api_key": "Fügen Sie Ihren API-Schlüssel ein",
   "paste_puter_token": "Fügen Sie Ihr Puter-Authentifizierungs-Token ein",
   "path": "Pfad",

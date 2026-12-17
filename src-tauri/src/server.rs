@@ -277,7 +277,15 @@ fn probe_health_stream<S: Read + Write>(
 }
 
 fn health_response_has_valid_token(raw_response: &[u8], expected_token: &str) -> bool {
-  let headers = String::from_utf8_lossy(raw_response).to_ascii_lowercase();
+  // Scan headers only: lowercasing the whole response would also process the
+  // (untrusted) JSON body, and a token match inside a body must never count
+  // as authentication.
+  let head_end = raw_response
+    .windows(4)
+    .position(|w| w == b"\r\n\r\n")
+    .map(|i| i + 4)
+    .unwrap_or(raw_response.len());
+  let headers = String::from_utf8_lossy(&raw_response[..head_end]).to_ascii_lowercase();
   let status_ok = headers
     .lines()
     .next()

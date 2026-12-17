@@ -51,8 +51,17 @@ describe("installer and updater caching integrity", () => {
     });
 
     it("scopes orphan node cleanup by both ExecutablePath and CommandLine", () => {
-      expect(installerHooksNsh).toContain("ExecutablePath -like ('*' + $$env:HERMOS_INSTDIR + '*')");
+      // ExecutablePath is segment-anchored: INSTDIR must start the path
+      // (followed by a separator) or appear as a full verbatim-prefixed
+      // segment — a path that merely CONTAINS the install-dir string (e.g.
+      // a backup copy) can never match. CommandLine keeps the invariant's
+      // *…* wildcard scoping (the exe path appears mid-command-line).
+      expect(installerHooksNsh).toContain("ExecutablePath -like ($$env:HERMOS_INSTDIR + '\\*')");
+      expect(installerHooksNsh).toContain("ExecutablePath -like ('*\\' + $$env:HERMOS_INSTDIR + '\\*')");
       expect(installerHooksNsh).toContain("CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')");
+      // NSIS does not treat `\` as an escape character, so `\\*` reaches
+      // PowerShell as a two-backslash wildcard and never matches a real path.
+      expect(installerHooksNsh).not.toContain("'\\\\*'");
     });
   });
 

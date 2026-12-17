@@ -73,6 +73,7 @@ export async function teardown() {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {}
   }
-  // Force-exit as a final safety net in case other handles remain open
-  process.exit(0);
+  // Force-exit as a final safety net in case other handles remain open —
+  // preserving any non-zero exit code Vitest already recorded for failures.
+  process.exit(process.exitCode ?? 0);
 }

@@ -755,6 +755,8 @@ export const ru: Record<string, string> = {
   "output_header": "Вывод",
   "output_label": "вывод",
   "output_result": "РЕЗУЛЬТАТ ВЫВОДА",
+  "output_token_cap": "Резерв вывода (%)",
+  "output_token_cap_desc": "Доля контекстного окна модели, зарезервированная для одного ответа. Если лимит вывода модели неизвестен, эта доля вычитается из доступного входного бюджета.",
   "paste_api_key": "вставьте ваш API-ключ",
   "paste_puter_token": "вставьте токен аутентификации Puter",
   "path": "Путь",

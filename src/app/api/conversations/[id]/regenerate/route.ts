@@ -9,6 +9,7 @@ import { cancelPendingForConversation } from "@/lib/permissions-prompt";
 import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
 import { db } from "@/lib/db";
 import { thinkingLevelSchema, uiLanguageSchema } from "@/lib/validation";
+import { contextConfigPatchSchema } from "@/lib/settings-manifest";
 import type {
   ChatRequest,
   ChatStreamEvent,
@@ -58,6 +59,7 @@ const bodySchema = z.object({
   messageId: z.string().trim().min(1).max(64),
   thinkingLevel: thinkingLevelSchema.optional(),
   uiLanguage: uiLanguageSchema.optional(),
+  contextConfig: contextConfigPatchSchema.optional(),
 });
 
 export async function POST(
@@ -88,7 +90,7 @@ export async function POST(
       details: parsed.error.flatten(),
     });
   }
-  const { messageId, thinkingLevel, uiLanguage } = parsed.data;
+  const { messageId, thinkingLevel, uiLanguage, contextConfig } = parsed.data;
 
   // Load conversation + verify ownership.
   const conv = await db.conversation.findUnique({
@@ -167,6 +169,7 @@ export async function POST(
     ...(conv.systemPrompt ? { systemPrompt: conv.systemPrompt } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(uiLanguage ? { uiLanguage } : {}),
+    ...(contextConfig ? { contextConfig } : {}),
   };
 
   // Server-side AbortController for this conversation session.

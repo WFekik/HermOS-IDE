@@ -21,6 +21,36 @@ import {
 import { probeServerRun, pollBackgroundRun, type RunReattachHandle } from "@/lib/run-reattach";
 import type { AttachmentDTO, ChatRequest, ChatStreamEvent, MessageDTO } from "@/lib/types";
 
+/**
+ * Parse one SSE frame ("data: …" lines) into a stream event. Module-scope
+ * pure function: `stream`/`regenerate` are memoized with `[]`, so any closure
+ * captured here would be frozen at first render — keep this stateless.
+ */
+function parseFrame(raw: string): ChatStreamEvent | CompactionStreamEvent | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let payload: string;
+  if (!trimmed.includes("\n")) {
+    if (!trimmed.startsWith("data:")) return null;
+    payload = trimmed.slice(5).trim();
+  } else {
+    const dataLines: string[] = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return null;
+    payload = dataLines.join("\n").trim();
+  }
+  if (!payload || payload === "[DONE]") return null;
+  try {
+    return JSON.parse(payload) as ChatStreamEvent | CompactionStreamEvent;
+  } catch {
+    return null;
+  }
+}
+
 interface UseChatStreamActionsReturn {
   stream: (
     req: ChatRequest,
@@ -501,31 +531,6 @@ function useChatStreamActionsInternal(
   const stop = useCallback((conversationId?: string) => {
     stopChatStream(conversationId);
   }, []);
-  const parseFrame = (raw: string): ChatStreamEvent | CompactionStreamEvent | null => {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    let payload: string;
-    if (!trimmed.includes("\n")) {
-      if (!trimmed.startsWith("data:")) return null;
-      payload = trimmed.slice(5).trim();
-    } else {
-      const dataLines: string[] = [];
-      for (const line of trimmed.split(/\r?\n/)) {
-        if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trimStart());
-        }
-      }
-      if (dataLines.length === 0) return null;
-      payload = dataLines.join("\n").trim();
-    }
-    if (!payload || payload === "[DONE]") return null;
-    try {
-      return JSON.parse(payload) as ChatStreamEvent | CompactionStreamEvent;
-    } catch {
-      return null;
-    }
-  };
-
   const readStream = async (
     res: Response,
     convId: string,
@@ -1398,6 +1403,7 @@ function useChatStreamActionsInternal(
             messageId,
             ...(tl ? { thinkingLevel: tl } : {}),
             ...(store.language ? { uiLanguage: store.language } : {}),
+            contextConfig: store.contextConfig,
           },
           controller.signal,
         );

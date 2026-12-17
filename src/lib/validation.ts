@@ -4,7 +4,7 @@ import type { ThinkingLevelInput } from "@/lib/reasoning";
 import { isValidRedactionRegex } from "@/lib/security-types";
 import { SUPPORTED_LANGUAGE_CODES } from "@/lib/i18n";
 import { isKeylessProvider } from "@/lib/ai/providers";
-import { CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
+import { contextConfigPatchSchema } from "@/lib/settings-manifest";
 
 const PROVIDER_IDS = [
   "puter",
@@ -112,32 +112,7 @@ export const chatRequestSchema = z.object({
   maxIterations: z.number().int().min(1).max(100_000).optional(),
   autoWake: z.boolean().optional(),
   uiLanguage: uiLanguageSchema.optional(),
-  contextConfig:   z.object({
-    pruneProtectPercent: z
-      .number()
-      .int()
-      .min(CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.min)
-      .max(CONTEXT_PERCENT_BOUNDS.pruneProtectPercent.max)
-      .optional(),
-    compactionBufferPercent: z
-      .number()
-      .int()
-      .min(CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.min)
-      .max(CONTEXT_PERCENT_BOUNDS.compactionBufferPercent.max)
-      .optional(),
-    outputTokenCapPercent: z
-      .number()
-      .int()
-      .min(CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.min)
-      .max(CONTEXT_PERCENT_BOUNDS.outputTokenCapPercent.max)
-      .optional(),
-    tailTurns: z
-      .number()
-      .int()
-      .min(CONTEXT_PERCENT_BOUNDS.tailTurns.min)
-      .max(CONTEXT_PERCENT_BOUNDS.tailTurns.max)
-      .optional(),
-  }).optional(),
+  contextConfig: contextConfigPatchSchema.optional(),
 }).refine(
   (data) =>
     data.autoWake === true ||

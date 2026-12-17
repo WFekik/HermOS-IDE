@@ -42,6 +42,7 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
   const focusBrowserPanel = useAppStore((s) => s.focusBrowserPanel);
   const restoreChatLayout = useAppStore((s) => s.restoreChatLayout);
   const stopSubagent = useAppStore((s) => s.stopSubagent);
+  const contextConfig = useAppStore((s) => s.contextConfig);
   const [subagent, setSubagent] = React.useState<Subagent | null>(null);
   const [messages, setMessages] = React.useState<SubagentMessage[] | null>(null);
   const [uiMessages, setUiMessages] = React.useState<UIMessage[]>([]);
@@ -275,7 +276,10 @@ export function SubagentChatPanel({ subagentId, onBack }: SubagentChatPanelProps
               used={subagent?.promptTokens ?? null}
               max={
                 subagent?.maxInputTokens ??
-                resolveEffectiveMaxInputBudget({ contextWindow: subagent?.contextWindow })
+                resolveEffectiveMaxInputBudget({
+                  contextWindow: subagent?.contextWindow,
+                  contextConfig,
+                })
               }
               rawContextWindow={subagent?.contextWindow}
               promptTokens={subagent?.promptTokens ?? 0}

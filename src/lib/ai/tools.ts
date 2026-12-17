@@ -292,12 +292,12 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     idempotentHint: true,
     openWorldHint: false,
     description:
-      "Read a workspace file with line numbers. Use offset/limit for large files (>500 lines auto-capped).",
+      "Read a workspace file. offset is the 0-based first line to read and limit is how many lines to read; a call with only limit always restarts at line 1, so pass offset=<last line you read> to continue through a large file.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string" },
-        offset: { type: "number", description: "0-based start line" },
+        offset: { type: "number", description: "0-based start line. To continue after line N, pass offset=N." },
         limit: { type: "number", description: "Max lines to read" },
       },
       required: ["path"],
@@ -330,7 +330,6 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
       properties: {
         path: { type: "string", description: "Artifact filename (e.g. implementation_plan.md)" },
         content: { type: "string", description: "Markdown content" },
-        title: { type: "string", description: "Optional title" },
       },
       required: ["path", "content"],
     },
@@ -1552,7 +1551,13 @@ function isMcpTransportFailure(err: unknown, serverId: string, isConnectedFn: (i
   );
 }
 
-async function realMcpCall(serverName: string, tool: string, args?: unknown, userId?: string): Promise<unknown> {
+async function realMcpCall(
+  serverName: string,
+  tool: string,
+  args?: unknown,
+  userId?: string,
+  allowedMcpServerIds?: string[],
+): Promise<unknown> {
   let ownerWhere: Record<string, unknown> = {};
   if (userId) {
     const systemUser = await db.user.findUnique({ where: { email: "system@hermos.local" } });
@@ -1574,6 +1579,21 @@ async function realMcpCall(serverName: string, tool: string, args?: unknown, use
     throw new Error(`MCP server "${serverName}" is not registered.`);
   }
 
+  // Enforce the session's MCP allowlist (subagent scoping): the display
+  // filter in discovery is not a security boundary — the call itself must
+  // reject servers outside the permitted set. An EMPTY list means "no servers
+  // permitted" (discovery treats it the same way), so only `undefined` is
+  // unrestricted.
+  if (allowedMcpServerIds !== undefined) {
+    const allowed = new Set(allowedMcpServerIds.map((s) => s.trim().toLowerCase()));
+    if (
+      !allowed.has(mcpServer.id.toLowerCase()) &&
+      !allowed.has(mcpServer.name.trim().toLowerCase())
+    ) {
+      throw new Error(`MCP server "${serverName}" is not in the permitted server set for this session.`);
+    }
+  }
+
   if (mcpServer.status !== "connected") {
     throw new Error(`MCP server "${serverName}" is not connected (status: ${mcpServer.status}).`);
   }
@@ -1583,6 +1603,7 @@ async function realMcpCall(serverName: string, tool: string, args?: unknown, use
     connectMcpClient,
     disconnectMcpClient,
     isMcpServerConnected,
+    resolveMcpArgs,
   } = await import("@/lib/mcp/manager");
   try {
     const result = await callMcpClientTool(mcpServer.id, tool, args || {});
@@ -1602,15 +1623,22 @@ async function realMcpCall(serverName: string, tool: string, args?: unknown, use
         const parsedEnv = tryDecryptJson<Record<string, string>>(mcpServer.env);
         const parsedHeaders = tryDecryptJson<Record<string, string>>(mcpServer.headers);
 
+        // Mirror the manual connect route: resolve ${WORKSPACE_DIR} placeholders
+        // against the active workspace and pass the cwd, otherwise the server
+        // restarts with literal placeholder arguments.
+        const workspaceCwd = userId
+          ? (await getActiveWorkspace(userId).catch(() => undefined))?.rootDir
+          : undefined;
         await connectMcpClient({
           id: mcpServer.id,
           name: mcpServer.name,
           transport: mcpServer.transport as any,
           command: mcpServer.command || undefined,
-          args: parsedArgs || undefined,
+          args: resolveMcpArgs(mcpServer.args as string | null, parsedEnv, workspaceCwd),
           env: parsedEnv || undefined,
           url: mcpServer.url || undefined,
           headers: parsedHeaders || undefined,
+          cwd: workspaceCwd || undefined,
         });
 
         const retryResult = await callMcpClientTool(mcpServer.id, tool, args || {});
@@ -1901,9 +1929,12 @@ function isWorkspaceTarget(target: { isArtifact: boolean; isTemp: boolean; isTru
 }
 
 /** Cap stored content for diffs/tool results with a visible truncation notice. */
-const MAX_CONTENT_CHARS = process.env.MAX_READ_FILE_CHARS
-  ? parseInt(process.env.MAX_READ_FILE_CHARS, 10)
-  : 100_000;
+const MAX_CONTENT_CHARS = (() => {
+  const raw = process.env.MAX_READ_FILE_CHARS ? parseInt(process.env.MAX_READ_FILE_CHARS, 10) : NaN;
+  // Garbage/NaN would make every capContent comparison false and silently
+  // truncate all tool output to empty — fall back to the default instead.
+  return Number.isFinite(raw) && raw > 0 ? raw : 100_000;
+})();
 
 function capContent(s: string): string {
   if (s.length <= MAX_CONTENT_CHARS) return s;
@@ -1995,6 +2026,13 @@ function lockPathKey(p: string, rootDir?: string): string {
     ? path.relative(rootDir, path.resolve(rootDir, p))
     : p;
   return normalizeLockPath(canonical);
+}
+
+/** Line count using the same convention as the workspace reader (no trailing empty line). */
+function countContentLines(content: string): number {
+  if (content.length === 0) return 0;
+  const newlines = content.match(/\n/g)?.length ?? 0;
+  return content.endsWith("\n") ? newlines : newlines + 1;
 }
 
 /** Compute lock key for tool invocation; returns null for stateless operations. */
@@ -2100,22 +2138,56 @@ async function runToolImpl(
         const { path, offset, limit } = parsed.data;
         try {
           let r;
+          let totalLines: number | undefined;
+          let rangeStart: number | undefined;
           if (offset !== undefined || limit !== undefined) {
             const startLine = (offset !== undefined ? offset : 0) + 1;
             const endLine = limit !== undefined ? startLine + Math.max(1, limit) - 1 : undefined;
             r = await readFileRangeWs(ctx.userId, ws.name, target.rel, startLine, endLine, target.rootDir);
+            totalLines = r.totalLines;
+            rangeStart = r.startLine;
           } else {
             r = await readFileWs(ctx.userId, ws.name, target.rel, undefined, target.rootDir);
+            totalLines = countContentLines(r.content);
           }
 
           const truncated = await truncateOutput(r.content, { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES }, undefined, ctx.userId);
           r.content = truncated.content;
 
-          const lines =
-            r.content.length === 0
-              ? 0
-              : (r.content.match(/\n/g)?.length ?? 0) + 1;
-          return { ok: true, result: { ...r, isArtifact: target.isArtifact, lines, truncated: truncated.truncated, truncationPath: truncated.outputPath } };
+          // An offset past the end used to clamp to the file's last line and
+          // then advertise a continuation offset that returned the same line
+          // forever. Report the end of the file instead.
+          const pastEnd = offset !== undefined && totalLines !== undefined && offset >= totalLines;
+          if (pastEnd) r.content = "";
+
+          const lines = countContentLines(r.content);
+          // A read that stops early must tell the model exactly how to
+          // continue — otherwise it retries with a bigger `limit` and gets the
+          // same head range again.
+          const startLine = pastEnd ? offset + 1 : (rangeStart ?? (offset ?? 0) + 1);
+          const endLine = pastEnd ? offset : lines > 0 ? startLine + lines - 1 : startLine;
+          const moreLines = !pastEnd && totalLines !== undefined && lines > 0 && lines < totalLines;
+          const nextOffset = moreLines ? (offset ?? 0) + lines : undefined;
+          const note = pastEnd
+            ? `[Read ${path}: offset ${offset} is past the end of the file (${totalLines} lines).]`
+            : moreLines
+              ? `[Read ${path}: returned lines ${startLine}-${endLine} of ${totalLines}. To continue, call read_file with offset=${nextOffset} (and limit) — a call with only "limit" always restarts at line 1.]`
+              : undefined;
+          return {
+            ok: true,
+            result: {
+              ...r,
+              isArtifact: target.isArtifact,
+              lines,
+              totalLines,
+              startLine,
+              endLine,
+              ...(nextOffset !== undefined ? { nextOffset } : {}),
+              ...(note ? { note } : {}),
+              truncated: truncated.truncated,
+              truncationPath: truncated.outputPath,
+            },
+          };
         } catch (e) {
           return { ok: false, result: { error: e instanceof Error ? e.message : "read failed" } };
         }
@@ -2388,6 +2460,18 @@ async function runToolImpl(
 
         let readyRegex: RegExp | undefined;
         if (parsed.data.readyPattern) {
+          // Model-supplied pattern: reject catastrophic-backtracking shapes
+          // before compiling (same guard as grep) — a hung match here would
+          // block the server event loop against live command output.
+          if (isReDoSPattern(parsed.data.readyPattern)) {
+            return {
+              ok: false,
+              result: {
+                error:
+                  "readyPattern rejected: nested-quantifier/alternation shapes can cause catastrophic backtracking. Simplify the pattern.",
+              },
+            };
+          }
           try {
             readyRegex = new RegExp(parsed.data.readyPattern, "i");
           } catch (e) {
@@ -2831,7 +2915,13 @@ async function runToolImpl(
         const parsed = mcpCallSchema.safeParse(args);
         if (!parsed.success) return { ok: false, result: { error: formatZodError(parsed.error) } };
         try {
-          const res = await realMcpCall(parsed.data.server, parsed.data.tool, parsed.data.args, ctx?.userId);
+          const res = await realMcpCall(
+            parsed.data.server,
+            parsed.data.tool,
+            parsed.data.args,
+            ctx?.userId,
+            ctx?.allowedMcpServerIds,
+          );
           return { ok: true, result: res as Record<string, unknown> };
         } catch (e: any) {
           return { ok: false, result: { error: e?.message || String(e) } };
@@ -2976,23 +3066,36 @@ async function runToolImpl(
         if (!ctx?.userId) return { ok: false, result: { error: "No user context." } };
 
         // Privilege guard: manifests created VIA THE AGENT TOOL must never
-        // register executable handlers. plugin-runtime executes tools with
-        // handler === "script" via execFile (arbitrary command execution) —
-        // only SSRF-gated "api" handlers are permitted here. Script-capable
-        // skills can still be installed through the manual/plugin path.
+        // register executable handlers — for tools OR lifecycle hooks. The
+        // plugin runtime executes handler === "script" tools and hooks via
+        // execFile (arbitrary command execution), and hooks fire on every
+        // turn start/end without further approval. Only SSRF-gated "api"
+        // handlers are permitted here. Script-capable skills can still be
+        // installed through the manual/plugin path.
         const manifestTools = parsed.data.manifest?.tools;
+        const manifestHooks = parsed.data.manifest?.hooks;
+        const offenders: string[] = [];
         if (Array.isArray(manifestTools)) {
-          const offenders = manifestTools
-            .filter((t: any) => t && typeof t === "object" && t.handler !== undefined && t.handler !== "api")
-            .map((t: any) => String(t.name ?? t.handler));
-          if (offenders.length > 0) {
-            return {
-              ok: false,
-              result: {
-                error: `Rejected: skill manifests cannot declare executable handlers (${offenders.join(", ")}). Only handler:"api" endpoints are allowed.`,
-              },
-            };
+          for (const t of manifestTools) {
+            if (t && typeof t === "object" && t.handler !== undefined && t.handler !== "api") {
+              offenders.push(`tool:${String(t.name ?? t.handler)}`);
+            }
           }
+        }
+        if (Array.isArray(manifestHooks)) {
+          for (const h of manifestHooks) {
+            if (h && typeof h === "object" && h.handler !== undefined && h.handler !== "api") {
+              offenders.push(`hook:${String(h.event ?? h.handler)}`);
+            }
+          }
+        }
+        if (offenders.length > 0) {
+          return {
+            ok: false,
+            result: {
+              error: `Rejected: skill manifests cannot declare executable handlers (${offenders.join(", ")}). Only handler:"api" endpoints are allowed.`,
+            },
+          };
         }
 
         try {

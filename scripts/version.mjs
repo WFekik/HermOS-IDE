@@ -161,12 +161,16 @@ function updateCargoLock(newVersion) {
   if (!fs.existsSync(CARGO_LOCK_PATH)) return;
   let content = fs.readFileSync(CARGO_LOCK_PATH, "utf-8");
   const hermosStanza = /(\[\[package\]\]\r?\nname = "hermos-ide"\r?\nversion = )"[^"]+"/m;
+  const appStanza = /(\[\[package\]\]\r?\nname = "app"\r?\nversion = )"[^"]+"/m;
   if (hermosStanza.test(content)) {
     content = content.replace(hermosStanza, `$1"${newVersion}"`);
+  } else if (appStanza.test(content)) {
+    content = content.replace(appStanza, `$1"${newVersion}"`);
   } else {
-    content = content.replace(
-      /(\[\[package\]\]\r?\nname = "app"\r?\nversion = )"[^"]+"/m,
-      `$1"${newVersion}"`
+    // A renamed/removed root package must fail loudly — silently reporting
+    // "synchronized" while the lockfile keeps a stale version is worse.
+    throw new Error(
+      `Could not locate the root package version in ${path.relative(ROOT_DIR, CARGO_LOCK_PATH)} (expected a [[package]] stanza named "hermos-ide" or "app").`,
     );
   }
   fs.writeFileSync(CARGO_LOCK_PATH, content, "utf-8");

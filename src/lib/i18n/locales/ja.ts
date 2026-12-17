@@ -755,6 +755,8 @@ export const ja: Record<string, string> = {
   "output_header": "出力",
   "output_label": "出力",
   "output_result": "出力結果",
+  "output_token_cap": "出力予約 (%)",
+  "output_token_cap_desc": "モデルのコンテキストウィンドウのうち、1回の応答用に確保する割合。モデルの出力上限が不明な場合、この割合は利用可能な入力予算から差し引かれます。",
   "paste_api_key": "APIキーを貼り付け",
   "paste_puter_token": "Puter認証トークンを貼り付け",
   "path": "パス",

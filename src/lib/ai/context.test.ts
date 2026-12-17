@@ -83,61 +83,67 @@ describe("isContextOverflow — percentage-based reserves", () => {
   });
 
   it("returns false when inputTokens fit within usable budget", () => {
-    // 100k window: output cap 15k, reserved 4096, buffer 10k → usable 85,904
+    // 100k window: output cap 10k, reserved 4096, buffer 5k → usable 90,904
     expect(isContextOverflow(75_000, 100_000, 4_096)).toBe(false);
   });
 
   it("returns true when inputTokens exceed usable budget", () => {
-    expect(isContextOverflow(86_000, 100_000, 4_096)).toBe(true);
+    expect(isContextOverflow(91_000, 100_000, 4_096)).toBe(true);
     expect(isContextOverflow(100_000, 100_000, 4_096)).toBe(true);
   });
 
   it("caps maxOutputTokens by outputTokenCapPercent", () => {
-    // maxOutputTokens=100k but 15% of 100k → reservedOutput=15k; usable=75k.
-    expect(isContextOverflow(76_000, 100_000, 100_000)).toBe(true);
-    expect(isContextOverflow(74_000, 100_000, 100_000)).toBe(false);
+    // maxOutputTokens=100k but 10% of 100k → reservedOutput=10k; usable=85k.
+    expect(isContextOverflow(86_000, 100_000, 100_000)).toBe(true);
+    expect(isContextOverflow(84_000, 100_000, 100_000)).toBe(false);
+  });
+
+  it("reserves the configured output cap when maxOutputTokens is unknown", () => {
+    expect(isContextOverflow(84_000, 100_000)).toBe(false);
+    expect(isContextOverflow(85_001, 100_000)).toBe(true);
+    expect(isContextOverflow(84_000, 100_000, 0)).toBe(false);
+    expect(isContextOverflow(85_001, 100_000, 0)).toBe(true);
   });
 
   it("respects a custom compactionBufferPercent override", () => {
-    // 10% buffer of 100k = 10k, no output reserve → usable 90k.
+    // 10% output reserve (10k) + 10% buffer (10k) → usable 80k.
     expect(
-      isContextOverflow(85_000, 100_000, 0, { compactionBufferPercent: 10 }),
+      isContextOverflow(79_000, 100_000, 0, { compactionBufferPercent: 10 }),
     ).toBe(false);
     expect(
-      isContextOverflow(95_000, 100_000, 0, { compactionBufferPercent: 10 }),
+      isContextOverflow(81_000, 100_000, 0, { compactionBufferPercent: 10 }),
     ).toBe(true);
   });
 
   it("respects a custom outputTokenCapPercent override", () => {
-    // 16% cap → 16k output reserve; default 10% buffer → usable 74k.
+    // 16% cap → 16k output reserve; default 5% buffer → usable 79k.
     expect(
       isContextOverflow(60_000, 100_000, 100_000, { outputTokenCapPercent: 16 }),
     ).toBe(false);
     expect(
-      isContextOverflow(75_000, 100_000, 100_000, { outputTokenCapPercent: 16 }),
+      isContextOverflow(80_000, 100_000, 100_000, { outputTokenCapPercent: 16 }),
     ).toBe(true);
   });
 
   it("keeps a positive usable budget on small local windows", () => {
-    // 10k window: output cap 15% (1.5k), buffer 10% (1k) → usable 7.5k.
+    // 10k window: output cap 10% (1k), buffer 5% (500) → usable 8.5k.
     expect(isContextOverflow(5_000, 10_000, 8_000)).toBe(false);
     expect(isContextOverflow(7_000, 10_000, 8_000)).toBe(false);
-    expect(isContextOverflow(7_600, 10_000, 8_000)).toBe(true);
+    expect(isContextOverflow(8_600, 10_000, 8_000)).toBe(true);
   });
 
   it("uses DEFAULT_CONTEXT_CONFIG when no overrides are passed", () => {
-    // 128k window: output 15% (19.2k), reserved 4096, buffer 12.8k
-    // → usable ≈ 111,104.
+    // 128k window: output 10% (12.8k), reserved 4096, buffer 5% (6.4k)
+    // → usable ≈ 117,504.
     expect(isContextOverflow(100_000, 128_000, 4_096)).toBe(false);
-    expect(isContextOverflow(111_000, 128_000, 4_096)).toBe(false);
-    expect(isContextOverflow(112_000, 128_000, 4_096)).toBe(true);
+    expect(isContextOverflow(117_000, 128_000, 4_096)).toBe(false);
+    expect(isContextOverflow(118_000, 128_000, 4_096)).toBe(true);
   });
 
   it("scales the compaction buffer with small windows (local models)", () => {
-    // 8192 window: output reserve 0, buffer 819 → usable 7373.
-    expect(isContextOverflow(4_000, 8_192, 0)).toBe(false);
-    expect(isContextOverflow(7_000, 8_192, 0)).toBe(false);
-    expect(isContextOverflow(7_400, 8_192, 0)).toBe(true);
+    // 8192 window: output reserve 819 + buffer 410 → usable 6,963.
+    expect(isContextOverflow(6_900, 8_192, 0)).toBe(false);
+    expect(isContextOverflow(7_000, 8_192, 0)).toBe(true);
   });
 });
 
@@ -555,10 +561,12 @@ describe("compactConversation — fallback structured summary", () => {
 
 describe("DEFAULT_CONTEXT_CONFIG", () => {
   it("expresses every retention knob as a percentage of the model window", () => {
+    // The reply reserve (10%) plus the compaction buffer (5%) keep the same
+    // ~15% of the window free that OpenCode keeps by default.
     expect(DEFAULT_CONTEXT_CONFIG).toEqual({
       pruneProtectPercent: 20,
-      compactionBufferPercent: 10,
-      outputTokenCapPercent: 15,
+      compactionBufferPercent: 5,
+      outputTokenCapPercent: 10,
       tailTurns: 2,
     });
   });
@@ -908,9 +916,24 @@ describe("computeContextBudget & shouldTriggerCompaction", () => {
       maxOutputTokens: 16_384,
       systemTokens: 4_000,
     })!;
-    expect(cloud.reservedOutput).toBe(16_384);
+    // The reply reserve is capped by the configured share (10% of 128k).
+    expect(cloud.reservedOutput).toBe(12_800);
     expect(cloud.usableInputBudget).toBeLessThan(128_000 - 16_384);
     expect(cloud.triggerThresholdTokens).toBeGreaterThan(70_000);
+  });
+
+  it("keeps the default trigger near the real window limit at every scale", () => {
+    // OpenCode keeps ~15% of the window free before compacting. HermOS
+    // reserves the same share by default (10% reply + 5% buffer) and fires
+    // at 95% of what remains, so compaction never starts while the bulk of
+    // the real window is still free — from 32k local models to 1M cloud
+    // models.
+    for (const contextWindow of [32_768, 128_000, 1_000_000]) {
+      const budget = computeContextBudget({ contextWindow })!;
+      const triggerShare = budget.triggerThresholdTokens / contextWindow;
+      expect(triggerShare).toBeGreaterThanOrEqual(0.8);
+      expect(triggerShare).toBeLessThanOrEqual(0.82);
+    }
   });
 
   it("distinguishes threshold vs overflow triggers", () => {
@@ -1168,6 +1191,42 @@ describe("runStreamingCompaction", () => {
     expect(res.summaryText).not.toContain("- partial");
     expect(res.summaryText.length).toBeGreaterThan(0);
   });
+  it("scopes pre-summary tool pruning to the resolved context window", async () => {
+    const messages: HistoryMessage[] = [
+      { role: "user", content: "TASK " + "word ".repeat(5_000) },
+      { role: "assistant", content: "step one" },
+      { role: "tool", content: "OLD_TOOL_OUTPUT " + "word ".repeat(40) },
+      { role: "user", content: "follow up" },
+      { role: "assistant", content: "step two" },
+      { role: "tool", content: "RECENT_TOOL_OUTPUT " + "word ".repeat(300) },
+    ];
+    const capture = async (contextWindow?: number): Promise<string> => {
+      let prompt = "";
+      await runStreamingCompaction({
+        via: "auto",
+        messages,
+        // Small window: 20% protection (~200 tokens) excludes the old tool
+        // output, which sits ~300 tokens before the end of the transcript.
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        maxPromptTokens: 100_000,
+        buildPrompt: (transcript) => {
+          prompt = transcript;
+          return transcript;
+        },
+        streamSummary: async () => "## Objective\n- test",
+      });
+      return prompt;
+    };
+
+    const windowPrompt = await capture(1_000);
+    expect(windowPrompt).toContain(TOOL_OUTPUT_CLEARED);
+    expect(windowPrompt).not.toContain("OLD_TOOL_OUTPUT");
+
+    // Without a resolved window, protection falls back to 20% of the
+    // transcript total (~1,000 tokens), which keeps the old tool output.
+    const legacyPrompt = await capture();
+    expect(legacyPrompt).toContain("OLD_TOOL_OUTPUT");
+  });
 });
 
 describe("hasContextHeadroom — history is only trimmed under context pressure", () => {
@@ -1227,26 +1286,29 @@ describe("percentage resolvers — the only place percents become tokens", () =>
   });
 
   it("resolveCompactionBufferTokens clamps to [1%, 50%] of the window", () => {
-    expect(resolveCompactionBufferTokens(100_000)).toBe(10_000);
+    expect(resolveCompactionBufferTokens(100_000)).toBe(5_000);
     expect(resolveCompactionBufferTokens(100_000, { compactionBufferPercent: 90 })).toBe(50_000);
     expect(resolveCompactionBufferTokens(100_000, { compactionBufferPercent: 0 })).toBe(1_000);
     expect(resolveCompactionBufferTokens(0)).toBe(0);
   });
 
   it("resolveOutputCapTokens is the configured percent at every window size", () => {
-    // No small-window special case: 15% of 8192, floored at 5% of the window.
-    expect(resolveOutputCapTokens(8_192)).toBe(Math.round(8_192 * 0.15));
-    expect(resolveOutputCapTokens(200_000)).toBe(30_000);
-    expect(resolveOutputCapTokens(200_000, { outputTokenCapPercent: 10 })).toBe(20_000);
+    // No small-window special case: 10% of 8192, floored at 5% of the window.
+    expect(resolveOutputCapTokens(8_192)).toBe(Math.round(8_192 * 0.1));
+    expect(resolveOutputCapTokens(200_000)).toBe(20_000);
+    expect(resolveOutputCapTokens(200_000, { outputTokenCapPercent: 25 })).toBe(50_000);
     expect(resolveOutputCapTokens(8_192, { outputTokenCapPercent: 1 })).toBe(Math.floor(8_192 * 0.05));
     expect(resolveOutputCapTokens(0)).toBe(0);
   });
 
   it("resolveUsableInputTokens subtracts output reserve and buffer", () => {
-    // 100k window, 4k output (under the 15k cap), 10k buffer → 86k usable.
-    expect(resolveUsableInputTokens(100_000, 4_000)).toBe(86_000);
-    // Output request above the cap is clamped to 15k.
-    expect(resolveUsableInputTokens(100_000, 100_000)).toBe(75_000);
+    // 100k window, 4k output (under the 10k cap), 5k buffer → 91k usable.
+    expect(resolveUsableInputTokens(100_000, 4_000)).toBe(91_000);
+    // Output request above the cap is clamped to 10k.
+    expect(resolveUsableInputTokens(100_000, 100_000)).toBe(85_000);
+    // Unknown/zero output allowance reserves the full configured cap.
+    expect(resolveUsableInputTokens(100_000)).toBe(85_000);
+    expect(resolveUsableInputTokens(100_000, 0)).toBe(85_000);
     expect(resolveUsableInputTokens(0, 4_000)).toBe(0);
   });
 
@@ -1268,8 +1330,8 @@ describe("percentage resolvers — the only place percents become tokens", () =>
 
   it("resolveEffectiveMaxInputBudget always routes through computeContextBudget", () => {
     // No config at all: same usable budget the executor triggers on
-    // (100k - 15k output reserve - 10k buffer), not a 90% shortcut.
-    expect(resolveEffectiveMaxInputBudget({ contextWindow: 100_000 })).toBe(75_000);
+    // (100k - 10k output reserve - 5k buffer), not a separate shortcut.
+    expect(resolveEffectiveMaxInputBudget({ contextWindow: 100_000 })).toBe(85_000);
   });
 
   it("computeContextBudget honors custom percentages end-to-end", () => {

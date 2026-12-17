@@ -808,11 +808,12 @@ export function toOpenAIMessagesWithTools(
           // chunk — emitting them would create consecutive assistant msgs.
           if (wireCalls.length === 0 && !allowTextOnly) return false;
           const hasThink = think.trim().length > 0;
-          const content = reasoningEcho
-            ? contentText
-            : hasThink
-              ? `<think>${think}</think>${contentText ?? ""}`
-              : contentText;
+          // Never inline reasoning into the assistant content: the transcript
+          // renders content verbatim, so inlined <think> text leaks into the
+          // visible answer whenever the model doesn't stream it through the
+          // reasoning channel (observed with Qwen3.5-style local models).
+          // Echo providers carry it in the dedicated field instead (below).
+          const content = contentText;
           if (wireCalls.length === 0 && (!content || !String(content).trim())) {
             if (!(reasoningEcho && hasThink)) return false;
           }
@@ -880,15 +881,12 @@ export function toOpenAIMessagesWithTools(
       // belongs on the wire.
       const thinkText = typeof m.latestThinking === "string" ? m.latestThinking : m.thinking;
       const hasThinking = !!(thinkText && thinkText.trim());
-      // DeepSeek-family APIs (incl. Puter's gateway) require the model's
-      // reasoning_content to be echoed back verbatim in the dedicated
-      // `reasoning_content` field on every subsequent request — inlining it
-      // into content text instead triggers HTTP 400.
-      const assistantContent = reasoningEcho
-        ? (m.content || null)
-        : (hasThinking && (isRecentTurn || idx === lastAssistantIdx))
-          ? `<think>${thinkText}</think>${m.content || ""}`
-          : m.content || null;
+      // Never inline reasoning into the assistant content: the transcript
+      // renders content verbatim, so inlined <think> text leaks into the
+      // visible answer whenever the model doesn't stream it through the
+      // reasoning channel (observed with Qwen3.5-style local models). The
+      // DeepSeek-family echo path carries it in `reasoning_content` instead.
+      const assistantContent = m.content || null;
 
       // Filter tool calls to only those that have a matching tool response in history
       const validToolCalls = m.toolCalls && m.toolCalls.length > 0
@@ -2203,6 +2201,10 @@ export function toAnthropicMessages(
         if (aEmittedAny) continue;
       }
       const blocks: AnthropicContentBlock[] = [];
+      // Signed thinking blocks replay only — an unsigned <thinking> text
+      // block would re-serialize stale reasoning into the visible answer on
+      // every subsequent request (and models then re-derive the same
+      // reasoning each iteration). Unsigned history reasoning is dropped.
       const thinkText = typeof m.latestThinking === "string" ? m.latestThinking : m.thinking;
       if (thinkText && thinkText.trim()) {
         const legacySig =
@@ -2218,13 +2220,11 @@ export function toAnthropicMessages(
             m.toolCalls?.[0]?.thoughtSignature ||
             m.toolCalls?.[0]?.thought_signature ||
             legacySig;
+        // No valid signature → drop the reasoning entirely (see comment above).
         if (sig) {
           blocks.push(
             { type: "thinking", thinking: thinkText, signature: sig } as unknown as AnthropicContentBlock,
           );
-        } else {
-          // No valid signature — Anthropic would reject dummy_sig, so emit thinking as a text block instead
-          blocks.push({ type: "text", text: `<thinking>${thinkText}</thinking>` });
         }
       }
       if (m.content) {
@@ -2817,6 +2817,7 @@ async function handleCommand(opts: {
           maxPromptTokens:
             resolveEffectiveMaxInputBudget({ contextWindow: convWindow, contextConfig }) ?? convWindow ?? historyEst,
           via: "command",
+          contextWindow: convWindow,
           contextConfig,
           compactionId,
           tokensBefore: plan.tokensBefore,
@@ -3014,6 +3015,7 @@ async function summarizeTranscript(opts: {
   signal?: AbortSignal;
   emit?: (event: ChatStreamEvent) => void;
   numCtx?: number;
+  contextWindow?: number;
   contextConfig?: Partial<ContextConfig>;
 }): Promise<{ compactionId: string; summaryText: string; tokensBefore: number; tokensAfter: number; usedFallback: boolean }> {
   const {
@@ -3030,6 +3032,7 @@ async function summarizeTranscript(opts: {
     signal,
     emit,
     numCtx,
+    contextWindow,
     contextConfig,
   } = opts;
 
@@ -3212,6 +3215,7 @@ async function summarizeTranscript(opts: {
     buildPrompt,
     scrubPrompt,
     signal,
+    contextWindow,
     contextConfig,
     callbacks: {
       onStart: (info) => {
@@ -4267,6 +4271,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           signal: precomputeSignal,
           emit: undefined,
           numCtx: req.provider === "ollama" ? modelWin : undefined,
+          contextWindow: modelWin,
           contextConfig: ctxConfig,
           buildPrompt: (transcript) =>
             buildCompactionPrompt({ transcript, previousSummary: plan.previousSummary }),
@@ -4318,6 +4323,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               signal,
               emit,
               numCtx: req.provider === "ollama" ? modelWin : undefined,
+              contextWindow: modelWin,
               contextConfig: ctxConfig,
               buildPrompt: (transcript) =>
                 buildCompactionPrompt({ transcript, previousSummary }),
@@ -6596,7 +6602,17 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               const readKey = `${pathKey}:${rangeKey}`;
               const prevReads = sessionReadTracker.get(conversation.id) ?? new Set<string>();
               if (prevReads.has(readKey) && typeof resObj.content === "string") {
-                resObj.note = `[System Note: You have already inspected this line range of ${pathKey}. Do not re-read identical ranges. Formulate your edit and call edit_file or run_command now.]`;
+                // Never replace the tool's own continuation hint — append the
+                // duplicate-read guidance so the model still learns how to
+                // continue instead of retrying the same head range.
+                const nextOffset = typeof resObj.nextOffset === "number" ? resObj.nextOffset : undefined;
+                const continuation =
+                  nextOffset !== undefined
+                    ? ` To continue reading, call read_file with offset=${nextOffset}.`
+                    : "";
+                const dupNote = `[System Note: You have already inspected this line range of ${pathKey}. Do not re-read identical ranges.${continuation} Formulate your edit and call edit_file or run_command now.]`;
+                const existing = typeof resObj.note === "string" ? resObj.note : "";
+                resObj.note = existing ? `${existing}\n\n${dupNote}` : dupNote;
               }
               prevReads.add(readKey);
               sessionReadTracker.set(conversation.id, prevReads);
@@ -6965,9 +6981,25 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 resultContent = JSON.stringify(result.result);
               }
             } else if (toolName === "read_file" && typeof result.result === "object" && result.result !== null) {
-              const r = result.result as { path?: string; content?: string; size?: number; lines?: number; note?: string };
+              const r = result.result as {
+                path?: string;
+                content?: string;
+                size?: number;
+                lines?: number;
+                totalLines?: number;
+                startLine?: number;
+                endLine?: number;
+                nextOffset?: number;
+                note?: string;
+              };
               const content = r.content ?? "";
-              resultContent = `File: ${r.path ?? "?"} (${r.size ?? "?"} bytes, ${r.lines ?? "?"} lines)\n\n--- FILE CONTENT START ---\n${content}\n--- FILE CONTENT END ---`;
+              const range =
+                typeof r.startLine === "number" && typeof r.endLine === "number"
+                  ? `, lines ${r.startLine}-${r.endLine}`
+                  : "";
+              const ofTotal =
+                typeof r.totalLines === "number" && r.totalLines > 0 ? ` of ${r.totalLines}` : "";
+              resultContent = `File: ${r.path ?? "?"} (${r.size ?? "?"} bytes, ${r.lines ?? "?"} lines${ofTotal}${range})\n\n--- FILE CONTENT START ---\n${content}\n--- FILE CONTENT END ---`;
               // Carry duplicate-read warning note to inform model of redundant inspection.
               if (typeof r.note === "string" && r.note.length > 0) {
                 resultContent += `\n\n${r.note}`;

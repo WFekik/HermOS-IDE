@@ -521,10 +521,11 @@ export function FileEditor({
     virtualItems[virtualItems.length - 1]?.index ??
     Math.min(lines.length - 1, 59);
 
-  // Sync minimap viewport + fast-scroll detection from scrollRef (rAF-throttled).
+  // Sync minimap viewport + scroll-settle detection from scrollRef (rAF-throttled).
   // The viewport rect is mutated directly on its DOM node (no per-frame
-  // setState); fast scrolling flips the highlight overlay to plain text and
-  // settles back to Prism ~100ms after the last fast frame.
+  // setState); any scroll burst flips the highlight overlay to plain text and
+  // settles back to Prism ~120ms after the last frame — moderate-speed
+  // scrolls no longer re-tokenize the visible chunk on every frame.
   React.useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !file) {
@@ -532,21 +533,9 @@ export function FileEditor({
     }
     let rafId: number | null = null;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastTop = scroller.scrollTop;
-    let lastTs = performance.now();
-    const update = () => {
-      rafId = null;
+    const updateMinimap = () => {
       const top = scroller.scrollTop;
       const h = scroller.clientHeight;
-      const now = performance.now();
-      const velocity = Math.abs(top - lastTop) / Math.max(1, now - lastTs);
-      lastTop = top;
-      lastTs = now;
-      if (velocity > 3) {
-        setFastScrolling(true);
-        if (settleTimer) clearTimeout(settleTimer);
-        settleTimer = setTimeout(() => setFastScrolling(false), 100);
-      }
       if (h <= 0 || lines.length === 0) return;
       const localStart = Math.max(
         1,
@@ -562,24 +551,47 @@ export function FileEditor({
         vpEl.style.height = `max(${((localEnd - localStart + 1) / lines.length) * 100}%, 6px)`;
       }
     };
-    const scheduleUpdate = () => {
+    // Settle-based plain mode: the old velocity>3 gate missed moderate
+    // trackpad/wheel scrolls, so Prism re-tokenized the whole visible chunk
+    // on every frame. Any scroll burst now suppresses tokenization until the
+    // scroll settles (React bails out on the repeated setFastScrolling(true)
+    // during a burst — one transition each way per burst).
+    const scheduleScrollUpdate = () => {
       if (rafId !== null) return;
+      const frame = () => {
+        rafId = null;
+        setFastScrolling(true);
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => setFastScrolling(false), 120);
+        updateMinimap();
+      };
       if (typeof requestAnimationFrame === "function") {
-        rafId = requestAnimationFrame(update);
+        rafId = requestAnimationFrame(frame);
       } else {
-        update();
+        frame();
       }
     };
-    update();
-    scroller.addEventListener("scroll", scheduleUpdate, { passive: true });
-    window.addEventListener("resize", scheduleUpdate);
+    const scheduleResizeUpdate = () => {
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          updateMinimap();
+        });
+      } else {
+        updateMinimap();
+      }
+    };
+    updateMinimap();
+    scroller.addEventListener("scroll", scheduleScrollUpdate, { passive: true });
+    window.addEventListener("resize", scheduleResizeUpdate);
     return () => {
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
       if (settleTimer) clearTimeout(settleTimer);
-      scroller.removeEventListener("scroll", scheduleUpdate);
-      window.removeEventListener("resize", scheduleUpdate);
+      scroller.removeEventListener("scroll", scheduleScrollUpdate);
+      window.removeEventListener("resize", scheduleResizeUpdate);
     };
   }, [file, lineOffset, lines.length]);
 

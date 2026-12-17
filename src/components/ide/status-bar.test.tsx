@@ -271,4 +271,47 @@ describe("StatusBar", () => {
     renderStatusBar();
     expect(screen.getByText("Compacting context…")).toBeTruthy();
   });
+
+  it("derives the ring denominator from the configured context settings before runtime telemetry exists", () => {
+    act(() => {
+      useAppStore.setState({
+        selectedProvider: "openai",
+        selectedModel: "gpt-4o",
+        providers: [
+          {
+            id: "openai",
+            name: "OpenAI",
+            description: "Cloud",
+            requiresKey: true,
+            models: [{ id: "gpt-4o", name: "GPT-4o", contextWindow: 100_000 }],
+          },
+        ],
+        activeRuntimeContextByConversation: {},
+        runtimeContextWindows: {},
+        contextConfig: {
+          pruneProtectPercent: 20,
+          compactionBufferPercent: 10,
+          outputTokenCapPercent: 25,
+          tailTurns: 2,
+        },
+        messages: [
+          {
+            id: "m-cfg-1",
+            role: "assistant",
+            content: "Done",
+            createdAt: "2026-01-01T00:00:00Z",
+            tokensIn: 10_000,
+            tokensOut: 100,
+            promptTokens: 10_000,
+            model: "gpt-4o",
+            provider: "openai",
+          },
+        ],
+      });
+    });
+    renderStatusBar();
+    const trigger = screen.getByTestId("context-window-trigger");
+    // 100k − 25k output reserve − 10k buffer = 65k effective input budget.
+    expect(trigger.getAttribute("aria-label")).toContain("65k");
+  });
 });

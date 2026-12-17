@@ -66,6 +66,7 @@ export function StatusBar() {
   const toggleShortcutsOpen = useAppStore((s) => s.toggleShortcutsOpen);
   const contextTrimmed = useAppStore((s) => s.contextTrimmed);
   const setContextTrimmed = useAppStore((s) => s.setContextTrimmed);
+  const contextConfig = useAppStore((s) => s.contextConfig);
 
   const { theme, cycle } = useThemeToggle();
 
@@ -416,7 +417,7 @@ export function StatusBar() {
               used={ringUsed}
               max={
                 contextWindow || maxInputTokens
-                  ? resolveEffectiveMaxInputBudget({ contextWindow, maxInputTokens })
+                  ? resolveEffectiveMaxInputBudget({ contextWindow, maxInputTokens, contextConfig })
                   : undefined
               }
               rawContextWindow={contextWindow}

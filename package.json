@@ -1,14 +1,14 @@
 {
   "name": "hermos-ide",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "scripts": {
-    "dev": "next dev -p 3000 -H 127.0.0.1",
+    "dev": "node scripts/dev-server.mjs",
     "build": "node scripts/nextjs-build.mjs",
     "build:desktop": "node scripts/provision-node-sidecar.mjs && prisma generate && node scripts/nextjs-build.mjs",
     "start": "node scripts/start-standalone.mjs",
     "smoke:prod": "node scripts/smoke-prod.mjs",
-    "lint": "eslint .",
+    "lint": "eslint . --max-warnings 875",
     "typecheck": "tsc --noEmit",
     "perf": "vitest run --config vitest.perf.config.ts --no-file-parallelism",
     "db:push": "prisma db push",

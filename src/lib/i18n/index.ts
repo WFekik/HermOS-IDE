@@ -167,15 +167,7 @@ export function applyLanguageDocumentDir(lang: SupportedLanguage): void {
 }
 
 // Built-in skill and agent localization helpers
-export function getSkillDisplayName(skillName: string): string {
-  return skillName;
-}
-
 export function getSkillDescription(_skillName: string, fallbackDesc: string | undefined): string {
-  return fallbackDesc && fallbackDesc.trim().length > 0 ? fallbackDesc : "";
-}
-
-export function getSkillToolDescription(_toolName: string, fallbackDesc: string | undefined): string {
   return fallbackDesc && fallbackDesc.trim().length > 0 ? fallbackDesc : "";
 }
 

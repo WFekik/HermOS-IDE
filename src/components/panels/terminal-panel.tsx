@@ -73,6 +73,16 @@ const MAX_PERSISTED_HISTORY = 50;
 
 const inFlightOutputCache = new Map<string, Line[]>();
 const inFlightTabIds = new Set<string>();
+// Hard bound so the module-level cache cannot grow without limit even while
+// commands are in flight (a stray entry is a bounded 1000-line snapshot).
+const MAX_IN_FLIGHT_CACHE_ENTRIES = 32;
+const pruneInFlightOutputCache = () => {
+  while (inFlightOutputCache.size > MAX_IN_FLIGHT_CACHE_ENTRIES) {
+    const oldest = inFlightOutputCache.keys().next();
+    if (oldest.done) break;
+    inFlightOutputCache.delete(oldest.value);
+  }
+};
 const flightKey = (wsId: string | null | undefined, tabId: string) =>
   `${wsId ?? "__default__"}::${tabId}`;
 
@@ -215,6 +225,17 @@ export function TerminalPanel() {
   const stickToBottomRef = React.useRef(true);
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const tabListRef = React.useRef<HTMLDivElement | null>(null);
+
+  // Mount-state gate for the module-level in-flight output cache: a completed
+  // command deletes its cache entry only while a panel is mounted; an
+  // unmounted panel's remount replays the entry (see withCachedOutput).
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Restore saved sessions when switching workspaces
   const prevWsIdRef = React.useRef<string | null | undefined>(
@@ -391,13 +412,13 @@ export function TerminalPanel() {
   const closeTab = (tabId: string) => {
     if (tabs.length <= 1) return;
     stopTab(tabId);
-    setTabs((prev) => {
-      const remaining = prev.filter((t) => t.id !== tabId);
-      if (effectiveTabId === tabId && remaining[0]) {
-        setActiveTabId(remaining[0].id);
-      }
-      return remaining;
-    });
+    // Compute the next active tab outside the updater — state updaters must
+    // stay pure (StrictMode double-invocation / concurrent retries).
+    const remaining = tabs.filter((t) => t.id !== tabId);
+    setTabs(remaining);
+    if (effectiveTabId === tabId && remaining[0]) {
+      setActiveTabId(remaining[0].id);
+    }
   };
 
   const helpForTab = (tabId: string) =>
@@ -450,6 +471,7 @@ export function TerminalPanel() {
     const flightKeyRef = flightKey(requestWsId, targetTabId);
     inFlightTabIds.add(flightKeyRef);
     inFlightOutputCache.set(flightKeyRef, prefixLines);
+    pruneInFlightOutputCache();
     setBusyTabIds((prev) => ({ ...prev, [targetTabId]: true }));
     const controller = new AbortController();
     abortMapRef.current.set(targetTabId, controller);
@@ -471,6 +493,7 @@ export function TerminalPanel() {
       // Mirror into the module cache so an unmounted/remounting panel replays
       // in-flight output instead of losing it.
       inFlightOutputCache.set(flightKeyRef, snapshot);
+      pruneInFlightOutputCache();
       if (prevWsIdRef.current !== requestWsId) return;
       updateTab(targetTabId, (prev) => ({
         ...prev,
@@ -557,6 +580,12 @@ export function TerminalPanel() {
         abortMapRef.current.delete(targetTabId);
       }
       inFlightTabIds.delete(flightKeyRef);
+      // Completed flights drop the cache entry so the module-level map cannot
+      // grow without bound across workspaces/tabs. While unmounted the entry
+      // must survive: withCachedOutput replays in-flight output (and the
+      // completion event lands here after remount) — deleting it would lose
+      // the tail for an unmounted panel's next mount.
+      if (mountedRef.current) inFlightOutputCache.delete(flightKeyRef);
       setBusyTabIds((prev) => ({ ...prev, [targetTabId]: false }));
     }
   };
@@ -933,7 +962,7 @@ export function TerminalPanel() {
           readOnly={busy}
           spellCheck={false}
           autoComplete="off"
-          className="flex-1 bg-transparent font-mono text-[12px] text-zinc-900 dark:text-zinc-100 outline-none placeholder:text-zinc-500"
+          className="flex-1 bg-transparent font-mono text-[12px] text-foreground outline-none placeholder:text-muted-foreground"
           placeholder={
             busy
               ? tOr(
@@ -945,7 +974,7 @@ export function TerminalPanel() {
           }
           aria-label={t("terminal_input_aria")}
         />
-        <CornerDownLeft className="size-3 text-zinc-500" />
+        <CornerDownLeft className="size-3 text-muted-foreground" />
       </div>
     </div>
   );
@@ -959,7 +988,7 @@ function LineView({ line, prompt }: { line: Line; prompt: string }) {
     return (
       <div className="flex gap-2">
         <span className="text-brand shrink-0">{prompt}</span>
-        <span className="text-zinc-900 dark:text-zinc-100">{line.text}</span>
+        <span className="text-foreground">{line.text}</span>
       </div>
     );
   }
@@ -981,7 +1010,7 @@ function LineView({ line, prompt }: { line: Line; prompt: string }) {
     );
   }
   return (
-    <div className="text-zinc-600 dark:text-zinc-300 whitespace-pre-wrap">
+    <div className="text-muted-foreground whitespace-pre-wrap">
       <AnsiText text={line.text} />
     </div>
   );
