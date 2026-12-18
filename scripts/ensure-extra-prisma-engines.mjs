@@ -10,6 +10,7 @@
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fetchWithRetry } from "./lib/download-retry.mjs";
 
 const platform = process.argv[2];
 if (!platform) {
@@ -66,7 +67,11 @@ const base =
   "https://binaries.prisma.sh";
 const url = `${base}/all_commits/${hash}/${normalizedPlatform}/${urlFileName}.gz`;
 console.log(`[prisma-engines] downloading ${url}`);
-const resp = await fetch(url);
+// Retried: a transient DNS/TLS fault on the agent must not fail the build.
+const resp = await fetchWithRetry(url, {
+  label: localName,
+  log: (message) => console.log(message),
+});
 if (!resp.ok) {
   console.error(`[prisma-engines] download failed: ${resp.status} ${resp.statusText}`);
   process.exit(1);

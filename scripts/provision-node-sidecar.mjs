@@ -4,6 +4,12 @@ import { execFileSync, spawnSync } from "child_process";
 import { join, dirname } from "path";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
+import {
+  DEFAULT_ATTEMPTS,
+  classifyExecError,
+  downloadWithCurlRetry,
+  withRetrySync,
+} from "./lib/download-retry.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = join(__dirname, "..");
@@ -59,7 +65,27 @@ function expectedSha256(fileName) {
   const shasumsUrl = `${NODE_DIST_BASE}/v${NODE_SIDECAR_VERSION}/SHASUMS256.txt`;
   console.log(`[sidecar] Fetching checksums ${shasumsUrl}`);
   // argv array (never string interpolation) so paths/URLs stay spaces-safe.
-  const shasums = execFileSync("curl", ["-fsSL", shasumsUrl], { encoding: "utf8" });
+  // Retried: a transient DNS/TLS fault on the agent must not fail the build.
+  const shasums = withRetrySync(
+    () =>
+      execFileSync("curl", ["-fsSL", shasumsUrl], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "inherit"],
+      }),
+    {
+      attempts: DEFAULT_ATTEMPTS,
+      shouldRetry: (error) => classifyExecError(error) === "retryable",
+      onRetry: ({ attempt, error, delayMs, willRetry }) => {
+        if (!willRetry) {
+          console.error(`[sidecar] Failed to fetch checksums: ${error?.message ?? error}`);
+          return;
+        }
+        console.warn(
+          `[sidecar] Transient checksum fetch failure (attempt ${attempt}): ${error?.message ?? error} — retrying in ${delayMs}ms`,
+        );
+      },
+    },
+  );
   const line = shasums
     .split("\n")
     .find((l) => l.trimEnd().endsWith(`  ${fileName}`));
@@ -82,7 +108,10 @@ function expectedSha256(fileName) {
 function downloadAndExtractNode(url, fileName, destDir) {
   const tarball = join(destDir, fileName);
   console.log(`[sidecar] Downloading ${url}`);
-  execFileSync("curl", ["-fsSL", "-o", tarball, url], { stdio: "inherit" });
+  downloadWithCurlRetry(url, tarball, {
+    label: fileName,
+    log: (message) => console.log(message),
+  });
 
   const actual = createHash("sha256").update(readFileSync(tarball)).digest("hex");
   const expected = expectedSha256(fileName);
@@ -232,7 +261,10 @@ function provisionSingleArchSidecar() {
       try {
         const zipPath = join(workDir, fileName);
         console.log(`[sidecar] Attempting pinned download ${distDir}/${fileName}`);
-        execFileSync("curl", ["-fsSL", "-o", zipPath, `${distDir}/${fileName}`], { stdio: "inherit" });
+        downloadWithCurlRetry(`${distDir}/${fileName}`, zipPath, {
+          label: fileName,
+          log: (message) => console.log(message),
+        });
         const actual = createHash("sha256").update(readFileSync(zipPath)).digest("hex");
         const expected = expectedSha256(fileName);
         if (actual !== expected) throw new Error(`SHA-256 mismatch for ${fileName}: expected ${expected}, got ${actual}`);
