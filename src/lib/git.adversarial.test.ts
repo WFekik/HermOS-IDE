@@ -160,6 +160,9 @@ describe("git.ts — adversarial tests (public API only)", () => {
       const repo = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-git-e2e-"));
       try {
         execFileSync("git", ["init"], { cwd: repo });
+        // Hermetic line endings: the host's core.autocrlf would otherwise warn
+        // (and rewrite content) on every checkout in this temp repo.
+        execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
         execFileSync("git", ["config", "user.email", "test@hermos.local"], { cwd: repo });
         execFileSync("git", ["config", "user.name", "HermOS Test"], { cwd: repo });
 
@@ -254,6 +257,9 @@ describe("git.ts — adversarial tests (public API only)", () => {
       const repo = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-git-merge-"));
       try {
         execFileSync("git", ["init"], { cwd: repo });
+        // Hermetic line endings: the host's core.autocrlf would otherwise warn
+        // (and rewrite content) on every checkout in this temp repo.
+        execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: repo });
         execFileSync("git", ["config", "user.email", "test@hermos.local"], { cwd: repo });
         execFileSync("git", ["config", "user.name", "HermOS Test"], { cwd: repo });
 

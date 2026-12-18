@@ -111,11 +111,15 @@ export const dbReady = (async () => {
   }
   if (/^file:|^sqlite:/i.test(resolvedUrl)) {
     try {
+      // busy_timeout first so the WAL switch waits for concurrent connections
+      // instead of failing immediately with SQLITE_BUSY during parallel boot.
+      await db.$queryRawUnsafe('PRAGMA busy_timeout = 5000;')
       await db.$queryRawUnsafe('PRAGMA journal_mode = WAL;')
       await db.$queryRawUnsafe('PRAGMA synchronous = NORMAL;')
-      await db.$queryRawUnsafe('PRAGMA busy_timeout = 5000;')
     } catch (err) {
-      console.warn('[DB] Could not set WAL mode pragma:', err)
+      if (process.env.NODE_ENV !== 'test') {
+        console.warn('[DB] Could not set WAL mode pragma:', err)
+      }
     }
   }
 })()

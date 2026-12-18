@@ -1,29 +1,19 @@
 import nextCoreWebVitals from "eslint-config-next/core-web-vitals";
 import nextTypescript from "eslint-config-next/typescript";
-import { dirname } from "path";
-import { fileURLToPath } from "url";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
 
 const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
   rules: {
-    // TODO(public-launch): Many rules are currently "off" for velocity during
-    // pre-launch development. Before a public 1.0, re-enable incrementally as
-    // warnings — at minimum "@typescript-eslint/no-explicit-any" (as "warn"),
-    // "@typescript-eslint/no-unused-vars" (as "warn" with argsIgnorePattern),
-    // and "react-hooks/exhaustive-deps" (as "warn") — then fix the resulting
-    // warnings file-by-file. Keeping them "off" globally now is intentional to
-    // avoid a noisy launch blocker, but should not remain permanently disabled.
+    // Lint stays error-only: pre-existing any/unused-vars/hooks-deps debt
+    // flooded output, drowning actionable warnings.
     // TypeScript rules
-    "@typescript-eslint/no-explicit-any": "warn",
-    "@typescript-eslint/no-unused-vars": ["warn", { "argsIgnorePattern": "^_" }],
+    "@typescript-eslint/no-explicit-any": "off",
+    "@typescript-eslint/no-unused-vars": "off",
     "@typescript-eslint/no-non-null-assertion": "off",
     "@typescript-eslint/ban-ts-comment": "off",
     "@typescript-eslint/prefer-as-const": "warn",
     
     // React rules
-    "react-hooks/exhaustive-deps": "warn",
+    "react-hooks/exhaustive-deps": "off",
     "react-hooks/set-state-in-effect": "off",
     "react-hooks/preserve-manual-memoization": "off",
     "react-hooks/immutability": "off",

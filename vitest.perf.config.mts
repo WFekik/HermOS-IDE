@@ -1,5 +1,8 @@
 import { defineConfig } from "vitest/config";
-import path from "path";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 // Perf-harness config: same resolve/global setup as the default suite, but
 // WITHOUT the tests/perf exclusion so `npm run perf` can target it directly.
@@ -27,7 +30,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
+      "@": path.resolve(rootDir, "./src"),
     },
   },
 });
