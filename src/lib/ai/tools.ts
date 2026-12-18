@@ -212,6 +212,14 @@ import {
 } from "@/lib/ai/subagents";
 import { reviveSubagent } from "@/lib/ai/subagent-executor";
 import { isSubagentReportDelivered } from "@/lib/ai/subagent-queue";
+import {
+  getReadCursor,
+  setReadCursor,
+  clearReadCursor,
+  clearConversationReadCursors,
+} from "./tools/read-cursor";
+export { clearConversationReadCursors };
+import { isWriteTool } from "@/lib/permissions-core";
 import { db } from "@/lib/db";
 import { ARTIFACTS_DIR, ensureHermosTempDir } from "@/lib/paths";
 import { checkUrlHost, getSsrfDispatcher, getSelfListeningPort } from "@/lib/ssrf";
@@ -292,13 +300,16 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     idempotentHint: true,
     openWorldHint: false,
     description:
-      "Read a workspace file. offset is the 0-based first line to read and limit is how many lines to read; a call with only limit always restarts at line 1, so pass offset=<last line you read> to continue through a large file.",
+      "Read a workspace file. offset is the 0-based first line to read and limit is how many lines to read. Omitting offset while passing limit continues from where the previous read of this file stopped; pass offset=0 to restart at line 1. For large files, read chunks with limit until nextOffset is absent.",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string" },
-        offset: { type: "number", description: "0-based start line. To continue after line N, pass offset=N." },
-        limit: { type: "number", description: "Max lines to read" },
+        offset: {
+          type: "number",
+          description: "0-based start line. Omit with limit to continue after the last read of this file; pass 0 to restart at line 1.",
+        },
+        limit: { type: "number", description: "Max lines to read. With no offset, continues from the next unread line." },
       },
       required: ["path"],
     },
@@ -2117,8 +2128,14 @@ export async function runTool(
   ctx?: ToolCtx,
 ): Promise<ToolResult> {
   const key = toolLockKey(name, args, ctx);
-  if (key == null) return runToolImpl(name, args, ctx);
-  return withPathLock(key, () => runToolImpl(name, args, ctx));
+  const result =
+    key == null ? await runToolImpl(name, args, ctx) : await withPathLock(key, () => runToolImpl(name, args, ctx));
+  // Any potentially mutating tool can shift line numbers; continuation cursors
+  // are only valid for the file contents they were recorded against.
+  if (result.ok && isWriteTool(name) && ctx?.conversationId) {
+    clearConversationReadCursors(ctx.conversationId);
+  }
+  return result;
 }
 
 async function runToolImpl(
@@ -2135,16 +2152,30 @@ async function runToolImpl(
         const ws = await getToolWs(ctx);
         const target = await resolveAgentPath(ctx.userId, ws, convScope(ctx), parsed.data.path);
         if (!target) return { ok: false, result: { error: "Invalid path." } };
-        const { path, offset, limit } = parsed.data;
+        const { path, limit, continueFromCursor } = parsed.data;
+        let offset = parsed.data.offset;
+        const fromCursor =
+          offset === undefined && continueFromCursor && ctx.conversationId
+            ? getReadCursor(ctx.conversationId, target.rootDir, target.rel)
+            : undefined;
+        if (fromCursor !== undefined) offset = fromCursor;
         try {
           let r;
           let totalLines: number | undefined;
           let rangeStart: number | undefined;
           if (offset !== undefined || limit !== undefined) {
-            const startLine = (offset !== undefined ? offset : 0) + 1;
-            const endLine = limit !== undefined ? startLine + Math.max(1, limit) - 1 : undefined;
+            let startLine = (offset !== undefined ? offset : 0) + 1;
+            let endLine = limit !== undefined ? startLine + Math.max(1, limit) - 1 : undefined;
             r = await readFileRangeWs(ctx.userId, ws.name, target.rel, startLine, endLine, target.rootDir);
             totalLines = r.totalLines;
+            if (fromCursor !== undefined && offset !== undefined && offset >= totalLines) {
+              // The file shrank or was replaced outside the tools: restart at the head.
+              offset = 0;
+              startLine = 1;
+              endLine = limit !== undefined ? Math.max(1, limit) : undefined;
+              r = await readFileRangeWs(ctx.userId, ws.name, target.rel, startLine, endLine, target.rootDir);
+              totalLines = r.totalLines;
+            }
             rangeStart = r.startLine;
           } else {
             r = await readFileWs(ctx.userId, ws.name, target.rel, undefined, target.rootDir);
@@ -2157,21 +2188,30 @@ async function runToolImpl(
           // An offset past the end used to clamp to the file's last line and
           // then advertise a continuation offset that returned the same line
           // forever. Report the end of the file instead.
-          const pastEnd = offset !== undefined && totalLines !== undefined && offset >= totalLines;
+          const readOffset = offset;
+          const pastEnd =
+            readOffset !== undefined && totalLines !== undefined && totalLines > 0 && readOffset >= totalLines;
           if (pastEnd) r.content = "";
 
           const lines = countContentLines(r.content);
           // A read that stops early must tell the model exactly how to
           // continue — otherwise it retries with a bigger `limit` and gets the
           // same head range again.
-          const startLine = pastEnd ? offset + 1 : (rangeStart ?? (offset ?? 0) + 1);
-          const endLine = pastEnd ? offset : lines > 0 ? startLine + lines - 1 : startLine;
+          const startLine = pastEnd && readOffset !== undefined ? readOffset + 1 : (rangeStart ?? (readOffset ?? 0) + 1);
+          const endLine = pastEnd && readOffset !== undefined ? readOffset : lines > 0 ? startLine + lines - 1 : startLine;
           const moreLines = !pastEnd && totalLines !== undefined && lines > 0 && lines < totalLines;
-          const nextOffset = moreLines ? (offset ?? 0) + lines : undefined;
+          const nextOffset = moreLines ? (readOffset ?? 0) + lines : undefined;
+          if (!pastEnd && ctx.conversationId) {
+            if (nextOffset !== undefined) {
+              setReadCursor(ctx.conversationId, target.rootDir, target.rel, nextOffset);
+            } else {
+              clearReadCursor(ctx.conversationId, target.rootDir, target.rel);
+            }
+          }
           const note = pastEnd
-            ? `[Read ${path}: offset ${offset} is past the end of the file (${totalLines} lines).]`
+            ? `[Read ${path}: offset ${readOffset} is past the end of the file (${totalLines} lines).]`
             : moreLines
-              ? `[Read ${path}: returned lines ${startLine}-${endLine} of ${totalLines}. To continue, call read_file with offset=${nextOffset} (and limit) — a call with only "limit" always restarts at line 1.]`
+              ? `[Read ${path}: returned lines ${startLine}-${endLine} of ${totalLines}. To continue, call read_file with offset=${nextOffset} (or omit offset and pass limit to continue automatically).]`
               : undefined;
           return {
             ok: true,

@@ -48,7 +48,7 @@ import {
   unmarkSubagentReportDelivered,
   drainSubagentMailbox,
 } from "./subagent-queue";
-import { runTool, resolveWs, PUBLIC_BUILTIN_TOOLS } from "@/lib/ai/tools";
+import { runTool, resolveWs, PUBLIC_BUILTIN_TOOLS, clearConversationReadCursors } from "@/lib/ai/tools";
 import { parseImageDataUrl } from "@/lib/ai/vision-attachments";
 import { modeToolDenyReason } from "@/lib/ai/mode-policy";
 import type { ToolCtx } from "@/lib/ai/tool-registry";
@@ -1598,6 +1598,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
     unregisterSessionAbort(sessionId, sessionAbort);
     subagentReadTracker.delete(sessionId);
     subagentPathReads.delete(sessionId);
+    clearConversationReadCursors(sessionId);
     subagentWireSigs.delete(sessionId);
     subagentDoomTracker.delete(sessionId);
     subagentOutputTracker.delete(sessionId);

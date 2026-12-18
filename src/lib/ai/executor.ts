@@ -156,6 +156,7 @@ import {
   runTool,
   resolveWs,
   PUBLIC_BUILTIN_TOOLS,
+  clearConversationReadCursors,
 } from "@/lib/ai/tools";
 import {
   architectReadOnlyTools,
@@ -382,6 +383,7 @@ import {
 export function clearConversationCache(conversationId: string): void {
   clearToolsRejectedCache(conversationId);
   sessionReadTracker.delete(conversationId);
+  clearConversationReadCursors(conversationId);
   clearBrowserUseSessionForConversation(conversationId);
   // Abandon any in-flight compaction for a deleted conversation so the worker
   // promise is released and the map doesn't grow unboundedly (M-12).
