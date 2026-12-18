@@ -7,6 +7,9 @@
  * src/lib/prism.test.ts). Add languages here only.
  */
 import { PrismLight as SyntaxHighlighter } from "react-syntax-highlighter";
+import { oneDark, oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { refractor } from "refractor/core";
+import type { Root, RootContent } from "hast";
 import ts from "react-syntax-highlighter/dist/esm/languages/prism/typescript";
 import tsx from "react-syntax-highlighter/dist/esm/languages/prism/tsx";
 import js from "react-syntax-highlighter/dist/esm/languages/prism/javascript";
@@ -106,5 +109,89 @@ export function normalizePrismLanguage(raw: string | undefined): string {
   return "text";
 }
 
-export { SyntaxHighlighter };
-export { oneDark, oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
+export { SyntaxHighlighter, oneDark, oneLight };
+
+export interface PrismLineToken {
+  text: string;
+  color?: string;
+}
+
+export type PrismLine = PrismLineToken[];
+
+type PrismStyleSheet = Record<string, { color?: string } | undefined>;
+
+function plainLines(code: string): PrismLine[] {
+  return code.split("\n").map((line) => (line ? [{ text: line }] : []));
+}
+
+/**
+ * Tokenizes code into per-line colored runs without building a React tree.
+ * Used by the editor to render only visible rows; tokens stay stable while
+ * scrolling so scroll frames never trigger Prism or syntax DOM rebuilds.
+ */
+export function tokenizePrismLines(
+  code: string,
+  language: string,
+  isDark: boolean,
+): PrismLine[] {
+  if (!language || language === "text" || !code) return plainLines(code);
+
+  let root: Root;
+  try {
+    root = refractor.highlight(code, language);
+  } catch {
+    return plainLines(code);
+  }
+
+  const style = (isDark ? oneDark : oneLight) as PrismStyleSheet;
+  const lines: PrismLine[] = [[]];
+
+  const appendText = (text: string, color?: string) => {
+    const parts = text.split("\n");
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) lines.push([]);
+      const part = parts[i];
+      if (!part) continue;
+      const current = lines[lines.length - 1];
+      const previous = current[current.length - 1];
+      if (previous && previous.color === color) {
+        previous.text += part;
+      } else {
+        current.push({ text: part, color });
+      }
+    }
+  };
+
+  const walk = (node: Root | RootContent, inheritedColor?: string) => {
+    if (node.type === "text") {
+      appendText(node.value, inheritedColor);
+      return;
+    }
+    if (node.type !== "element") return;
+    const rawClass: unknown = node.properties?.className;
+    const classes = Array.isArray(rawClass)
+      ? rawClass.filter((c): c is string => typeof c === "string")
+      : typeof rawClass === "string"
+        ? rawClass.split(/\s+/)
+        : [];
+    let color = inheritedColor;
+    for (const cls of classes) {
+      if (cls === "token") continue;
+      if (Object.prototype.hasOwnProperty.call(style, cls)) {
+        const tokenColor = style[cls]?.color;
+        if (tokenColor) color = tokenColor;
+      }
+    }
+    for (const child of node.children) walk(child, color);
+  };
+
+  for (const child of root.children) walk(child);
+
+  const expectedLines = code.split("\n").length;
+  if (lines.length < expectedLines) {
+    while (lines.length < expectedLines) lines.push([]);
+  } else if (lines.length > expectedLines) {
+    lines.length = expectedLines;
+  }
+  return lines;
+}

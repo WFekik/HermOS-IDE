@@ -103,6 +103,58 @@ describe("FileEditor", () => {
     expect(onLoadFull).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps syntax highlighting rendered while scrolling instead of flashing plain text", async () => {
+    const content = Array.from(
+      { length: 300 },
+      (_, i) => `const line${i} = ${i};`,
+    ).join("\n");
+
+    render(
+      <FileEditor
+        path="src/large.ts"
+        file={{
+          path: "src/large.ts",
+          content,
+          size: content.length,
+          truncated: false,
+        }}
+        loading={false}
+        error={null}
+        onRetry={vi.fn()}
+        onSave={vi.fn()}
+        range={null}
+        onLoadFull={vi.fn()}
+        onLoadRange={vi.fn()}
+        onLoadDefault={vi.fn()}
+      />,
+    );
+
+    const scroller = document.querySelector('[data-code-scroller="true"]') as HTMLElement;
+    expect(scroller).not.toBeNull();
+    const hasColoredKeyword = () =>
+      Array.from(document.querySelectorAll("span")).some(
+        (span) =>
+          span.textContent === "const" &&
+          (span.getAttribute("style") ?? "").includes("color:"),
+      );
+    expect(hasColoredKeyword()).toBe(true);
+
+    await act(async () => {
+      for (let i = 0; i < 4; i++) {
+        fireEvent.scroll(scroller);
+        await new Promise<void>((resolve) => {
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => resolve());
+          } else {
+            setTimeout(resolve, 20);
+          }
+        });
+      }
+    });
+
+    expect(hasColoredKeyword()).toBe(true);
+  });
+
   it("sends optimistic concurrency hash/mtimeMs on save and shows conflict banner on HTTP 409", async () => {
     const onSave = vi.fn().mockRejectedValue(
       new ApiRequestError("File modified on disk", "CONFLICT", 409),

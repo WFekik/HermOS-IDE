@@ -3,10 +3,9 @@
 import * as React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  SyntaxHighlighter,
-  oneDark,
-  oneLight,
   normalizePrismLanguage,
+  tokenizePrismLines,
+  type PrismLine,
 } from "@/lib/prism";
 import { useTheme } from "@/components/theme/theme-provider";
 import { toast } from "sonner";
@@ -149,77 +148,42 @@ const HOVER_DEBOUNCE_MS = 260;
 const COMPLETIONS_DEBOUNCE_MS = 160;
 const SLICE_PAGE_SIZE = 1000;
 
-const HIGHLIGHTER_CUSTOM_STYLE: React.CSSProperties = {
-  margin: 0,
-  padding: 0,
-  background: "transparent",
-  fontSize: "12px",
-  lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
-  fontFamily: "var(--font-mono)",
-  tabSize: 2,
-  overflow: "visible",
-};
+const HIGHLIGHT_PAGE_LINES = 120;
+const HIGHLIGHT_PAGE_CACHE_LIMIT = 24;
+const MAX_HIGHLIGHT_LINE_CHARS = 2500;
 
-const HIGHLIGHTER_CODE_TAG_PROPS = {
-  style: {
-    fontFamily: "var(--font-mono)",
-    fontSize: "12px",
-    lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
-    tabSize: 2,
-  },
-};
-
-const MINIFIED_PRE_STYLE: React.CSSProperties = {
-  fontFamily: "var(--font-mono)",
-  tabSize: 2,
-};
-
-const HighlightedCodeOverlay = React.memo(function HighlightedCodeOverlay({
-  code,
-  language,
-  isDark,
-  hasMinifiedLongLine,
-  plain,
+const HighlightedCodeLine = React.memo(function HighlightedCodeLine({
+  tokens,
   topPx,
   paddingLeftPx,
 }: {
-  code: string;
-  language: string;
-  isDark: boolean;
-  hasMinifiedLongLine: boolean;
-  /** Fast-scroll mode: skip Prism tokenization until scroll settles. */
-  plain?: boolean;
+  tokens: PrismLine;
   topPx: number;
   paddingLeftPx: number;
 }) {
   return (
     <div
       aria-hidden
-      className="pointer-events-none select-none absolute inset-x-0 [&_.token]:!font-normal [&_.token]:!not-italic"
+      className="pointer-events-none select-none absolute left-0 right-0 whitespace-pre"
       style={{
         top: `${topPx}px`,
+        height: `${EDITOR_LINE_HEIGHT_PX}px`,
         paddingLeft: `${paddingLeftPx}px`,
         paddingRight: "16px",
+        fontFamily: "var(--font-mono)",
+        fontSize: "12px",
+        lineHeight: `${EDITOR_LINE_HEIGHT_PX}px`,
+        tabSize: 2,
       }}
     >
-      {hasMinifiedLongLine || plain ? (
-        <pre
-          className="m-0 font-mono text-[12px] leading-[20px] whitespace-pre text-foreground/90"
-          style={MINIFIED_PRE_STYLE}
-        >
-          {code}
-        </pre>
-      ) : (
-        <SyntaxHighlighter
-          language={language}
-          style={isDark ? oneDark : oneLight}
-          showLineNumbers={false}
-          customStyle={HIGHLIGHTER_CUSTOM_STYLE}
-          codeTagProps={HIGHLIGHTER_CODE_TAG_PROPS}
-          wrapLongLines={false}
-        >
-          {code}
-        </SyntaxHighlighter>
+      {tokens.map((token, i) =>
+        token.color ? (
+          <span key={i} style={{ color: token.color }}>
+            {token.text}
+          </span>
+        ) : (
+          <React.Fragment key={i}>{token.text}</React.Fragment>
+        ),
       )}
     </div>
   );
@@ -291,7 +255,6 @@ export function FileEditor({
   );
 
   const minimapViewportRef = React.useRef<HTMLDivElement | null>(null);
-  const [isFastScrolling, setFastScrolling] = React.useState(false);
 
   // LSP state
   const [diagnostics, setDiagnostics] = React.useState<LspDiagnostic[]>([]);
@@ -522,18 +485,14 @@ export function FileEditor({
     virtualItems[virtualItems.length - 1]?.index ??
     Math.min(lines.length - 1, 59);
 
-  // Sync minimap viewport + scroll-settle detection from scrollRef (rAF-throttled).
-  // The viewport rect is mutated directly on its DOM node (no per-frame
-  // setState); any scroll burst flips the highlight overlay to plain text and
-  // settles back to Prism ~120ms after the last frame — moderate-speed
-  // scrolls no longer re-tokenize the visible chunk on every frame.
+  // Sync minimap viewport from scrollRef (rAF-throttled). The viewport rect is
+  // mutated directly on its DOM node so scrolling causes no per-frame state.
   React.useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !file) {
       return;
     }
     let rafId: number | null = null;
-    let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const updateMinimap = () => {
       const top = scroller.scrollTop;
       const h = scroller.clientHeight;
@@ -552,24 +511,15 @@ export function FileEditor({
         vpEl.style.height = `max(${((localEnd - localStart + 1) / lines.length) * 100}%, 6px)`;
       }
     };
-    // Settle-based plain mode: the old velocity>3 gate missed moderate
-    // trackpad/wheel scrolls, so Prism re-tokenized the whole visible chunk
-    // on every frame. Any scroll burst now suppresses tokenization until the
-    // scroll settles (React bails out on the repeated setFastScrolling(true)
-    // during a burst — one transition each way per burst).
     const scheduleScrollUpdate = () => {
       if (rafId !== null) return;
-      const frame = () => {
-        rafId = null;
-        setFastScrolling(true);
-        if (settleTimer) clearTimeout(settleTimer);
-        settleTimer = setTimeout(() => setFastScrolling(false), 120);
-        updateMinimap();
-      };
       if (typeof requestAnimationFrame === "function") {
-        rafId = requestAnimationFrame(frame);
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          updateMinimap();
+        });
       } else {
-        frame();
+        updateMinimap();
       }
     };
     const scheduleResizeUpdate = () => {
@@ -590,7 +540,6 @@ export function FileEditor({
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
-      if (settleTimer) clearTimeout(settleTimer);
       scroller.removeEventListener("scroll", scheduleScrollUpdate);
       window.removeEventListener("resize", scheduleResizeUpdate);
     };
@@ -1430,21 +1379,88 @@ export function FileEditor({
     return () => clearTimeout(t);
   }, [maxColsRaw]);
 
-  const { hasMinifiedLongLine, visibleCodeChunk } = React.useMemo(() => {
-    const end = Math.min(lines.length, lastRenderedIdx + 1);
-    const slice = lines.slice(firstRenderedIdx, end);
-    let longLine = false;
-    for (let i = 0; i < slice.length; i++) {
-      if (slice[i].length > 2500) {
-        longLine = true;
-        break;
+  const lang = path ? langFromPath(path) : "text";
+  const prismLang = React.useMemo(() => normalizePrismLanguage(lang), [lang]);
+
+  const pageTokenCache = React.useMemo(
+    () => new Map<number, PrismLine[]>(),
+    [lines, prismLang, isDark],
+  );
+
+  const getPageTokens = React.useCallback(
+    (pageIndex: number): PrismLine[] => {
+      const cached = pageTokenCache.get(pageIndex);
+      if (cached) {
+        pageTokenCache.delete(pageIndex);
+        pageTokenCache.set(pageIndex, cached);
+        return cached;
       }
+      const start = pageIndex * HIGHLIGHT_PAGE_LINES;
+      const pageLines = lines.slice(start, start + HIGHLIGHT_PAGE_LINES);
+      let hasLongLine = false;
+      for (let i = 0; i < pageLines.length; i++) {
+        if (pageLines[i].length > MAX_HIGHLIGHT_LINE_CHARS) {
+          hasLongLine = true;
+          break;
+        }
+      }
+      const tokens = hasLongLine
+        ? pageLines.map((line) => {
+            if (!line) return [];
+            if (line.length > MAX_HIGHLIGHT_LINE_CHARS) return [{ text: line }];
+            return tokenizePrismLines(line, prismLang, isDark)[0] ?? [];
+          })
+        : tokenizePrismLines(pageLines.join("\n"), prismLang, isDark);
+      pageTokenCache.set(pageIndex, tokens);
+      if (pageTokenCache.size > HIGHLIGHT_PAGE_CACHE_LIMIT) {
+        const oldest = pageTokenCache.keys().next().value;
+        if (oldest !== undefined) pageTokenCache.delete(oldest);
+      }
+      return tokens;
+    },
+    [pageTokenCache, lines, prismLang, isDark],
+  );
+
+  const firstHighlightPage = Math.floor(firstRenderedIdx / HIGHLIGHT_PAGE_LINES);
+  const lastHighlightPage = Math.floor(lastRenderedIdx / HIGHLIGHT_PAGE_LINES);
+  const renderedHighlightPages = React.useMemo(() => {
+    const pages = new Map<number, PrismLine[]>();
+    for (let page = firstHighlightPage; page <= lastHighlightPage; page++) {
+      pages.set(page, getPageTokens(page));
     }
-    return {
-      hasMinifiedLongLine: longLine,
-      visibleCodeChunk: slice.join("\n"),
+    return pages;
+  }, [firstHighlightPage, lastHighlightPage, getPageTokens]);
+
+  React.useEffect(() => {
+    const adjacentPages = [firstHighlightPage - 1, lastHighlightPage + 1];
+    let idleHandle: number | null = null;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const prefetch = () => {
+      for (const page of adjacentPages) {
+        if (
+          page >= 0 &&
+          page * HIGHLIGHT_PAGE_LINES < lines.length
+        ) {
+          getPageTokens(page);
+        }
+      }
     };
-  }, [lines, firstRenderedIdx, lastRenderedIdx]);
+    if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+      idleHandle = window.requestIdleCallback(prefetch, { timeout: 300 });
+    } else {
+      timeoutHandle = setTimeout(prefetch, 0);
+    }
+    return () => {
+      if (
+        idleHandle !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelIdleCallback === "function"
+      ) {
+        window.cancelIdleCallback(idleHandle);
+      }
+      if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+    };
+  }, [firstHighlightPage, lastHighlightPage, getPageTokens, lines.length]);
 
   const visibleMatches = React.useMemo(() => {
     if (matches.length === 0) return [];
@@ -1477,9 +1493,6 @@ export function FileEditor({
     }
     return { diagByLine: map, errorCount: errors, warningCount: warnings };
   }, [diagnostics]);
-
-  const lang = path ? langFromPath(path) : "text";
-  const prismLang = React.useMemo(() => normalizePrismLanguage(lang), [lang]);
 
   if (!path) {
     return (
@@ -2232,16 +2245,22 @@ export function FileEditor({
                         })}
                     </div>
 
-                    {/* Virtualized Syntax Highlight Overlay (memoized so cursor/scroll/hover never re-tokenize Prism) */}
-                    <HighlightedCodeOverlay
-                      code={visibleCodeChunk}
-                      language={prismLang}
-                      isDark={isDark}
-                      hasMinifiedLongLine={hasMinifiedLongLine}
-                      plain={isFastScrolling}
-                      topPx={EDITOR_PADDING_TOP_PX + firstRenderedIdx * EDITOR_LINE_HEIGHT_PX}
-                      paddingLeftPx={EDITOR_PADDING_LEFT_PX}
-                    />
+                    {/* Virtualized syntax-highlighted rows: tokens stay stable while scrolling */}
+                    {virtualItems.map((vRow) => {
+                      const pageIndex = Math.floor(vRow.index / HIGHLIGHT_PAGE_LINES);
+                      const lineTokens =
+                        renderedHighlightPages.get(pageIndex)?.[
+                          vRow.index % HIGHLIGHT_PAGE_LINES
+                        ] ?? [];
+                      return (
+                        <HighlightedCodeLine
+                          key={vRow.key}
+                          tokens={lineTokens}
+                          topPx={EDITOR_PADDING_TOP_PX + vRow.index * EDITOR_LINE_HEIGHT_PX}
+                          paddingLeftPx={EDITOR_PADDING_LEFT_PX}
+                        />
+                      );
+                    })}
 
                     {/* Synced Transparent Input Surface */}
                     <textarea

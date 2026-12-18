@@ -17,3 +17,11 @@ declare module 'react-syntax-highlighter/dist/esm/languages/prism/*' {
   const lang: unknown;
   export default lang;
 }
+
+declare module 'refractor/core' {
+  import type { Root } from 'hast';
+  export const refractor: {
+    highlight(value: string, language: string): Root;
+    register(syntax: unknown): void;
+  };
+}
