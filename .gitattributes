@@ -1,6 +1,9 @@
-# NOTE: `* text=auto` intentionally NOT enabled here — enabling it
-# renormalizes ~150 files (CRLF warnings) and must ship as a dedicated
-# normalization commit, not mixed with feature changes.
+# Checkout text files as LF so cross-platform commits never emit
+# LF-will-be-replaced-by-CRLF warnings (the index is already all LF).
+* text=auto eol=lf
+# Windows batch files must keep CRLF for cmd.exe parsing.
+*.bat text eol=crlf
+*.cmd text eol=crlf
 *.sh text eol=lf
 *.mjs text eol=lf
 # Explicit binary: never normalize line endings for images, icons, fonts, archives.
