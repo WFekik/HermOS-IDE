@@ -289,7 +289,7 @@ export const INTERNAL_TOOL_NAMES: ReadonlySet<string> = new Set([
  */
 const RUN_COMMAND_SHELL_HINT =
   process.platform === "win32"
-    ? "Default shell on Windows is PowerShell (powershell.exe; ';' chains statements, '&&'/'||' fail in PS 5.1). Optionally pass shell:'pwsh', shell:'cmd', or shell:'bash' (if installed)."
+    ? "Default shell on Windows is PowerShell (powershell.exe; ';' chains statements, and POSIX '&&'/'||' chaining and trailing '&' are auto-adapted for PS 5.1). Optionally pass shell:'pwsh', shell:'cmd', or shell:'bash' (if installed)."
     : "Commands run through the system shell (bash/zsh): '&&', '||' and ';' all work. Optionally pass shell:'bash'|'zsh'|'pwsh'.";
 
 export const BUILTIN_TOOLS: BuiltinTool[] = [

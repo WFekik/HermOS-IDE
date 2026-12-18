@@ -718,10 +718,10 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
   });
 
   it("auto-detects preinstalled Microsoft Edge on Windows and prefers it over external ms-playwright caches", () => {
-    const edgeExe = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
-    const msPlaywrightDir = path.join("C:\\Users\\dev\\AppData\\Local", "ms-playwright");
-    const pwChromiumDir = path.join(msPlaywrightDir, "chromium-1228");
-    const pwChromeExe = path.join(pwChromiumDir, "chrome.exe");
+    const edgeExe = path.win32.join("C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe");
+    const msPlaywrightDir = path.win32.join("C:\\Users\\dev\\AppData\\Local", "ms-playwright");
+    const pwChromiumDir = path.win32.join(msPlaywrightDir, "chromium-1228");
+    const pwChromeExe = path.win32.join(pwChromiumDir, "chrome.exe");
     const r = resolveBrowserExecutablePath({
       platform: "win32",
       env: {
@@ -771,11 +771,11 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
   });
 
   it("prefers chrome-headless-shell over chrome in external ms-playwright cache fallback", () => {
-    const msPlaywrightDir = path.join("C:\\Users\\dev\\AppData\\Local", "ms-playwright");
-    const pwChromiumDir = path.join(msPlaywrightDir, "chromium-1228");
-    const pwShellDir = path.join(msPlaywrightDir, "chromium_headless_shell-1228");
-    const pwChromeExe = path.join(pwChromiumDir, "chrome.exe");
-    const pwShellExe = path.join(pwShellDir, "chrome-headless-shell.exe");
+    const msPlaywrightDir = path.win32.join("C:\\Users\\dev\\AppData\\Local", "ms-playwright");
+    const pwChromiumDir = path.win32.join(msPlaywrightDir, "chromium-1228");
+    const pwShellDir = path.win32.join(msPlaywrightDir, "chromium_headless_shell-1228");
+    const pwChromeExe = path.win32.join(pwChromiumDir, "chrome.exe");
+    const pwShellExe = path.win32.join(pwShellDir, "chrome-headless-shell.exe");
     const r = resolveBrowserExecutablePath({
       platform: "win32",
       env: {
@@ -824,25 +824,32 @@ describe("Zero-Chrome Integrated Browser Runtime Resolution", () => {
   });
 
   it("surfaces daemon empty-response errors instead of silently retrying commands", async () => {
-    let call = 0;
-    spawnMock.mockImplementation(() => {
-      call += 1;
-      return makeMockChild(() =>
-        call === 1
-          ? {
-              code: 1,
-              stderr:
-                "Invalid response: EOF while parsing a value at line 1 column 0 (the command produced no output)",
-            }
-          : { code: 0, stdout: "https://example.com" },
-      );
-    });
+    const prevExec = process.env.AGENT_BROWSER_EXECUTABLE_PATH;
+    process.env.AGENT_BROWSER_EXECUTABLE_PATH = process.execPath;
+    try {
+      let call = 0;
+      spawnMock.mockImplementation(() => {
+        call += 1;
+        return makeMockChild(() =>
+          call === 1
+            ? {
+                code: 1,
+                stderr:
+                  "Invalid response: EOF while parsing a value at line 1 column 0 (the command produced no output)",
+              }
+            : { code: 0, stdout: "https://example.com" },
+        );
+      });
 
-    const res = await browserOpen("https://example.com", "retry_user");
-    expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error).toContain("Invalid response");
-    // Exactly one launch attempt: no hidden re-execution of the command.
-    expect(call).toBe(1);
+      const res = await browserOpen("https://example.com", "retry_user");
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).toContain("Invalid response");
+      // Exactly one launch attempt: no hidden re-execution of the command.
+      expect(call).toBe(1);
+    } finally {
+      if (prevExec === undefined) delete process.env.AGENT_BROWSER_EXECUTABLE_PATH;
+      else process.env.AGENT_BROWSER_EXECUTABLE_PATH = prevExec;
+    }
   });
 
   it("resolves runCli on exit even when Windows daemon keeps stdout/stderr pipes open without close EOF", async () => {
@@ -1250,14 +1257,14 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
         homeDir: "/Users/alice",
         env: {} as any,
       }),
-    ).toBe(path.join("/Users/alice", "Downloads"));
+    ).toBe(path.posix.join("/Users/alice", "Downloads"));
 
     expect(
       getOsDownloadsDir({
         platform: "linux",
         homeDir: "/home/alice",
         env: {} as any,
-        exists: (p) => p === path.join("/home/alice", ".config", "user-dirs.dirs"),
+        exists: (p) => p === path.posix.join("/home/alice", ".config", "user-dirs.dirs"),
         readFileSync: () => 'XDG_DOWNLOAD_DIR="$HOME/CustomDownloads"\n',
       }),
     ).toBe("/home/alice/CustomDownloads");
@@ -1347,7 +1354,7 @@ describe("Browser OS Downloads, Collision Handling, Open/Reveal & Key Dispatch",
       expect(openRes.ok).toBe(true);
       expect(spawnCalls[0]).toMatchObject({
         cmd: "explorer.exe",
-        args: [first.filePath],
+        args: [first.filePath.replace(/\//g, "\\")],
         opts: expect.objectContaining({ shell: false, detached: true }),
       });
 

@@ -1116,6 +1116,93 @@ function psWrappedCommand(command: string): string {
   return PS_RUN_PREFIX + stripped + "\n" + PS_RUN_SUFFIX;
 }
 
+/** True when the command is a single trailing background `&` (POSIX) — invalid
+ * as a standalone PowerShell token. Quote-aware so `"&"`/`2>&1` pass through. */
+function stripTrailingBackgroundAmp(segment: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let trailingAmp = -1;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === "&") trailingAmp = i;
+      else if (!/\s/.test(ch)) trailingAmp = -1;
+    }
+  }
+  if (trailingAmp < 0) return segment;
+  const prev = trailingAmp > 0 ? segment[trailingAmp - 1] : "";
+  if (prev === "&" || prev === ">" || prev === "<") return segment;
+  return (segment.slice(0, trailingAmp) + segment.slice(trailingAmp + 1)).trimEnd();
+}
+
+/**
+ * Rewrite POSIX `&&`/`||` chaining and a trailing background `&` into Windows
+ * PowerShell 5.1 syntax. PS 5.1 rejects those operators as parse errors, while
+ * cmd/bash-style agent commands use them routinely. Quote-aware; operators
+ * inside strings or nested groups are left untouched.
+ */
+export function translateChainForPowerShell51(command: string): string {
+  const segments: string[] = [];
+  const ops: Array<"&&" | "||"> = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let depth = 0;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "(" || ch === "{") {
+        depth++;
+      } else if ((ch === ")" || ch === "}") && depth > 0) {
+        depth--;
+      } else if (
+        depth === 0 &&
+        ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|"))
+      ) {
+        segments.push(current);
+        ops.push(ch === "&" ? "&&" : "||");
+        current = "";
+        i++;
+        continue;
+      }
+    }
+    current += ch;
+  }
+  const last = stripTrailingBackgroundAmp(current);
+  segments.push(last);
+  if (ops.length === 0) return segments[0];
+
+  const state = "$__hermosChainOk";
+  const out: string[] = [];
+  const first = segments[0].trim();
+  if (first) {
+    out.push(first);
+    out.push(`${state} = $?`);
+  } else {
+    out.push(`${state} = $true`);
+  }
+  for (let i = 0; i < ops.length; i++) {
+    const seg = segments[i + 1].trim();
+    if (!seg) continue;
+    const cond = ops[i] === "&&" ? state : `-not ${state}`;
+    out.push(`if (${cond}) {\n${seg}\n${state} = $?\n}`);
+  }
+  out.push(`if (-not ${state}) { if ($global:LASTEXITCODE -eq 0) { exit 1 } }`);
+  return out.join("\n");
+}
+
 function killWinProcessTree(child: ReturnType<typeof spawn>): void {
   if (!child || child.killed || child.exitCode !== null) return;
   const fallback = () => {
@@ -1182,16 +1269,24 @@ function spawnWorkspaceShell(
       });
     }
     if (shellPref === "pwsh") {
-      const pwshExe = findExeOnPath(["pwsh.exe"]) ?? "powershell.exe";
+      const pwshExe = findExeOnPath(["pwsh.exe"]);
+      const inner = pwshExe ? command : translateChainForPowerShell51(command);
       return spawn(
-        pwshExe,
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(command)],
+        pwshExe ?? "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(inner)],
         { cwd, env, windowsHide: true },
       );
     }
     return spawn(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psWrappedCommand(command)],
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        psWrappedCommand(translateChainForPowerShell51(command)),
+      ],
       { cwd, env, windowsHide: true },
     );
   }
@@ -2039,8 +2134,8 @@ const HELP_TEXT = [
   "job control &, subshells (...).",
   "",
   "Windows (PowerShell 5.1) notes:",
-  "  - Statements chain with ';' (&& and || are NOT supported in PS 5.1;",
-  "    the parser errors on them — use ';' instead).",
+  "  - Statements chain with ';'; POSIX '&&'/'||' and a trailing '&' are",
+  "    auto-adapted into PS 5.1-safe guards before execution.",
   "  - Env vars use $env:NAME (e.g. $env:PATH).",
   "  - Use Test-Path/Get-ChildItem/Select-Object instead of ls/cat/grep.",
   "  - Output is UTF-8 (PYTHONIOENCODING=utf-8, LANG=en_US.UTF-8 set).",

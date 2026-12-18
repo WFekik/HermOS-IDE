@@ -938,6 +938,10 @@ export interface ResolveOsDownloadsDeps {
   readFileSync?: (p: string, enc: BufferEncoding) => string;
 }
 
+function platformPath(platform: NodeJS.Platform): typeof path.win32 {
+  return platform === "win32" ? path.win32 : path.posix;
+}
+
 /**
  * Resolve the user's real OS Downloads folder (respecting `HERMOS_DOWNLOADS_DIR`,
  * hermetic test tmp isolation, Linux `XDG_DOWNLOAD_DIR` / `user-dirs.dirs`,
@@ -946,6 +950,7 @@ export interface ResolveOsDownloadsDeps {
 export function getOsDownloadsDir(deps?: ResolveOsDownloadsDeps): string {
   const env = deps?.env ?? process.env;
   const plat = deps?.platform ?? process.platform;
+  const p = platformPath(plat);
   const home = deps?.homeDir ?? os.homedir();
   const exists =
     deps?.exists ??
@@ -961,19 +966,19 @@ export function getOsDownloadsDir(deps?: ResolveOsDownloadsDeps): string {
     ((p: string, enc: BufferEncoding) => readFileSync(/*turbopackIgnore: true*/ p, enc));
 
   const explicit = env.HERMOS_DOWNLOADS_DIR?.trim();
-  if (explicit) return path.resolve(explicit);
+  if (explicit) return p.resolve(explicit);
 
   if (!deps && env.NODE_ENV === "test" && env.HERMOS_TEST_TMP_DIR?.trim()) {
-    return path.join(path.resolve(env.HERMOS_TEST_TMP_DIR.trim()), "Downloads");
+    return p.join(path.resolve(env.HERMOS_TEST_TMP_DIR.trim()), "Downloads");
   }
 
   if (plat === "win32") {
     const userProfile = env.USERPROFILE?.trim() || home;
-    const primary = path.join(userProfile, "Downloads");
+    const primary = p.join(userProfile, "Downloads");
     if (exists(primary)) return primary;
     const oneDrive = env.OneDrive?.trim() || env.OneDriveConsumer?.trim();
     if (oneDrive) {
-      const odDownloads = path.join(oneDrive, "Downloads");
+      const odDownloads = p.join(oneDrive, "Downloads");
       if (exists(odDownloads)) return odDownloads;
     }
     return primary;
@@ -981,25 +986,25 @@ export function getOsDownloadsDir(deps?: ResolveOsDownloadsDeps): string {
 
   if (plat === "linux") {
     const xdgEnv = env.XDG_DOWNLOAD_DIR?.trim();
-    if (xdgEnv && path.isAbsolute(xdgEnv)) return xdgEnv;
-    const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
-    const userDirsFile = path.join(configHome, "user-dirs.dirs");
+    if (xdgEnv && p.isAbsolute(xdgEnv)) return xdgEnv;
+    const configHome = env.XDG_CONFIG_HOME?.trim() || p.join(home, ".config");
+    const userDirsFile = p.join(configHome, "user-dirs.dirs");
     if (exists(userDirsFile)) {
       try {
         const raw = readSync(userDirsFile, "utf8");
         const m = /^\s*XDG_DOWNLOAD_DIR\s*=\s*"?([^"\r\n]+)"?/m.exec(raw);
         if (m?.[1]) {
           const expanded = m[1].replace(/^\$HOME(?=\/|$)/, home).trim();
-          if (expanded && path.isAbsolute(expanded)) return expanded;
+          if (expanded && p.isAbsolute(expanded)) return expanded;
         }
       } catch {
         /* ignore malformed user-dirs.dirs */
       }
     }
-    return path.join(home, "Downloads");
+    return p.join(home, "Downloads");
   }
 
-  return path.join(home, "Downloads");
+  return p.join(home, "Downloads");
 }
 
 export function getBrowserDownloadDir(_sessionKey = "default"): string {
@@ -1041,6 +1046,7 @@ function findExecutableInTree(
   maxDepth: number,
   exists: (p: string) => boolean,
   readDir: (p: string) => string[],
+  joinPath: (dir: string, name: string) => string = path.join,
 ): string | null {
   if (!rootDir || !exists(rootDir)) return null;
   const walk = (dir: string, depth: number): string | null => {
@@ -1052,14 +1058,14 @@ function findExecutableInTree(
       return null;
     }
     for (const name of entries) {
-      const full = path.join(dir, name);
+      const full = joinPath(dir, name);
       if (targetNames.has(name) && exists(full)) {
         return full;
       }
     }
     if (depth === maxDepth) return null;
     for (const name of entries) {
-      const full = path.join(dir, name);
+      const full = joinPath(dir, name);
       const found = walk(full, depth + 1);
       if (found) return found;
     }
@@ -1083,6 +1089,7 @@ export function resolveBrowserExecutablePath(
 ): { executablePath: string | null; source: BrowserRuntimeSource } {
   const env = deps?.env ?? process.env;
   const plat = deps?.platform ?? process.platform;
+  const p = platformPath(plat);
   const home = deps?.homeDir ?? os.homedir();
   const exists = deps?.exists ?? ((p: string) => {
     try {
@@ -1115,15 +1122,15 @@ export function resolveBrowserExecutablePath(
         ? new Set(["Google Chrome for Testing", "Chromium", "chrome-headless-shell"])
         : new Set(["chrome", "chrome-headless-shell", "chromium"]);
 
-  const localAppData = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-  const managedRoots = [
-    getManagedBrowserDir(),
-    path.join(home, ".agent-browser", "browsers"),
+  const localAppData = env.LOCALAPPDATA || p.join(home, "AppData", "Local");
+  const managedRoots: Array<{ root: string; joinPath: (dir: string, name: string) => string }> = [
+    { root: getManagedBrowserDir(), joinPath: path.join },
+    { root: p.join(home, ".agent-browser", "browsers"), joinPath: p.join },
   ];
-  for (const root of managedRoots) {
+  for (const { root, joinPath } of managedRoots) {
     const found =
-      findExecutableInTree(root, headlessShellNames, 5, exists, readDir) ??
-      findExecutableInTree(root, managedBinaryNames, 5, exists, readDir);
+      findExecutableInTree(root, headlessShellNames, 5, exists, readDir, joinPath) ??
+      findExecutableInTree(root, managedBinaryNames, 5, exists, readDir, joinPath);
     if (found) {
       return { executablePath: found, source: "managed" };
     }
@@ -1135,25 +1142,25 @@ export function resolveBrowserExecutablePath(
   const edgeCandidates =
     plat === "win32"
       ? [
-          path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-          path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-          path.join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
+          p.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+          p.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+          p.join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
         ]
       : plat === "darwin"
         ? ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
         : ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"];
-  for (const p of edgeCandidates) {
-    if (exists(p)) return { executablePath: p, source: "system-edge" };
+  for (const candidate of edgeCandidates) {
+    if (exists(candidate)) return { executablePath: candidate, source: "system-edge" };
   }
 
   const chromiumCandidates =
     plat === "win32"
       ? [
-          path.join(pf, "Chromium", "Application", "chrome.exe"),
-          path.join(localAppData, "Chromium", "Application", "chrome.exe"),
-          path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-          path.join(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-          path.join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+          p.join(pf, "Chromium", "Application", "chrome.exe"),
+          p.join(localAppData, "Chromium", "Application", "chrome.exe"),
+          p.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+          p.join(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+          p.join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
         ]
       : plat === "darwin"
         ? [
@@ -1166,33 +1173,33 @@ export function resolveBrowserExecutablePath(
             "/snap/bin/chromium",
             "/usr/bin/brave-browser",
           ];
-  for (const p of chromiumCandidates) {
-    if (exists(p)) return { executablePath: p, source: "system-chromium" };
+  for (const candidate of chromiumCandidates) {
+    if (exists(candidate)) return { executablePath: candidate, source: "system-chromium" };
   }
 
   const chromeCandidates =
     plat === "win32"
       ? [
-          path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
-          path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
-          path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+          p.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+          p.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+          p.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
         ]
       : plat === "darwin"
         ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
         : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"];
-  for (const p of chromeCandidates) {
-    if (exists(p)) return { executablePath: p, source: "system-chrome" };
+  for (const candidate of chromeCandidates) {
+    if (exists(candidate)) return { executablePath: candidate, source: "system-chrome" };
   }
 
   const externalCacheRoots = [
-    path.join(home, ".cache", "ms-playwright"),
-    path.join(localAppData, "ms-playwright"),
-    path.join(home, ".cache", "puppeteer"),
+    p.join(home, ".cache", "ms-playwright"),
+    p.join(localAppData, "ms-playwright"),
+    p.join(home, ".cache", "puppeteer"),
   ];
   for (const root of externalCacheRoots) {
     const found =
-      findExecutableInTree(root, headlessShellNames, 5, exists, readDir) ??
-      findExecutableInTree(root, managedBinaryNames, 5, exists, readDir);
+      findExecutableInTree(root, headlessShellNames, 5, exists, readDir, p.join) ??
+      findExecutableInTree(root, managedBinaryNames, 5, exists, readDir, p.join);
     if (found) {
       return { executablePath: found, source: "managed" };
     }

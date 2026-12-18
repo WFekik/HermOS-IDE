@@ -350,5 +350,34 @@ describe("plugins/plugin-runtime", () => {
       {},
     );
     expect(okRes).toEqual({ ok: true, output: "ok" });
+
+    findUniqueMock.mockResolvedValueOnce({
+      id: "plug-ok-win",
+      config: null,
+      manifest: JSON.stringify({ installDir }),
+    });
+    execFileMock.mockImplementationOnce(
+      (
+        cmd: string,
+        _args: string[],
+        _opts: unknown,
+        cb: (err: Error | null, res: { stdout: string; stderr: string }) => void,
+      ) => {
+        expect(cmd).toBe(path.resolve(installDir, "scripts/run.js"));
+        cb(null, { stdout: "ok-win", stderr: "" });
+      },
+    );
+    const okWinRes = await executePluginTool(
+      {
+        name: "safe-rel-win",
+        description: "Safe Windows separators",
+        handler: "script",
+        command: ".\\scripts\\run.js",
+        pluginId: "plug-ok-win",
+        inputSchema: {},
+      },
+      {},
+    );
+    expect(okWinRes).toEqual({ ok: true, output: "ok-win" });
   });
 });

@@ -405,8 +405,10 @@ export async function executePluginTool(
         throw new Error(`Relative plugin command "${command}" requires an installed plugin directory.`);
       }
       const installRoot = path.resolve(pluginData.installDir);
-      const candidate = path.resolve(installRoot, command);
-      if (!candidate.startsWith(installRoot + path.sep)) {
+      // Normalize Windows separators so containment is enforced identically on POSIX.
+      const candidate = path.resolve(installRoot, command.replace(/\\/g, "/"));
+      const rel = path.relative(installRoot, candidate);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
         throw new Error(`Plugin script command escapes install directory: "${command}".`);
       }
       command = candidate;
