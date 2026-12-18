@@ -224,8 +224,9 @@ pub(crate) fn warmup_server(server_url: &str) {
   log::info!("Warmup done");
 }
 
-/// Verify that the listener on `addr` is our own Node sidecar by checking
-/// the `X-HermOS-Instance-Token` header on `/api/health`.
+/// Verify that the listener on `addr` is our own Node sidecar by sending the
+/// instance token to `/api/health` (which enforces it like every other route)
+/// and checking for the non-secret sidecar marker header in the response.
 ///
 /// Timeouts are tight on purpose: this runs in the startup hot path (polled
 /// every 50ms), and the desktop `/api/health` intentionally skips the DB so
@@ -250,8 +251,8 @@ fn probe_health_stream<S: Read + Write>(
   expected_token: &str,
 ) -> bool {
   let req = format!(
-    "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-    addr
+    "GET /api/health HTTP/1.1\r\nHost: {}\r\nX-HermOS-Instance-Token: {}\r\nConnection: close\r\n\r\n",
+    addr, expected_token
   );
   if stream.write_all(req.as_bytes()).is_err() {
     return false;
@@ -273,12 +274,12 @@ fn probe_health_stream<S: Read + Write>(
       Err(_) => break,
     }
   }
-  health_response_has_valid_token(&buf, expected_token)
+  health_response_is_hermos(&buf)
 }
 
-fn health_response_has_valid_token(raw_response: &[u8], expected_token: &str) -> bool {
+fn health_response_is_hermos(raw_response: &[u8]) -> bool {
   // Scan headers only: lowercasing the whole response would also process the
-  // (untrusted) JSON body, and a token match inside a body must never count
+  // (untrusted) JSON body, and a marker match inside a body must never count
   // as authentication.
   let head_end = raw_response
     .windows(4)
@@ -294,8 +295,7 @@ fn health_response_has_valid_token(raw_response: &[u8], expected_token: &str) ->
   if !status_ok {
     return false;
   }
-  let token_lower = expected_token.to_ascii_lowercase();
-  headers.contains(&format!("x-hermos-instance-token: {}", token_lower))
+  headers.contains("x-hermos-instance: hermos")
 }
 
 #[cfg(test)]
@@ -421,31 +421,38 @@ mod tests {
   }
 
   #[test]
-  fn server_reachable_with_token_checks_status_and_header() {
+  fn server_reachable_with_token_sends_token_and_checks_marker() {
     assert!(!server_reachable_with_token("not-an-addr", "tok-123"));
 
     let mut ok_stream = MockStream {
       written: Vec::new(),
       response: Cursor::new(
-        b"HTTP/1.1 200 OK\r\nX-HermOS-Instance-Token: tok-123\r\nContent-Length: 2\r\n\r\nok",
+        b"HTTP/1.1 200 OK\r\nX-HermOS-Instance: hermos\r\nContent-Length: 2\r\n\r\nok",
       ),
     };
-    assert!(probe_health_stream(&mut ok_stream, "127.0.0.1:3001", "TOK-123"));
+    assert!(probe_health_stream(&mut ok_stream, "127.0.0.1:3001", "tok-123"));
     let sent = String::from_utf8(ok_stream.written).expect("valid utf-8 HTTP request");
     assert!(sent.starts_with("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3001\r\n"));
+    assert!(sent.contains("X-HermOS-Instance-Token: tok-123\r\n"));
 
-    let mut wrong_token = MockStream {
+    let mut wrong_marker = MockStream {
       written: Vec::new(),
       response: Cursor::new(
-        b"HTTP/1.1 200 OK\r\nX-HermOS-Instance-Token: wrong\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-HermOS-Instance: other\r\n\r\n",
       ),
     };
-    assert!(!probe_health_stream(&mut wrong_token, "127.0.0.1:3001", "tok-123"));
+    assert!(!probe_health_stream(&mut wrong_marker, "127.0.0.1:3001", "tok-123"));
+
+    let mut missing_marker = MockStream {
+      written: Vec::new(),
+      response: Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+    };
+    assert!(!probe_health_stream(&mut missing_marker, "127.0.0.1:3001", "tok-123"));
 
     let mut non_200 = MockStream {
       written: Vec::new(),
       response: Cursor::new(
-        b"HTTP/1.1 503 Service Unavailable\r\nX-HermOS-Instance-Token: tok-123\r\n\r\n",
+        b"HTTP/1.1 503 Service Unavailable\r\nX-HermOS-Instance: hermos\r\n\r\n",
       ),
     };
     assert!(!probe_health_stream(&mut non_200, "127.0.0.1:3001", "tok-123"));

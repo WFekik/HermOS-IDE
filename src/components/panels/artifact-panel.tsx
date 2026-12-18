@@ -19,6 +19,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { apiGet } from "@/lib/api-client";
+import { withInstanceTokenQuery } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 import { CodeBlock } from "@/components/ide/code-block";
 import { preprocessContent } from "@/components/ide/message-renderer";
 import { useAppStore } from "@/stores/app-store";
@@ -69,6 +71,51 @@ function AlertBlockquote({ children }: { children: React.ReactNode }) {
     <blockquote className="my-3 border-s-2 border-brand/40 ps-3 text-muted-foreground italic text-xs leading-relaxed break-words [word-break:break-word] min-w-0">
       {children}
     </blockquote>
+  );
+}
+
+function ArtifactMarkdownImage(props: React.ComponentProps<"img">) {
+  const instanceToken = useInstanceToken();
+  const { src: rawSrc, alt, ...rest } = props;
+  if (!rawSrc || typeof rawSrc !== "string") return null;
+  const src: string = rawSrc;
+
+  let resolvedSrc = src;
+  if (src.startsWith("file:///")) {
+    const cleanPath = src.replace(/^file:\/\/\//i, "");
+    resolvedSrc = withInstanceTokenQuery(
+      `/api/workspace/file?path=${encodeURIComponent(cleanPath)}&raw=true`,
+      instanceToken,
+    );
+  } else if (src.startsWith("file://")) {
+    const cleanPath = src.replace(/^file:\/\//i, "");
+    resolvedSrc = withInstanceTokenQuery(
+      `/api/workspace/file?path=${encodeURIComponent(cleanPath)}&raw=true`,
+      instanceToken,
+    );
+  } else if (!src.startsWith("http://") && !src.startsWith("https://") && !src.startsWith("data:image/") && !src.startsWith("blob:")) {
+    resolvedSrc = withInstanceTokenQuery(
+      `/api/workspace/file?path=${encodeURIComponent(src)}&raw=true`,
+      instanceToken,
+    );
+  }
+
+  return (
+    <figure className="my-4 flex flex-col items-center justify-center">
+      <img
+        src={resolvedSrc}
+        alt={alt || "Artifact image"}
+        className="max-w-full rounded-lg border bg-card shadow-xs object-contain max-h-[500px]"
+        loading="lazy"
+        decoding="async"
+        {...rest}
+      />
+      {alt && (
+        <figcaption className="mt-1.5 text-center text-[11px] text-muted-foreground italic font-mono">
+          {alt}
+        </figcaption>
+      )}
+    </figure>
   );
 }
 
@@ -137,40 +184,7 @@ const artifactMarkdownComponents: Components = {
   li({ children }) {
     return <li className="leading-relaxed break-words [word-break:break-word] min-w-0">{children}</li>;
   },
-  img(props) {
-    const { src: rawSrc, alt, ...rest } = props;
-    if (!rawSrc || typeof rawSrc !== "string") return null;
-    const src: string = rawSrc;
-
-    let resolvedSrc = src;
-    if (src.startsWith("file:///")) {
-      const cleanPath = src.replace(/^file:\/\/\//i, "");
-      resolvedSrc = `/api/workspace/file?path=${encodeURIComponent(cleanPath)}&raw=true`;
-    } else if (src.startsWith("file://")) {
-      const cleanPath = src.replace(/^file:\/\//i, "");
-      resolvedSrc = `/api/workspace/file?path=${encodeURIComponent(cleanPath)}&raw=true`;
-    } else if (!src.startsWith("http://") && !src.startsWith("https://") && !src.startsWith("data:image/") && !src.startsWith("blob:")) {
-      resolvedSrc = `/api/workspace/file?path=${encodeURIComponent(src)}&raw=true`;
-    }
-
-    return (
-      <figure className="my-4 flex flex-col items-center justify-center">
-        <img
-          src={resolvedSrc}
-          alt={alt || "Artifact image"}
-          className="max-w-full rounded-lg border bg-card shadow-xs object-contain max-h-[500px]"
-          loading="lazy"
-          decoding="async"
-          {...rest}
-        />
-        {alt && (
-          <figcaption className="mt-1.5 text-center text-[11px] text-muted-foreground italic font-mono">
-            {alt}
-          </figcaption>
-        )}
-      </figure>
-    );
-  },
+  img: ArtifactMarkdownImage,
   hr() {
     return <hr className="my-4 border-border" />;
   },

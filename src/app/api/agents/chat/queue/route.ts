@@ -59,22 +59,21 @@ async function buildQueueContent(
 
 async function hasSubsequentAssistantResponse(
   conversationId: string,
-  msg: { id: string; createdAt: Date },
+  messageId: string,
 ): Promise<boolean> {
-  const later = await db.message.findMany({
-    where: {
-      conversationId,
-      role: "assistant",
-      createdAt: { gte: msg.createdAt },
-    },
-    select: { id: true, createdAt: true, content: true },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-  });
-  return later.some(
-    (m) =>
-      (m.createdAt.getTime() > msg.createdAt.getTime() || m.id > msg.id) &&
-      m.content.trim().length > 0,
-  );
+  // Timestamps have millisecond resolution, so an assistant reply can share
+  // the queued turn's createdAt. SQLite's implicit rowid records insertion
+  // order and breaks that tie deterministically.
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT m."id" AS id
+    FROM "Message" m
+    WHERE m."conversationId" = ${conversationId}
+      AND m."role" = 'assistant'
+      AND m.rowid > (SELECT rowid FROM "Message" WHERE "id" = ${messageId})
+      AND length(trim(m."content")) > 0
+    LIMIT 1
+  `;
+  return rows.length > 0;
 }
 
 /**
@@ -161,7 +160,20 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
   if (inserted) {
     // Record the id so the executor refuses to terminate on a final answer
     // while this turn is still unprocessed (and drains it into history).
-    enqueueUserTurn(user.id, conversationId, messageId);
+    // On overflow (queue full) the row is rolled back so the client's
+    // end-of-run fallback owns it — silently dropping it from the registry
+    // would leave a persisted turn unanswered forever.
+    if (!enqueueUserTurn(user.id, conversationId, messageId)) {
+      try {
+        await db.message.delete({ where: { id: messageId } });
+      } catch (err) {
+        console.error(`[chat/queue] rollback delete failed for ${messageId}:`, err);
+      }
+      return apiError(
+        "Too many queued messages — wait for the current run to answer them, then try again.",
+        429,
+      );
+    }
   }
 
   return ok({ queued: true, messageId });
@@ -204,7 +216,7 @@ export const PATCH = withErrorHandler(async (req: NextRequest) => {
 
   if (
     (isAgentRunning(conversationId) && !hasQueuedUserTurn(user.id, conversationId, messageId)) ||
-    (await hasSubsequentAssistantResponse(conversationId, existing))
+    (await hasSubsequentAssistantResponse(conversationId, messageId))
   ) {
     return apiError("Queued message is already being processed.", 409);
   }
@@ -274,7 +286,7 @@ export const DELETE = withErrorHandler(async (req: NextRequest) => {
   const removedFromQueue = removeQueuedUserTurn(user.id, conversationId, messageId);
   if (
     (!removedFromQueue && isAgentRunning(conversationId)) ||
-    (await hasSubsequentAssistantResponse(conversationId, existing))
+    (await hasSubsequentAssistantResponse(conversationId, messageId))
   ) {
     return apiError("Queued message is already being processed.", 409);
   }

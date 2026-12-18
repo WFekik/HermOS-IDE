@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/tooltip";
 import { toast } from "sonner";
 import { ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { useTranslation } from "@/hooks/use-translation";
 
 interface ChatExportButtonProps {
@@ -90,7 +91,7 @@ export function ChatExportButton({
     setBusy(true);
     let objectUrl: string | null = null;
     try {
-      const res = await fetch(
+      const res = await fetchWithInstanceToken(
         `/api/conversations/${encodeURIComponent(id)}/export`,
         {
           method: "GET",

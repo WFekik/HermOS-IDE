@@ -1,8 +1,23 @@
 "use client";
 
 import type { ApiError } from "@/lib/types";
+import { getInstanceToken, INSTANCE_TOKEN_HEADER } from "@/lib/instance-token";
 
 /** Client-side typed fetch helpers; throws on `{ error }` envelopes or non-2xx responses. */
+
+/**
+ * Returns headers augmented with the desktop instance token when one is
+ * available (Tauri IPC). The server enforces this header in
+ * `enforceLoopbackRequest` when `HERMOS_INSTANCE_TOKEN` is set; outside
+ * desktop the token resolves to null and headers pass through unchanged.
+ */
+async function withInstanceToken(
+  headers: Record<string, string> | undefined,
+): Promise<Record<string, string> | undefined> {
+  const token = await getInstanceToken();
+  if (!token) return headers;
+  return { ...(headers ?? {}), [INSTANCE_TOKEN_HEADER]: token };
+}
 
 export class ApiRequestError extends Error {
   code?: string;
@@ -122,7 +137,7 @@ export async function apiGet<T>(
     withQuery(path, opts.query),
     {
       method: "GET",
-      headers: { Accept: "application/json" },
+      headers: await withInstanceToken({ Accept: "application/json" }),
       cache: "no-store",
       credentials: "include",
     },
@@ -141,11 +156,11 @@ export async function apiPost<T>(
     path,
     {
       method: "POST",
-      headers: {
+      headers: await withInstanceToken({
         Accept: "application/json",
         "Content-Type": "application/json",
         ...(opts.headers || {}),
-      },
+      }),
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "include",
     },
@@ -164,10 +179,10 @@ export async function apiPatch<T>(
     path,
     {
       method: "PATCH",
-      headers: {
+      headers: await withInstanceToken({
         Accept: "application/json",
         "Content-Type": "application/json",
-      },
+      }),
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "include",
     },
@@ -185,10 +200,11 @@ export async function apiDelete<T>(
     path,
     {
       method: "DELETE",
-      headers:
+      headers: await withInstanceToken(
         opts.body === undefined
           ? { Accept: "application/json" }
           : { Accept: "application/json", "Content-Type": "application/json" },
+      ),
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       credentials: "include",
     },
@@ -206,10 +222,10 @@ export async function apiStream(
 ): Promise<Response> {
   const res = await fetch(path, {
     method: "POST",
-    headers: {
+    headers: await withInstanceToken({
       Accept: "text/event-stream",
       "Content-Type": "application/json",
-    },
+    }),
     body: JSON.stringify(body),
     signal,
     credentials: "include",

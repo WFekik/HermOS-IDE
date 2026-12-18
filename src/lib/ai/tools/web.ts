@@ -32,21 +32,24 @@ export async function duckDuckGoSearch(query: string): Promise<SearchHit[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
   try {
-    const resp = await fetch(url, {
+    // Route through the SSRF dispatcher and bound the body like every other
+    // outbound fetch: fetchWithSsrf re-validates each redirect hop (no
+    // unvalidated `redirect: "follow"`), and readBounded caps the HTML at
+    // MAX_HTTP_BYTES so a hostile response cannot buffer unbounded memory.
+    const resp = await fetchWithSsrf(url, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
         Accept: "text/html,application/xhtml+xml",
         "Accept-Language": "en-US,en;q=0.9",
       },
-      redirect: "follow",
       signal: controller.signal,
-    });
+    }, AGENT_WEB_MAX_REDIRECTS);
     if (!resp.ok) {
       throw new Error(`DuckDuckGo returned ${resp.status}`);
     }
-    const html = await resp.text();
-    return parseDuckDuckGoHtml(html).slice(0, 5);
+    const buf = await readBounded(resp, MAX_HTTP_BYTES);
+    return parseDuckDuckGoHtml(buf.toString("utf8")).slice(0, 5);
   } finally {
     clearTimeout(timer);
   }

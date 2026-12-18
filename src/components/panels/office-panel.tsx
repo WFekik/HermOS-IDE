@@ -40,6 +40,8 @@ import {
 } from "@/components/ui/tooltip";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet } from "@/lib/api-client";
+import { withInstanceTokenQuery } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 import { subscribeWatch } from "@/lib/watch-client";
 import type {
   OfficeRealView,
@@ -137,6 +139,7 @@ function buildOfficeFileUrl(
   docPath: string,
   workspaceId: string | undefined,
   options: { download?: boolean; disposition?: "inline" | "attachment"; cacheBust?: number } = {},
+  instanceToken: string | null = null,
 ): string {
   const params = new URLSearchParams({ path: docPath });
   if (workspaceId) params.set("workspaceId", workspaceId);
@@ -145,7 +148,7 @@ function buildOfficeFileUrl(
   if (options.cacheBust && options.cacheBust > 0) {
     params.set("v", String(options.cacheBust));
   }
-  return `/api/office/file?${params.toString()}`;
+  return withInstanceTokenQuery(`/api/office/file?${params.toString()}`, instanceToken);
 }
 
 function isDarkHexColor(hex?: string): boolean {
@@ -1429,6 +1432,7 @@ function RealPptxViewer({
 
 export function OfficePanel() {
   const { t } = useTranslation();
+  const instanceToken = useInstanceToken();
   const activeOfficePath = useAppStore((s) => s.activeOfficePath);
   const setActiveOfficePath = useAppStore((s) => s.setActiveOfficePath);
   const officeRefreshNonce = useAppStore((s) => s.officeRefreshNonce);
@@ -1806,16 +1810,26 @@ export function OfficePanel() {
     : 0;
 
   const inlineFileUrl = activeOfficePath
-    ? buildOfficeFileUrl(activeOfficePath, activeWorkspace?.id, {
-        disposition: "inline",
-        cacheBust: activeDocBust || undefined,
-      })
+    ? buildOfficeFileUrl(
+        activeOfficePath,
+        activeWorkspace?.id,
+        {
+          disposition: "inline",
+          cacheBust: activeDocBust || undefined,
+        },
+        instanceToken,
+      )
     : "";
   const downloadFileUrl = activeOfficePath
-    ? buildOfficeFileUrl(activeOfficePath, activeWorkspace?.id, {
-        download: true,
-        cacheBust: activeDocBust || undefined,
-      })
+    ? buildOfficeFileUrl(
+        activeOfficePath,
+        activeWorkspace?.id,
+        {
+          download: true,
+          cacheBust: activeDocBust || undefined,
+        },
+        instanceToken,
+      )
     : "";
 
   // =========================================================================

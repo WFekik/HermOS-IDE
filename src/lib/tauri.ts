@@ -1,6 +1,7 @@
 // Tauri v2 API wrappers for frontend
 
 import { invoke } from "@tauri-apps/api/core";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 
 declare global {
   interface Window {
@@ -43,7 +44,7 @@ export async function pickFolder(): Promise<string | null> {
  */
 export async function getWorkspaceRoot(workspaceId: string): Promise<string | null> {
   try {
-    const res = await fetch("/api/workspace", {
+    const res = await fetchWithInstanceToken("/api/workspace", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "root", workspaceId }),

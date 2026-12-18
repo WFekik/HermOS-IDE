@@ -8,7 +8,7 @@
     "build:desktop": "node scripts/provision-node-sidecar.mjs && prisma generate && node scripts/nextjs-build.mjs",
     "start": "node scripts/start-standalone.mjs",
     "smoke:prod": "node scripts/smoke-prod.mjs",
-    "lint": "eslint . --max-warnings 875",
+    "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "perf": "vitest run --config vitest.perf.config.mts --no-file-parallelism",
     "db:push": "prisma db push",

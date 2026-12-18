@@ -1,6 +1,12 @@
 "use client";
 
 import type { Subagent, SubagentPartial } from "@/stores/app-store";
+import {
+  getCachedInstanceToken,
+  getInstanceToken,
+  hasInstanceTokenBridge,
+  withInstanceTokenQuery,
+} from "@/lib/instance-token";
 
 export type HubChannel =
   | "browser"
@@ -45,6 +51,8 @@ interface HubState {
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
   backoffMs: number;
+  /** Monotonic generation so a token await that resolves after a close/switch is dropped. */
+  connectSeq: number;
   browserListeners: Map<HubEventPayloadHandler, number>;
   browserStatusListeners: Map<HubStatusHandler, number>;
   watchListeners: Map<HubEventPayloadHandler, number>;
@@ -61,6 +69,7 @@ const state: HubState = {
   reconnectTimer: null,
   watchdogTimer: null,
   backoffMs: RECONNECT_BASE_MS,
+  connectSeq: 0,
   browserListeners: new Map(),
   browserStatusListeners: new Map(),
   watchListeners: new Map(),
@@ -82,6 +91,7 @@ function clearTimers(): void {
 }
 
 function closeSource(): void {
+  state.connectSeq += 1;
   if (!state.source) return;
   try {
     state.source.onopen = null;
@@ -181,16 +191,39 @@ function connect(url: string): void {
   closeSource();
   clearTimers();
 
+  const seq = state.connectSeq;
+  const openWithToken = (token: string | null) => {
+    if (state.connectSeq !== seq) return;
+    // EventSource cannot set custom headers, so the desktop instance token
+    // rides as a query param here. No-op outside desktop where no token exists.
+    // `currentUrl` stores the raw desired URL so reconcile identity checks and
+    // getActiveHubUrl() never echo the secret.
+    const authedUrl = withInstanceTokenQuery(url, token);
+    openEventSourceWith(authedUrl, url);
+  };
+
+  const cached = getCachedInstanceToken();
+  if (cached || !hasInstanceTokenBridge()) {
+    // Outside desktop, or token already resolved at boot: connect synchronously.
+    openWithToken(cached);
+    return;
+  }
+  // Desktop boot race: resolve the token before opening so the first stream
+  // doesn't 401 and wait for the 8s watchdog to retry.
+  void getInstanceToken().then(openWithToken);
+}
+
+function openEventSourceWith(authedUrl: string, rawUrl: string): void {
   let source: EventSource;
   try {
-    source = openEventSource(url);
+    source = openEventSource(authedUrl);
   } catch {
     notifyAllStatus(false);
     scheduleReconnect();
     return;
   }
   state.source = source;
-  state.currentUrl = url;
+  state.currentUrl = rawUrl;
 
   state.watchdogTimer = setTimeout(() => {
     state.watchdogTimer = null;

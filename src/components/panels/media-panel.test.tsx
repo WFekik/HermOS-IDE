@@ -1,10 +1,21 @@
 // @vitest-environment jsdom
 import * as React from "react";
-import { describe, it, expect, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 import { MediaPanel } from "./media-panel";
+import { getInstanceToken, __resetInstanceToken } from "@/lib/instance-token";
 
-afterEach(cleanup);
+const mockInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+afterEach(() => {
+  cleanup();
+  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  mockInvoke.mockReset();
+  __resetInstanceToken();
+});
 
 describe("MediaPanel (JPG / JPEG / PNG / uploads / screenshots)", () => {
   it("renders JPG/JPEG workspace or upload media with natural dimensions, zoom, reload, and download", () => {
@@ -63,5 +74,32 @@ describe("MediaPanel (JPG / JPEG / PNG / uploads / screenshots)", () => {
     fireEvent.error(img);
     expect(screen.getByText(/Unable to render inline preview/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("re-resolves a tokenless media URL once the desktop token arrives", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    mockInvoke.mockResolvedValue("late-media-token");
+    render(
+      <MediaPanel
+        src="/api/attachments/att-late"
+        title="late.png"
+        mimeType="image/png"
+      />,
+    );
+
+    expect(screen.getByRole("img", { name: "late.png" }).getAttribute("src")).toBe(
+      "/api/attachments/att-late",
+    );
+
+    await act(async () => {
+      await getInstanceToken();
+    });
+
+    expect(screen.getByRole("img", { name: "late.png" }).getAttribute("src")).toBe(
+      "/api/attachments/att-late?hermosInstanceToken=late-media-token",
+    );
+    expect(
+      screen.getByRole("link", { name: "Download media" }).getAttribute("href"),
+    ).toBe("/api/attachments/att-late?hermosInstanceToken=late-media-token");
   });
 });

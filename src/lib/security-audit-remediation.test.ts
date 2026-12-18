@@ -103,6 +103,97 @@ describe("Security Audit Remediation Regression Suite", () => {
     });
   });
 
+  describe("1b. Instance-token authentication", () => {
+    const TOKEN = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const req = (path: string, headers: Record<string, string> = {}) =>
+      new NextRequest(`http://127.0.0.1:3000${path}`, {
+        headers: { host: "127.0.0.1:3000", ...headers },
+      });
+
+    afterEach(() => {
+      delete process.env.HERMOS_INSTANCE_TOKEN;
+    });
+
+    it("rejects privileged requests with no token when a token is configured", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.HERMOS_INSTANCE_TOKEN = TOKEN;
+      const res = enforceLoopbackRequest(req("/api/terminal/run"));
+      expect(res?.status).toBe(401);
+    });
+
+    it("rejects a wrong-length or mismatched token", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.HERMOS_INSTANCE_TOKEN = TOKEN;
+      expect(
+        enforceLoopbackRequest(req("/api/terminal/run", { "x-hermos-instance-token": "short" }))
+          ?.status,
+      ).toBe(401);
+      expect(
+        enforceLoopbackRequest(
+          req("/api/terminal/run", { "x-hermos-instance-token": "f".repeat(TOKEN.length) }),
+        )?.status,
+      ).toBe(401);
+    });
+
+    it("accepts the matching token on privileged routes", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.HERMOS_INSTANCE_TOKEN = TOKEN;
+      const res = enforceLoopbackRequest(
+        req("/api/terminal/run", { "x-hermos-instance-token": TOKEN }),
+      );
+      expect(res).toBeNull();
+    });
+
+    it("requires the token on /api/health too (never exempt, never echoed)", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.HERMOS_INSTANCE_TOKEN = TOKEN;
+      expect(enforceLoopbackRequest(req("/api/health"))?.status).toBe(401);
+      expect(enforceLoopbackRequest(req("/api/healthcheck"))?.status).toBe(401);
+      expect(
+        enforceLoopbackRequest(req("/api/health", { "x-hermos-instance-token": TOKEN }))
+      ).toBeNull();
+    });
+
+    it("stays open-loopback when no token is configured (dev/standalone)", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      delete process.env.HERMOS_INSTANCE_TOKEN;
+      expect(enforceLoopbackRequest(req("/api/terminal/run"))).toBeNull();
+    });
+
+    it("accepts the token via query param only on GET/HEAD browser-native endpoints", () => {
+      process.env.HOSTNAME = "127.0.0.1";
+      process.env.HERMOS_INSTANCE_TOKEN = TOKEN;
+      expect(
+        enforceLoopbackRequest(req(`/api/events?channels=todos&hermosInstanceToken=${TOKEN}`)),
+      ).toBeNull();
+      expect(
+        enforceLoopbackRequest(req(`/api/workspace/file?raw=true&path=a.png&hermosInstanceToken=${TOKEN}`)),
+      ).toBeNull();
+      expect(
+        enforceLoopbackRequest(req(`/api/attachments/abc?hermosInstanceToken=${TOKEN}`)),
+      ).toBeNull();
+      // A wrong query token is still rejected.
+      expect(enforceLoopbackRequest(req("/api/events?hermosInstanceToken=wrong"))?.status).toBe(401);
+      // A foreign `token` query param is not treated as the instance token.
+      expect(enforceLoopbackRequest(req(`/api/events?token=${TOKEN}`))?.status).toBe(401);
+      // Header still wins / works alongside.
+      expect(
+        enforceLoopbackRequest(req("/api/events", { "x-hermos-instance-token": TOKEN }))
+      ).toBeNull();
+      // Regular API routes do NOT accept the token in the URL…
+      expect(
+        enforceLoopbackRequest(req(`/api/terminal/run?hermosInstanceToken=${TOKEN}`))?.status,
+      ).toBe(401);
+      expect(enforceLoopbackRequest(req(`/api/health?hermosInstanceToken=${TOKEN}`))?.status).toBe(401);
+      // …and non-GET methods never accept it, even on allowlisted paths.
+      const postWithQueryToken = new NextRequest(
+        `http://127.0.0.1:3000/api/workspace/file?hermosInstanceToken=${TOKEN}`,
+        { method: "POST", headers: { host: "127.0.0.1:3000" } },
+      );
+      expect(enforceLoopbackRequest(postWithQueryToken)?.status).toBe(401);
+    });
+  });
+
   describe("2. AES-256-GCM 16-Byte Tag & 12-Byte IV Enforcement", () => {
     it("encrypts and decrypts correctly with standard 16-byte tag and 12-byte IV", () => {
       const secret = "super-secret-mcp-api-key-987654";

@@ -25,6 +25,7 @@
     "allow-is-msix-package",
     "allow-start-msstore-update",
     "allow-get-backend-url",
+    "allow-get-instance-token",
     "allow-stop-node-sidecar",
     "allow-check-install-locks",
     "allow-browser-native-capabilities",

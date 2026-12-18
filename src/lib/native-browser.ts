@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauri } from "@/lib/tauri";
 import { apiPost } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 
 /**
  * Native browser pane client (Windows/WebView2): Tauri child-webview
@@ -401,7 +402,7 @@ export async function unbindNativeSession(
 ): Promise<boolean> {
   if (opts?.keepalive && typeof fetch === "function") {
     try {
-      const res = await fetch("/api/browser/native", {
+      const res = await fetchWithInstanceToken("/api/browser/native", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         cache: "no-store",

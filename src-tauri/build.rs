@@ -23,6 +23,7 @@ fn main() {
         "is_msix_package",
         "start_msstore_update",
         "get_backend_url",
+        "get_instance_token",
         "stop_node_sidecar",
         "check_install_locks",
         "browser_native_capabilities",

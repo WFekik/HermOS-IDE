@@ -50,6 +50,7 @@ import { toast } from "sonner";
 import type { AgentMode, AttachmentDTO } from "@/lib/types";
 import { AGENT_MODES, AGENT_MODES_BY_VALUE } from "@/lib/agent-modes";
 import { cn } from "@/lib/utils";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { useTranslation } from "@/hooks/use-translation";
 import { getThinkingDesc, getThinkingLabel } from "@/lib/i18n";
 import { formatBytes } from "@/lib/tool-ui-shared";
@@ -519,7 +520,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
           try {
             const formData = new FormData();
             formData.append("file", a.file);
-            const res = await fetch(`/api/conversations/${encodeURIComponent(convId)}/attachments`, {
+            const res = await fetchWithInstanceToken(`/api/conversations/${encodeURIComponent(convId)}/attachments`, {
               method: "POST",
               credentials: "include",
               body: formData,
@@ -1393,7 +1394,7 @@ function PermissionsButton() {
   React.useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    fetch("/api/permissions", { credentials: "include" })
+    fetchWithInstanceToken("/api/permissions", { credentials: "include" })
       .then(async (r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json() as Promise<{ config?: PermissionsConfig }>;

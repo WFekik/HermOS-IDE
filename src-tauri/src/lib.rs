@@ -13,7 +13,7 @@ mod msstore;
 mod server;
 mod window;
 
-use server::PORT_RANGE_END;
+use server::{PORT_RANGE_END, PORT_RANGE_START};
 #[cfg(test)]
 use server::strip_verbatim_prefix;
 
@@ -1142,6 +1142,11 @@ fn sweep_legacy_installations(_app: &tauri::AppHandle) {}
 struct NodeProcess(Mutex<Option<Child>>);
 pub(crate) struct SplashBackendUrl(Mutex<Option<String>>);
 
+/// Per-boot instance token, shared so the WebView can fetch it via IPC and
+/// echo it back on API requests (the server enforces it when set). Mirrors
+/// the `HERMOS_INSTANCE_TOKEN` env handed to the Node sidecar.
+pub(crate) struct InstanceToken(Mutex<Option<String>>);
+
 /// The booted sidecar's port once boot stored it — the main-window
 /// navigation gate pins http(s) navigations to it so other loopback services
 /// can never occupy the shell window and inherit its IPC capability grant.
@@ -1162,6 +1167,17 @@ pub(crate) fn backend_expected_port(app: &tauri::AppHandle) -> Option<u16> {
 fn get_backend_url(app: tauri::AppHandle) -> Option<String> {
   app
     .try_state::<SplashBackendUrl>()
+    .and_then(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Tauri command: returns the per-boot instance token so the WebView can
+/// attach it to API requests (`x-hermos-instance-token`). The server refuses
+/// untoken'd requests when `HERMOS_INSTANCE_TOKEN` is set, so this is the
+/// only channel through which the legitimate client proves its identity.
+#[tauri::command]
+fn get_instance_token(app: tauri::AppHandle) -> Option<String> {
+  app
+    .try_state::<InstanceToken>()
     .and_then(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
@@ -1288,6 +1304,8 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
     cmd.env("NODE_ENV", "production");
     cmd.env("NEXT_TELEMETRY_DISABLED", "1");
     cmd.env("HERMOS_DESKTOP", "true");
+    cmd.env("HERMOS_DESKTOP_PORT_RANGE_START", PORT_RANGE_START.to_string());
+    cmd.env("HERMOS_DESKTOP_PORT_RANGE_END", PORT_RANGE_END.to_string());
     let db_dir = app_data_dir.join("db");
     if let Err(e) = std::fs::create_dir_all(&db_dir) {
       log::warn!("Failed to create db directory {:?}: {}", db_dir, e);
@@ -1301,6 +1319,11 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
     );
     cmd.env("ENCRYPTION_KEY", &enc_key);
     cmd.env("HERMOS_INSTANCE_TOKEN", &instance_token);
+    // Publish the token to the WebView side via IPC so the frontend can attach
+    // it to API requests (enforced server-side when set — see helpers.ts).
+    if let Some(state) = app_handle.try_state::<InstanceToken>() {
+      *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(instance_token.clone());
+    }
     if let Some(cdp_port) = browser_webview::cdp_port() {
       cmd.env("HERMOS_WEBVIEW_CDP_PORT", cdp_port.to_string());
     }
@@ -1520,6 +1543,7 @@ pub fn run() {
     )
     .manage(NodeProcess(Mutex::new(None)))
     .manage(SplashBackendUrl(Mutex::new(None)))
+    .manage(InstanceToken(Mutex::new(None)))
     .invoke_handler(tauri::generate_handler![
       commands::pick_folder,
       commands::reveal_in_file_manager,
@@ -1527,6 +1551,7 @@ pub fn run() {
       commands::is_msix_package,
       msstore::start_msstore_update,
       get_backend_url,
+      get_instance_token,
       stop_node_sidecar,
       check_install_locks,
       browser_webview::browser_native_capabilities,

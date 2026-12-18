@@ -10,6 +10,7 @@
  */
 
 import { apiGet, apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { getDefaultShell, type PlatformShell } from "@/lib/platform";
 import type { TerminalResponse } from "@/lib/types";
 import type {
@@ -320,7 +321,7 @@ export async function putFile(
   if (opts?.expectedHash !== undefined) body.expectedHash = opts.expectedHash;
   if (opts?.expectedMtimeMs !== undefined) body.expectedMtimeMs = opts.expectedMtimeMs;
 
-  const res = await fetch("/api/workspace/file", {
+  const res = await fetchWithInstanceToken("/api/workspace/file", {
     method: "PUT",
     headers: {
       Accept: "application/json",

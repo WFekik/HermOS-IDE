@@ -24,6 +24,8 @@ import {
 } from "lucide-react";
 import { useAppStore } from "@/stores/app-store";
 import { baseFileName, isMediaFilePath } from "@/lib/dock-tabs";
+import { withInstanceTokenQuery, withInstanceTokenUrl } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 import { useTranslation } from "@/hooks/use-translation";
 import type { LiveToolCall } from "@/stores/app-store";
 import { CodeBlock } from "@/components/ide/code-block";
@@ -644,7 +646,8 @@ export function isSafeMarkdownImageHref(src: unknown): string | null {
   return null;
 }
 
-const markdownImageRenderer = ({ src, alt }: { src?: unknown; alt?: unknown }) => {
+function MarkdownImageRenderer({ src, alt }: { src?: unknown; alt?: unknown }) {
+  const instanceToken = useInstanceToken();
   const rawSrc = typeof src === "string" ? src.trim() : "";
   const safeHref = isSafeMarkdownImageHref(rawSrc);
   let resolvedSrc: string | null = null;
@@ -653,7 +656,10 @@ const markdownImageRenderer = ({ src, alt }: { src?: unknown; alt?: unknown }) =
     const isRemoteOrInternal = /^(https?:|data:|blob:|\/)/i.test(safeHref);
     if (!isRemoteOrInternal) {
       relFilePath = safeHref.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "");
-      resolvedSrc = `/api/workspace/file?raw=true&path=${encodeURIComponent(relFilePath)}`;
+      resolvedSrc = withInstanceTokenQuery(
+        `/api/workspace/file?raw=true&path=${encodeURIComponent(relFilePath)}`,
+        instanceToken,
+      );
     } else {
       resolvedSrc = safeHref;
     }
@@ -688,7 +694,7 @@ const markdownImageRenderer = ({ src, alt }: { src?: unknown; alt?: unknown }) =
       />
     </button>
   );
-};
+}
 
 const CALLOUT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i;
 const CALLOUT_STYLES: Record<string, string> = {
@@ -798,7 +804,7 @@ const markdownComponents: Components = {
             } else if (isMedia) {
               store.openMediaDockTab({
                 key: `file:${cleanPath}`,
-                src: `/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`,
+                src: withInstanceTokenUrl(`/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`),
                 title: baseFileName(cleanPath),
                 filePath: cleanPath,
               });
@@ -913,7 +919,7 @@ const markdownComponents: Components = {
   hr() {
     return <hr className="my-4 border-border" />;
   },
-  img: markdownImageRenderer,
+  img: MarkdownImageRenderer,
 };
 
 /**
@@ -1753,13 +1759,17 @@ export function getEffectiveAttachments(message: UIMessage): AttachmentDTO[] {
 }
 
 function AttachmentBlock({ att, isUser }: { att: AttachmentDTO; isUser?: boolean }) {
+  const instanceToken = useInstanceToken();
   const isImage = att.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/i.test(att.name || att.path || "");
   const cleanPath = att.path
     ? att.path.replace(/^file:\/\/\//i, "").replace(/^file:\/\//i, "")
     : undefined;
-  const src = cleanPath && !att.id
-    ? `/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`
-    : `/api/attachments/${att.id}`;
+  const src = withInstanceTokenQuery(
+    cleanPath && !att.id
+      ? `/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`
+      : `/api/attachments/${att.id}`,
+    instanceToken,
+  );
   const ext = att.name.split(".").pop()?.toLowerCase() ?? "";
   if (isImage) {
     return (

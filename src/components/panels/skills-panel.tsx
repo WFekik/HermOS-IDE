@@ -45,6 +45,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { useAppStore } from "@/stores/app-store";
 import { apiGet, apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { toast } from "sonner";
 import { useTranslation } from "@/hooks/use-translation";
 import type { PluginDTO } from "@/lib/types";
@@ -815,7 +816,7 @@ function ImportSkillDialog({
         const form = new FormData();
         form.append("file", file);
         if (name.trim()) form.append("name", name.trim());
-        const res = await fetch("/api/skills/import", {
+        const res = await fetchWithInstanceToken("/api/skills/import", {
           method: "POST",
           body: form,
         });

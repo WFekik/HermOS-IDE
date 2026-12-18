@@ -67,6 +67,8 @@ import { cn } from "@/lib/utils";
 import type { AgentMode, ProviderId } from "@/lib/types";
 import { DEFAULT_CONTEXT_CONFIG, CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
 import { openExternalUrl } from "@/lib/open-external";
+import { fetchWithInstanceToken, withInstanceTokenQuery } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 
 interface SettingsDialogProps {
   open: boolean;
@@ -1324,6 +1326,7 @@ function AgentTab() {
 /* ----------------------------- Security & Privacy ----------------------------- */
 function SecurityTab() {
   const { t, language } = useTranslation();
+  const instanceToken = useInstanceToken();
   const sec = useAppStore((s) => s.securitySettings);
   const setSec = useAppStore((s) => s.setSecuritySettings);
   const [rotateOpen, setRotateOpen] = React.useState(false);
@@ -1492,7 +1495,7 @@ function SecurityTab() {
             <div className="text-[11px] text-muted-foreground">{t("database_backup_desc")}</div>
           </div>
           <Button variant="outline" size="sm" className="h-7 text-xs gap-1" asChild>
-            <a href="/api/backup" download>
+            <a href={withInstanceTokenQuery("/api/backup", instanceToken)} download>
               <Download className="size-3" /> {t("download_backup")}
             </a>
           </Button>
@@ -1584,7 +1587,7 @@ function AboutTab() {
   React.useEffect(() => {
     // 6s timeout like the updater paths — a hung /api/version must not leave
     // the About tab on fallback values forever.
-    fetch("/api/version", {
+    fetchWithInstanceToken("/api/version", {
       signal:
         typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
           ? AbortSignal.timeout(6000)

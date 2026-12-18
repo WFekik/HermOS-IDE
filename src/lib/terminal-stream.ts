@@ -1,4 +1,5 @@
 import type { TerminalRequest, TerminalResponse } from "@/lib/types";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 
 export type TerminalOutputStream = "stdout" | "stderr";
 
@@ -293,7 +294,7 @@ export async function streamTerminalCommand(
       ? AbortSignal.any([opts.signal, timeoutSignal])
       : opts.signal ?? timeoutSignal;
 
-  const res = await fetch(endpoint, {
+  const res = await fetchWithInstanceToken(endpoint, {
     method: "POST",
     headers: {
       Accept: "text/event-stream",

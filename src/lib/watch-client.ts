@@ -1,6 +1,12 @@
 "use client";
 
 import { subscribeHubWatch } from "@/lib/events-hub";
+import {
+  getCachedInstanceToken,
+  getInstanceToken,
+  hasInstanceTokenBridge,
+  withInstanceTokenQuery,
+} from "@/lib/instance-token";
 
 export type WatchEventHandler = (evt: MessageEvent<string>) => void;
 export type WatchStatusHandler = (connected: boolean) => void;
@@ -23,6 +29,8 @@ interface WatchEntry {
   watchdogTimer: ReturnType<typeof setTimeout> | null;
   /** Next reconnect delay; doubles on each failure, resets on open. */
   backoffMs: number;
+  /** Monotonic generation so a token await that resolves after close is dropped. */
+  connectSeq: number;
 }
 
 const watches = new Map<string, WatchEntry>();
@@ -47,6 +55,7 @@ function clearTimers(entry: WatchEntry) {
 }
 
 function closeSource(entry: WatchEntry) {
+  entry.connectSeq += 1;
   if (!entry.source) return;
   try {
     entry.source.close();
@@ -69,9 +78,23 @@ function connect(url: string, entry: WatchEntry) {
     return;
   }
   closeSource(entry);
+  const seq = entry.connectSeq;
+  const openWithToken = (token: string | null) => {
+    if (entry.connectSeq !== seq) return;
+    openSource(url, withInstanceTokenQuery(url, token), entry);
+  };
+  const cached = getCachedInstanceToken();
+  if (cached || !hasInstanceTokenBridge()) {
+    openWithToken(cached);
+    return;
+  }
+  void getInstanceToken().then(openWithToken);
+}
+
+function openSource(url: string, authedUrl: string, entry: WatchEntry) {
   let source: EventSource;
   try {
-    source = new EventSource(url);
+    source = new EventSource(authedUrl);
   } catch {
     notifyStatus(entry, false);
     scheduleReconnect(url, entry);
@@ -151,6 +174,7 @@ export function subscribeWatch(
       reconnectTimer: null,
       watchdogTimer: null,
       backoffMs: RECONNECT_BASE_MS,
+      connectSeq: 0,
     };
     watches.set(url, entry);
   }

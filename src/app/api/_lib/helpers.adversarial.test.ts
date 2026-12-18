@@ -299,13 +299,18 @@ describe("helpers.ts — adversarial tests", () => {
       const key = `test-refill-${Date.now()}`;
       const req = new Request("http://localhost");
 
+      // refillPerSec: 0 keeps the exhaustion assertion race-free — the
+      // bucket can only refill when the rate is non-zero, and Date.now()
+      // granularity between calls is otherwise enough to refill one token
+      // at refillPerSec: 1000 and flake the 429 expectation.
       for (let i = 0; i < 3; i++) {
-        await mod.withRateLimit(req, key, { capacity: 3, refillPerSec: 1000 });
+        await mod.withRateLimit(req, key, { capacity: 3, refillPerSec: 0 });
       }
-      expect(await mod.withRateLimit(req, key, { capacity: 3, refillPerSec: 1000 })).not.toBeNull();
+      expect(await mod.withRateLimit(req, key, { capacity: 3, refillPerSec: 0 })).not.toBeNull();
 
       await new Promise((r) => setTimeout(r, 20));
 
+      // A non-zero refill rate regenerates tokens over the elapsed time.
       const r = await mod.withRateLimit(req, key, { capacity: 3, refillPerSec: 1000 });
       expect(r).toBeNull();
     });

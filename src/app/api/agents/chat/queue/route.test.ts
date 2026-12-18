@@ -36,10 +36,10 @@ vi.mock("@/lib/agent-abort", () => ({
 
 vi.mock("@/lib/db", () => ({
   db: {
+    $queryRaw: vi.fn(),
     conversation: { findUnique: vi.fn() },
     message: {
       findUnique: vi.fn(),
-      findMany: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
       delete: vi.fn(),
@@ -62,6 +62,7 @@ describe("/api/agents/chat/queue", () => {
     mockRequireUser.mockResolvedValue({ id: userId } as never);
     mockIsRunActive.mockReturnValue(false);
     (mockDb.conversation.findUnique as any).mockResolvedValue({ userId } as never);
+    (mockDb.$queryRaw as any).mockResolvedValue([]);
   });
 
   it("POST queues a new user turn and records it in user-queue", async () => {
@@ -75,6 +76,89 @@ describe("/api/agents/chat/queue", () => {
     expect(hasQueuedUserTurn(userId, convId, msgId)).toBe(true);
   });
 
+  it("POST rolls the row back with 429 when the queue is full (no silent drop)", async () => {
+    for (let i = 0; i < 20; i++) {
+      enqueueUserTurn(userId, convId, `filler-${i}`);
+    }
+    (mockDb.message.create as any).mockResolvedValueOnce({ id: msgId } as never);
+    (mockDb.message.delete as any).mockResolvedValue({});
+    const req = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "POST",
+      body: JSON.stringify({ conversationId: convId, message: "One too many", messageId: msgId }),
+    });
+    const res = await POST(req);
+    expect(res.status).toBe(429);
+    expect(hasQueuedUserTurn(userId, convId, msgId)).toBe(false);
+    expect(mockDb.message.delete).toHaveBeenCalledWith({ where: { id: msgId } });
+  });
+
+  it("PATCH does not false-409 on an assistant row created the same millisecond before the queued turn", async () => {
+    enqueueUserTurn(userId, convId, msgId);
+    mockIsRunActive.mockReturnValue(true);
+    (mockDb.message.findUnique as any).mockResolvedValue({
+      id: msgId,
+      conversationId: convId,
+      role: "user",
+      attachments: null,
+      createdAt: new Date(1000),
+    });
+    // rowid ordering (mocked here as no later assistant row) keeps an earlier
+    // same-millisecond assistant message from looking like a response.
+    (mockDb.$queryRaw as any).mockResolvedValue([]);
+    (mockDb.message.update as any).mockResolvedValue({});
+
+    const req = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "PATCH",
+      body: JSON.stringify({ conversationId: convId, messageId: msgId, message: "Edited queued" }),
+    });
+    const res = await PATCH(req);
+    expect(res.status).toBe(200);
+  });
+
+  it("PATCH returns 409 when an assistant row was inserted after the queued turn in the same millisecond", async () => {
+    enqueueUserTurn(userId, convId, msgId);
+    mockIsRunActive.mockReturnValue(true);
+    (mockDb.message.findUnique as any).mockResolvedValue({
+      id: msgId,
+      conversationId: convId,
+      role: "user",
+      attachments: null,
+      createdAt: new Date(1000),
+    });
+    (mockDb.$queryRaw as any).mockResolvedValue([{ id: "assistant-later" }]);
+
+    const req = new NextRequest("http://localhost/api/agents/chat/queue", {
+      method: "PATCH",
+      body: JSON.stringify({ conversationId: convId, messageId: msgId, message: "Too late" }),
+    });
+    const res = await PATCH(req);
+    expect(res.status).toBe(409);
+    expect(mockDb.message.update).not.toHaveBeenCalled();
+  });
+
+  it("POST still returns 429 and logs if the overflow rollback delete fails", async () => {
+    for (let i = 0; i < 20; i++) {
+      enqueueUserTurn(userId, convId, `filler-${i}`);
+    }
+    (mockDb.message.create as any).mockResolvedValueOnce({ id: msgId } as never);
+    (mockDb.message.delete as any).mockRejectedValueOnce(new Error("db locked"));
+    const logSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const req = new NextRequest("http://localhost/api/agents/chat/queue", {
+        method: "POST",
+        body: JSON.stringify({ conversationId: convId, message: "One too many", messageId: msgId }),
+      });
+      const res = await POST(req);
+      expect(res.status).toBe(429);
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringContaining(`rollback delete failed for ${msgId}`),
+        expect.any(Error),
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it("PATCH edits a still-queued turn and returns 409 if the running executor already drained it", async () => {
     enqueueUserTurn(userId, convId, msgId);
     mockIsRunActive.mockReturnValue(true);
@@ -85,7 +169,7 @@ describe("/api/agents/chat/queue", () => {
       attachments: null,
       createdAt: new Date(1000),
     });
-    (mockDb.message.findMany as any).mockResolvedValue([]);
+    (mockDb.$queryRaw as any).mockResolvedValue([]);
     (mockDb.message.update as any).mockResolvedValue({});
 
     const okReq = new NextRequest("http://localhost/api/agents/chat/queue", {
@@ -114,7 +198,7 @@ describe("/api/agents/chat/queue", () => {
       role: "user",
       createdAt: new Date(1000),
     });
-    (mockDb.message.findMany as any).mockResolvedValue([]);
+    (mockDb.$queryRaw as any).mockResolvedValue([]);
     (mockDb.message.delete as any).mockResolvedValue({});
 
     const okReq = new NextRequest("http://localhost/api/agents/chat/queue", {

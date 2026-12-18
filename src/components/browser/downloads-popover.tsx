@@ -19,6 +19,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import { withInstanceTokenQuery } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 import {
   copyDownloadToWorkspace,
   openDownload,
@@ -62,6 +64,7 @@ export function BrowserDownloadsPopover({
   open,
   onOpenChange,
 }: BrowserDownloadsPopoverProps) {
+  const instanceToken = useInstanceToken();
   const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
   const [busyKey, setBusyKey] = React.useState<string | null>(null);
   const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -238,9 +241,12 @@ export function BrowserDownloadsPopover({
             <ul className="max-h-64 space-y-1.5 overflow-y-auto">
               {downloads.map((d) => {
                 const fullPath = d.filePath || joinDownloadPath(downloadsDir, d.fileName);
-                const dlHref = sessionKey
-                  ? `/api/browser/downloads/${encodeURIComponent(d.fileName)}?sessionKey=${encodeURIComponent(sessionKey)}`
-                  : `/api/browser/downloads/${encodeURIComponent(d.fileName)}`;
+                const dlHref = withInstanceTokenQuery(
+                  sessionKey
+                    ? `/api/browser/downloads/${encodeURIComponent(d.fileName)}?sessionKey=${encodeURIComponent(sessionKey)}`
+                    : `/api/browser/downloads/${encodeURIComponent(d.fileName)}`,
+                  instanceToken,
+                );
                 const isInProgress = d.state === "in_progress";
                 const isFailed = d.state === "failed";
                 return (

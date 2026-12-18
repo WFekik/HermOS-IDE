@@ -179,11 +179,42 @@ function isLocalAiHost(host: string): boolean {
   return dotted !== null && classifyIpv4(dotted) === "loopback";
 }
 
+/** Fallback range matching src-tauri/src/server.rs PORT_RANGE_START/END. */
+const DEFAULT_DESKTOP_PORT_RANGE_START = 3001;
+const DEFAULT_DESKTOP_PORT_RANGE_END = 3999;
+
+function parsePortEnv(raw: string | undefined, fallback: number): number {
+  const p = Number(raw);
+  return Number.isInteger(p) && p >= 1 && p <= 65535 ? p : fallback;
+}
+
+/**
+ * HermOS desktop port range, published by the Tauri shell as
+ * HERMOS_DESKTOP_PORT_RANGE_START/END (single source: server.rs). Only
+ * enforced in desktop mode: in dev/standalone there is no bundled sidecar
+ * hiding anywhere in that range, and local dev servers legitimately use it.
+ */
+function desktopPortRange(): { start: number; end: number } | null {
+  if (process.env.HERMOS_DESKTOP !== "true") return null;
+  const start = parsePortEnv(
+    process.env.HERMOS_DESKTOP_PORT_RANGE_START,
+    DEFAULT_DESKTOP_PORT_RANGE_START,
+  );
+  const end = parsePortEnv(process.env.HERMOS_DESKTOP_PORT_RANGE_END, DEFAULT_DESKTOP_PORT_RANGE_END);
+  return start <= end ? { start, end } : { start: DEFAULT_DESKTOP_PORT_RANGE_START, end: DEFAULT_DESKTOP_PORT_RANGE_END };
+}
+
 /** Combined policy: allowlist first, then class-based policy. */
 function policyErrorFor(host: string, cls: HostClass, port?: number): string | null {
   if (isLocalAiHost(host)) {
     if (port !== undefined && port === getSelfListeningPort()) {
       return `Requests to HermOS IDE's own port (${port}) are blocked.`;
+    }
+    // Desktop-range block applies to the default/strict policies only;
+    // lenient mode keeps its documented "private/loopback allowed" contract.
+    const range = isStrictPolicy() ? desktopPortRange() : null;
+    if (port !== undefined && range && port >= range.start && port <= range.end) {
+      return `Requests to loopback ports ${range.start}-${range.end} (HermOS desktop range) are blocked.`;
     }
     return null;
   }

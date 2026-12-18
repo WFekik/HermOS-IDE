@@ -47,6 +47,7 @@ import {
 import { useAppStore } from "@/stores/app-store";
 import { useTranslation } from "@/hooks/use-translation";
 import { apiGet, apiPost, ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import type { PluginDTO } from "@/lib/types";
@@ -1073,7 +1074,7 @@ function InstallPluginDialog({
       const form = new FormData();
       form.append("file", file);
       if (sha256.trim()) form.append("expectedSha256", sha256.trim());
-      const res = await fetch("/api/plugins/install", {
+      const res = await fetchWithInstanceToken("/api/plugins/install", {
         method: "POST",
         body: form,
       });

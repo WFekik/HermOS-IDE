@@ -36,6 +36,8 @@ import { CodeBlock } from "@/components/ide/code-block";
 import { useAppStore, type LiveToolCall } from "@/stores/app-store";
 import { useShallow } from "zustand/react/shallow";
 import { baseFileName } from "@/lib/dock-tabs";
+import { withInstanceTokenQuery } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 import type { BackgroundCommandStatusItem } from "@/lib/types";
 import { useTranslation } from "@/hooks/use-translation";
 
@@ -1177,7 +1179,8 @@ export function ToolResultBody({
   reconciledState?: ReconciledCommandState;
 }) {
   const { t } = useTranslation();
-  // Live command output — show a progress terminal while the command runs.
+  const instanceToken = useInstanceToken();
+  // Live command output - show a progress terminal while the command runs.
   if (tc.name === "run_command" && tc.liveOutput && tc.liveOutput.length > 0) {
     return (
       <div className="space-y-1">
@@ -1436,7 +1439,7 @@ export function ToolResultBody({
     const r = tc.result as { dataUrl?: unknown; path?: unknown };
     const safeDataUrl = typeof r?.dataUrl === "string" && isSafeImageDataUrl(r.dataUrl) ? r.dataUrl.trim() : "";
     const safePath = typeof r?.path === "string" && r.path.trim().length > 0 ? r.path.trim() : "";
-    const src = safeDataUrl || (safePath ? `/api/workspace/file?raw=true&path=${encodeURIComponent(safePath)}` : "");
+    const src = safeDataUrl || (safePath ? withInstanceTokenQuery(`/api/workspace/file?raw=true&path=${encodeURIComponent(safePath)}`, instanceToken) : "");
     if (src) {
       const title = safePath ? baseFileName(safePath) : t("browser_screenshot");
       const openPreview = () => {
@@ -1527,7 +1530,7 @@ export function ToolResultBody({
     const isImageFile = ["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"].includes(ext);
 
     if ((r.isImage || isImageFile) && filePath.length > 0) {
-      const imgSrc = `/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`;
+      const imgSrc = withInstanceTokenQuery(`/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`, instanceToken);
       const imgTitle = baseFileName(filePath);
       const openPreview = () => {
         useAppStore.getState().openMediaDockTab({

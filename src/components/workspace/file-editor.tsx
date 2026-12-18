@@ -92,6 +92,7 @@ import {
 } from "@/components/workspace/editor-utils";
 import { DiffViewer } from "@/components/ide/diff-viewer";
 import { ApiRequestError } from "@/lib/api-client";
+import { withInstanceTokenUrl } from "@/lib/instance-token";
 import { subscribeWatch } from "@/lib/watch-client";
 import { Minimap } from "@/components/workspace/minimap";
 import { BreadcrumbBar } from "@/components/workspace/breadcrumb-bar";
@@ -2061,7 +2062,7 @@ export function FileEditor({
         ) : file && path && (file.isImage || isMediaFilePath(path)) ? (
           <div className="min-h-0 flex-1 overflow-hidden">
             <MediaPanel
-              src={`/api/workspace/file?raw=true&path=${encodeURIComponent(path)}`}
+              src={withInstanceTokenUrl(`/api/workspace/file?raw=true&path=${encodeURIComponent(path)}`)}
               title={path.split(/[\\/]/).pop() || path}
               filePath={path}
               mimeType={file.mimeType}

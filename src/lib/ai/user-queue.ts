@@ -32,20 +32,24 @@ function sweepExpired(now: number): void {
   }
 }
 
-/** Record a queued user turn after DB commit for mid-loop ingestion. */
-export function enqueueUserTurn(userId: string, conversationId: string, messageId: string): void {
+/** Record a queued user turn after DB commit for mid-loop ingestion.
+ * Returns false when the conversation's queue is already full (MAX_QUEUED_USER_TURNS)
+ * and the turn was NOT recorded — callers must surface that instead of letting a
+ * persisted row sit in the queue registry silently. */
+export function enqueueUserTurn(userId: string, conversationId: string, messageId: string): boolean {
   sweepExpired(Date.now());
   const key = queueKey(userId, conversationId);
   const entry = state.queued.get(key);
   if (entry?.ids.includes(messageId)) {
     entry.ts = Date.now();
-    return;
+    return true;
   }
   const list = entry ? [...entry.ids, messageId] : [messageId];
   if (list.length > MAX_QUEUED_USER_TURNS) {
-    list.shift();
+    return false;
   }
   state.queued.set(key, { ids: list, ts: Date.now() });
+  return true;
 }
 
 /** True when `messageId` is still waiting in the in-memory queue. */

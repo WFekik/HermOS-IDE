@@ -5,6 +5,7 @@
  */
 
 import { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI } from "@/lib/store-links";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 
 export { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI };
 
@@ -48,7 +49,7 @@ export async function openExternalUrl(rawUrl: string): Promise<boolean> {
     }
 
     try {
-      const res = await fetch("/api/system/open-url", {
+      const res = await fetchWithInstanceToken("/api/system/open-url", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: trimmed }),

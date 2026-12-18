@@ -1,5 +1,6 @@
 import { toast } from 'sonner';
 import { getAppVersion, isNewerVersion } from '@/lib/version';
+import { fetchWithInstanceToken } from '@/lib/instance-token';
 import {
   t as translate,
   SUPPORTED_LANGUAGE_CODES,
@@ -793,7 +794,7 @@ export async function checkForUpdates(
 
   // Web / Server / Dev environment check via /api/version.
   try {
-    const res = await fetch("/api/version?checkRemote=true", {
+    const res = await fetchWithInstanceToken("/api/version?checkRemote=true", {
       signal: versionCheckSignal(),
     });
     if (!res.ok) {

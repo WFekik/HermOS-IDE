@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { isIP } from "net";
+import { timingSafeEqual } from "crypto";
 import { db } from "@/lib/db";
 import { safeJsonParse } from "@/lib/utils";
 import { normalizeThinkingLevel } from "@/lib/reasoning";
@@ -274,7 +275,81 @@ export function enforceLoopbackRequest(req: Request | null | undefined): NextRes
   if (remoteIp && !isLoopbackRemoteIp(remoteIp)) {
     return apiError(`Remote address is not loopback (${remoteIp}) — requests must originate from the local machine.`, 403);
   }
+  // Instance-token authentication: when the desktop shell generated a per-boot
+  // token (HERMOS_INSTANCE_TOKEN), every request must echo it back. This closes
+  // the cross-local-user gap — a different OS account can reach loopback but
+  // cannot read the token (it lives only in the app process + its WebView), so
+  // it can no longer drive /api/terminal/run or exfiltrate provider keys. The
+  // token is unset in dev/standalone, where the loopback gate alone applies.
+  // `/api/health` is NOT exempt: the Tauri boot probe sends the token header,
+  // and the endpoint never echoes the token back.
+  const expectedToken = process.env.HERMOS_INSTANCE_TOKEN?.trim();
+  if (expectedToken) {
+    const provided = instanceTokenFromRequest(req);
+    if (!instanceTokenMatches(provided, expectedToken)) {
+      return apiError(
+        "Missing or invalid instance token — request rejected.",
+        401,
+        { code: "UNAUTHORIZED" },
+      );
+    }
+  }
   return null;
+}
+
+/**
+ * Extracts the instance token from a request: the `x-hermos-instance-token`
+ * header first, falling back to the `hermosInstanceToken` query param ONLY on
+ * GET/HEAD requests to the small set of endpoints that browser-native callers
+ * hit (EventSource streams, `<img src>`, download links) where custom headers
+ * are impossible. Regular API routes stay header-only so the secret does not
+ * end up in URLs/logs needlessly.
+ */
+function instanceTokenFromRequest(req: Request): string {
+  const header = req.headers.get("x-hermos-instance-token");
+  if (header) return header;
+  try {
+    const url = new URL(req.url);
+    if (!allowsQueryToken(req.method, url.pathname)) return "";
+    return url.searchParams.get("hermosInstanceToken") ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** GET/HEAD resource, download, and SSE endpoints that accept `?hermosInstanceToken=`. */
+function allowsQueryToken(method: string, pathname: string): boolean {
+  const m = (method || "GET").toUpperCase();
+  if (m !== "GET" && m !== "HEAD") return false;
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return (
+    path === "/api/events" ||
+    path === "/api/workspace/watch" ||
+    path === "/api/workspace/file" ||
+    path === "/api/office/file" ||
+    path === "/api/backup" ||
+    path === "/api/agents/subagents/stream" ||
+    path === "/api/agents/subagents/permissions/stream" ||
+    path === "/api/todos/stream" ||
+    /^\/api\/attachments\/[^/]+$/.test(path) ||
+    /^\/api\/browser\/downloads\/[^/]+$/.test(path) ||
+    /^\/api\/conversations\/[^/]+\/(?:export|artifacts)$/.test(path)
+  );
+}
+
+/**
+ * Constant-time comparison of the provided vs expected instance token.
+ * Length is checked first (a length leak is acceptable — the token is a
+ * 32-hex-char secret whose length is fixed), then the bytes are compared
+ * without early exit so a local attacker cannot time-probe the prefix.
+ */
+function instanceTokenMatches(provided: string, expected: string): boolean {
+  if (provided.length !== expected.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(provided, "utf8"), Buffer.from(expected, "utf8"));
+  } catch {
+    return false;
+  }
 }
 
 /** Locate the Request/NextRequest among a route handler's variadic args. */

@@ -1,6 +1,7 @@
 "use client";
 
 import { apiGet, ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import {
   DEFAULT_PERMISSIONS,
   PERMISSION_ACTIONS as CORE_PERMISSION_ACTIONS,
@@ -123,7 +124,7 @@ export async function fetchPermissions(): Promise<PermissionsResponse> {
 export async function savePermissions(
   config: PermissionsConfig,
 ): Promise<PermissionsResponse> {
-  const res = await fetch("/api/permissions", {
+  const res = await fetchWithInstanceToken("/api/permissions", {
     method: "PUT",
     headers: {
       Accept: "application/json",

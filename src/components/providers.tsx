@@ -7,6 +7,7 @@ import { AppearanceApplier } from "@/components/appearance-applier";
 import { toast } from "sonner";
 
 import { setupGlobalLinkInterceptor } from "@/lib/open-external";
+import { getInstanceToken } from "@/lib/instance-token";
 import { useUpdateStore } from "@/stores/update-store";
 import { useAppStore } from "@/stores/app-store";
 
@@ -44,6 +45,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
   }, []);
 
   React.useEffect(() => {
+    // Prime the desktop instance token at boot so browser-native URL builders
+    // (`withInstanceTokenUrl`) have it before media/download links render.
+    void getInstanceToken();
     // Install global click interceptor for all external links across the app
     const cleanupLinks = setupGlobalLinkInterceptor();
     let updaterTimeout: ReturnType<typeof setTimeout> | undefined;

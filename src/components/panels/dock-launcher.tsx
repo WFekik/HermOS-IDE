@@ -33,6 +33,8 @@ import {
   type FileNode,
 } from "@/components/workspace/types";
 import { baseFileName, isMediaFilePath } from "@/lib/dock-tabs";
+import { withInstanceTokenQuery } from "@/lib/instance-token";
+import { useInstanceToken } from "@/hooks/use-instance-token";
 import { cn, parsePartialJson } from "@/lib/utils";
 import type { AttachmentDTO, BackgroundCommandStatusItem } from "@/lib/types";
 import { useAppStore, isPendingConversationId, type RightPanelTab } from "@/stores/app-store";
@@ -131,6 +133,7 @@ function BgTaskStatusIcon({ item, running }: { item: BackgroundCommandStatusItem
 
 export function DockLauncher() {
   const queryClient = React.useContext(QueryClientContext);
+  const instanceToken = useInstanceToken();
   const activeWorkspaceId = useAppStore((s) => s.activeWorkspace?.id ?? null);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const openFiles = useAppStore((s) => s.openFiles);
@@ -315,7 +318,7 @@ export function DockLauncher() {
         key,
         title: baseFileName(artPath),
         subtitle: "Artifact",
-        src: `/api/workspace/file?raw=true&path=${encodeURIComponent(artPath)}${convQuery}`,
+        src: withInstanceTokenQuery(`/api/workspace/file?raw=true&path=${encodeURIComponent(artPath)}${convQuery}`, instanceToken),
         filePath: artPath,
         scope: "conversation",
       });
@@ -334,14 +337,14 @@ export function DockLauncher() {
         key,
         title: name,
         subtitle: dir || "Workspace",
-        src: `/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`,
+        src: withInstanceTokenQuery(`/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`, instanceToken),
         filePath,
         scope: "project",
       });
     }
 
     return out;
-  }, [messages, artifactsList, activeConversationId, searchableFiles]);
+  }, [messages, artifactsList, activeConversationId, searchableFiles, instanceToken]);
 
   const uploads = React.useMemo(() => {
     const seen = new Set<string>();
@@ -529,10 +532,12 @@ export function DockLauncher() {
         att.type.toLowerCase().startsWith("image/") ||
         isMediaFilePath(att.name || cleanPath || "");
       if (isImage) {
-        const src =
+        const src = withInstanceTokenQuery(
           cleanPath && !att.id
             ? `/api/workspace/file?raw=true&path=${encodeURIComponent(cleanPath)}`
-            : `/api/attachments/${encodeURIComponent(att.id)}`;
+            : `/api/attachments/${encodeURIComponent(att.id)}`,
+          instanceToken,
+        );
         openMediaDockTab({
           key: att.id ? `att:${att.id}` : `att:${cleanPath ?? att.name}`,
           src,
@@ -549,10 +554,14 @@ export function DockLauncher() {
         return;
       }
       if (att.id) {
-        window.open(`/api/attachments/${encodeURIComponent(att.id)}`, "_blank", "noopener,noreferrer");
+        window.open(
+          withInstanceTokenQuery(`/api/attachments/${encodeURIComponent(att.id)}`, instanceToken),
+          "_blank",
+          "noopener,noreferrer",
+        );
       }
     },
-    [openFileDockTab, openMediaDockTab],
+    [openFileDockTab, openMediaDockTab, instanceToken],
   );
 
   const searchEntries = React.useMemo(() => {

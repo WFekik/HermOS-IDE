@@ -9,6 +9,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import { apiGet, apiPost, apiPatch, apiDelete, ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken, withInstanceTokenUrl } from "@/lib/instance-token";
 import type {
   AgentMode,
   AgentPresetDTO,
@@ -3969,7 +3970,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (isMediaFilePath(filePath)) {
       get().openMediaDockTab({
         key: `file:${filePath}`,
-        src: `/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`,
+        src: withInstanceTokenUrl(`/api/workspace/file?raw=true&path=${encodeURIComponent(filePath)}`),
         title: baseFileName(filePath),
         filePath,
         scope: "project",
@@ -4309,7 +4310,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (isMediaFilePath(path)) {
       get().openMediaDockTab({
         key: `file:${path}`,
-        src: `/api/workspace/file?raw=true&path=${encodeURIComponent(path)}`,
+        src: withInstanceTokenUrl(`/api/workspace/file?raw=true&path=${encodeURIComponent(path)}`),
         title: baseFileName(path),
         filePath: path,
         scope: "project",
@@ -5617,7 +5618,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       // Try bulk delete endpoint with fallback to single-delete route
       try {
-        const res = await fetch("/api/conversations/bulk", {
+        const res = await fetchWithInstanceToken("/api/conversations/bulk", {
           method: "DELETE",
           headers: {
             Accept: "application/json",

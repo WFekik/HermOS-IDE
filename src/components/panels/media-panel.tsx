@@ -12,6 +12,8 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useInstanceToken } from "@/hooks/use-instance-token";
+import { withInstanceTokenQuery } from "@/lib/instance-token";
 import { cn } from "@/lib/utils";
 
 export interface MediaPanelProps {
@@ -63,8 +65,16 @@ export const MediaPanel = React.memo(function MediaPanel({
   const [naturalDims, setNaturalDims] = React.useState<{ width: number; height: number } | null>(null);
   const [status, setStatus] = React.useState<"loading" | "ready" | "error">("loading");
   const imgRef = React.useRef<HTMLImageElement | null>(null);
+  const instanceToken = useInstanceToken();
 
-  const effectiveSrc = React.useMemo(() => appendCacheBuster(src, reloadNonce), [src, reloadNonce]);
+  const resolvedSrc = React.useMemo(
+    () => withInstanceTokenQuery(src, instanceToken),
+    [src, instanceToken],
+  );
+  const effectiveSrc = React.useMemo(
+    () => appendCacheBuster(resolvedSrc, reloadNonce),
+    [resolvedSrc, reloadNonce],
+  );
 
   React.useLayoutEffect(() => {
     setZoom("fit");
@@ -198,9 +208,9 @@ export const MediaPanel = React.memo(function MediaPanel({
           >
             <RotateCw className={cn("size-3.5", status === "loading" && "animate-spin")} />
           </Button>
-          {src && (
+          {resolvedSrc && (
             <a
-              href={src}
+              href={resolvedSrc}
               download={title}
               className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
               aria-label="Download media"
@@ -242,7 +252,7 @@ export const MediaPanel = React.memo(function MediaPanel({
                     Retry
                   </Button>
                   <a
-                    href={src}
+                    href={resolvedSrc}
                     download={title}
                     className="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                   >

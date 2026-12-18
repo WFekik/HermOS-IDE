@@ -22,10 +22,18 @@ vi.mock("dns/promises", () => ({
   }),
 }));
 
-async function loadSsrf(mode: "strict" | "default" | "lenient"): Promise<typeof SsrfModule> {
+async function loadSsrf(
+  mode: "strict" | "default" | "lenient",
+  opts: { desktop?: boolean; range?: [number, number] } = {},
+): Promise<typeof SsrfModule> {
   vi.resetModules();
   const env = mode === "strict" ? "true" : mode === "lenient" ? "false" : "";
   vi.stubEnv("SSRF_BLOCK_PRIVATE", env);
+  vi.stubEnv("HERMOS_DESKTOP", opts.desktop ? "true" : "");
+  if (opts.range) {
+    vi.stubEnv("HERMOS_DESKTOP_PORT_RANGE_START", String(opts.range[0]));
+    vi.stubEnv("HERMOS_DESKTOP_PORT_RANGE_END", String(opts.range[1]));
+  }
   return import("./ssrf");
 }
 
@@ -132,7 +140,7 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
     expect(await m.checkUrlHost("http://[::]/")).toMatch(/unspecified/);
   });
 
-  it("allows all loopback ports except HermOS own PORT", async () => {
+  it("allows all loopback ports except HermOS own PORT outside desktop mode", async () => {
     vi.stubEnv("PORT", "3009");
     const m = await loadSsrf("default");
     expect(await m.checkUrlHost("http://127.0.0.1:6379/")).toBeNull();
@@ -143,6 +151,29 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
     expect(await m.checkUrlHost("http://localhost:3009/api")).toMatch(/own port/);
     // Sibling dev ports (including 3000) remain reachable when PORT=3009
     expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
+  });
+
+  it("blocks the entire HermOS desktop port range (3001-3999) on loopback hosts in desktop mode", async () => {
+    const m = await loadSsrf("default", { desktop: true });
+    // Range boundaries and interior ports are all refused — the sidecar may
+    // land on any of them, so a prompt-injected agent must not reach them.
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toMatch(/desktop range/);
+    expect(await m.checkUrlHost("http://localhost:3500/api")).toMatch(/desktop range/);
+    expect(await m.checkUrlHost("http://127.0.0.1:3999/")).toMatch(/desktop range/);
+    expect(await m.checkUrlHost("http://[::1]:3001/")).toMatch(/desktop range/);
+    // Ports outside the range stay reachable (local-AI allowlist behavior);
+    // the default self port (3000) keeps its dedicated refusal.
+    expect(await m.checkUrlHost("http://127.0.0.1:6379/")).toBeNull();
+    expect(await m.checkUrlHost("http://localhost:22/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:5432/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:4100/")).toBeNull();
+    expect(await m.checkUrlHost("http://127.0.0.1:3000/")).toMatch(/own port/);
+  });
+
+  it("honors the desktop range published by the shell env", async () => {
+    const m = await loadSsrf("default", { desktop: true, range: [5001, 5005] });
+    expect(await m.checkUrlHost("http://127.0.0.1:5003/")).toMatch(/desktop range/);
     expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
   });
 
@@ -174,7 +205,9 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
 
 describe("checkUrlHost — lenient mode (SSRF_BLOCK_PRIVATE=false)", () => {
   it("allows loopback and RFC1918", async () => {
-    const m = await loadSsrf("lenient");
+    const m = await loadSsrf("lenient", { desktop: true });
+    // Lenient mode keeps its documented "private/loopback allowed" contract —
+    // the desktop-range block only applies to the default/strict policies.
     expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toBeNull();
     expect(await m.checkUrlHost("http://localhost/")).toBeNull();
     expect(await m.checkUrlHost("http://[::1]/")).toBeNull();
@@ -225,6 +258,13 @@ describe("checkUrlHost — strict mode (SSRF_BLOCK_PRIVATE=true)", () => {
   it("blocks hostnames that resolve to any private address", async () => {
     const m = await loadSsrf("strict");
     expect(await m.checkUrlHost("http://mixed.local/")).toMatch(/private\/internal/);
+  });
+
+  it("blocks the desktop port range in strict desktop mode too", async () => {
+    const m = await loadSsrf("strict", { desktop: true });
+    expect(await m.checkUrlHost("http://127.0.0.1:3001/")).toMatch(/desktop range/);
+    expect(await m.checkUrlHost("http://localhost:3999/")).toMatch(/desktop range/);
+    expect(await m.checkUrlHost("http://127.0.0.1:6379/")).toBeNull();
   });
 });
 

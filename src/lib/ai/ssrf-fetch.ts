@@ -28,16 +28,21 @@ import { assertUrlAllowed, getSsrfDispatcher } from "@/lib/ssrf";
 export const PROVIDER_MAX_REDIRECTS = 3;
 
 /**
- * Perform an SSRF-safe fetch, following up to PROVIDER_MAX_REDIRECTS redirects.
+ * Perform an SSRF-safe fetch, following up to `maxRedirects` redirects
+ * (defaults to PROVIDER_MAX_REDIRECTS; agent web browsing passes its deeper cap).
  * Each hop is validated by assertUrlAllowed before the request is sent.
  * Credential headers are stripped when crossing origins.
  * 301/302/303 responses convert non-GET/HEAD requests to GET (RFC 7231 §6.4).
  */
-export async function fetchWithSsrf(url: string, init: RequestInit = {}): Promise<Response> {
+export async function fetchWithSsrf(
+  url: string,
+  init: RequestInit = {},
+  maxRedirects: number = PROVIDER_MAX_REDIRECTS,
+): Promise<Response> {
   let currentUrl = url;
   let currentInit: RequestInit = { ...init };
 
-  for (let hop = 0; hop <= PROVIDER_MAX_REDIRECTS; hop++) {
+  for (let hop = 0; hop <= maxRedirects; hop++) {
     await assertUrlAllowed(currentUrl);
 
     const fetchInit: RequestInit & { dispatcher?: unknown } = {
@@ -58,8 +63,8 @@ export async function fetchWithSsrf(url: string, init: RequestInit = {}): Promis
       } catch {
         /* ignore — best-effort socket release */
       }
-      if (hop === PROVIDER_MAX_REDIRECTS) {
-        throw new Error(`SSRF: Exceeded maximum allowed redirects (${PROVIDER_MAX_REDIRECTS})`);
+      if (hop === maxRedirects) {
+        throw new Error(`SSRF: Exceeded maximum allowed redirects (${maxRedirects})`);
       }
       let nextUrl: string;
       try {

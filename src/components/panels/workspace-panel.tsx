@@ -81,6 +81,7 @@ import {
 import { useAppStore } from "@/stores/app-store";
 import { useIsDesktop } from "@/hooks/use-is-desktop";
 import { ApiRequestError } from "@/lib/api-client";
+import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { subscribeWatch } from "@/lib/watch-client";
 import { cn } from "@/lib/utils";
 import { pickFolder } from "@/lib/tauri";
@@ -173,7 +174,7 @@ function WorkspacePanelInner({ dockFilePath }: WorkspacePanelProps) {
     try {
       const selected = await pickFolder();
       if (selected && typeof selected === "string") {
-        const res = await fetch("/api/workspace/from-folder", {
+        const res = await fetchWithInstanceToken("/api/workspace/from-folder", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path: selected }),

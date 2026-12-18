@@ -8,6 +8,9 @@ import {
   subscribeHubTodos,
   getActiveHubUrl,
 } from "./events-hub";
+import { __resetInstanceToken } from "./instance-token";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -54,10 +57,14 @@ describe("events-hub", () => {
 
   beforeEach(() => {
     MockEventSource.instances = [];
+    __resetInstanceToken();
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     vi.stubGlobal("EventSource", MockEventSource);
   });
 
   afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    __resetInstanceToken();
     globalThis.EventSource = origEventSource;
     vi.unstubAllGlobals();
   });
@@ -104,5 +111,40 @@ describe("events-hub", () => {
 
     expect(es.closed).toBe(true);
     expect(getActiveHubUrl()).toBeNull();
+  });
+
+  it("awaits the desktop instance token before opening the stream", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockResolvedValue("tok-hub");
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    const unsub = subscribeHubBrowser(vi.fn());
+    await Promise.resolve();
+    expect(MockEventSource.instances).toHaveLength(0);
+
+    await vi.waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+    expect(MockEventSource.instances[0].url).toContain("hermosInstanceToken=tok-hub");
+    expect(getActiveHubUrl()).not.toContain("hermosInstanceToken=");
+
+    unsub();
+    await Promise.resolve();
+    expect(MockEventSource.instances[0].closed).toBe(true);
+  });
+
+  it("drops a pending token await when the last subscriber leaves", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    let resolveToken!: (value: string) => void;
+    vi.mocked(invoke).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveToken = resolve; }),
+    );
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    const unsub = subscribeHubBrowser(vi.fn());
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalled());
+    unsub();
+    resolveToken("late-token");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(MockEventSource.instances).toHaveLength(0);
   });
 });
