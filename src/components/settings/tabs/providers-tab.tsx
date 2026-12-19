@@ -110,6 +110,18 @@ export function ProvidersTab() {
   const providerKeys = useAppStore((s) => s.providerKeys);
   const saveKey = useAppStore((s) => s.saveProviderKey);
 
+  // Auto-fetch models for the keyless zen-free provider on first load.
+  const zenFreeAutoFetched = React.useRef(false);
+  React.useEffect(() => {
+    if (zenFreeAutoFetched.current) return;
+    const zenFree = providers.find((p) => p.id === "zen-free");
+    const zenFreeKey = providerKeys.find((k) => k.provider === "zen-free");
+    if (zenFree && zenFreeKey?.hasKey && zenFreeKey.modelsConfig?.length === 0) {
+      zenFreeAutoFetched.current = true;
+      void fetchAndPersistModels("zen-free", zenFree.name, t);
+    }
+  }, [providers, providerKeys, t]);
+
   const [addCustomOpen, setAddCustomOpen] = React.useState(false);
   const [customName, setCustomName] = React.useState("");
   const [customUrl, setCustomUrl] = React.useState("");
