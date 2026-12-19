@@ -150,15 +150,54 @@
     }
   }
 
+  var bootHintTimers = [];
+
+  function clearBootHints() {
+    for (var i = 0; i < bootHintTimers.length; i++) {
+      clearTimeout(bootHintTimers[i]);
+    }
+    bootHintTimers = [];
+  }
+
+  function scheduleBootHints() {
+    clearBootHints();
+    var hintEl = document.getElementById("boot-hint");
+    var statusEl = document.getElementById("st");
+    if (!hintEl && !statusEl) return;
+    function show(msg) {
+      if (window.__hermosRedirecting) return;
+      if (statusEl) statusEl.textContent = msg;
+      if (hintEl) {
+        hintEl.textContent = msg;
+        if (hintEl.classList && typeof hintEl.classList.add === "function") {
+          hintEl.classList.add("visible");
+        }
+      }
+    }
+    bootHintTimers.push(setTimeout(function () { show("Starting local workspace..."); }, 4000));
+    bootHintTimers.push(setTimeout(function () { show("Still initializing — first launch can take a little longer..."); }, 10000));
+  }
+
   function recoverBackendIfReady() {
     try {
+      if (window.__hermosRedirecting) return;
       var internals = window.__TAURI_INTERNALS__;
       if (!internals || typeof internals.invoke !== "function") return;
       var p = internals.invoke("get_backend_url");
       if (p && typeof p.then === "function") {
         p.then(function (url) {
-          if (typeof url === "string" && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(url)) {
-            window.location.replace(url);
+          if (
+            !window.__hermosRedirecting &&
+            typeof url === "string" &&
+            /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//.test(url)
+          ) {
+            window.__hermosRedirecting = true;
+            clearBootHints();
+            try {
+              window.location.replace(url);
+            } catch (e) {
+              window.__hermosRedirecting = false;
+            }
           }
         }).catch(function () {});
       }
@@ -166,6 +205,7 @@
   }
 
   function boot() {
+    scheduleBootHints();
     recoverBackendIfReady();
     var ids = pickCluster();
     if (!ids) return;
@@ -207,6 +247,7 @@
   }
 
   window.addEventListener("pageshow", recoverBackendIfReady);
+  window.addEventListener("pagehide", clearBootHints);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", boot);

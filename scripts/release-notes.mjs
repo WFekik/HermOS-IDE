@@ -5,6 +5,22 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.6.0" || tag === "1.6.0") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **macOS Backdrop Blur Fix**: Disables backdrop-filter blur on macOS desktop (TitleBarStyle::Overlay) to prevent frame presentation stalls in WebKit/wry (#1848). Persistent top and composer bars stay opaque, and native traffic-light window controls are gated on mount to avoid SSR hydration mismatches.
+- **Splash Screen Slow-Boot Hints**: Splash now shows a transient hint only when boot stalls (>4s), replacing the permanent "initializing" status. Redirect guard via \`window.__hermosRedirecting\` prevents duplicate splash→backend navigations, and the Rust side coordinates a shared navigation flag so the WebView never evaluates a redirect twice.
+- **Image Rejection Preserves Tools**: When a provider rejects an image/vision payload (400/413/415/422), tools are kept intact for the outer text-only fallback instead of being stripped. Applies to OpenAI-compatible, Ollama, and Anthropic streaming paths. History images are disabled after a rejection so the retry proceeds text-only.
+- **Attachment Previews & Document Extraction**: Inline vision is limited to PNG/JPEG/GIF/WebP (5 MB cumulative budget). Office/PDF attachments uploaded outside the workspace get actionable placeholder text, and \`extractAttachmentPreviewAsync\` softly extracts docx text via the OOXML viewer when available.
+- **Chat Scroll Stability**: Virtualized scroll container uses \`overflow-anchor:none\` to prevent anchor jumps while streaming long assistant responses.
+- **Composer Attachment Type**: Uploaded attachments now carry \`uploadedType\` from the server response so the persisted type reflects the actual stored media type rather than the client guess.
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.5.0" || tag === "1.5.0") {
     return `### HermOS IDE ${tag}
 

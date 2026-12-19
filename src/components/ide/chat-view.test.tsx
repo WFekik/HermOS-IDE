@@ -359,4 +359,10 @@ describe("ChatView", () => {
       expect(cancelSpy).toHaveBeenCalledWith("conv-q-ui", "msg-queued-1");
     });
   });
+
+  it("disables CSS overflow anchoring on the virtualized scroll container", () => {
+    const { container } = render(<ChatView />);
+    const scrollEl = container.querySelector(".overflow-y-auto");
+    expect(scrollEl?.className).toContain("[overflow-anchor:none]");
+  });
 });

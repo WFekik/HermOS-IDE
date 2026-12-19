@@ -127,4 +127,11 @@ describe("TopBar Component (Milestone 1)", () => {
     expect(topBarSource).not.toContain("signOut");
     expect(topBarSource).not.toContain("next-auth");
   });
+
+  it("gates desktop/platform chrome on mounted to prevent SSR hydration mismatches", () => {
+    expect(topBarSource).toContain("const tauriDesktop = mounted && isTauri();");
+    expect(topBarSource).toContain("const isMac = mounted && isMacPlatform();");
+    expect(topBarSource).toContain("const needsTrafficLightsPad = tauriDesktop && isMac;");
+    expect(topBarSource).toContain("{tauriDesktop && !isMac && (");
+  });
 });

@@ -1685,3 +1685,131 @@ describe("streamOllamaNative /api/chat NDJSON & num_ctx & 404 fallback", () => {
     }
   });
 });
+
+describe("image rejection preserves tools", () => {
+  const sampleTools = [
+    {
+      type: "function" as const,
+      function: {
+        name: "read_file",
+        description: "Read a file",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+      },
+    },
+  ];
+  const sampleImageMessages = [
+    {
+      role: "user" as const,
+      content: [
+        { type: "text" as const, text: "What is this?" },
+        { type: "image_url" as const, image_url: { url: "data:image/png;base64,AA==" } },
+      ],
+    },
+  ];
+
+  it("streamOpenAICompatible does not strip tools on 400 image rejection", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { message: "This model does not support image input." } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      ),
+    );
+    try {
+      const chunks: unknown[] = [];
+      await expect(async () => {
+        for await (const c of streamOpenAICompatible(
+          "https://api.example.com/v1",
+          "sk-test",
+          "text-only-model",
+          sampleImageMessages,
+          undefined,
+          undefined,
+          undefined,
+          sampleTools,
+          undefined,
+          "openai",
+        )) {
+          chunks.push(c);
+        }
+      }).rejects.toThrow(/400/);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(chunks).not.toContainEqual({ type: "tools_rejected" });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("streamOllamaNative does not strip tools on 400 image rejection", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "model does not support vision" }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    try {
+      const chunks: unknown[] = [];
+      await expect(async () => {
+        for await (const c of streamOllamaNative(
+          "http://127.0.0.1:11498/v1",
+          "ollama",
+          "llama3:8b",
+          sampleImageMessages,
+          undefined,
+          undefined,
+          undefined,
+          sampleTools,
+          undefined,
+          "ollama",
+        )) {
+          chunks.push(c);
+        }
+      }).rejects.toThrow(/400/);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(chunks).not.toContainEqual({ type: "tools_rejected" });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("streamAnthropic does not strip tools on 400 image media_type rejection", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { type: "invalid_request_error", message: "Invalid media_type for image" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      ),
+    );
+    try {
+      const imageData = new Map([["att-1", { mediaType: "image/png", base64: "AA==" }]]);
+      const history = [
+        {
+          id: "m1",
+          role: "user",
+          content: "Inspect this",
+          attachments: JSON.stringify([{ id: "att-1", name: "a.png", type: "image/png", size: 1 }]),
+        },
+      ] as any;
+      const chunks: unknown[] = [];
+      await expect(async () => {
+        for await (const c of streamAnthropic(
+          "https://api.anthropic.com",
+          "sk-ant-test",
+          "claude-3-5-sonnet-20241022",
+          "system",
+          history,
+          undefined,
+          undefined,
+          [{ name: "read_file", description: "Read", input_schema: { type: "object", properties: {} } }],
+          undefined,
+          undefined,
+          imageData,
+        )) {
+          chunks.push(c);
+        }
+      }).rejects.toThrow(/400/);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(chunks).not.toContainEqual({ type: "tools_rejected" });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});

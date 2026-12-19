@@ -127,9 +127,9 @@ export function TopBar({
     setRightPanelTab("git");
   };
 
-  const tauriDesktop = isTauri();
-  const needsTrafficLightsPad = tauriDesktop && isMacPlatform();
+  const tauriDesktop = mounted && isTauri();
   const isMac = mounted && isMacPlatform();
+  const needsTrafficLightsPad = tauriDesktop && isMac;
   const sidebarLabel = sidebarCollapsed ? t("show_sidebar") : t("hide_sidebar");
   const noDragStyle = tauriDesktop ? ({ WebkitAppRegion: "no-drag" } as React.CSSProperties) : undefined;
 
@@ -329,7 +329,7 @@ export function TopBar({
       </div>
 
       {/* Native window controls — desktop only (non-macOS); macOS uses native traffic lights via Overlay */}
-      {tauriDesktop && !isMacPlatform() && (
+      {tauriDesktop && !isMac && (
         <>
           <div className="h-4 w-px shrink-0 bg-border/60 ms-1" aria-hidden />
           <div

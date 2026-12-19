@@ -241,7 +241,9 @@ import {
   parseNonStreamingResponse,
 } from "@/lib/ai/tool-call-parser";
 import {
+  bodyHasImageBlocks,
   configureRequestBody,
+  isImageRejectionError,
   sanitizeRejectedReasoningParams,
   parseSseReasoningChunk,
   extractOpenAIUsage,
@@ -959,17 +961,19 @@ export function toOpenAIMessagesWithTools(
         const atts = JSON.parse(m.attachments) as Array<{ id: string; type: string }>;
         const imgAtts = atts.filter((a) => a.type.startsWith("image/"));
         if (imgAtts.length > 0) {
-          const blocks: OpenAIContentBlock[] = [];
-          if (m.content?.trim()) {
-            blocks.push({ type: "text", text: withTimeMarker(m.content, m.createdAt) });
-          }
+          const resolvedBlocks: OpenAIContentBlock[] = [];
           for (const ia of imgAtts) {
             const img = imageData.get(ia.id);
             if (img) {
-              blocks.push({ type: "image_url", image_url: { url: `data:${img.mediaType};base64,${img.base64}` } });
+              resolvedBlocks.push({ type: "image_url", image_url: { url: `data:${img.mediaType};base64,${img.base64}` } });
             }
           }
-          if (blocks.length > 0) {
+          if (resolvedBlocks.length > 0) {
+            const blocks: OpenAIContentBlock[] = [];
+            if (m.content?.trim()) {
+              blocks.push({ type: "text", text: withTimeMarker(m.content, m.createdAt) });
+            }
+            blocks.push(...resolvedBlocks);
             out.push({ role: "user", content: blocks });
             continue;
           }
@@ -1202,8 +1206,13 @@ export async function* streamOpenAICompatible(
   // Some providers reject the `stream_options` argument outright with 400 or 422.
   // Strip it and retry so measured usage simply falls back to "not reported"
   // rather than failing the request. The host is remembered so the retry cost
-  // is paid once per gateway, not on every message.
-  if ((resp.status === 400 || resp.status === 405 || resp.status === 422) && body.stream_options) {
+  // is paid once per gateway, not on every message. Never retry on an image
+  // rejection — those must keep `stream_options` intact for the outer fallback.
+  if (
+    (resp.status === 400 || resp.status === 405 || resp.status === 422) &&
+    body.stream_options &&
+    !(bodyHasImageBlocks(body.messages) && isImageRejectionError(resp.status, await resp.clone().text().catch(() => "")))
+  ) {
     delete body.stream_options;
     markStreamOptionsRejected(baseUrl);
     resp = await safeProviderFetch(url, {
@@ -1362,8 +1371,14 @@ export async function* streamOpenAICompatible(
     }
 
   // If the reasoning-param retry still returned 400/405/422 and we had tools,
-  // retry WITHOUT tools (some providers/models reject the tools parameter).
-  if (!resp.ok && (resp.status === 400 || resp.status === 405 || resp.status === 422) && body.tools) {
+  // retry WITHOUT tools — unless the error is an image rejection, which must
+  // keep tools intact for the outer text-only fallback.
+  if (
+    !resp.ok &&
+    (resp.status === 400 || resp.status === 405 || resp.status === 422) &&
+    body.tools &&
+    !(bodyHasImageBlocks(body.messages) && isImageRejectionError(resp.status, text))
+  ) {
     delete body.tools;
     delete body.tool_choice;
     resp = await safeProviderFetch(url, {
@@ -1868,22 +1883,27 @@ export async function* streamOllamaNative(
     return;
   }
 
+  let ollamaErrText: string | undefined;
   if (!resp.ok && (resp.status === 400 || resp.status === 422) && body.tools) {
-    delete body.tools;
-    resp = await safeProviderFetch(chatUrl, {
-      method: "POST",
-      headers,
-      cache: "no-store",
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (resp.ok && resp.body) {
-      yield { type: "tools_rejected" };
+    ollamaErrText = await resp.text().catch(() => "");
+    if (!(bodyHasImageBlocks(body.messages) && isImageRejectionError(resp.status, ollamaErrText))) {
+      delete body.tools;
+      ollamaErrText = undefined;
+      resp = await safeProviderFetch(chatUrl, {
+        method: "POST",
+        headers,
+        cache: "no-store",
+        body: JSON.stringify(body),
+        signal,
+      });
+      if (resp.ok && resp.body) {
+        yield { type: "tools_rejected" };
+      }
     }
   }
 
   if (!resp.ok || !resp.body) {
-    const text = await resp.text().catch(() => "");
+    const text = ollamaErrText ?? (await resp.text().catch(() => ""));
     throwProviderError(resp, text, providerId);
   }
 
@@ -2258,18 +2278,22 @@ export function toAnthropicMessages(
           const atts = JSON.parse(m.attachments) as Array<{ id: string; type: string }>;
           const imgAtts = atts.filter((a) => a.type.startsWith("image/"));
           if (imgAtts.length > 0) {
-            blocks = [];
-            if (m.content?.trim()) {
-              blocks.push({ type: "text", text: withTimeMarker(m.content, m.createdAt) });
-            }
+            const resolvedBlocks: AnthropicContentBlock[] = [];
             for (const ia of imgAtts) {
               const img = imageData.get(ia.id);
               if (img) {
-                blocks.push({
+                resolvedBlocks.push({
                   type: "image",
                   source: { type: "base64", media_type: img.mediaType, data: img.base64 },
                 });
               }
+            }
+            if (resolvedBlocks.length > 0) {
+              blocks = [];
+              if (m.content?.trim()) {
+                blocks.push({ type: "text", text: withTimeMarker(m.content, m.createdAt) });
+              }
+              blocks.push(...resolvedBlocks);
             }
           }
         } catch { /* fall through */ }
@@ -2479,24 +2503,29 @@ export async function* streamAnthropic(  baseUrl: string,
   let resp = await callAnthropic();
   // Retry once without the optional fields a gateway may reject: native
   // compaction (older API/beta) and tools (some models refuse definitions).
+  let anthropicErrText: string | undefined;
   if (!resp.ok && (resp.status === 400 || resp.status === 405 || resp.status === 422)) {
-    const droppedTools = Boolean(body.tools);
-    const droppedCompaction = Boolean(body.context_management);
-    if (droppedCompaction) {
-      delete body.context_management;
-      compactionRequested = false;
-      anthropicCompactionUnsupported.add(normalizedBase);
-    }
-    if (droppedTools) delete body.tools;
-    if (droppedTools || droppedCompaction) {
-      resp = await callAnthropic();
-      if (resp.ok && resp.body && droppedTools) {
-        yield { type: "tools_rejected" };
+    anthropicErrText = await resp.text().catch(() => "");
+    if (!(bodyHasImageBlocks(body.messages) && isImageRejectionError(resp.status, anthropicErrText))) {
+      const droppedTools = Boolean(body.tools);
+      const droppedCompaction = Boolean(body.context_management);
+      if (droppedCompaction) {
+        delete body.context_management;
+        compactionRequested = false;
+        anthropicCompactionUnsupported.add(normalizedBase);
+      }
+      if (droppedTools) delete body.tools;
+      if (droppedTools || droppedCompaction) {
+        anthropicErrText = undefined;
+        resp = await callAnthropic();
+        if (resp.ok && resp.body && droppedTools) {
+          yield { type: "tools_rejected" };
+        }
       }
     }
   }
   if (!resp.ok || !resp.body) {
-    const text = await resp.text().catch(() => "");
+    const text = anthropicErrText ?? (await resp.text().catch(() => ""));
     const err = new Error(
       `Anthropic returned ${resp.status}: ${stripHtml(text.slice(0, 500)) || resp.statusText}`,
     );
@@ -4191,6 +4220,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
       const refreshedModelsForProvider = new Set<string>();
       const screenshotImages: Map<string, ToolVisionImage[]> = new Map();
       let screenshotImagesDisabled = false;
+      let historyImagesDisabled = false;
       let cachedContextInfo: ResolvedModelContextInfo | undefined;
       const getRunModelContextInfo = async (): Promise<ResolvedModelContextInfo> => {
         if (cachedContextInfo === undefined) {
@@ -4895,7 +4925,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
         let imageData: ResolvedImageData | undefined;
         const isVisionModel = modelSupportsVision(req.provider, req.model);
-        if (isVisionModel) {
+        if (isVisionModel && !historyImagesDisabled) {
           imageData = await resolveHistoryImages(truncatedHistory, user.id, conversation.id);
         }
 
@@ -5616,8 +5646,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               streamAttempt--; // do not consume the stream-attempt budget
               continue;
             }
+            const errMsgForImageCheck = `${err instanceof Error ? err.message : String(err)} ${(err as { responseBody?: string })?.responseBody ?? ""}`;
+            const imagePayloadInFlight =
+              (imageData && imageData.size > 0) ||
+              (!screenshotImagesDisabled && screenshotImages.size > 0);
+            const skipThinkingStripForImageError =
+              imagePayloadInFlight &&
+              isImageRejectionError(getErrorStatusCode(err) ?? undefined, errMsgForImageCheck);
+
             // Fall back automatically on parameter rejection client errors (400/405/422).
-            if (!forceDisableThinking && reasoningPlan?.kind === "params") {
+            if (!skipThinkingStripForImageError && !forceDisableThinking && reasoningPlan?.kind === "params") {
               const errStatus = getErrorStatusCode(err);
               if (req.provider === "anthropic" && anthropicMode === "adaptive" && errStatus === 400) {
                 // Retry Anthropic adaptive thinking with extended thinking on 400.
@@ -5703,6 +5741,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             ) {
               console.warn(`[executor] Upstream rejected image payload (status ${status}) — falling back to text-only representation:`, msg.slice(0, 120));
               imageData = undefined;
+              historyImagesDisabled = true;
               screenshotImagesDisabled = true;
               messagesForModel = toOpenAIMessagesWithTools(
                 iterSystemPrompt,

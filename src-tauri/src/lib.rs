@@ -1484,9 +1484,19 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
       *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(versioned_url.clone());
     }
     // Prefer replacing splash.html in WebView history so Back/Mouse4/Alt+Left
-    // cannot return to splash.html; fall back to window.navigate(url) if
-    // splash has not committed yet.
-    if !window::replace_splash_location(&window, &versioned_url) {
+    // cannot return to splash.html; skip eval/navigate when splash already
+    // started the redirect via `get_backend_url`, and only fall back to
+    // `window.navigate(url)` if navigation never started.
+    let nav_flag = app_handle
+      .try_state::<window::SplashNavState>()
+      .map(|s| s.flag());
+    let already_navigating = nav_flag
+      .as_ref()
+      .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    if already_navigating {
+      log::info!("Splash already navigating to {}; skipping duplicate redirect", versioned_url);
+    } else if !window::replace_splash_location(&window, &versioned_url, nav_flag.as_deref()) {
+      log::warn!("Splash location.replace did not start navigation to {}; falling back to window.navigate", versioned_url);
       if let Err(e) = window.navigate(url) {
         kill_managed_child(&app_handle);
         fail_startup(
@@ -1494,8 +1504,10 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
           &format!("Backend is ready but the window could not navigate: {}", e),
         );
       }
+      log::info!("Window navigated to {} (fallback)", versioned_url);
+    } else {
+      log::info!("Window navigated to {}", versioned_url);
     }
-    log::info!("Window navigated to {}", versioned_url);
   } else {
     // User closed the splash during boot — stop quietly. The RunEvent::Exit
     // handler reaps the sidecar via the pidfile; no dialog, no 8s hang.
@@ -1543,6 +1555,7 @@ pub fn run() {
     )
     .manage(NodeProcess(Mutex::new(None)))
     .manage(SplashBackendUrl(Mutex::new(None)))
+    .manage(window::SplashNavState::new())
     .manage(InstanceToken(Mutex::new(None)))
     .invoke_handler(tauri::generate_handler![
       commands::pick_folder,
@@ -1567,7 +1580,8 @@ pub fn run() {
       log::info!("HermOS IDE starting...");
       let app_handle = app.handle().clone();
 
-      window::create_main_window(&app_handle)?;
+      let has_left_splash = app_handle.state::<window::SplashNavState>().flag();
+      window::create_main_window(&app_handle, has_left_splash)?;
 
       // Boot sweep (sibling-vetoed, path-scoped): a crashed/killed prior
       // instance can orphan the Node sidecar and agent-browser daemons,

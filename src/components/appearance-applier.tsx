@@ -5,6 +5,8 @@ import { useAppStore } from "@/stores/app-store";
 import { useTheme } from "@/components/theme/theme-provider";
 import { applyThemeToDocument } from "@/lib/color-theme";
 import { isRtlLanguage } from "@/lib/i18n";
+import { isMacPlatform } from "@/lib/platform";
+import { isTauri } from "@/lib/tauri";
 
 export function AppearanceApplier() {
   const density = useAppStore((s) => s.density);
@@ -13,6 +15,15 @@ export function AppearanceApplier() {
   const lightThemeConfig = useAppStore((s) => s.lightThemeConfig);
   const darkThemeConfig = useAppStore((s) => s.darkThemeConfig);
   const { resolvedTheme } = useTheme();
+
+  React.useLayoutEffect(() => {
+    if (!isTauri() || !isMacPlatform()) return;
+    const root = document.documentElement;
+    root.setAttribute("data-macos-desktop", "true");
+    return () => {
+      root.removeAttribute("data-macos-desktop");
+    };
+  }, []);
 
   // Apply language and text direction (RTL for Arabic)
   React.useEffect(() => {

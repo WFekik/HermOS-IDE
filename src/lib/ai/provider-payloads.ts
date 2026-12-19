@@ -1100,3 +1100,31 @@ export function buildResponsesRequestBody({
 
   return body;
 }
+
+const IMAGE_REJECTION_STATUS = new Set([400, 413, 415, 422]);
+const IMAGE_REJECTION_RE =
+  /\b(?:image(?:_url|s)?|vision|multimodal|media_type|input_image)\b|unsupported\s+(?:media|mime|content|file)\s*type|invalid\s+base64|payload\s+too\s+large|request\s+entity\s+too\s+large/i;
+
+/** Whether an outgoing OpenAI, Anthropic, or Ollama `messages` array carries image blocks. */
+export function bodyHasImageBlocks(messages: unknown): boolean {
+  if (!Array.isArray(messages)) return false;
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue;
+    const msg = m as { content?: unknown; images?: unknown };
+    if (Array.isArray(msg.images) && msg.images.length > 0) return true;
+    if (!Array.isArray(msg.content)) continue;
+    for (const blk of msg.content) {
+      if (!blk || typeof blk !== "object") continue;
+      const type = (blk as { type?: unknown }).type;
+      if (type === "image_url" || type === "image") return true;
+    }
+  }
+  return false;
+}
+
+/** Whether an upstream error body indicates image/vision payload rejection rather than tool or thinking rejection. */
+export function isImageRejectionError(status: number | undefined, errorText: string): boolean {
+  if (status !== undefined && !IMAGE_REJECTION_STATUS.has(status)) return false;
+  if (status === 415 || status === 413) return true;
+  return IMAGE_REJECTION_RE.test(errorText);
+}

@@ -530,7 +530,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
               return { id: a.id, error: err.error || t("upload_failed") };
             }
             const data = await res.json();
-            return { id: a.id, uploadedId: data.attachments?.[0]?.id };
+            return { id: a.id, uploadedId: data.attachments?.[0]?.id, uploadedType: data.attachments?.[0]?.type };
           } catch (e: any) {
             return { id: a.id, error: e?.message || t("upload_failed") };
           }
@@ -547,7 +547,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       );
     }
 
-    const newlyUploaded = results.filter((r): r is { id: string; uploadedId: string } => "uploadedId" in r && !!r.uploadedId);
+    const newlyUploaded = results.filter((r): r is { id: string; uploadedId: string; uploadedType?: string } => "uploadedId" in r && !!r.uploadedId);
     const uploadErrors = results.filter((r) => "error" in r && r.error);
     const alreadyUploaded = attachments.filter((a) => a.uploadedId && !pending.some((p) => p.id === a.id));
     if (!value && newlyUploaded.length === 0 && alreadyUploaded.length === 0) {
@@ -559,7 +559,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
       ...alreadyUploaded.map((a) => ({ id: a.uploadedId!, name: a.file.name, type: a.file.type, size: a.file.size, persisted: true as const })),
       ...newlyUploaded.map((r) => {
         const a = pending.find((x) => x.id === r.id)!;
-        return { id: r.uploadedId, name: a.file.name, type: a.file.type, size: a.file.size, persisted: true as const };
+        return { id: r.uploadedId, name: a.file.name, type: r.uploadedType || a.file.type, size: a.file.size, persisted: true as const };
       }),
     ];
     const allIds = allAttachmentMetas.map((a) => a.id);
@@ -817,7 +817,7 @@ export function Composer({ onSend, onQueue, onStop, disabled }: ComposerProps) {
   const handleMentionClose = React.useCallback(() => setTrigger(null), []);
 
   return (
-    <div className="border-t bg-background/80 backdrop-blur-sm">
+    <div data-composer-bar className="border-t bg-background/80 backdrop-blur-sm">
       <div className={cn("mx-auto px-4 py-2", conversationWidthClass(conversationWidth))}>
         <TodoCollapsedBanner key={activeConversationId ?? "none"} conversationId={activeConversationId} />
         <AnimatePresence>

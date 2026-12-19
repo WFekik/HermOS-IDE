@@ -68,30 +68,79 @@ pub(crate) fn should_allow_main_navigation(
   true
 }
 
+/// Shared flag tracking whether the main window has started navigating from
+/// `splash.html` to the local Next.js backend server.
+pub(crate) struct SplashNavState(pub(crate) Arc<AtomicBool>);
+
+impl SplashNavState {
+  pub(crate) fn new() -> Self {
+    Self(Arc::new(AtomicBool::new(false)))
+  }
+
+  pub(crate) fn flag(&self) -> Arc<AtomicBool> {
+    Arc::clone(&self.0)
+  }
+}
+
+/// Build the guarded JS snippet that replaces `splash.html` in WebView history
+/// at most once, coordinating with `public/tauri-window-controls.js`.
+pub(crate) fn build_splash_redirect_script(target_url: &str) -> Option<String> {
+  let quoted_url = serde_json::to_string(target_url).ok()?;
+  Some(format!(
+    "if(!window.__hermosRedirecting){{window.__hermosRedirecting=true;try{{window.location.replace({quoted_url});}}catch(e){{window.__hermosRedirecting=false;}}}}"
+  ))
+}
+
+/// Wait up to `max_wait` for the splash-to-backend navigation to start/commit.
+/// Prefers `nav_started` (updated directly in `on_navigation`) so we avoid
+/// polling `WKWebView.URL()` mid-navigation on macOS.
+fn wait_for_splash_exit(
+  nav_started: Option<&AtomicBool>,
+  mut is_url_left: impl FnMut() -> bool,
+  max_wait: std::time::Duration,
+  poll_interval: std::time::Duration,
+) -> bool {
+  let deadline = std::time::Instant::now() + max_wait;
+  loop {
+    let left = match nav_started {
+      Some(flag) => flag.load(Ordering::Acquire),
+      None => is_url_left(),
+    };
+    if left {
+      return true;
+    }
+    if std::time::Instant::now() >= deadline {
+      return false;
+    }
+    std::thread::sleep(poll_interval);
+  }
+}
+
 /// Replace `splash.html` in WebView history via `window.location.replace(...)`
-/// so `splash.html` does not linger as a back-navigation target, waiting briefly
-/// for the WebView URL to leave `splash.html`. Returns `false` if the caller
-/// should fall back to `window.navigate(url)`.
+/// so `splash.html` does not linger as a back-navigation target, waiting for
+/// the backend navigation to begin (bounded to 3s for cold-boot SSR).
+/// Skips both `eval` and fallback `navigate` when `splash.html` already
+/// triggered the redirect itself.
 pub(crate) fn replace_splash_location(
   window: &tauri::WebviewWindow,
   target_url: &str,
+  nav_started: Option<&AtomicBool>,
 ) -> bool {
-  let Ok(quoted_url) = serde_json::to_string(target_url) else {
+  if nav_started.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    return true;
+  }
+  let Some(script) = build_splash_redirect_script(target_url) else {
     return false;
   };
-  let script = format!("window.location.replace({quoted_url});");
   if window.eval(&script).is_err() {
     return false;
   }
-  for _ in 0..20 {
-    if let Ok(current) = window.url() {
-      if !is_splash_url(&current) {
-        return true;
-      }
-    }
-    std::thread::sleep(std::time::Duration::from_millis(25));
-  }
-  false
+  wait_for_splash_exit(
+    nav_started,
+    || window.url().is_ok_and(|current| !is_splash_url(&current)),
+    std::time::Duration::from_millis(3000),
+    std::time::Duration::from_millis(25),
+  )
 }
 
 /// Create the single main desktop window (starting on `splash.html` while the
@@ -104,8 +153,8 @@ pub(crate) fn replace_splash_location(
 ///   window controls (`WindowControls` / splash chrome).
 pub(crate) fn create_main_window(
   app_handle: &tauri::AppHandle,
+  has_left_splash: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-  let has_left_splash = Arc::new(AtomicBool::new(false));
   let nav_left_splash = Arc::clone(&has_left_splash);
   let nav_app = app_handle.clone();
   let builder = WebviewWindowBuilder::new(
@@ -119,6 +168,15 @@ pub(crate) fn create_main_window(
   .shadow(true)
   .resizable(true)
   .center()
+  .on_page_load(|_window, payload| {
+    let url = payload.url();
+    log::info!(
+      "Main window page load {:?}: {}{}",
+      payload.event(),
+      url.origin().ascii_serialization(),
+      url.path()
+    );
+  })
   .on_navigation(move |url| {
     // Resolved at navigation time: the sidecar picks its port during boot,
     // so the expected port is only known once boot stored it.
@@ -376,5 +434,56 @@ mod tests {
     let about: tauri::Url = "about:blank".parse().unwrap();
     assert!(!should_allow_main_navigation(&about, false, None));
     assert!(!should_allow_main_navigation(&about, true, None));
+  }
+
+  #[test]
+  fn splash_redirect_script_guards_against_duplicate_replace() {
+    let script = build_splash_redirect_script("http://127.0.0.1:3001/?v=1.5.0")
+      .expect("valid target URL script");
+    assert!(script.contains("window.__hermosRedirecting"));
+    assert!(script.contains("window.location.replace(\"http://127.0.0.1:3001/?v=1.5.0\")"));
+    assert!(script.contains("catch(e)"));
+  }
+
+  #[test]
+  fn wait_for_splash_exit_prefers_nav_flag_without_polling_webview_url() {
+    let nav_flag = AtomicBool::new(true);
+    let mut url_polls = 0;
+    assert!(wait_for_splash_exit(
+      Some(&nav_flag),
+      || {
+        url_polls += 1;
+        false
+      },
+      std::time::Duration::from_millis(50),
+      std::time::Duration::from_millis(5),
+    ));
+    assert_eq!(url_polls, 0);
+
+    let pending = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    assert!(!wait_for_splash_exit(
+      Some(&pending),
+      || {
+        url_polls += 1;
+        true
+      },
+      std::time::Duration::from_millis(20),
+      std::time::Duration::from_millis(5),
+    ));
+    assert_eq!(url_polls, 0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // When no nav_flag is provided, falls back to the URL predicate.
+    assert!(wait_for_splash_exit(
+      None,
+      || {
+        url_polls += 1;
+        url_polls >= 2
+      },
+      std::time::Duration::from_millis(100),
+      std::time::Duration::from_millis(1),
+    ));
+    assert_eq!(url_polls, 2);
   }
 }

@@ -75,6 +75,7 @@ describe("splash window chrome", () => {
       },
       navigator: { platform: "Win32", userAgent: "Windows" },
       setTimeout,
+      clearTimeout,
     });
     vm.runInContext(chromeJs, ctx);
     await new Promise((r) => setTimeout(r, 0));
@@ -83,6 +84,76 @@ describe("splash window chrome", () => {
     replaceSpy.mockClear();
     for (const cb of listeners.pageshow ?? []) cb();
     await new Promise((r) => setTimeout(r, 0));
-    expect(replaceSpy).toHaveBeenCalledWith("http://127.0.0.1:3001/?v=1.1.5");
+    expect(replaceSpy).not.toHaveBeenCalled();
+
+    // A separate splash instance honors the Rust-set redirect guard too.
+    const guardedReplaceSpy = vi.fn();
+    const guardedCtx = vm.createContext({
+      window: {
+        __hermosRedirecting: true,
+        __TAURI_INTERNALS__: { invoke: invokeSpy },
+        location: { replace: guardedReplaceSpy },
+        addEventListener: () => {},
+      },
+      document: {
+        readyState: "complete",
+        getElementById: () => null,
+        addEventListener: () => {},
+      },
+      navigator: { platform: "MacIntel", userAgent: "Macintosh" },
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(chromeJs, guardedCtx);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(guardedReplaceSpy).not.toHaveBeenCalled();
+  });
+
+  it("avoids animated drop-shadow in splash keyframes and shows slow-boot hints only after delay", async () => {
+    const strokePulseBlock = splashHtml.match(/@keyframes\s+stroke-pulse\s*\{[\s\S]*?\n  \}/);
+    expect(strokePulseBlock?.[0]).toBeTruthy();
+    expect(strokePulseBlock?.[0]).not.toContain("drop-shadow");
+    expect(splashHtml).toContain('id="boot-hint"');
+
+    vi.useFakeTimers();
+    try {
+      const vm = await import("node:vm");
+      const statusEl = { textContent: "" };
+      const classes = new Set<string>();
+      const hintEl = {
+        textContent: "",
+        classList: { add: (c: string) => classes.add(c) },
+      };
+      const listeners: Record<string, Array<() => void>> = {};
+      const ctx = vm.createContext({
+        window: {
+          addEventListener: (evt: string, cb: () => void) => {
+            (listeners[evt] ??= []).push(cb);
+          },
+        },
+        document: {
+          readyState: "complete",
+          getElementById: (id: string) =>
+            id === "boot-hint" ? hintEl : id === "st" ? statusEl : null,
+          addEventListener: () => {},
+        },
+        navigator: { platform: "MacIntel", userAgent: "Macintosh" },
+        setTimeout,
+        clearTimeout,
+      });
+      vm.runInContext(chromeJs, ctx);
+
+      expect(classes.has("visible")).toBe(false);
+      vi.advanceTimersByTime(4000);
+      expect(classes.has("visible")).toBe(true);
+      expect(hintEl.textContent).toBe("Starting local workspace...");
+      expect(statusEl.textContent).toBe("Starting local workspace...");
+
+      for (const cb of listeners.pagehide ?? []) cb();
+      vi.advanceTimersByTime(10000);
+      expect(hintEl.textContent).toBe("Starting local workspace...");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

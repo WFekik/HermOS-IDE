@@ -638,7 +638,7 @@ export const ChatView = React.memo(function ChatView() {
         <div
           ref={scrollRef}
           onScroll={onScroll}
-          className="h-full min-h-0 overflow-y-auto [overflow-anchor:auto]"
+          className="h-full min-h-0 overflow-y-auto [overflow-anchor:none]"
         >
           {visibleMessages.length === 0 ? (
             <EmptyState onPick={(p) => setComposerDraft(p)} />

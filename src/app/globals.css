@@ -430,3 +430,18 @@ html[data-native-pane] [role="dialog"][data-state],
 html[data-native-pane] [role="alertdialog"][data-state] {
   animation: none !important;
 }
+
+/*
+ * macOS WKWebView (TitleBarStyle::Overlay): backdrop-filter blur layers can
+ * stall frame presentation in upstream WebKit/wry (#1848). Disable blur on
+ * macOS desktop and keep the persistent top/composer bars opaque.
+ */
+html[data-macos-desktop="true"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-macos-desktop="true"] header[data-tauri-drag-region],
+html[data-macos-desktop="true"] [data-composer-bar] {
+  background-color: var(--background) !important;
+}

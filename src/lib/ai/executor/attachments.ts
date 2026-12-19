@@ -58,6 +58,70 @@ export function getAttachmentBuffer(a: ResolvedAttachment): Buffer | null {
 /** Reasonable limit for inlined preview text extracted from text-like attachments. */
 export const MAX_ATTACHMENT_PREVIEW_CHARS = 50000;
 
+/** Maximum cumulative raw image bytes sent inline per model request. */
+export const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+
+/** Maximum binary Office/PDF attachment size eligible for automatic text extraction. */
+const MAX_DOCUMENT_EXTRACT_BYTES = 25 * 1024 * 1024;
+
+/** Raster image MIME types accepted by standard vision APIs (excludes SVG, BMP, TIFF, ICO, HEIC). */
+export const INLINE_VISION_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
+function normalizeMimeType(raw: string): string {
+  const base = raw.toLowerCase().split(";", 1)[0].trim();
+  return base === "image/jpg" ? "image/jpeg" : base;
+}
+
+export function isInlineVisionImageType(raw: string): boolean {
+  return INLINE_VISION_MIME_TYPES.has(normalizeMimeType(raw));
+}
+
+const TEXT_LIKE_SUBSTRINGS = [
+  "json",
+  "xml",
+  "yaml",
+  "yml",
+  "javascript",
+  "typescript",
+  "toml",
+  "sql",
+  "graphql",
+  "csv",
+  "tsv",
+  "markdown",
+  "x-sh",
+  "shell",
+  "x-python",
+];
+
+const OFFICE_OR_PDF_EXT_RE = /\.(pdf|docx|xlsx|xlsm|pptx|csv|tsv)$/i;
+const OFFICE_OR_PDF_MIME_RE =
+  /application\/pdf|wordprocessingml|spreadsheetml|presentationml|ms-excel|ms-powerpoint|msword/i;
+const TEXT_FALLBACK_EXT_RE =
+  /\.(toml|sql|graphql|gql|md|mdx|txt|log|csv|tsv|env|ini|cfg|conf|sh|bash|zsh|ps1|bat|cmd|py|rb|go|rs|java|kt|c|h|cc|cpp|hpp|cs|php|svg)$/i;
+
+function isTextLikeAttachment(type: string, name: string): boolean {
+  const mime = normalizeMimeType(type);
+  // Office/PDF containers are binary documents, never text-like previews.
+  if (isOfficeOrPdfAttachment(mime, name)) return false;
+  if (mime === "image/svg+xml") return true;
+  if (mime.startsWith("text/")) return true;
+  if (TEXT_LIKE_SUBSTRINGS.some((tok) => mime.includes(tok))) return true;
+  if (mime === "application/octet-stream" && TEXT_FALLBACK_EXT_RE.test(name)) {
+    return true;
+  }
+  return false;
+}
+
+function isOfficeOrPdfAttachment(type: string, name: string): boolean {
+  return OFFICE_OR_PDF_EXT_RE.test(name) || OFFICE_OR_PDF_MIME_RE.test(type);
+}
+
 /**
  * Resolve image attachments from LoadedMessage[] into a map of
  * attachment ID → { mediaType, base64 } so message builders can
@@ -89,7 +153,7 @@ export async function resolveHistoryImages(
           typeof a === "object" &&
           typeof (a as { id?: unknown }).id === "string" &&
           typeof (a as { type?: unknown }).type === "string" &&
-          (a as { type: string }).type.startsWith("image/")
+          isInlineVisionImageType((a as { type: string }).type)
         ) {
           allIds.add((a as { id: string }).id);
         }
@@ -104,18 +168,18 @@ export async function resolveHistoryImages(
     orderBy: { createdAt: "desc" },
   });
 
-  let totalBase64Bytes = 0;
-  const MAX_TOTAL_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB image budget per request
+  let totalImageBytes = 0;
 
   for (const row of rows) {
-    if (!row.type.startsWith("image/")) continue;
+    if (!isInlineVisionImageType(row.type)) continue;
     try {
-      if (row.size > MAX_TOTAL_IMAGE_BYTES) continue;
+      if (row.size > MAX_INLINE_IMAGE_BYTES) continue;
       // Async read — never block the event loop on image I/O.
       const buf = await fsPromises.readFile(row.path);
-      if (totalBase64Bytes + buf.length > MAX_TOTAL_IMAGE_BYTES) break;
-      totalBase64Bytes += buf.length;
-      imageMap.set(row.id, { mediaType: row.type, base64: buf.toString("base64") });
+      if (buf.length > MAX_INLINE_IMAGE_BYTES) continue;
+      if (totalImageBytes + buf.length > MAX_INLINE_IMAGE_BYTES) break;
+      totalImageBytes += buf.length;
+      imageMap.set(row.id, { mediaType: normalizeMimeType(row.type), base64: buf.toString("base64") });
     } catch { /* file not found */ }
   }
   return imageMap;
@@ -124,14 +188,27 @@ export async function resolveHistoryImages(
 export function formatAttachmentPreview(a: ResolvedAttachment, buf: Buffer | null): string {
   if (!buf) return `[Attachment "${a.name}" — ${formatBytes(a.size)} — could not be read]`;
   const type = a.type.toLowerCase();
+  if (isTextLikeAttachment(type, a.name)) {
+    const sliceBytes = MAX_ATTACHMENT_PREVIEW_CHARS * 4;
+    const truncatedByBytes = buf.length > sliceBytes;
+    const decoded = buf.subarray(0, sliceBytes).toString("utf-8");
+    const text = decoded.slice(0, MAX_ATTACHMENT_PREVIEW_CHARS);
+    const isTruncated = truncatedByBytes || decoded.length > MAX_ATTACHMENT_PREVIEW_CHARS;
+    return `[File: "${a.name}" (${formatBytes(a.size)})\n\`\`\`\n${text}\n\`\`\`${isTruncated ? "\n...[truncated]" : ""}]`;
+  }
   if (type.startsWith("image/")) {
+    if (!isInlineVisionImageType(type)) {
+      return `[Image: "${a.name}" (${a.type}, ${formatBytes(a.size)}) — format not supported inline by vision APIs; convert to PNG, JPEG, GIF, or WebP to inspect visually]`;
+    }
+    if (a.size > MAX_INLINE_IMAGE_BYTES || buf.length > MAX_INLINE_IMAGE_BYTES) {
+      return `[Image: "${a.name}" (${a.type}, ${formatBytes(a.size)}) — exceeds the ${formatBytes(MAX_INLINE_IMAGE_BYTES)} inline vision limit and was omitted; share a resized copy to inspect visually]`;
+    }
     return `[Image: "${a.name}" (${a.type}, ${formatBytes(a.size)}) — described inline below if the model supports vision, otherwise omitted]`;
   }
-  if (type.startsWith("text/") || type.includes("json") || type.includes("xml") || type.includes("yaml") || type.includes("javascript") || type.includes("typescript")) {
-    const text = buf.toString("utf-8").slice(0, MAX_ATTACHMENT_PREVIEW_CHARS);
-    return `[File: "${a.name}" (${formatBytes(a.size)})\n\`\`\`\n${text}\n\`\`\`${buf.length > MAX_ATTACHMENT_PREVIEW_CHARS ? "\n...[truncated]" : ""}]`;
+  if (isOfficeOrPdfAttachment(type, a.name)) {
+    return `[Attachment: "${a.name}" (${a.type}, ${formatBytes(a.size)}) — uploaded outside the workspace root, so workspace tools (read_doc/office_inspect) cannot access it directly. Share a copy inside the workspace or paste its text for full inspection.]`;
   }
-  return `[Attachment: "${a.name}" (${a.type}, ${formatBytes(a.size)})]`;
+  return `[Attachment: "${a.name}" (${a.type}, ${formatBytes(a.size)}) — binary attachment uploaded outside the workspace root; preview is unavailable]`;
 }
 
 /** Extract text preview from attachment for non-multimodal model representations. */
@@ -140,7 +217,26 @@ export function extractAttachmentPreview(a: ResolvedAttachment): string {
 }
 
 export async function extractAttachmentPreviewAsync(a: ResolvedAttachment): Promise<string> {
-  return formatAttachmentPreview(a, await getAttachmentBufferAsync(a));
+  const buf = await getAttachmentBufferAsync(a);
+  if (
+    buf &&
+    !isTextLikeAttachment(a.type.toLowerCase(), a.name) &&
+    isOfficeOrPdfAttachment(a.type.toLowerCase(), a.name) &&
+    buf.length <= MAX_DOCUMENT_EXTRACT_BYTES
+  ) {
+    try {
+      const { extractOfficeText } = await import("@/lib/office/ooxml-viewer");
+      const extracted = await extractOfficeText(a.path);
+      if (extracted.type !== "unknown" && extracted.text.trim().length > 0) {
+        const isTruncated = extracted.text.length > MAX_ATTACHMENT_PREVIEW_CHARS;
+        const text = extracted.text.slice(0, MAX_ATTACHMENT_PREVIEW_CHARS);
+        return `[Document: "${a.name}" (${a.type}, ${formatBytes(a.size)})\n\`\`\`\n${text}\n\`\`\`${isTruncated ? "\n...[truncated]" : ""}]`;
+      }
+    } catch {
+      /* fall through to actionable placeholder */
+    }
+  }
+  return formatAttachmentPreview(a, buf);
 }
 
 export function formatBytes(bytes: number): string {
