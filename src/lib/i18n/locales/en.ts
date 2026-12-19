@@ -901,6 +901,7 @@ export const en: Record<string, string> = {
   "provider_desc_together": "Bring your own Together AI key for open-model inference.",
   "provider_desc_zen": "OpenCode Console inference API (pay-as-you-go). Paste a personal API key from opencode.ai/console. The free models are served to the official OpenCode client only.",
   "provider_desc_zen-go": "OpenCode Go subscription inference API. The free models are unlimited on Go; use this entry when the Console key refuses a free model.",
+  "provider_desc_zen-free": "OpenCode Zen free-tier models (keyless). No API key needed; usage draws on OpenCode's shared anonymous quota.",
   "provider_key_remove_failed": "Failed to remove key",
   "provider_key_removed": "Key removed for {name}",
   "provider_key_save_failed": "Failed to save key",

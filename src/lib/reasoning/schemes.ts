@@ -238,6 +238,7 @@ export function resolveSchemeId(providerId: string, caps?: ModelReasoningCapabil
     case "nvidia":
     case "zen":
     case "zen-go":
+    case "zen-free":
     case "github-copilot":
     case "custom":
       return "custom_effort";

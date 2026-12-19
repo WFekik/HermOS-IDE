@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { decrypt, encrypt } from "@/lib/encryption";
-import { PROVIDERS, getProvider, isLocalEndpointUrl, isLocalProvider } from "@/lib/ai/providers";
+import { PROVIDERS, getProvider, isLocalEndpointUrl, isLocalProvider, filtersFreeTierModels } from "@/lib/ai/providers";
 import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, shouldPersistFetchedModels, type ModelRate, type ProviderModelConfig } from "@/lib/provider-models";
 import { lookupContextWindow } from "@/lib/model-context-windows";
 import { lookupModelInRegistry } from "@/lib/models-dev";
@@ -8,7 +8,7 @@ import type { ProviderId } from "@/lib/types";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import { normalizeThinkingLevel, parseModelReasoningCapabilities } from "@/lib/reasoning";
 import type { ModelReasoningCapabilities } from "@/lib/reasoning";
-import { buildProviderHeaders, resolveModelsUrl, resolveProviderModelsUrl, resolveProviderBaseUrl } from "@/lib/ai/provider-payloads";
+import { buildProviderHeaders, resolveModelsUrl, resolveProviderModelsUrl, resolveProviderBaseUrl, isZenFreeModel } from "@/lib/ai/provider-payloads";
 
 export const LOCAL_FETCH_TIMEOUT_MS = 3_500;
 export const REMOTE_FETCH_TIMEOUT_MS = 10_000;
@@ -692,7 +692,10 @@ export async function refreshProviderModels(
     const json = (await resp.json()) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
     const list = json.data || json.models || [];
 
-    const ids = list.map((m) => m?.id).filter((id): id is string => typeof id === "string");
+    const ids = list
+      .filter((m) => !filtersFreeTierModels(provider) || isZenFreeModel(String(m?.id ?? "")))
+      .map((m) => m?.id)
+      .filter((id): id is string => typeof id === "string");
     const deduped = [...new Set(ids)];
 
     const existing = parseModelsColumn(row?.models);

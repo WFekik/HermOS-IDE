@@ -98,6 +98,7 @@ export const BRAND_BY_PROVIDER_ID: Readonly<Record<string, Brand>> = {
   hf: "huggingface",
   zen: "opencode",
   "zen-go": "opencode",
+  "zen-free": "opencode",
   opencode: "opencode",
   allam: "allam",
   orpheus: "orpheus",

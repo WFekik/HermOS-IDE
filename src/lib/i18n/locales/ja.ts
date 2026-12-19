@@ -849,6 +849,7 @@ export const ja: Record<string, string> = {
   "provider_desc_together": "オープンモデル推論用のTogether AIキーを使用します。",
   "provider_desc_zen": "OpenCode Console 推論 API（従量課金）。opencode.ai/console の個人 API キーを貼り付けてください。無料モデルは公式 OpenCode クライアントにのみ提供されます。",
   "provider_desc_zen-go": "OpenCode Go サブスクリプションの推論 API。Go では無料モデルの利用回数が無制限です。Console のキーが無料モデルを拒否する場合にこちらを使ってください。",
+  "provider_desc_zen-free": "OpenCode Zen の無料層モデル（キー不要）。API キーは不要で、利用量は OpenCode の共有匿名クォータから消費されます。",
   "provider_key_remove_failed": "キーの削除に失敗しました",
   "provider_key_removed": "{name} のキーを削除しました",
   "provider_key_save_failed": "キーの保存に失敗しました",

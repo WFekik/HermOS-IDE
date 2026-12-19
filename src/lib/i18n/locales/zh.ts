@@ -849,6 +849,7 @@ export const zh: Record<string, string> = {
   "provider_desc_together": "使用您自己的 Together AI 密钥进行开源模型推理。",
   "provider_desc_zen": "OpenCode Console 推理 API（按用量付费）。请粘贴 opencode.ai/console 中的个人 API 密钥。免费模型仅由官方 OpenCode 客户端提供。",
   "provider_desc_zen-go": "OpenCode Go 订阅推理 API。Go 订阅内免费模型不限量；当 Console 密钥无法调用免费模型时使用此项。",
+  "provider_desc_zen-free": "OpenCode Zen 免费层级模型（无需密钥）。无需 API 密钥；用量消耗 OpenCode 的共享匿名配额。",
   "provider_key_remove_failed": "删除密钥失败",
   "provider_key_removed": "已删除 {name} 的密钥",
   "provider_key_save_failed": "保存密钥失败",

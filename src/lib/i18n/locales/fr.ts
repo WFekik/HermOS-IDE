@@ -849,6 +849,7 @@ export const fr: Record<string, string> = {
   "provider_desc_together": "Utilisez votre clé Together AI pour l'inférence de modèles ouverts.",
   "provider_desc_zen": "API d'inférence OpenCode Console (facturation à l'usage). Collez une clé API personnelle depuis opencode.ai/console. Les modèles gratuits sont réservés au client OpenCode officiel.",
   "provider_desc_zen-go": "API d'inférence de l'abonnement OpenCode Go. Les modèles gratuits sont illimités sur Go ; à utiliser lorsque la clé Console refuse un modèle gratuit.",
+  "provider_desc_zen-free": "Modèles du niveau gratuit OpenCode Zen (sans clé). Aucune clé API nécessaire ; l'utilisation puise dans le quota anonyme partagé d'OpenCode.",
   "provider_key_remove_failed": "Impossible de supprimer la clé",
   "provider_key_removed": "Clé supprimée pour {name}",
   "provider_key_save_failed": "Impossible d'enregistrer la clé",

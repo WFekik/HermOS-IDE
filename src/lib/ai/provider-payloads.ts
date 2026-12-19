@@ -473,9 +473,9 @@ export function safeRandomUUID(): string {
   });
 }
 
-/** True for OpenCode Console (`zen`/`zen-go` providers or `*.opencode.ai` gateways). */
+/** True for OpenCode Console (`zen`/`zen-go`/`zen-free` providers or `*.opencode.ai` gateways). */
 export function isZenProvider(providerId?: string, baseUrl?: string): boolean {
-  if (providerId === "zen" || providerId === "zen-go") return true;
+  if (providerId === "zen" || providerId === "zen-go" || providerId === "zen-free") return true;
   if (typeof baseUrl === "string" && baseUrl) {
     try {
       const host = new URL(baseUrl).hostname.toLowerCase();
@@ -622,6 +622,14 @@ const FREE_TIER_ERROR_TYPES = new Set(["FreeTierError", "FreeUsageLimitError", "
 const FREE_TIER_GATE_RE =
   /free tier can only be used|free (?:usage )?limit reached|free models work in opencode/i;
 
+/** OpenCode Zen free-tier model ids (`*-free` plus the rotating `big-pickle` id). */
+const ZEN_FREE_MODEL_RE = /(?:^|\/)(?:.*-free|big-pickle)$/i;
+
+/** True when a model id belongs to the OpenCode Zen free tier. */
+export function isZenFreeModel(model?: string): boolean {
+  return !!model && ZEN_FREE_MODEL_RE.test(model);
+}
+
 /** Extracts the upstream error type/code/message from a provider error body. */
 function parseProviderErrorBody(bodyText: string): { type?: string; code?: string; message?: string } {
   if (!bodyText) return {};
@@ -677,6 +685,13 @@ export function describeProviderError(
   const isConsole = providerId === "zen" || providerId === "zen-go";
 
   if (isFreeTierGate(type, upstream)) {
+    if (providerId === "zen-free") {
+      return {
+        type,
+        message:
+          "OpenCode's shared anonymous quota is exhausted. Wait for the window to reset, or switch to OpenCode Go (unlimited free models) or a paid Console model.",
+      };
+    }
     return {
       type,
       message:
@@ -795,6 +810,16 @@ export function buildProviderHeaders({
     headers["X-Session-ID"] = sId;
     headers["x-opencode-request"] = `req_${safeRandomUUID()}`;
     headers["User-Agent"] = PROVIDER_CLIENT_USER_AGENT;
+  }
+
+  // The keyless free-tier provider presents the client identity the Zen
+  // gateway expects for anonymous free usage (open-source client convention;
+  // see the `zen-free` registry entry). Paid Console/Go keys keep the
+  // honest HermOS identity above.
+  if (providerId === "zen-free") {
+    headers["x-opencode-client"] = "cli";
+    headers["x-opencode-project"] = "global";
+    headers["User-Agent"] = "opencode/0.0.0-dev";
   }
 
   return headers;

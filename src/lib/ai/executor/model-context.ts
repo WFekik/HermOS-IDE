@@ -52,7 +52,7 @@ export async function getModelReasoningState(
     const caps = mergeReasoningCapability(undefined, persistedCaps, registryEntry);
     // Gateway providers scoped like `custom` (nvidia/zen) must never inherit
     // a stale interleaved echo persisted from a prior registry-scoped refresh.
-    if (provider === "nvidia" || provider === "zen" || provider === "zen-go") {
+    if (provider === "nvidia" || provider === "zen" || provider === "zen-go" || provider === "zen-free") {
       if (caps?.interleavedField) {
         const noEcho = { ...caps };
         delete (noEcho as { interleavedField?: unknown }).interleavedField;

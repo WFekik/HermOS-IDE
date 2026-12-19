@@ -849,6 +849,7 @@ export const ru: Record<string, string> = {
   "provider_desc_together": "Используйте свой ключ Together AI для инференса открытых моделей.",
   "provider_desc_zen": "API инференса OpenCode Console с оплатой по факту. Вставьте личный API-ключ с opencode.ai/console. Бесплатные модели доступны только официальному клиенту OpenCode.",
   "provider_desc_zen-go": "API инференса по подписке OpenCode Go. Бесплатные модели в Go безлимитны; используйте её, когда ключ Console отклоняет бесплатную модель.",
+  "provider_desc_zen-free": "Бесплатные модели уровня OpenCode Zen (без ключа). API-ключ не требуется; использование расходует общий анонимный лимит OpenCode.",
   "provider_key_remove_failed": "Не удалось удалить ключ",
   "provider_key_removed": "Ключ для {name} удалён",
   "provider_key_save_failed": "Не удалось сохранить ключ",

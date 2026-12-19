@@ -15,6 +15,7 @@ export type ProviderId =
   | "gemini"
   | "zen"
   | "zen-go"
+  | "zen-free"
   | "ollama"
   | "lmstudio"
   | "github-copilot"
