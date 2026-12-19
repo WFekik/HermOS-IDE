@@ -34,7 +34,6 @@ import {
   resolveProviderBaseUrl,
   describeProviderError,
   isPermanentProviderFailure,
-  isZenFreeModel,
 } from "./provider-payloads";
 
 describe("Provider Catalog", () => {
@@ -67,7 +66,6 @@ describe("Provider Catalog", () => {
       expect(ids).toContain("together");
       expect(ids).toContain("gemini");
       expect(ids).toContain("github-copilot");
-      expect(ids).toContain("zen-free");
       expect(ids).toContain("custom");
     });
 
@@ -323,59 +321,6 @@ describe("Provider Catalog", () => {
       expect(go?.baseUrl).toBe("https://opencode.ai/inference/go/openai/v1");
       expect(go?.modelsUrl).toBe("https://opencode.ai/inference/go/v1/models");
       expect(go?.requiresKey).toBe(true);
-    });
-
-    it("should expose the keyless free-tier provider on the Zen gateway root", () => {
-      const free = getProvider("zen-free");
-      expect(free).toBeDefined();
-      expect(free?.baseUrl).toBe("https://opencode.ai/zen/v1");
-      expect(free?.modelsUrl).toBe("https://opencode.ai/zen/v1/models");
-      expect(free?.requiresKey).toBe(false);
-      expect(free?.free).toBe(true);
-      expect(isKeylessProvider("zen-free")).toBe(true);
-    });
-
-    it("should present the OpenCode client identity for zen-free and never a Bearer token", () => {
-      const headers = buildProviderHeaders({
-        providerId: "zen-free",
-        apiKey: "",
-        sessionId: "conv_free_1",
-      });
-      expect(headers.Authorization).toBeUndefined();
-      expect(headers["x-opencode-client"]).toBe("cli");
-      expect(headers["x-opencode-project"]).toBe("global");
-      expect(headers["x-opencode-session"]).toBe("ses_conv_free_1");
-      expect(headers["User-Agent"]).toBe("opencode/0.0.0-dev");
-    });
-
-    it("should identify free-tier model ids by suffix and known rotating ids", () => {
-      expect(isZenFreeModel("deepseek-v4.1-flash-free")).toBe(true);
-      expect(isZenFreeModel("mimo-v2.6-flash-free")).toBe(true);
-      expect(isZenFreeModel("big-pickle")).toBe(true);
-      expect(isZenFreeModel("opencode/big-pickle")).toBe(true);
-      expect(isZenFreeModel("gpt-5")).toBe(false);
-      expect(isZenFreeModel("claude-opus-4-5")).toBe(false);
-      expect(isZenFreeModel(undefined)).toBe(false);
-    });
-
-    it("should explain the shared anonymous quota when the zen-free free tier is exhausted", () => {
-      const detail = describeProviderError(
-        429,
-        JSON.stringify({
-          type: "error",
-          error: { type: "FreeUsageLimitError", message: "Free usage limit reached." },
-        }),
-        "zen-free",
-      );
-      expect(detail.type).toBe("FreeUsageLimitError");
-      expect(detail.message).toMatch(/shared anonymous quota/i);
-      // The paid Console entries keep their original remedy.
-      const consoleDetail = describeProviderError(
-        403,
-        JSON.stringify({ error: { type: "FreeTierError", message: "Free tier can only be used from within OpenCode." } }),
-        "zen",
-      );
-      expect(consoleDetail.message).toMatch(/OpenCode client only/i);
     });
 
     it("should list the model catalog from the registry override, not the base URL root", () => {

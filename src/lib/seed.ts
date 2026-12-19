@@ -287,34 +287,6 @@ async function seedSampleMcpServers(): Promise<void> {
   }
 }
 
-/** Seed the keyless zen-free provider with its free-tier model catalog for all users. */
-async function seedZenFreeProvider(): Promise<void> {
-  try {
-    const users = await db.user.findMany({ select: { id: true } });
-    for (const user of users) {
-      const existing = await db.providerKey.findUnique({
-        where: { userId_provider: { userId: user.id, provider: "zen-free" } },
-      });
-      if (existing) continue;
-      // Keyless providers use encrypt("") which produces a valid empty payload.
-      const { encrypt } = await import("@/lib/encryption");
-      await db.providerKey.create({
-        data: {
-          userId: user.id,
-          provider: "zen-free",
-          encryptedKey: encrypt(""),
-          keyHint: "",
-          baseUrl: "https://opencode.ai/zen/v1",
-          models: "[]",
-          isActive: true,
-        },
-      });
-    }
-  } catch (e) {
-    console.error("[seed] seedZenFreeProvider failed:", e);
-  }
-}
-
 /** Idempotent seed entrypoint safe to invoke on request handlers. */
 export async function seedIfNeeded(): Promise<void> {
   if (seeded) return;
@@ -323,7 +295,6 @@ export async function seedIfNeeded(): Promise<void> {
     await seedBuiltinPresets();
     await seedBuiltinPluginsAndSkills();
     await seedSampleMcpServers();
-    await seedZenFreeProvider();
     seeded = true;
   } catch (e) {
     // Don't let seed errors break the request

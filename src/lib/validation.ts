@@ -18,7 +18,6 @@ const PROVIDER_IDS = [
   "gemini",
   "zen",
   "zen-go",
-  "zen-free",
   "ollama",
   "lmstudio",
   "github-copilot",

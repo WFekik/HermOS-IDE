@@ -172,21 +172,6 @@ export const PROVIDERS: Record<ProviderId, ProviderInfoWithFlags> = {
     supportsVision: true,
     models: [], // Models are fetched live from the provider after the user saves their API key
   },
-  "zen-free": {
-    id: "zen-free",
-    name: "OpenCode Free",
-    description:
-      "OpenCode Zen free-tier models (`*-free` and `big-pickle`), served keyless through the OpenCode gateway. No API key — usage draws on OpenCode's shared anonymous quota.",
-    docsUrl: "https://opencode.ai/zen",
-    baseUrl: "https://opencode.ai/zen/v1",
-    modelsUrl: "https://opencode.ai/zen/v1/models",
-    requiresKey: false,
-    free: true,
-    supportsNativeFunctionCalling: true,
-    reasoningScheme: "custom_effort", // Same path as the verified `custom` endpoint — never guess
-    supportsVision: true,
-    models: [], // Free-tier catalog is fetched live from the Zen gateway
-  },
   ollama: {
     id: "ollama",
     name: "Ollama (local)",
@@ -291,15 +276,6 @@ export function isLocalEndpointUrl(baseUrl?: string | null): boolean {
 /** True when a provider is inherently local/keyless or points to a local endpoint URL. */
 export function isLocalProvider(providerId?: string, baseUrl?: string | null): boolean {
   return isKeylessProvider(providerId) || isLocalEndpointUrl(baseUrl);
-}
-
-/**
- * True when the provider's free-tier model ids should be filtered from its
- * catalog. Only the keyless `zen-free` provider serves free-tier models;
- * Console/Go catalogs surface free ids but never allow them upstream.
- */
-export function filtersFreeTierModels(providerId?: string): boolean {
-  return providerId === "zen-free";
 }
 
 export function getProvider(

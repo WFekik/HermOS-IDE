@@ -11,7 +11,7 @@ import {
   MAX_PROVIDER_RESPONSE_BYTES,
 } from "@/app/api/_lib/helpers";
 import { encrypt } from "@/lib/encryption";
-import { PROVIDERS, getProvider, isKeylessProvider, isLocalProvider, filtersFreeTierModels } from "@/lib/ai/providers";
+import { PROVIDERS, getProvider, isKeylessProvider, isLocalProvider } from "@/lib/ai/providers";
 import { ProviderAuthError, resolveProviderAuth, type ResolvedProviderAuth } from "@/lib/ai/provider-auth";
 import { db } from "@/lib/db";
 import { z } from "zod";
@@ -28,7 +28,6 @@ import {
   buildProviderHeaders,
   resolveProviderModelsUrl,
   describeProviderError,
-  isZenFreeModel,
   markResponsesRequired,
 } from "@/lib/ai/provider-payloads";
 
@@ -303,9 +302,7 @@ async function fetchProviderModels(
         models?: Array<any>;
       };
       const list = json.data || json.models || [];
-      const activeList = list.filter(
-        (m) => isDynamicActiveChatModel(m) && (!filtersFreeTierModels(provider) || isZenFreeModel(String(m?.id ?? ""))),
-      );
+      const activeList = list.filter(isDynamicActiveChatModel);
       const ids = activeList
         .map((m) => m?.id)
         .filter((id): id is string => typeof id === "string");

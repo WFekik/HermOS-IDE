@@ -849,7 +849,6 @@ export const es: Record<string, string> = {
   "provider_desc_together": "Trae tu clave de Together AI para inferencia de modelos abiertos.",
   "provider_desc_zen": "API de inferencia de OpenCode Console (pago por uso). Pega una clave de API personal de opencode.ai/console. Los modelos gratuitos los sirve únicamente el cliente oficial de OpenCode.",
   "provider_desc_zen-go": "API de inferencia de la suscripción OpenCode Go. Los modelos gratuitos son ilimitados en Go; úsala cuando la clave de Console rechaza un modelo gratuito.",
-  "provider_desc_zen-free": "Modelos de nivel gratuito de OpenCode Zen (sin clave). No se necesita clave de API; el uso consume la cuota anónima compartida de OpenCode.",
   "provider_key_remove_failed": "No se pudo eliminar la clave",
   "provider_key_removed": "Clave eliminada para {name}",
   "provider_key_save_failed": "No se pudo guardar la clave",

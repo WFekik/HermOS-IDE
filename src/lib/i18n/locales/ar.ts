@@ -849,7 +849,6 @@ export const ar: Record<string, string> = {
   "provider_desc_together": "استخدم مفتاح Together AI الخاص بك لاستدلال النماذج المفتوحة.",
   "provider_desc_zen": "واجهة استدلال OpenCode Console (الدفع حسب الاستخدام). الصق مفتاح API شخصي من opencode.ai/console. النماذج المجانية متاحة لعميل OpenCode الرسمي فقط.",
   "provider_desc_zen-go": "واجهة استدلال اشتراك OpenCode Go. النماذج المجانية غير محدودة ضمن Go؛ استخدمها عندما يرفض مفتاح Console النموذج المجاني.",
-  "provider_desc_zen-free": "نماذج المستوى المجاني من OpenCode Zen (بدون مفتاح). لا حاجة لمفتاح API؛ يستهلك الاستخدام حصة OpenCode المجهولة المشتركة.",
   "provider_key_remove_failed": "تعذر حذف المفتاح",
   "provider_key_removed": "تم حذف مفتاح {name}",
   "provider_key_save_failed": "تعذر حفظ المفتاح",

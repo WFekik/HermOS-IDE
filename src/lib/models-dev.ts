@@ -61,8 +61,7 @@ export function resetRegistryCache(): void {
 
 /** Scopes provider ID for reasoning capabilities; gateways map to "custom" to avoid invalid vendor facts. */
 function registryScopeProvider(providerId?: string): string | undefined {
-  if (providerId === "nvidia" || providerId === "zen" || providerId === "zen-go" || providerId === "zen-free")
-    return "custom";
+  if (providerId === "nvidia" || providerId === "zen" || providerId === "zen-go") return "custom";
   if (providerId === "copilot") return "github-copilot";
   if (providerId?.startsWith("custom:")) return "custom";
   return providerId;

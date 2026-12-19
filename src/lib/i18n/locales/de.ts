@@ -849,7 +849,6 @@ export const de: Record<string, string> = {
   "provider_desc_together": "Bringen Sie Ihren Together AI-Schlüssel für die Inferenz offener Modelle mit.",
   "provider_desc_zen": "OpenCode Console Inference-API (nutzungsabhängig abgerechnet). Fügen Sie Ihren persönlichen API-Schlüssel von opencode.ai/console ein. Die kostenlosen Modelle liefert nur der offizielle OpenCode-Client.",
   "provider_desc_zen-go": "OpenCode-Go-Inference-API (Abonnement). Die kostenlosen Modelle sind im Go-Tarif unbegrenzt; damit lassen sie sich nutzen, wenn der Console-Schlüssel ein kostenloses Modell verweigert.",
-  "provider_desc_zen-free": "OpenCode-Zen-Modelle der kostenlosen Stufe (ohne Schlüssel). Kein API-Schlüssel erforderlich; die Nutzung greift auf das gemeinsame anonyme Kontingent von OpenCode zurück.",
   "provider_key_remove_failed": "Schlüssel konnte nicht entfernt werden",
   "provider_key_removed": "Schlüssel für {name} entfernt",
   "provider_key_save_failed": "Schlüssel konnte nicht gespeichert werden",
