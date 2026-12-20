@@ -1493,11 +1493,12 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
     let already_navigating = nav_flag
       .as_ref()
       .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-    if already_navigating {
+    let used_native_navigate = if already_navigating {
       log::info!("Splash already navigating to {}; skipping duplicate redirect", versioned_url);
+      false
     } else if !window::replace_splash_location(&window, &versioned_url, nav_flag.as_deref()) {
       log::warn!("Splash location.replace did not start navigation to {}; falling back to window.navigate", versioned_url);
-      if let Err(e) = window.navigate(url) {
+      if let Err(e) = window.navigate(url.clone()) {
         kill_managed_child(&app_handle);
         fail_startup(
           &app_handle,
@@ -1505,8 +1506,56 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
         );
       }
       log::info!("Window navigated to {} (fallback)", versioned_url);
+      true
     } else {
       log::info!("Window navigated to {}", versioned_url);
+      false
+    };
+
+    // A navigation the WebView policy accepts can still be refused before
+    // commit without any error event — macOS App Transport Security blocks
+    // plain HTTP to IP literals unless the bundle carries its ATS exception —
+    // leaving the splash up forever. Verify the backend document committed and
+    // retry natively before surfacing the failure.
+    if let Some(commit_flag) = app_handle
+      .try_state::<window::SplashNavState>()
+      .map(|s| s.commit_flag())
+    {
+      let mut committed = window::wait_for_backend_commit(
+        &commit_flag,
+        Duration::from_secs(8),
+        Duration::from_millis(50),
+      );
+      if !committed && !used_native_navigate && app_handle.get_webview_window("main").is_some() {
+        log::warn!(
+          "Splash redirect to {} never committed; retrying with native window.navigate",
+          versioned_url
+        );
+        if let Err(e) = window.navigate(url.clone()) {
+          log::warn!("Native fallback navigation failed: {}", e);
+        } else {
+          committed = window::wait_for_backend_commit(
+            &commit_flag,
+            Duration::from_secs(8),
+            Duration::from_millis(50),
+          );
+        }
+      }
+      if !committed {
+        if app_handle.get_webview_window("main").is_none() {
+          log::info!("Main window closed before the backend document committed; stopping quietly.");
+          kill_managed_child(&app_handle);
+          return;
+        }
+        kill_managed_child(&app_handle);
+        fail_startup(
+          &app_handle,
+          &format!(
+            "Backend is ready on {} but the window never loaded the app (navigation did not commit). On macOS this usually means the app bundle is missing its loopback App Transport Security exception (Info.plist NSAllowsLocalNetworking).",
+            final_server_url
+          ),
+        );
+      }
     }
   } else {
     // User closed the splash during boot — stop quietly. The RunEvent::Exit
@@ -1580,8 +1629,10 @@ pub fn run() {
       log::info!("HermOS IDE starting...");
       let app_handle = app.handle().clone();
 
-      let has_left_splash = app_handle.state::<window::SplashNavState>().flag();
-      window::create_main_window(&app_handle, has_left_splash)?;
+      let nav_state = app_handle.state::<window::SplashNavState>();
+      let has_left_splash = nav_state.flag();
+      let backend_committed = nav_state.commit_flag();
+      window::create_main_window(&app_handle, has_left_splash, backend_committed)?;
 
       // Boot sweep (sibling-vetoed, path-scoped): a crashed/killed prior
       // instance can orphan the Node sidecar and agent-browser daemons,

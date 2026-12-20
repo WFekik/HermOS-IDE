@@ -68,17 +68,50 @@ pub(crate) fn should_allow_main_navigation(
   true
 }
 
-/// Shared flag tracking whether the main window has started navigating from
-/// `splash.html` to the local Next.js backend server.
-pub(crate) struct SplashNavState(pub(crate) Arc<AtomicBool>);
+/// Shared flags tracking the main window's boot progress out of `splash.html`:
+/// `left_splash` flips when the navigation to the backend is policy-approved,
+/// `backend_committed` flips only once the WebView actually commits the
+/// backend document (wry reports page-load events from `didCommitNavigation`).
+pub(crate) struct SplashNavState {
+  left_splash: Arc<AtomicBool>,
+  backend_committed: Arc<AtomicBool>,
+}
 
 impl SplashNavState {
   pub(crate) fn new() -> Self {
-    Self(Arc::new(AtomicBool::new(false)))
+    Self {
+      left_splash: Arc::new(AtomicBool::new(false)),
+      backend_committed: Arc::new(AtomicBool::new(false)),
+    }
   }
 
   pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-    Arc::clone(&self.0)
+    Arc::clone(&self.left_splash)
+  }
+
+  pub(crate) fn commit_flag(&self) -> Arc<AtomicBool> {
+    Arc::clone(&self.backend_committed)
+  }
+}
+
+/// Wait up to `max_wait` for the backend document to commit. A policy-approved
+/// navigation can still be refused before commit with no error surface (e.g.
+/// macOS ATS blocking plain HTTP to a loopback IP literal without the bundle's
+/// ATS exception), which would otherwise leave the splash on screen forever.
+pub(crate) fn wait_for_backend_commit(
+  committed: &AtomicBool,
+  max_wait: std::time::Duration,
+  poll_interval: std::time::Duration,
+) -> bool {
+  let deadline = std::time::Instant::now() + max_wait;
+  loop {
+    if committed.load(Ordering::Acquire) {
+      return true;
+    }
+    if std::time::Instant::now() >= deadline {
+      return false;
+    }
+    std::thread::sleep(poll_interval);
   }
 }
 
@@ -154,8 +187,10 @@ pub(crate) fn replace_splash_location(
 pub(crate) fn create_main_window(
   app_handle: &tauri::AppHandle,
   has_left_splash: Arc<AtomicBool>,
+  backend_committed: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let nav_left_splash = Arc::clone(&has_left_splash);
+  let nav_committed = Arc::clone(&backend_committed);
   let nav_app = app_handle.clone();
   let builder = WebviewWindowBuilder::new(
     app_handle,
@@ -168,8 +203,11 @@ pub(crate) fn create_main_window(
   .shadow(true)
   .resizable(true)
   .center()
-  .on_page_load(|_window, payload| {
+  .on_page_load(move |_window, payload| {
     let url = payload.url();
+    if is_backend_app_url(url, None) {
+      nav_committed.store(true, Ordering::Release);
+    }
     log::info!(
       "Main window page load {:?}: {}{}",
       payload.event(),
@@ -443,6 +481,60 @@ mod tests {
     assert!(script.contains("window.__hermosRedirecting"));
     assert!(script.contains("window.location.replace(\"http://127.0.0.1:3001/?v=1.5.0\")"));
     assert!(script.contains("catch(e)"));
+  }
+
+  #[test]
+  fn wait_for_backend_commit_resolves_on_flag_and_is_bounded_when_missing() {
+    let committed = AtomicBool::new(true);
+    let started = std::time::Instant::now();
+    assert!(wait_for_backend_commit(
+      &committed,
+      std::time::Duration::from_secs(5),
+      std::time::Duration::from_millis(5),
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    let missing = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    assert!(!wait_for_backend_commit(
+      &missing,
+      std::time::Duration::from_millis(30),
+      std::time::Duration::from_millis(5),
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+  }
+
+  #[test]
+  fn splash_nav_state_tracks_left_splash_and_backend_commit_separately() {
+    let state = SplashNavState::new();
+    let left = state.flag();
+    let committed = state.commit_flag();
+    assert!(!left.load(Ordering::Acquire));
+    assert!(!committed.load(Ordering::Acquire));
+
+    // Policy approval alone must not count as a committed backend document.
+    left.store(true, Ordering::Release);
+    assert!(left.load(Ordering::Acquire));
+    assert!(!committed.load(Ordering::Acquire));
+
+    committed.store(true, Ordering::Release);
+    assert!(state.commit_flag().load(Ordering::Acquire));
+  }
+
+  #[test]
+  fn macos_info_plist_allows_loopback_http_for_wkwebview() {
+    // WKWebView enforces ATS, which since macOS 14 blocks plain HTTP to IP
+    // literals (including 127.0.0.1). The Tauri CLI auto-merges
+    // src-tauri/Info.plist into the bundled app on macOS, so it must carry
+    // the loopback-only exception.
+    let plist = include_str!("../Info.plist");
+    assert!(plist.contains("<key>NSAppTransportSecurity</key>"));
+    assert!(plist.contains("<key>NSAllowsLocalNetworking</key>"));
+    assert!(plist.contains("<key>NSExceptionDomains</key>"));
+    assert!(plist.contains("<key>127.0.0.1</key>"));
+    assert!(plist.contains("<key>NSExceptionAllowsInsecureHTTPLoads</key>"));
+    // Never weaken ATS for external hosts.
+    assert!(!plist.contains("NSAllowsArbitraryLoads"));
   }
 
   #[test]

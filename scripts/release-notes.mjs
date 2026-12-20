@@ -5,6 +5,19 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.6.1" || tag === "1.6.1") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **macOS Splash Hang Fix**: The macOS app bundle now declares loopback-only App Transport Security exceptions (\`NSAllowsLocalNetworking\` plus \`127.0.0.1\` / \`localhost\` exception domains), allowing WKWebView to load the local Next.js backend over HTTP instead of stalling on the splash screen.
+- **Startup Commit Watchdog**: The desktop shell now verifies that the backend document actually commits after the splash redirect, retries native navigation once if it does not, and shows a clear startup error instead of leaving the splash on screen forever.
+- **NVIDIA NIM Image Fallback**: In-stream error frames that report HTTP status only via numeric \`code\` (such as NIM's HTTP 200 \`invalid_request_error\` code 400) now preserve the status, so vision-capable provider endpoints can drop image payloads and retry text-only instead of failing without an answer.
+
+#### Downloads & Verification
+macOS installers and signatures are signed with the HermOS Tauri release key. Auto-update integrity is covered by minisign signatures.`;
+  }
   if (tag === "v1.6.0" || tag === "1.6.0") {
     return `### HermOS IDE ${tag}
 
