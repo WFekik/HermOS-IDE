@@ -95,6 +95,7 @@ jobs:
 
   - job: windows
     dependsOn: test
+    condition: false()
     pool:
       vmImage: "windows-latest"
     steps:
@@ -240,6 +241,7 @@ jobs:
 
   - job: linux
     dependsOn: test
+    condition: false()
     pool:
       vmImage: "ubuntu-22.04"
     steps:
