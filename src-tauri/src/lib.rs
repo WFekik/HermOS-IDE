@@ -1160,6 +1160,37 @@ pub(crate) fn backend_expected_port(app: &tauri::AppHandle) -> Option<u16> {
   tauri::Url::parse(&url_str).ok()?.port()
 }
 
+/// Build the ordered backend document URLs the main WebView navigates to.
+///
+/// macOS WKWebView/CFNetwork can route plain-HTTP requests to `127.0.0.1`
+/// through the system proxy when one is active, and ATS exception domains do
+/// not match IP literals; bare `localhost` is exempt from the system proxy and
+/// is a valid ATS exception domain. The Node server stays bound to
+/// `127.0.0.1`; WebKit resolves `localhost` to loopback and connects over
+/// IPv4. Other platforms keep the IP literal first and use `localhost` as the
+/// fallback host.
+pub(crate) fn backend_webview_urls(port: u16, version: &str, target_os: &str) -> [String; 2] {
+  let (primary_host, fallback_host) = if target_os == "macos" {
+    ("localhost", "127.0.0.1")
+  } else {
+    ("127.0.0.1", "localhost")
+  };
+  let primary_base = format!("http://{}:{}", primary_host, port);
+  let fallback_base = format!("http://{}:{}", fallback_host, port);
+  [
+    format!(
+      "{}/?v={}",
+      primary_base.trim_end_matches('/'),
+      version
+    ),
+    format!(
+      "{}/?v={}",
+      fallback_base.trim_end_matches('/'),
+      version
+    ),
+  ]
+}
+
 /// Tauri command: returns the ready backend URL once the sidecar is booted, so
 /// `splash.html` can immediately redirect via `window.location.replace(...)`
 /// if ever reached on initial load race or history back-navigation.
@@ -1468,20 +1499,27 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
   if let Some(window) = app_handle.get_webview_window("main") {
     // Version-tag the document URL (?v=X.Y.Z) so WebView2 / Chromium never
     // serves a stale cached HTML shell from a prior version across app updates.
-    let versioned_url = format!(
-      "{}/?v={}",
-      final_server_url.trim_end_matches('/'),
-      env!("CARGO_PKG_VERSION")
+    let [primary_url, fallback_url] = backend_webview_urls(
+      active_port,
+      env!("CARGO_PKG_VERSION"),
+      std::env::consts::OS,
     );
-    let url: tauri::Url = match versioned_url.parse() {
+    let primary: tauri::Url = match primary_url.parse() {
       Ok(u) => u,
       Err(e) => {
         kill_managed_child(&app_handle);
         fail_startup(&app_handle, &format!("Backend URL is invalid ({}); cannot display the app.", e));
       }
     };
+    let fallback: tauri::Url = match fallback_url.parse() {
+      Ok(u) => u,
+      Err(e) => {
+        kill_managed_child(&app_handle);
+        fail_startup(&app_handle, &format!("Backend fallback URL is invalid ({}); cannot display the app.", e));
+      }
+    };
     if let Some(state) = app_handle.try_state::<SplashBackendUrl>() {
-      *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(versioned_url.clone());
+      *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(primary_url.clone());
     }
     // Prefer replacing splash.html in WebView history so Back/Mouse4/Alt+Left
     // cannot return to splash.html; skip eval/navigate when splash already
@@ -1490,55 +1528,66 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
     let nav_flag = app_handle
       .try_state::<window::SplashNavState>()
       .map(|s| s.flag());
+    let commit_flag = app_handle
+      .try_state::<window::SplashNavState>()
+      .map(|s| s.commit_flag());
     let already_navigating = nav_flag
       .as_ref()
       .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     let used_native_navigate = if already_navigating {
-      log::info!("Splash already navigating to {}; skipping duplicate redirect", versioned_url);
+      log::info!("Splash already navigating to {}; skipping duplicate redirect", primary_url);
       false
-    } else if !window::replace_splash_location(&window, &versioned_url, nav_flag.as_deref()) {
-      log::warn!("Splash location.replace did not start navigation to {}; falling back to window.navigate", versioned_url);
-      if let Err(e) = window.navigate(url.clone()) {
+    } else if !window::replace_splash_location(&window, &primary_url, nav_flag.as_deref()) {
+      log::warn!("Splash location.replace did not start navigation to {}; falling back to window.navigate", primary_url);
+      if let Err(e) = window.navigate(primary.clone()) {
         kill_managed_child(&app_handle);
         fail_startup(
           &app_handle,
           &format!("Backend is ready but the window could not navigate: {}", e),
         );
       }
-      log::info!("Window navigated to {} (fallback)", versioned_url);
+      log::info!("Window navigated to {} (fallback)", primary_url);
       true
     } else {
-      log::info!("Window navigated to {}", versioned_url);
+      log::info!("Window navigated to {}", primary_url);
       false
     };
 
     // A navigation the WebView policy accepts can still be refused before
-    // commit without any error event — macOS App Transport Security blocks
-    // plain HTTP to IP literals unless the bundle carries its ATS exception —
-    // leaving the splash up forever. Verify the backend document committed and
-    // retry natively before surfacing the failure.
-    if let Some(commit_flag) = app_handle
-      .try_state::<window::SplashNavState>()
-      .map(|s| s.commit_flag())
-    {
-      let mut committed = window::wait_for_backend_commit(
-        &commit_flag,
-        Duration::from_secs(8),
-        Duration::from_millis(50),
-      );
+    // commit with no error event (e.g. macOS system proxy intercepting
+    // loopback HTTP, or ATS refusing the host), leaving the splash up forever.
+    // Verify the backend document committed, retry natively, then try the
+    // alternate loopback host before surfacing the failure.
+    if let Some(commit_flag) = commit_flag {
+      let wait_for_commit = || {
+        window::wait_for_backend_commit(
+          &commit_flag,
+          Duration::from_secs(8),
+          Duration::from_millis(50),
+        )
+      };
+      let mut committed = wait_for_commit();
       if !committed && !used_native_navigate && app_handle.get_webview_window("main").is_some() {
         log::warn!(
           "Splash redirect to {} never committed; retrying with native window.navigate",
-          versioned_url
+          primary_url
         );
-        if let Err(e) = window.navigate(url.clone()) {
+        if let Err(e) = window.navigate(primary.clone()) {
           log::warn!("Native fallback navigation failed: {}", e);
         } else {
-          committed = window::wait_for_backend_commit(
-            &commit_flag,
-            Duration::from_secs(8),
-            Duration::from_millis(50),
-          );
+          committed = wait_for_commit();
+        }
+      }
+      if !committed && app_handle.get_webview_window("main").is_some() {
+        log::warn!(
+          "Navigation to {} never committed; retrying with alternate loopback host {}",
+          primary_url,
+          fallback_url
+        );
+        if let Err(e) = window.navigate(fallback) {
+          log::warn!("Alternate-host navigation failed: {}", e);
+        } else {
+          committed = wait_for_commit();
         }
       }
       if !committed {
@@ -1551,8 +1600,8 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
         fail_startup(
           &app_handle,
           &format!(
-            "Backend is ready on {} but the window never loaded the app (navigation did not commit). On macOS this usually means the app bundle is missing its loopback App Transport Security exception (Info.plist NSAllowsLocalNetworking).",
-            final_server_url
+            "Backend is ready on {} but the window never loaded the app (navigation to {} and {} did not commit). If a system proxy, VPN, or firewall is active, add localhost and 127.0.0.1 to its bypass/allow list and restart HermOS IDE.",
+            final_server_url, primary_url, fallback_url
           ),
         );
       }
@@ -1679,6 +1728,25 @@ pub fn run() {
 #[cfg(test)]
 mod startup_path_tests {
   use super::*;
+
+  #[test]
+  fn backend_webview_urls_prefer_localhost_on_macos_and_fallback_host() {
+    let mac = backend_webview_urls(3001, "1.6.2", "macos");
+    assert_eq!(mac[0], "http://localhost:3001/?v=1.6.2");
+    assert_eq!(mac[1], "http://127.0.0.1:3001/?v=1.6.2");
+
+    for target_os in ["windows", "linux"] {
+      let other = backend_webview_urls(3001, "1.6.2", target_os);
+      assert_eq!(other[0], "http://127.0.0.1:3001/?v=1.6.2");
+      assert_eq!(other[1], "http://localhost:3001/?v=1.6.2");
+    }
+
+    for raw in mac {
+      let url: tauri::Url = raw.parse().expect("valid backend url");
+      assert!(window::is_backend_app_url(&url, Some(3001)));
+      assert!(!window::is_backend_app_url(&url, Some(3002)));
+    }
+  }
 
   #[test]
   #[cfg(target_os = "windows")]

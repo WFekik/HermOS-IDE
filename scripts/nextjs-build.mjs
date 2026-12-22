@@ -20,6 +20,10 @@ import {
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { materializeHashedExternals } from "./standalone-externals.mjs";
+import {
+  isPrismaQueryEngineFile,
+  syncPrismaEnginesIntoClient,
+} from "./lib/prisma-engines.mjs";
 
 process.env.NODE_ENV = "production";
 
@@ -217,8 +221,7 @@ function bundlePrismaClientIntoStandalone() {
     console.warn("[nextjs-build] @prisma/engines missing — skipping engine copy");
   } else {
     for (const name of readdirSync(enginesFrom)) {
-      if (/\.tmp\d*$/.test(name)) continue;
-      if (/^(?:lib)?query_engine-/.test(name) || name === "package.json" || name === "LICENSE") {
+      if (isPrismaQueryEngineFile(name) || name === "package.json" || name === "LICENSE") {
         cpSync(join(enginesFrom, name), join(enginesTo, name));
       }
     }
@@ -234,6 +237,12 @@ function bundlePrismaClientIntoStandalone() {
         rmSync(join(generatedTo, entry), { force: true });
       }
     }
+  }
+  const extraEngines = syncPrismaEnginesIntoClient(enginesFrom, generatedTo);
+  if (extraEngines.length > 0) {
+    console.log(
+      `[nextjs-build] copied extra Prisma query engine(s) into .prisma/client: ${extraEngines.join(", ")}`,
+    );
   }
   // The traced `node_modules/.bin` only contains a POSIX `prisma` shim that
   // is useless (and broken, carrying the build-machine path) on Windows.

@@ -57,7 +57,7 @@ describe("splash window chrome", () => {
     const vm = await import("node:vm");
     const replaceSpy = vi.fn();
     const invokeSpy = vi.fn(async (cmd: string) =>
-      cmd === "get_backend_url" ? "http://127.0.0.1:3001/?v=1.1.5" : false,
+      cmd === "get_backend_url" ? "http://localhost:3001/?v=1.6.2" : false,
     );
     const listeners: Record<string, Array<() => void>> = {};
     const ctx = vm.createContext({
@@ -79,7 +79,7 @@ describe("splash window chrome", () => {
     });
     vm.runInContext(chromeJs, ctx);
     await new Promise((r) => setTimeout(r, 0));
-    expect(replaceSpy).toHaveBeenCalledWith("http://127.0.0.1:3001/?v=1.1.5");
+    expect(replaceSpy).toHaveBeenCalledWith("http://localhost:3001/?v=1.6.2");
 
     replaceSpy.mockClear();
     for (const cb of listeners.pageshow ?? []) cb();

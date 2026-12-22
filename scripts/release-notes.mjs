@@ -5,6 +5,18 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.6.2" || tag === "1.6.2") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **macOS Splash Hang Fix**: macOS now loads the local backend through \`http://localhost:<port>\` first — a host WKWebView/CFNetwork exempts from the system proxy and a valid ATS exception domain — and automatically falls back to \`http://127.0.0.1:<port>\` if needed. The startup watchdog also surfaces clear proxy/VPN/firewall bypass guidance if neither loopback host commits.
+- **macOS Universal Prisma Engines**: Universal macOS builds now ensure both x86_64 and arm64 Prisma query engines are downloaded and copied into the generated \`.prisma/client\` directory where Prisma Client actually resolves them at runtime, so Apple Silicon installs keep working database-backed flows.
+
+#### Downloads & Verification
+macOS installers and signatures are signed with the HermOS Tauri release key. Auto-update integrity is covered by minisign signatures.`;
+  }
   if (tag === "v1.6.1" || tag === "1.6.1") {
     return `### HermOS IDE ${tag}
 
@@ -13,7 +25,6 @@ Local-first desktop IDE with autonomous subagent execution, native OOXML editing
 #### Highlights
 - **macOS Splash Hang Fix**: The macOS app bundle now declares loopback-only App Transport Security exceptions (\`NSAllowsLocalNetworking\` plus \`127.0.0.1\` / \`localhost\` exception domains), allowing WKWebView to load the local Next.js backend over HTTP instead of stalling on the splash screen.
 - **Startup Commit Watchdog**: The desktop shell now verifies that the backend document actually commits after the splash redirect, retries native navigation once if it does not, and shows a clear startup error instead of leaving the splash on screen forever.
-- **NVIDIA NIM Image Fallback**: In-stream error frames that report HTTP status only via numeric \`code\` (such as NIM's HTTP 200 \`invalid_request_error\` code 400) now preserve the status, so vision-capable provider endpoints can drop image payloads and retry text-only instead of failing without an answer.
 
 #### Downloads & Verification
 macOS installers and signatures are signed with the HermOS Tauri release key. Auto-update integrity is covered by minisign signatures.`;

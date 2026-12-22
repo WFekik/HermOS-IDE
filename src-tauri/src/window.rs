@@ -96,8 +96,8 @@ impl SplashNavState {
 
 /// Wait up to `max_wait` for the backend document to commit. A policy-approved
 /// navigation can still be refused before commit with no error surface (e.g.
-/// macOS ATS blocking plain HTTP to a loopback IP literal without the bundle's
-/// ATS exception), which would otherwise leave the splash on screen forever.
+/// macOS system proxy routing or ATS blocking plain HTTP to the loopback
+/// host), which would otherwise leave the splash on screen forever.
 pub(crate) fn wait_for_backend_commit(
   committed: &AtomicBool,
   max_wait: std::time::Duration,
@@ -438,13 +438,17 @@ mod tests {
     let win_splash: tauri::Url = "http://tauri.localhost/splash.html".parse().unwrap();
     let mac_splash: tauri::Url = "tauri://localhost/splash.html".parse().unwrap();
     let backend: tauri::Url = "http://127.0.0.1:3001/?v=1.1.5".parse().unwrap();
+    let localhost_backend: tauri::Url = "http://localhost:3001/?v=1.6.2".parse().unwrap();
 
     assert!(is_splash_url(&win_splash));
     assert!(is_splash_url(&mac_splash));
     assert!(!is_splash_url(&backend));
+    assert!(!is_splash_url(&localhost_backend));
     assert!(is_backend_app_url(&backend, Some(3001)));
     assert!(!is_backend_app_url(&backend, Some(3002)));
     assert!(is_backend_app_url(&backend, None));
+    assert!(is_backend_app_url(&localhost_backend, Some(3001)));
+    assert!(!is_backend_app_url(&localhost_backend, Some(3002)));
     assert!(!is_backend_app_url(&win_splash, None));
     assert!(!is_backend_app_url(&mac_splash, None));
 
@@ -457,6 +461,7 @@ mod tests {
     assert!(!should_allow_main_navigation(&win_splash, true, Some(3001)));
     assert!(!should_allow_main_navigation(&mac_splash, true, Some(3001)));
     assert!(should_allow_main_navigation(&backend, true, Some(3001)));
+    assert!(should_allow_main_navigation(&localhost_backend, true, Some(3001)));
 
     // A different loopback port after the backend is reached would inherit
     // the window's IPC capability grant — block it.

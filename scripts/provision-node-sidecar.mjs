@@ -229,7 +229,7 @@ function provisionUniversalMacSidecar() {
         writeVersionMarker("node-universal-apple-darwin", universalPath);
         console.log(`[sidecar] Successfully provisioned universal binary`);
       } catch (e) {
-        console.warn(`[sidecar] Failed to create universal binary: ${e.message}`);
+        throw new Error(`[sidecar] Failed to create universal binary: ${e.message}`);
       }
     }
   } finally {
