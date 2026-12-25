@@ -10,6 +10,7 @@ const EMU_PER_PIXEL = 9525;
 export interface PreparedDocxDocument {
   document: Awaited<ReturnType<typeof parseDocx>>;
   restoreOnSave: ((saved: ArrayBuffer) => Promise<ArrayBuffer>) | null;
+  rerenderChartSrc: ((docPrId: string, widthPx: number, heightPx: number) => string | null) | null;
   chartCount: number;
 }
 
@@ -17,9 +18,11 @@ interface ChartDrawingEntry {
   docPrId: string;
   markerSrc: string;
   markerSvg: string;
+  markerSvgs: Set<string>;
   originalDrawingXml: string;
   widthPx: number;
   heightPx: number;
+  fontFamily?: string;
   model: OfficeChartModel;
 }
 
@@ -73,6 +76,58 @@ function extractExtentPx(xml: string): { width: number; height: number } | null 
     width: Math.max(60, Math.round(cx / EMU_PER_PIXEL)),
     height: Math.max(60, Math.round(cy / EMU_PER_PIXEL)),
   };
+}
+
+export interface EmbeddedChartSrcInfo {
+  docPrId: string;
+  width: number;
+  height: number;
+}
+
+export function extractChartInfoFromSrc(src: string): EmbeddedChartSrcInfo | null {
+  if (!src.startsWith("data:image/svg+xml;base64,")) return null;
+  try {
+    const decoded = atob(src.slice("data:image/svg+xml;base64,".length));
+    const match = decoded.match(/<!--hermos-chart:([A-Za-z0-9_-]+)-->/);
+    if (!match) return null;
+    const vb = decoded.match(/\bviewBox="0\s+0\s+([\d.]+)\s+([\d.]+)"/);
+    return {
+      docPrId: match[1],
+      width: vb ? Math.round(Number(vb[1])) : 0,
+      height: vb ? Math.round(Number(vb[2])) : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Copies updated `<wp:extent cx="..." cy="..."/>` dimensions from Eigenpal's saved
+ * drawing XML into the restored native Word chart drawing XML so chart resizes persist.
+ */
+export function applySavedExtentToDrawingXml(
+  originalDrawingXml: string,
+  savedDrawingXml: string,
+): string {
+  const savedExtent = savedDrawingXml.match(/<(?:[A-Za-z_][\w.-]*:)?extent\b[^>]*>/);
+  if (!savedExtent) return originalDrawingXml;
+  const cx = savedExtent[0].match(/\bcx="(\d+)"/)?.[1];
+  const cy = savedExtent[0].match(/\bcy="(\d+)"/)?.[1];
+  if (!cx || !cy || Number(cx) <= 0 || Number(cy) <= 0) return originalDrawingXml;
+
+  const patchSizeAttrs = (tag: string): string =>
+    tag.replace(/\bcx="\d+"/, `cx="${cx}"`).replace(/\bcy="\d+"/, `cy="${cy}"`);
+
+  let next = originalDrawingXml.replace(
+    /<(?:[A-Za-z_][\w.-]*:)?extent\b[^>]*>/,
+    patchSizeAttrs,
+  );
+  // Also sync graphic/shape transform `<a:ext cx cy>` inside `<a:xfrm>` when present.
+  next = next.replace(
+    /(<(?:[A-Za-z_][\w.-]*:)?xfrm\b[^>]*>[\s\S]*?)(<(?:[A-Za-z_][\w.-]*:)?ext\b[^>]*\bcx="\d+"[^>]*\bcy="\d+"[^>]*>)/,
+    (_, prefix: string, extTag: string) => `${prefix}${patchSizeAttrs(extTag)}`,
+  );
+  return next;
 }
 
 function extractChartRelId(xml: string): string | null {
@@ -364,9 +419,11 @@ async function buildChartEntries(
       docPrId,
       markerSrc,
       markerSvg,
+      markerSvgs: new Set([markerSvg]),
       originalDrawingXml: span.xml,
       widthPx: extent.width,
       heightPx: extent.height,
+      fontFamily: themeFontFamily,
       model,
     });
   }
@@ -412,7 +469,11 @@ async function restoreChartDrawingsOnSave(
     for (const m of span.xml.matchAll(/\br:embed="([^"]+)"/g)) {
       artificialEmbeds.add(m[1]);
     }
-    replacements.push({ start: span.start, end: span.end, xml: entry.originalDrawingXml });
+    replacements.push({
+      start: span.start,
+      end: span.end,
+      xml: applySavedExtentToDrawingXml(entry.originalDrawingXml, span.xml),
+    });
   }
 
   let restoredXml = "";
@@ -428,7 +489,10 @@ async function restoreChartDrawingsOnSave(
     zip.file("word/document.xml", docXml);
   }
 
-  const markerSvgs = new Set([...entries.values()].map((entry) => entry.markerSvg));
+  const markerSvgs = new Set<string>();
+  for (const entry of entries.values()) {
+    for (const svg of entry.markerSvgs) markerSvgs.add(svg);
+  }
   const removedTargets = new Set<string>();
   if (relsXml) {
     let relsChanged = false;
@@ -512,37 +576,47 @@ async function restoreChartDrawingsOnSave(
 export async function prepareDocxDocument(buffer: ArrayBuffer): Promise<PreparedDocxDocument> {
   const document = await parseDocx(buffer, { preloadFonts: false });
   if (!hasCandidateChartDrawings(document)) {
-    return { document, restoreOnSave: null, chartCount: 0 };
+    return { document, restoreOnSave: null, rerenderChartSrc: null, chartCount: 0 };
   }
 
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(buffer);
   } catch {
-    return { document, restoreOnSave: null, chartCount: 0 };
+    return { document, restoreOnSave: null, rerenderChartSrc: null, chartCount: 0 };
   }
   const documentXml = await readZipText(zip, "word/document.xml");
   const relsXml = (await readZipText(zip, "word/_rels/document.xml.rels")) ?? "";
   if (!documentXml) {
-    return { document, restoreOnSave: null, chartCount: 0 };
+    return { document, restoreOnSave: null, rerenderChartSrc: null, chartCount: 0 };
   }
 
   let entries: Map<string, ChartDrawingEntry>;
   try {
     entries = await buildChartEntries(zip, documentXml, relsXml);
   } catch {
-    return { document, restoreOnSave: null, chartCount: 0 };
+    return { document, restoreOnSave: null, rerenderChartSrc: null, chartCount: 0 };
   }
   const patched = patchDrawingNodes(document, entries);
   if (patched === 0 || entries.size === 0) {
-    return { document, restoreOnSave: null, chartCount: 0 };
+    return { document, restoreOnSave: null, rerenderChartSrc: null, chartCount: 0 };
   }
 
   const originalNamespaces = extractRootNamespaces(documentXml);
+  const rerenderChartSrc = (docPrId: string, widthPx: number, heightPx: number): string | null => {
+    const entry = entries.get(docPrId);
+    if (!entry) return null;
+    const w = Math.max(60, Math.min(2000, Math.round(widthPx)));
+    const h = Math.max(60, Math.min(2000, Math.round(heightPx)));
+    const { markerSvg, markerSrc } = buildChartMarker(docPrId, w, h, entry.model, entry.fontFamily);
+    if (entry.markerSvgs.size < 24) entry.markerSvgs.add(markerSvg);
+    return markerSrc;
+  };
   return {
     document,
     restoreOnSave: (saved: ArrayBuffer) =>
       restoreChartDrawingsOnSave(saved, entries, originalNamespaces).catch(() => saved),
+    rerenderChartSrc,
     chartCount: patched,
   };
 }

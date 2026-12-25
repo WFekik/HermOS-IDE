@@ -181,4 +181,36 @@ describe("DocxNativeEditor", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(img.dataset.hermosChartSelected).toBeUndefined();
   });
+
+  it("lets native Eigenpal resizable chart images receive mousedown for 8-handle resizing", async () => {
+    const ab = new TextEncoder().encode("PK\x03\x04dummy-docx").buffer;
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => ab,
+    } as unknown as Response);
+
+    const { container } = render(
+      <DocxNativeEditor docPath="chart-native.docx" onSaved={vi.fn()} />,
+    );
+
+    const img = await waitFor(() => {
+      const el = container.querySelector("img");
+      if (!el) throw new Error("image not mounted");
+      return el;
+    });
+
+    img.className = "layout-run layout-run-image";
+    img.dataset.pmStart = "14";
+    const chartSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200"><!--hermos-chart:7--></svg>`;
+    img.setAttribute("src", `data:image/svg+xml;base64,${btoa(chartSvg)}`);
+
+    const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    img.dispatchEvent(mousedown);
+
+    expect(mousedown.defaultPrevented).toBe(false);
+    expect(img.dataset.hermosChart).toBe("true");
+    expect(img.dataset.hermosChartSelected).toBeUndefined();
+  });
 });
