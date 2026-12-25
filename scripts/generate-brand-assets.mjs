@@ -7,9 +7,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const websiteDir = path.join(__dirname, '..', 'hermos-website');
 
-const BG_COLOR = '#050A05';
-const BRAND_PRIMARY = '#0FD765';
-const BRAND_LIGHT = '#38EF7D';
+const BG_COLOR = '#000000';
+const BRAND_PRIMARY = '#33E3F0';
+const BRAND_LIGHT = '#34B3BC';
 
 export function getLogoSvg({ size = 512, solidBg = false } = {}) {
   const bg = solidBg

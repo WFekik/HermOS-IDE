@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp, Pencil, Clock, X } from "lucide-react";
+import { Undo2, GitBranch, Copy, Check, Loader2, Layers, ChevronDown, ChevronUp, Pencil, Clock, X, ArrowDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageRenderer, cleanUserMessageContent, MarkdownContent } from "@/components/ide/message-renderer";
 import { isCompactionMarker, extractCompactionSummary } from "@/lib/ai/context";
@@ -123,6 +123,7 @@ export const ChatView = React.memo(function ChatView() {
   }, [visibleMessages]);
 
   const [railScrollable, setRailScrollable] = React.useState(false);
+  const [showJumpBottom, setShowJumpBottom] = React.useState(false);
   const measureRailScrollable = React.useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -131,6 +132,11 @@ export const ChatView = React.memo(function ChatView() {
     }
     setRailScrollable((prev) => {
       const next = el.scrollHeight > el.clientHeight + 80;
+      return prev === next ? prev : next;
+    });
+    setShowJumpBottom((prev) => {
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const next = distFromBottom > 180;
       return prev === next ? prev : next;
     });
   }, []);
@@ -259,10 +265,15 @@ export const ChatView = React.memo(function ChatView() {
   const onScroll = React.useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom < 80;
     stickRef.current = nearBottom;
     setRailScrollable((prev) => {
       const next = el.scrollHeight > el.clientHeight + 80;
+      return prev === next ? prev : next;
+    });
+    setShowJumpBottom((prev) => {
+      const next = distFromBottom > 180;
       return prev === next ? prev : next;
     });
     const now = Date.now();
@@ -635,6 +646,7 @@ export const ChatView = React.memo(function ChatView() {
   return (
     <div className="flex h-full flex-col bg-background">
       <div className="relative min-h-0 flex-1">
+        <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 z-10 h-4 bg-gradient-to-b from-background/80 to-transparent" />
         <div
           ref={scrollRef}
           onScroll={onScroll}
@@ -659,7 +671,7 @@ export const ChatView = React.memo(function ChatView() {
                     className="absolute top-0 start-0 w-full"
                     style={{ transform: `translateY(${virtualRow.start}px)` }}
                   >
-                    <div className={cn("mx-auto px-4 py-1.5", conversationWidthClass(conversationWidth))}>
+                    <div className={cn("mx-auto px-4 py-2", conversationWidthClass(conversationWidth))}>
                       <MemoizedMessageRow message={m} index={virtualRow.index} />
                     </div>
                   </div>
@@ -683,12 +695,37 @@ export const ChatView = React.memo(function ChatView() {
                   >
                     <span className="size-2 rounded-full bg-muted-foreground/70 ring-2 ring-background transition-all group-hover:scale-125 group-hover:bg-brand group-focus-visible:bg-brand" />
                   </button>
-                  <span className="pointer-events-none absolute right-full top-1/2 mr-2 hidden max-w-[240px] -translate-y-1/2 truncate whitespace-nowrap rounded-md border bg-popover px-2 py-1 text-[11px] text-popover-foreground shadow-md group-hover:block">
+                  <span className="pointer-events-none absolute right-full top-1/2 mr-2 hidden max-w-[260px] -translate-y-1/2 truncate whitespace-nowrap rounded-lg border border-border/80 bg-popover/95 px-2.5 py-1 text-[11px] font-medium text-popover-foreground shadow-lg backdrop-blur-md group-hover:block">
                     {d.preview || t("jump_to_message")}
                   </span>
                 </div>
               ))}
             </div>
+          </div>
+        )}
+        {showJumpBottom && visibleMessages.length > 0 && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="chat-jump-bottom"
+              aria-label="Jump to latest message"
+              onClick={() => {
+                stickRef.current = true;
+                setShowJumpBottom(false);
+                if (visibleMessages.length > 0) {
+                  virtualizer.scrollToIndex(visibleMessages.length - 1, { align: "end" });
+                }
+              }}
+              className="pointer-events-auto h-7 rounded-full border-border/80 bg-background/85 px-3 text-[11px] font-medium text-foreground shadow-md backdrop-blur-md transition-all hover:bg-card hover:shadow-lg gap-1.5"
+            >
+              {isConversationStreaming && (
+                <span className="size-1.5 rounded-full bg-brand animate-pulse" aria-hidden />
+              )}
+              <ArrowDown className="size-3.5 text-muted-foreground" />
+              <span>Latest</span>
+            </Button>
           </div>
         )}
       </div>
@@ -853,6 +890,19 @@ function MessageRow({ message }: { message: UIMessage; index: number }) {
     return <UserMessageRow message={message} />;
   }
 
+  // Empty finalized assistant stubs (e.g. the dropped /compact confirmation
+  // row) carry no text, work, or error - rendering them would leave a blank
+  // bubble with a hover toolbar.
+  const hasRenderableWork =
+    (message.content ?? "").trim().length > 0 ||
+    (message.thinking ?? "").trim().length > 0 ||
+    (message.segments?.length ?? 0) > 0 ||
+    (message.liveToolCalls?.length ?? 0) > 0 ||
+    !!message.error;
+  if (isAssistant && !message.streaming && !hasRenderableWork) {
+    return null;
+  }
+
   return (
     <div className="scroll-mt-24 group" data-message-id={message.id}>
       <div>
@@ -862,7 +912,7 @@ function MessageRow({ message }: { message: UIMessage; index: number }) {
             <Button
               variant="ghost"
               size="sm"
-              className="h-5 px-1.5 gap-1 text-muted-foreground/75 hover:text-foreground text-[10px]"
+              className="h-6 rounded-full px-2 gap-1 text-muted-foreground/80 hover:bg-muted/70 hover:text-foreground text-[10px]"
               onClick={async () => {
                 try {
                   await navigator.clipboard.writeText(message.content);
@@ -1117,7 +1167,7 @@ function UserMessageRow({ message }: { message: UIMessage }) {
 
   return (
     <div className="group scroll-mt-24 pb-1" data-message-id={message.id}>
-      <div className="w-full rounded-2xl border border-border/70 bg-card px-4 py-3.5 text-start text-card-foreground shadow-xs transition-colors hover:border-border/90 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0">
+      <div className="w-full rounded-2xl border border-border/70 bg-card/90 px-4 py-3.5 text-start text-card-foreground shadow-xs transition-all hover:border-border/90 hover:shadow-sm [&_p:first-child]:mt-0 [&_p:last-child]:mb-0">
         <MessageRenderer message={message} />
       </div>
       {!message.streaming && (
@@ -1305,12 +1355,12 @@ function LiveCompactionBanner() {
               {viaLabel}
             </span>
             {typeof compaction.droppedCount === "number" && compaction.droppedCount > 0 && (
-              <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+              <span className="text-[10px] font-mono tabular-nums text-muted-foreground shrink-0">
                 {compaction.droppedCount} {compaction.droppedCount === 1 ? "msg" : "msgs"}
               </span>
             )}
             {typeof compaction.tokensBefore === "number" && compaction.tokensBefore > 0 && (
-              <span className="text-[10px] font-mono text-muted-foreground/80 shrink-0">
+              <span className="text-[10px] font-mono tabular-nums text-muted-foreground/80 shrink-0">
                 ~{formatCompactTokens(compaction.tokensBefore)} tok
               </span>
             )}

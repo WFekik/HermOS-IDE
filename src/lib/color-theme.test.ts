@@ -126,12 +126,15 @@ describe("color-theme: presets and width mapping", () => {
   });
 
   it("preserves HermOS defaults as default and keeps Antigravity as separate selectable presets", () => {
-    // HermOS defaults must be emerald mint #10B981
     expect(DEFAULT_LIGHT_THEME.preset).toBe("default-light");
-    expect(DEFAULT_LIGHT_THEME.accent).toBe("#10B981");
+    expect(DEFAULT_LIGHT_THEME.background).toBe("#FFFFFF");
+    expect(DEFAULT_LIGHT_THEME.foreground).toBe("#000000");
+    expect(DEFAULT_LIGHT_THEME.accent).toBe("#34B3BC");
 
     expect(DEFAULT_DARK_THEME.preset).toBe("default-dark");
-    expect(DEFAULT_DARK_THEME.accent).toBe("#10B981");
+    expect(DEFAULT_DARK_THEME.background).toBe("#000000");
+    expect(DEFAULT_DARK_THEME.foreground).toBe("#FFFFFF");
+    expect(DEFAULT_DARK_THEME.accent).toBe("#33E3F0");
 
     // Antigravity presets exist for user choice, but do not override the default
     const agLight = LIGHT_PRESETS.find((p) => p.id === "antigravity-light");

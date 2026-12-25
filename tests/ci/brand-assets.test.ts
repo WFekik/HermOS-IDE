@@ -15,9 +15,9 @@ describe('Website Brand & Favicon Assets Integrity', () => {
     const content = fs.readFileSync(svgPath, 'utf8');
     expect(content).toContain('<svg');
     expect(content).toContain('viewBox="0 0 512 512"');
-    expect(content).toContain('#0FD765');
-    expect(content).toContain('#38EF7D');
-    expect(content).toContain('#050A05');
+    expect(content).toContain('#33E3F0');
+    expect(content).toContain('#34B3BC');
+    expect(content).toContain('#000000');
   });
 
   const expectedPngs: Array<{ file: string; width: number; height: number; minSizeGoogle?: number }> = [
@@ -76,9 +76,9 @@ describe('Website Brand & Favicon Assets Integrity', () => {
     ];
     for (const c of corners) {
       expect(data[c + 3]).toBe(255); // Alpha = 255 (opaque)
-      expect(data[c]).toBe(5);       // R (#050A05)
-      expect(data[c + 1]).toBe(10);  // G
-      expect(data[c + 2]).toBe(5);   // B
+      expect(data[c]).toBe(0);       // R (#000000)
+      expect(data[c + 1]).toBe(0);   // G
+      expect(data[c + 2]).toBe(0);   // B
     }
 
     // Monogram bounding box check: must be centered horizontally and vertically

@@ -135,7 +135,7 @@ export function TopBar({
 
   return (
     <header
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       className="h-8 shrink-0 border-b bg-background/80 backdrop-blur-sm flex items-center gap-0.5 px-1.5 select-none"
       style={tauriDesktop ? { WebkitAppRegion: "drag" } as React.CSSProperties : undefined}
     >

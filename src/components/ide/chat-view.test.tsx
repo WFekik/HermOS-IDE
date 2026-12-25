@@ -365,4 +365,54 @@ describe("ChatView", () => {
     const scrollEl = container.querySelector(".overflow-y-auto");
     expect(scrollEl?.className).toContain("[overflow-anchor:none]");
   });
+
+  it("hides empty finalized assistant rows left by silent /compact", () => {
+    act(() => {
+      useAppStore.setState({
+      activeConversationId: "conv-1",
+      messages: [
+        {
+          id: "msg-u2",
+          role: "user",
+          content: "Please continue",
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: "msg-empty-assistant",
+          role: "assistant",
+          content: "",
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      });
+    });
+    const { container } = render(<ChatView />);
+    expect(container.querySelector('[data-message-id="msg-empty-assistant"]')).toBeNull();
+    expect(container.querySelector('[data-message-id="msg-u2"]')).not.toBeNull();
+  });
+
+  it("shows floating jump-to-bottom button when scrolled up and hides it on click", () => {
+    act(() => {
+      useAppStore.setState({
+        activeConversationId: "conv-1",
+        messages: [
+          { id: "m1", role: "user", content: "Hello", createdAt: new Date().toISOString() },
+          { id: "m2", role: "assistant", content: "World", createdAt: new Date().toISOString() },
+        ],
+      });
+    });
+    const { container } = render(<ChatView />);
+    const scrollEl = container.querySelector(".overflow-y-auto") as HTMLDivElement;
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 1200, configurable: true });
+    Object.defineProperty(scrollEl, "clientHeight", { value: 400, configurable: true });
+    Object.defineProperty(scrollEl, "scrollTop", { value: 200, configurable: true, writable: true });
+
+    expect(screen.queryByTestId("chat-jump-bottom")).toBeNull();
+    fireEvent.scroll(scrollEl);
+    const jumpBtn = screen.getByTestId("chat-jump-bottom");
+    expect(jumpBtn).toBeTruthy();
+
+    fireEvent.click(jumpBtn);
+    expect(screen.queryByTestId("chat-jump-bottom")).toBeNull();
+  });
 });

@@ -134,4 +134,19 @@ describe("TopBar Component (Milestone 1)", () => {
     expect(topBarSource).toContain("const needsTrafficLightsPad = tauriDesktop && isMac;");
     expect(topBarSource).toContain("{tauriDesktop && !isMac && (");
   });
+
+  it("enables deep Tauri drag-region so empty header space drags the window", () => {
+    const { container } = render(
+      <TopBar
+        onToggleSidebar={onToggleSidebarMock}
+        sidebarCollapsed={false}
+        onToggleRight={onToggleRightMock}
+        rightCollapsed={false}
+      />
+    );
+
+    const header = container.querySelector("header");
+    expect(header?.getAttribute("data-tauri-drag-region")).toBe("deep");
+    expect(container.querySelectorAll('[data-tauri-drag-region="false"]').length).toBeGreaterThan(0);
+  });
 });

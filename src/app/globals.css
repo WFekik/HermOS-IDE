@@ -55,84 +55,84 @@
   }
 }
 
-/* Neutral light theme — clean, professional */
+/* Default light theme — pure white / black / cyan */
 :root {
   --radius: 0.625rem;
-  --background: oklch(0.99 0.001 106);
-  --foreground: oklch(0.18 0.005 106);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.18 0.005 106);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.18 0.005 106);
-  --primary: oklch(0.21 0.006 106);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.965 0.002 106);
-  --secondary-foreground: oklch(0.21 0.006 106);
-  --muted: oklch(0.965 0.002 106);
-  --muted-foreground: oklch(0.52 0.006 106);
-  --accent: oklch(0.94 0.004 106);
-  --accent-foreground: oklch(0.21 0.006 106);
+  --background: #ffffff;
+  --foreground: #000000;
+  --card: #ffffff;
+  --card-foreground: #000000;
+  --popover: #ffffff;
+  --popover-foreground: #000000;
+  --primary: #000000;
+  --primary-foreground: #ffffff;
+  --secondary: #f2f2f2;
+  --secondary-foreground: #000000;
+  --muted: #f2f2f2;
+  --muted-foreground: #737373;
+  --accent: #f0f0f0;
+  --accent-foreground: #000000;
   --destructive: oklch(0.58 0.22 27);
   --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.91 0.003 106);
-  --input: oklch(0.91 0.003 106);
-  --ring: oklch(0.60 0.16 165); /* emerald mint ring for focus */
+  --border: #e0e0e0;
+  --input: #d6d6d6;
+  --ring: #34b3bc;
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
   --chart-4: oklch(0.828 0.189 84.429);
   --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.975 0.001 106);
-  --sidebar-foreground: oklch(0.21 0.006 106);
-  --sidebar-primary: oklch(0.21 0.006 106);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.94 0.004 106);
-  --sidebar-accent-foreground: oklch(0.21 0.006 106);
-  --sidebar-border: oklch(0.91 0.003 106);
-  --sidebar-ring: oklch(0.60 0.16 165);
+  --sidebar: #f9f9f9;
+  --sidebar-foreground: #000000;
+  --sidebar-primary: #34b3bc;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #f5f5f5;
+  --sidebar-accent-foreground: #000000;
+  --sidebar-border: #e0e0e0;
+  --sidebar-ring: #34b3bc;
   /* Accent semantic color for agent activity / links */
-  --brand: oklch(0.58 0.16 165);
-  --brand-foreground: oklch(0.985 0 0);
+  --brand: #34b3bc;
+  --brand-foreground: #ffffff;
   --success: oklch(0.6 0.14 162);
   --warning: oklch(0.75 0.16 75);
 }
 
-/* Neutral dark theme */
+/* Default dark theme — pure black / white / cyan */
 .dark {
-  --background: oklch(0.12 0.004 106);
-  --foreground: oklch(0.96 0.002 106);
-  --card: oklch(0.165 0.004 106);
-  --card-foreground: oklch(0.96 0.002 106);
-  --popover: oklch(0.165 0.004 106);
-  --popover-foreground: oklch(0.96 0.002 106);
-  --primary: oklch(0.95 0.002 106);
-  --primary-foreground: oklch(0.16 0.004 106);
-  --secondary: oklch(0.21 0.004 106);
-  --secondary-foreground: oklch(0.96 0.002 106);
-  --muted: oklch(0.21 0.004 106);
-  --muted-foreground: oklch(0.66 0.005 106);
-  --accent: oklch(0.24 0.005 106);
-  --accent-foreground: oklch(0.96 0.002 106);
+  --background: #000000;
+  --foreground: #ffffff;
+  --card: #0d0d0d;
+  --card-foreground: #ffffff;
+  --popover: #0d0d0d;
+  --popover-foreground: #ffffff;
+  --primary: #ffffff;
+  --primary-foreground: #000000;
+  --secondary: #141414;
+  --secondary-foreground: #ffffff;
+  --muted: #141414;
+  --muted-foreground: #8c8c8c;
+  --accent: #1a1a1a;
+  --accent-foreground: #ffffff;
   --destructive: oklch(0.68 0.19 22);
   --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(1 0 0 / 9%);
-  --input: oklch(1 0 0 / 13%);
-  --ring: oklch(0.70 0.17 165);
+  --border: #242424;
+  --input: #2e2e2e;
+  --ring: #33e3f0;
   --chart-1: oklch(0.488 0.243 264.376);
   --chart-2: oklch(0.696 0.17 162.48);
   --chart-3: oklch(0.769 0.188 70.08);
   --chart-4: oklch(0.627 0.265 303.9);
   --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.15 0.004 106);
-  --sidebar-foreground: oklch(0.96 0.002 106);
-  --sidebar-primary: oklch(0.95 0.002 106);
-  --sidebar-primary-foreground: oklch(0.16 0.004 106);
-  --sidebar-accent: oklch(0.22 0.005 106);
-  --sidebar-accent-foreground: oklch(0.96 0.002 106);
-  --sidebar-border: oklch(1 0 0 / 9%);
-  --sidebar-ring: oklch(0.70 0.17 165);
-  --brand: oklch(0.68 0.17 165);
-  --brand-foreground: oklch(0.12 0.004 106);
+  --sidebar: #060606;
+  --sidebar-foreground: #ffffff;
+  --sidebar-primary: #33e3f0;
+  --sidebar-primary-foreground: #09090b;
+  --sidebar-accent: #0f0f0f;
+  --sidebar-accent-foreground: #ffffff;
+  --sidebar-border: #242424;
+  --sidebar-ring: #33e3f0;
+  --brand: #33e3f0;
+  --brand-foreground: #09090b;
   --success: oklch(0.62 0.14 162);
   --warning: oklch(0.78 0.16 75);
 }
@@ -444,4 +444,245 @@ html[data-macos-desktop="true"] [class*="backdrop-blur"] {
 html[data-macos-desktop="true"] header[data-tauri-drag-region],
 html[data-macos-desktop="true"] [data-composer-bar] {
   background-color: var(--background) !important;
+}
+
+/* Sync Word and PowerPoint editor chrome directly to HermOS CSS tokens so theme switches repaint at 0ms.
+   Higher specificity beats @eigenpal/docx-editor-react's `.ep-root.dark .ep-root` and @pptx-editor.dev/core's `.pptx-editor.dark`. */
+.hermos-docx-shell .ep-root,
+.hermos-docx-shell .ep-root .ep-root,
+.dark .hermos-docx-shell .ep-root,
+.hermos-docx-shell .ep-root.dark,
+.hermos-docx-shell .ep-root.dark .ep-root,
+.hermos-pptx-shell .pptx-editor,
+.hermos-pptx-shell .pptx-editor .pptx-editor,
+.dark .hermos-pptx-shell .pptx-editor,
+.hermos-pptx-shell .pptx-editor.dark,
+.hermos-pptx-shell .pptx-editor.dark .pptx-editor {
+  --doc-surface: var(--card);
+  --doc-popover-bg: var(--popover);
+  --doc-card: var(--card);
+  --doc-bg: var(--background);
+  --doc-bg-subtle: var(--muted);
+  --doc-bg-hover: var(--accent);
+  --doc-bg-input: var(--input);
+  --doc-primary: var(--brand);
+  --doc-primary-hover: var(--brand);
+  --doc-primary-light: color-mix(in srgb, var(--brand) 16%, transparent);
+  --doc-accent: var(--brand);
+  --doc-accent-bg: color-mix(in srgb, var(--brand) 14%, transparent);
+  --doc-on-primary: var(--brand-foreground);
+  --doc-toggle-active-bg: color-mix(in srgb, var(--brand) 22%, transparent);
+  --doc-toggle-active-fg: var(--brand);
+  --doc-text: var(--foreground);
+  --doc-text-muted: var(--muted-foreground);
+  --doc-text-subtle: var(--muted-foreground);
+  --doc-text-placeholder: var(--muted-foreground);
+  --doc-border: var(--border);
+  --doc-border-light: var(--border);
+  --doc-border-dark: var(--border);
+  --doc-border-input: var(--input);
+  --doc-focus-ring: color-mix(in srgb, var(--brand) 45%, transparent);
+  --doc-selection: color-mix(in srgb, var(--brand) 28%, transparent);
+  --doc-link: var(--brand);
+  --doc-page-bg: #ffffff;
+  --doc-caret: #111827;
+}
+
+.hermos-pptx-shell .pptx-editor {
+  width: 100%;
+  height: 100%;
+}
+
+.hermos-pptx-shell .pptx-toolbar {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+/* Override Eigenpal's hsl(var(--token)) utilities so HermOS hex/oklch tokens render natively. */
+.hermos-docx-shell .ep-root .bg-background {
+  background-color: var(--background);
+}
+.hermos-docx-shell .ep-root .bg-primary {
+  background-color: var(--brand);
+}
+.hermos-docx-shell .ep-root .text-primary {
+  color: var(--brand);
+}
+.hermos-docx-shell .ep-root .text-primary-foreground {
+  color: var(--brand-foreground);
+}
+.hermos-docx-shell .ep-root .bg-secondary,
+.hermos-docx-shell .ep-root .bg-muted {
+  background-color: var(--muted);
+}
+.hermos-docx-shell .ep-root .text-secondary-foreground,
+.hermos-docx-shell .ep-root .text-foreground {
+  color: var(--foreground);
+}
+.hermos-docx-shell .ep-root .text-muted-foreground {
+  color: var(--muted-foreground);
+}
+.hermos-docx-shell .ep-root .bg-popover {
+  background-color: var(--popover);
+}
+.hermos-docx-shell .ep-root .text-popover-foreground {
+  color: var(--popover-foreground);
+}
+.hermos-docx-shell .ep-root .border-border {
+  border-color: var(--border);
+}
+.hermos-docx-shell .ep-root .border-input {
+  border-color: var(--input);
+}
+.hermos-docx-shell .ep-root .hover\:bg-accent:hover,
+.hermos-docx-shell .ep-root .hover\:bg-muted:hover,
+.hermos-docx-shell .ep-root .hover\:bg-doc-bg-hover:hover {
+  background-color: var(--accent);
+}
+.hermos-docx-shell .ep-root .hover\:text-accent-foreground:hover,
+.hermos-docx-shell .ep-root .hover\:text-foreground:hover {
+  color: var(--foreground);
+}
+
+/* Keep Word document pages crisp white paper in dark mode and clearly framed against a shaded desk in light mode. */
+.hermos-docx-shell .docx-editor__scroll-container,
+.hermos-docx-shell .docx-editor-vue__pages-viewport {
+  background-color: #e5e7eb !important;
+}
+.dark .hermos-docx-shell .docx-editor__scroll-container,
+.dark .hermos-docx-shell .docx-editor-vue__pages-viewport,
+.hermos-docx-shell .ep-root.dark .docx-editor__scroll-container,
+.hermos-docx-shell .ep-root.dark .docx-editor-vue__pages-viewport {
+  background-color: #111111 !important;
+}
+
+.hermos-docx-shell .ep-root .layout-page,
+.dark .hermos-docx-shell .ep-root .layout-page,
+.hermos-docx-shell .ep-root.dark .layout-page,
+.hermos-docx-shell .ep-root.dark .ep-root .layout-page {
+  filter: none !important;
+  background-color: #ffffff !important;
+  color: #000000;
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.1) !important;
+}
+.dark .hermos-docx-shell .ep-root .layout-page,
+.hermos-docx-shell .ep-root.dark .layout-page,
+.hermos-docx-shell .ep-root.dark .ep-root .layout-page {
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.12) !important;
+}
+
+.dark .hermos-docx-shell .ep-root .layout-page [data-no-color-invert],
+.dark .hermos-docx-shell .ep-root .layout-page canvas,
+.dark .hermos-docx-shell .ep-root .layout-page img,
+.dark .hermos-docx-shell .ep-root .layout-page svg,
+.dark .hermos-docx-shell .ep-root .layout-page video,
+.hermos-docx-shell .ep-root.dark .layout-page [data-no-color-invert],
+.hermos-docx-shell .ep-root.dark .layout-page canvas,
+.hermos-docx-shell .ep-root.dark .layout-page img,
+.hermos-docx-shell .ep-root.dark .layout-page svg,
+.hermos-docx-shell .ep-root.dark .layout-page video {
+  filter: none !important;
+}
+
+/* Opaque themed ruler so scrolled page content never bleeds behind tick marks. */
+.hermos-docx-shell .docx-horizontal-ruler,
+.hermos-docx-shell .docx-vertical-ruler {
+  background-color: var(--card) !important;
+  border-color: var(--border) !important;
+  color: var(--muted-foreground) !important;
+}
+.hermos-docx-shell .docx-horizontal-ruler {
+  border-bottom: 1px solid var(--border);
+}
+.hermos-docx-shell .docx-vertical-ruler {
+  border-right: 1px solid var(--border);
+}
+
+/* Replace thick blue table row/col resize bars with a thin centered accent hairline. */
+.hermos-docx-shell .layout-table-edge-handle-bottom,
+.hermos-docx-shell .layout-table-row-resize-handle {
+  background: transparent !important;
+}
+.hermos-docx-shell .layout-table-edge-handle-bottom:hover,
+.hermos-docx-shell .layout-table-edge-handle-bottom.dragging,
+.hermos-docx-shell .layout-table-row-resize-handle:hover,
+.hermos-docx-shell .layout-table-row-resize-handle.dragging {
+  background: linear-gradient(
+    to bottom,
+    transparent calc(50% - 0.75px),
+    color-mix(in srgb, var(--brand) 75%, transparent) calc(50% - 0.75px),
+    color-mix(in srgb, var(--brand) 75%, transparent) calc(50% + 0.75px),
+    transparent calc(50% + 0.75px)
+  ) !important;
+}
+.hermos-docx-shell .layout-table-edge-handle-right,
+.hermos-docx-shell .layout-table-resize-handle {
+  background: transparent !important;
+}
+.hermos-docx-shell .layout-table-edge-handle-right:hover,
+.hermos-docx-shell .layout-table-edge-handle-right.dragging,
+.hermos-docx-shell .layout-table-resize-handle:hover,
+.hermos-docx-shell .layout-table-resize-handle.dragging {
+  background: linear-gradient(
+    to right,
+    transparent calc(50% - 0.75px),
+    color-mix(in srgb, var(--brand) 75%, transparent) calc(50% - 0.75px),
+    color-mix(in srgb, var(--brand) 75%, transparent) calc(50% + 0.75px),
+    transparent calc(50% + 0.75px)
+  ) !important;
+}
+
+/* Compact Word editor header/toolbar vertical spacing and flexible wrapping for narrow panes. */
+.hermos-docx-shell .ep-root .h-11 {
+  height: auto;
+  min-height: 2.125rem;
+}
+
+.hermos-docx-shell .ep-root .h-10 {
+  height: auto;
+  min-height: 2rem;
+}
+
+.hermos-docx-shell .ep-root .min-h-\[36px\] {
+  min-height: 30px;
+}
+
+.hermos-docx-shell .ep-root .py-2\.5 {
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+.hermos-docx-shell .ep-root .py-2 {
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+.hermos-docx-shell .ep-root [role="toolbar"],
+.hermos-docx-shell .ep-root .overflow-x-auto {
+  flex-wrap: wrap !important;
+  height: auto !important;
+  row-gap: 2px;
+  padding-block: 2px;
+  overflow-x: visible !important;
+}
+
+.hermos-docx-shell .docx-editor__scroll-container {
+  overflow: auto !important;
+  scrollbar-gutter: auto !important;
+}
+
+/* Map EmbedPDF viewer chrome tokens directly to HermOS variables for instant theme switches. */
+.hermos-pdf-shell {
+  --embedpdf-host-accent: var(--brand);
+  --embedpdf-host-background: var(--background);
+  --embedpdf-host-surface: var(--card);
+  --embedpdf-host-surface-raised: var(--popover);
+  --embedpdf-host-text: var(--foreground);
+  --embedpdf-host-text-muted: var(--muted-foreground);
+  --embedpdf-host-border: var(--border);
+  --embedpdf-host-hover: var(--accent);
+  --embedpdf-host-canvas: var(--muted);
+  --embedpdf-host-page-background: #ffffff;
+  --embedpdf-host-tooltip: var(--popover);
+  --embedpdf-host-tooltip-text: var(--popover-foreground);
 }

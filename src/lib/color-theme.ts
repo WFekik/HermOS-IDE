@@ -24,15 +24,15 @@ export interface ColorPreset {
 export const DEFAULT_LIGHT_THEME: ThemeColorConfig = {
   preset: "default-light",
   background: "#FFFFFF",
-  foreground: "#18181B",
-  accent: "#10B981",
+  foreground: "#000000",
+  accent: "#34B3BC",
 };
 
 export const DEFAULT_DARK_THEME: ThemeColorConfig = {
   preset: "default-dark",
-  background: "#121214",
-  foreground: "#F4F4F5",
-  accent: "#10B981",
+  background: "#000000",
+  foreground: "#FFFFFF",
+  accent: "#33E3F0",
 };
 
 export const LIGHT_PRESETS: ColorPreset[] = [
@@ -40,8 +40,8 @@ export const LIGHT_PRESETS: ColorPreset[] = [
     id: "default-light",
     name: "Default Light",
     background: "#FFFFFF",
-    foreground: "#18181B",
-    accent: "#10B981",
+    foreground: "#000000",
+    accent: "#34B3BC",
   },
   {
     id: "antigravity-light",
@@ -84,9 +84,9 @@ export const DARK_PRESETS: ColorPreset[] = [
   {
     id: "default-dark",
     name: "Default Dark",
-    background: "#121214",
-    foreground: "#F4F4F5",
-    accent: "#10B981",
+    background: "#000000",
+    foreground: "#FFFFFF",
+    accent: "#33E3F0",
   },
   {
     id: "antigravity-dark",
@@ -231,9 +231,9 @@ function deriveSurfaceColorsRaw(
   fg: string,
   accent: string,
 ) {
-  const safeBg = isValidHex(bg) ? normalizeHex(bg) : isDark ? "#121214" : "#FFFFFF";
-  const safeFg = isValidHex(fg) ? normalizeHex(fg) : isDark ? "#F4F4F5" : "#18181B";
-  const safeAccent = isValidHex(accent) ? normalizeHex(accent) : "#10B981";
+  const safeBg = isValidHex(bg) ? normalizeHex(bg) : isDark ? "#000000" : "#FFFFFF";
+  const safeFg = isValidHex(fg) ? normalizeHex(fg) : isDark ? "#FFFFFF" : "#000000";
+  const safeAccent = isValidHex(accent) ? normalizeHex(accent) : isDark ? "#33E3F0" : "#34B3BC";
 
   if (isDark) {
     // Dark mode surfaces

@@ -454,6 +454,27 @@ export function IdeShell() {
     return () => window.removeEventListener("keydown", onEsc);
   }, [isMobile, sidebarCollapsed, rightPanelOpen, chatPeekOpen, closeSidebar, closeRightPanel, setChatPeekOpen]);
 
+  // Tauri owns the native window, so F11 must toggle fullscreen explicitly.
+  React.useEffect(() => {
+    if (!isTauri()) return;
+    const onFullscreenKey = (e: KeyboardEvent) => {
+      if (e.key !== "F11" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.repeat) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void (async () => {
+        try {
+          const { getCurrentWindow } = await import("@tauri-apps/api/window");
+          const win = getCurrentWindow();
+          await win.setFullscreen(!(await win.isFullscreen()));
+        } catch {
+          /* ignore - window API not ready */
+        }
+      })();
+    };
+    window.addEventListener("keydown", onFullscreenKey, true);
+    return () => window.removeEventListener("keydown", onFullscreenKey, true);
+  }, []);
+
   // Global keyboard shortcut handler.
   React.useEffect(() => {
     const handler = (e: KeyboardEvent) => {

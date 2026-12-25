@@ -77,18 +77,40 @@ interface SettingsDialogProps {
   onTabChange: (t: string) => void;
 }
 
-const TABS: { value: string; label: string; icon: React.ElementType }[] = [
-  { value: "providers", label: "Providers", icon: KeyRound },
-  { value: "appearance", label: "Appearance", icon: Palette },
-  { value: "agent", label: "Agent", icon: Bot },
-  { value: "mcp", label: "MCP", icon: Plug },
-  { value: "plugins", label: "Plugins", icon: Puzzle },
-  { value: "security", label: "Security", icon: ShieldCheck },
-  { value: "permissions", label: "Permissions", icon: UserCog },
-  { value: "usage", label: "Usage", icon: BarChart3 },
-  { value: "context", label: "Context", icon: SlidersHorizontal },
-  { value: "about", label: "About", icon: Info },
+type SettingsTabDef = { value: string; label: string; icon: React.ElementType };
+
+const TAB_GROUPS: { heading: string; items: SettingsTabDef[] }[] = [
+  {
+    heading: "General",
+    items: [
+      { value: "appearance", label: "Appearance", icon: Palette },
+      { value: "providers", label: "Providers", icon: KeyRound },
+      { value: "agent", label: "Agent", icon: Bot },
+      { value: "context", label: "Context", icon: SlidersHorizontal },
+    ],
+  },
+  {
+    heading: "Extensions",
+    items: [
+      { value: "mcp", label: "MCP", icon: Plug },
+      { value: "plugins", label: "Plugins", icon: Puzzle },
+    ],
+  },
+  {
+    heading: "Safety & Usage",
+    items: [
+      { value: "security", label: "Security", icon: ShieldCheck },
+      { value: "permissions", label: "Permissions", icon: UserCog },
+      { value: "usage", label: "Usage", icon: BarChart3 },
+    ],
+  },
+  {
+    heading: "System",
+    items: [{ value: "about", label: "About", icon: Info }],
+  },
 ];
+
+const TABS: SettingsTabDef[] = TAB_GROUPS.flatMap((g) => g.items);
 
 // The Providers tab is the heaviest tab (per-provider key forms, model
 // lists, custom-provider form) — code-split it so the dialog shell paints
@@ -127,34 +149,45 @@ function TabSkeleton() {
 
 export function SettingsDialog({ open, onOpenChange, tab, onTabChange }: SettingsDialogProps) {
   const { t, language } = useTranslation();
-  // Non-blocking tab switch: the shell stays interactive while a lazy tab
-  // chunk (providers) loads behind its skeleton.
-  const switchTab = (tabVal: string) => React.startTransition(() => onTabChange(tabVal));
+  const switchTab = React.useCallback(
+    (tabVal: string) => React.startTransition(() => onTabChange(tabVal)),
+    [onTabChange],
+  );
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-4xl h-[85vh] p-0 flex overflow-hidden" showCloseButton closeLabel={t("close")}>
+      <DialogContent className="sm:max-w-5xl h-[85vh] p-0 flex overflow-hidden rounded-2xl border-border/80 shadow-2xl" showCloseButton closeLabel={t("close")}>
         <DialogTitle className="sr-only">{t("settings")}</DialogTitle>
-        <aside className="w-44 sm:w-52 border-e bg-muted/30 p-2 hidden sm:block shrink-0">
-          <div className="px-2 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+        <aside className="w-48 sm:w-56 border-e border-border/70 bg-muted/25 p-3 hidden sm:flex flex-col shrink-0 overflow-y-auto">
+          <div className="px-2.5 pb-2.5 pt-1 text-sm font-semibold tracking-tight text-foreground">
             {t("settings")}
           </div>
-          <nav className="space-y-0.5">
-            {TABS.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                aria-current={tab === item.value ? "page" : undefined}
-                onClick={() => switchTab(item.value)}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-start text-xs transition-colors",
-                  tab === item.value
-                    ? "bg-accent text-accent-foreground font-medium"
-                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                )}
-              >
-                <item.icon className="size-3.5" />
-                {t(item.value)}
-              </button>
+          <nav className="space-y-4">
+            {TAB_GROUPS.map((group) => (
+              <div key={group.heading} className="space-y-0.5">
+                <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/75">
+                  {group.heading}
+                </div>
+                {group.items.map((item) => {
+                  const active = tab === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => switchTab(item.value)}
+                      className={cn(
+                        "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-start text-xs transition-all",
+                        active
+                          ? "bg-background text-foreground font-medium shadow-2xs ring-1 ring-border/70"
+                          : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                      )}
+                    >
+                      <item.icon className={cn("size-3.5 shrink-0", active && "text-brand")} />
+                      <span className="truncate">{t(item.value)}</span>
+                    </button>
+                  );
+                })}
+              </div>
             ))}
           </nav>
         </aside>
@@ -341,8 +374,8 @@ function AppearanceTab() {
       <Separator />
 
       {/* 2. Conversation Width */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
+      <div className="rounded-xl border border-border/70 bg-card/40 p-3.5">
+        <div className="flex items-center justify-between gap-4">
           <div>
             <Label className="text-sm font-medium">{t("conversation_width")}</Label>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -373,8 +406,6 @@ function AppearanceTab() {
           </ToggleGroup>
         </div>
       </div>
-
-      <Separator />
 
       {/* 3. Appearance / Theme */}
       <div className="space-y-3">
@@ -492,13 +523,13 @@ function AppearanceTab() {
       <Separator />
 
       {/* Font Size */}
-      <div>
+      <div className="rounded-xl border border-border/70 bg-card/40 p-3.5 space-y-2">
         <div className="flex items-center justify-between">
-          <Label className="text-sm">{t("font_size")}</Label>
-          <span className="text-[11px] text-muted-foreground">{t("default")}: {DEFAULT_FONT_SIZE}px</span>
+          <Label className="text-sm font-medium">{t("font_size")}</Label>
+          <span className="text-[11px] font-mono tabular-nums text-muted-foreground">{t("default")}: {DEFAULT_FONT_SIZE}px</span>
         </div>
         <FontSizeSlider fontSize={fontSize} setFontSize={setFontSize} />
-        <p className="text-[11px] text-muted-foreground mt-1">
+        <p className="text-[11px] text-muted-foreground">
           {t("font_size_desc")}
         </p>
       </div>
@@ -1851,7 +1882,7 @@ function AboutTab() {
       <Separator />
       <div className="flex items-center justify-between text-[11px] text-muted-foreground">
         <span>{t("about_built_with")}</span>
-        <span className="text-[10px] font-mono">100% Local-first</span>
+        <span className="text-[10px] font-mono">Local-first</span>
       </div>
     </div>
   );
@@ -1935,10 +1966,10 @@ function ContextTab() {
       </div>
 
       <div className="grid gap-4">
-        <div className="grid gap-2">
+        <div className="grid gap-2.5 rounded-xl border border-border/70 bg-card/40 p-3.5">
           <div className="flex items-center justify-between">
-            <Label className="text-xs">{t("protection_window")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{draftCfg.pruneProtectPercent}%</span>
+            <Label className="text-xs font-medium">{t("protection_window")}</Label>
+            <span className="text-xs font-mono tabular-nums text-foreground bg-muted/70 px-1.5 py-0.5 rounded">{draftCfg.pruneProtectPercent}%</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("protection_window_desc")}
@@ -1960,10 +1991,10 @@ function ContextTab() {
 
         <Separator />
 
-        <div className="grid gap-2">
+        <div className="grid gap-2.5 rounded-xl border border-border/70 bg-card/40 p-3.5">
           <div className="flex items-center justify-between">
-            <Label className="text-xs">{t("compaction_buffer")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{draftCfg.compactionBufferPercent}%</span>
+            <Label className="text-xs font-medium">{t("compaction_buffer")}</Label>
+            <span className="text-xs font-mono tabular-nums text-foreground bg-muted/70 px-1.5 py-0.5 rounded">{draftCfg.compactionBufferPercent}%</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("compaction_buffer_desc")}
@@ -1983,12 +2014,10 @@ function ContextTab() {
           </div>
         </div>
 
-        <Separator />
-
-        <div className="grid gap-2">
+        <div className="grid gap-2.5 rounded-xl border border-border/70 bg-card/40 p-3.5">
           <div className="flex items-center justify-between">
-            <Label className="text-xs">{t("output_token_cap")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{draftCfg.outputTokenCapPercent}%</span>
+            <Label className="text-xs font-medium">{t("output_token_cap")}</Label>
+            <span className="text-xs font-mono tabular-nums text-foreground bg-muted/70 px-1.5 py-0.5 rounded">{draftCfg.outputTokenCapPercent}%</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("output_token_cap_desc")}
@@ -2008,12 +2037,10 @@ function ContextTab() {
           </div>
         </div>
 
-        <Separator />
-
-        <div className="grid gap-2">
+        <div className="grid gap-2.5 rounded-xl border border-border/70 bg-card/40 p-3.5">
           <div className="flex items-center justify-between">
-            <Label className="text-xs">{t("tail_turns")}</Label>
-            <span className="text-xs font-mono text-muted-foreground">{draftCfg.tailTurns}</span>
+            <Label className="text-xs font-medium">{t("tail_turns")}</Label>
+            <span className="text-xs font-mono tabular-nums text-foreground bg-muted/70 px-1.5 py-0.5 rounded">{draftCfg.tailTurns}</span>
           </div>
           <p className="text-[11px] text-muted-foreground -mt-1">
             {t("tail_turns_desc")}

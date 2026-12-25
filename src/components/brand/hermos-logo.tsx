@@ -8,7 +8,7 @@ interface LogoProps {
 }
 
 /**
- * HermOS H monogram mark — emerald accent on theme-aware background.
+ * HermOS H monogram mark — brand accent on theme-aware background.
  * Matches the favicon.svg design language.
  */
 export function HermOSLogo({ className, size = 28 }: LogoProps) {

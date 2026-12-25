@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import * as React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, act, waitFor } from "@testing-library/react";
 import { IdeShell } from "./ide-shell";
 import { useAppStore } from "@/stores/app-store";
 import { createDockTabForPanel, panelDockTabId } from "@/lib/dock-tabs";
@@ -26,6 +26,15 @@ vi.mock("@/hooks/use-mobile", () => ({
 
 vi.mock("@/hooks/use-subagent-permissions", () => ({
   useSubagentPermissionStream: () => {},
+}));
+
+const tauriWindowMock = vi.hoisted(() => ({
+  isFullscreen: vi.fn(async () => false),
+  setFullscreen: vi.fn(async () => {}),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => tauriWindowMock,
 }));
 
 const streamMock = vi.fn(async () => {});
@@ -744,6 +753,31 @@ describe("IdeShell", () => {
       const leftClickEv = new MouseEvent("mousedown", { button: 0, cancelable: true });
       window.dispatchEvent(leftClickEv);
       expect(leftClickEv.defaultPrevented).toBe(false);
+    } finally {
+      if (prevTauri === undefined) delete winObj.__TAURI_INTERNALS__;
+      else winObj.__TAURI_INTERNALS__ = prevTauri;
+    }
+  });
+
+  it("toggles native Tauri fullscreen on F11 in both directions", async () => {
+    const winObj = window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> };
+    const prevTauri = winObj.__TAURI_INTERNALS__;
+    winObj.__TAURI_INTERNALS__ = { invoke: vi.fn() };
+    tauriWindowMock.isFullscreen.mockClear();
+    tauriWindowMock.setFullscreen.mockClear();
+    tauriWindowMock.isFullscreen.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    try {
+      render(<IdeShell />);
+
+      const enterEv = new KeyboardEvent("keydown", { key: "F11", cancelable: true });
+      window.dispatchEvent(enterEv);
+      expect(enterEv.defaultPrevented).toBe(true);
+      await waitFor(() => expect(tauriWindowMock.setFullscreen).toHaveBeenCalledWith(true));
+
+      const exitEv = new KeyboardEvent("keydown", { key: "F11", cancelable: true });
+      window.dispatchEvent(exitEv);
+      expect(exitEv.defaultPrevented).toBe(true);
+      await waitFor(() => expect(tauriWindowMock.setFullscreen).toHaveBeenCalledWith(false));
     } finally {
       if (prevTauri === undefined) delete winObj.__TAURI_INTERNALS__;
       else winObj.__TAURI_INTERNALS__ = prevTauri;
