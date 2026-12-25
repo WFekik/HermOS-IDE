@@ -306,7 +306,7 @@ describe("Dependabot Security & Strict Schema Verification", () => {
     }
   });
 
-  it("configures npm ecosystem with existing manifests and production/dev grouping", () => {
+  it("configures npm ecosystem with existing manifests in a single grouped PR tree", () => {
     const content = fs.readFileSync(dependabotPath, "utf8");
     const parsed = parseDependabotYaml(content);
 
@@ -318,9 +318,10 @@ describe("Dependabot Security & Strict Schema Verification", () => {
     expect(fs.existsSync(path.join(rootDir, "package.json"))).toBe(true);
     expect(fs.existsSync(path.join(rootDir, "package-lock.json"))).toBe(true);
 
-    // Verify native dependency-type groups exist
-    expect(npm?.groups?.["production-dependencies"]?.["dependency-type"]).toBe("production");
-    expect(npm?.groups?.["dev-dependencies"]?.["dependency-type"]).toBe("development");
+    // Consolidated into a single PR tree covering prod and dev deps together
+    expect(Object.keys(npm?.groups ?? {})).toEqual(["npm-dependencies"]);
+    expect(npm?.groups?.["npm-dependencies"]?.patterns).toContain("*");
+    expect(npm?.["open-pull-requests-limit"]).toBe(1);
     expect(npm?.["commit-message"]?.prefix).toBe("chore(deps)");
   });
 
@@ -337,6 +338,7 @@ describe("Dependabot Security & Strict Schema Verification", () => {
     expect(fs.existsSync(path.join(rootDir, "src-tauri", "Cargo.lock"))).toBe(true);
 
     expect(cargo?.groups?.["cargo-dependencies"]?.patterns).toContain("*");
+    expect(cargo?.["open-pull-requests-limit"]).toBe(1);
     expect(cargo?.["commit-message"]?.prefix).toBe("chore(deps-cargo)");
   });
 

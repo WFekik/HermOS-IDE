@@ -1,6 +1,7 @@
 version: 2
 updates:
-  # Maintain npm dependencies for the Next.js / TypeScript application
+  # Maintain all npm dependencies (prod + dev) in a single grouped PR tree
+  # so paired packages (next/eslint-config-next, @tauri-apps/api/cli) stay in sync.
   - package-ecosystem: "npm"
     directory: "/"
     target-branch: "main"
@@ -10,15 +11,14 @@ updates:
       time: "04:00"
       timezone: "Etc/UTC"
     versioning-strategy: "increase"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     labels:
       - "dependencies"
       - "javascript"
     groups:
-      production-dependencies:
-        dependency-type: "production"
-      dev-dependencies:
-        dependency-type: "development"
+      npm-dependencies:
+        patterns:
+          - "*"
     ignore:
       # Prisma 6.x is pinned for SQLite stability — block major bumps
       - dependency-name: "prisma"
@@ -31,34 +31,40 @@ updates:
       # ESLint 9.x flat config — major bumps need config rewrite
       - dependency-name: "eslint"
         update-types: ["version-update:semver-major"]
-      # vitest 3.x — major bumps change snapshot format and runner APIs
+      # vitest major bumps change snapshot format and runner APIs
       - dependency-name: "vitest"
         update-types: ["version-update:semver-major"]
-      # recharts 2.x — major bumps break chart component APIs
+      # recharts major bumps break chart component APIs
       - dependency-name: "recharts"
         update-types: ["version-update:semver-major"]
-      # react-resizable-panels 3.x — major bumps break panel APIs
+      # react-resizable-panels major bumps break panel APIs
       - dependency-name: "react-resizable-panels"
         update-types: ["version-update:semver-major"]
       # lucide-react 0.x — 1.x changes import format
       - dependency-name: "lucide-react"
         update-types: ["version-update:semver-major"]
-      # framer-motion 12.x — major bumps break animation APIs
+      # framer-motion major bumps break animation APIs
       - dependency-name: "framer-motion"
         update-types: ["version-update:semver-major"]
-      # uuid 11.x — major bumps may change UUID generation
+      # uuid major bumps may change UUID generation
       - dependency-name: "uuid"
         update-types: ["version-update:semver-major"]
-      # jsdom 29.x — 30.x has breaking Node engine requirements
+      # jsdom major bumps carry breaking Node engine requirements
       - dependency-name: "jsdom"
         update-types: ["version-update:semver-major"]
+      # fast-check 5.x is a major breaking bump — migrate intentionally
+      - dependency-name: "fast-check"
+        update-types: ["version-update:semver-major"]
+      # agent-browser 0.x minor bumps change CLI behavior — verify manually
+      - dependency-name: "agent-browser"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
       # @types/node pinned to matching Node LTS runtime
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
     commit-message:
       prefix: "chore(deps)"
 
-  # Maintain Rust crates for the desktop Tauri application
+  # Maintain Rust crates for the desktop Tauri application in a single grouped PR tree
   - package-ecosystem: "cargo"
     directory: "/src-tauri"
     target-branch: "main"
@@ -67,7 +73,7 @@ updates:
       day: "monday"
       time: "04:30"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
     labels:
       - "dependencies"
       - "rust"
@@ -82,5 +88,11 @@ updates:
       # reqwest 0.12 is pinned for native-tls compatibility (commit 28581f0)
       - dependency-name: "reqwest"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # windows 0.62 is pinned — 0.101 is a breaking windows-rs API jump
+      - dependency-name: "windows"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Keep updater pipeline isolated from automated dependency bumps
+      - dependency-name: "tauri-plugin-updater"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
     commit-message:
       prefix: "chore(deps-cargo)"
