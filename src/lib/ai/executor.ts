@@ -105,6 +105,7 @@ import {
   estimateMessageTokens,
   toolOutputSignature,
   resolveEffectiveMaxInputBudget,
+  resolveOllamaNumCtx,
   selectCompactionTail,
   COMPACTION_TRIGGER_RATIO,
   PRESERVE_RECENT_RATIO,
@@ -123,6 +124,9 @@ import {
   planCompactionCut,
   compactionPrefixKey,
   formatToolCallsForTranscript,
+  formatCompactionSummaryContent,
+  buildRetainedFilesBlock,
+  resolveRetainedFilesTokenBudget,
   type ContextConfig,
   type CompactionVia,
 } from "./context";
@@ -2695,9 +2699,10 @@ async function handleCommand(opts: {
   emit: (event: ChatStreamEvent) => void;
   startedAt: number;
   contextConfig: Partial<ContextConfig>;
+  systemPrompt?: string;
   signal?: AbortSignal;
 }): Promise<void> {
-  const { user, conversationId, command, req, emit, startedAt, contextConfig, signal } = opts;
+  const { user, conversationId, command, req, emit, startedAt, contextConfig, systemPrompt, signal } = opts;
 
   // Persist the user's command row first, mirroring the normal turn path:
   // the client appends an optimistic bubble with `req.messageId` and the
@@ -2868,7 +2873,35 @@ async function handleCommand(opts: {
         confirmation = "🗜️ Compaction aborted or produced no summary.";
         break;
       }
-      const summaryTokenEst = estimateMessageTokens({ content: summaryText }, summaryModel);
+      const tailTokens = window
+        .slice(plan.cutIndex)
+        .reduce((s, m) => s + estimate(m), 0);
+      // The anchor row stays verbatim in the window alongside the new summary
+      // (auto-compact accounting parity).
+      const anchorTokens =
+        window[0] && !isCompactionMarker(window[0].content) ? estimate(window[0]) : 0;
+      const usableBudget =
+        resolveEffectiveMaxInputBudget({ contextWindow: convWindow, contextConfig }) ??
+        convWindow ??
+        Math.max(historyEst, originalTokenEst);
+      const systemTokensEst = systemPrompt ? estimateTokens(systemPrompt, summaryModel) : 0;
+      const retainedBudget = resolveRetainedFilesTokenBudget({
+        usableInputBudget: usableBudget,
+        summaryTokens: estimateTokens(formatCompactionSummaryContent(summaryText), summaryModel),
+        preservedTailTokens: tailTokens,
+        systemTokens: systemTokensEst,
+        anchorTokens,
+      });
+      const retained = buildRetainedFilesBlock(window, {
+        maxTokens: retainedBudget,
+        model: summaryModel,
+        tailStartIndex: plan.cutIndex,
+      });
+      const summaryContent = formatCompactionSummaryContent(summaryText, retained.block);
+      const summaryTokenEst = estimateMessageTokens(
+        { role: "user", content: summaryContent },
+        summaryModel,
+      );
 
       // Insert the summary as a user message (NOT delete old messages — they remain for history/undo).
       // The summary is created when the compaction ends at its real chronological place.
@@ -2877,7 +2910,7 @@ async function handleCommand(opts: {
         data: {
           conversationId,
           role: "user",
-          content: `<context_summary compacted="true">\n${summaryText}\n</context_summary>`,
+          content: summaryContent,
           provider: req.provider,
           model: req.model,
           promptTokens: summaryTokenEst,
@@ -2885,18 +2918,13 @@ async function handleCommand(opts: {
         },
       });
 
-      const tailMsgs = window.slice(plan.cutIndex);
-      const tailTokens = tailMsgs.reduce((s, m) => s + estimate(m), 0);
-      // The anchor row stays verbatim in the window alongside the new summary
-      // (auto-compact accounting parity).
-      const anchorTokens =
-        window[0] && !isCompactionMarker(window[0].content) ? estimate(window[0]) : 0;
-      const savedTokens = Math.max(0, originalTokenEst - summaryTokenEst);
-      confirmation =
-        plan.tailStart !== null
-          ? `🗜️ Conversation compacted — ${summarizeTarget.length} older messages summarized into 1; ${tailMsgs.length} recent messages kept verbatim (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${(anchorTokens + summaryTokenEst + tailTokens).toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`
-          : `🗜️ Conversation compacted — ${summarizeTarget.length} messages summarized into 1 (history preserved).\n\n**Tokens**: ~${originalTokenEst.toLocaleString()} → ~${(anchorTokens + summaryTokenEst + tailTokens).toLocaleString()} (saved ~${savedTokens.toLocaleString()} tokens)`;
-      // Emit compaction_done + context_trimmed so both streaming compaction UI and status bar update.
+      // No confirmation bubble - the compacted summary row (and the status
+      // bar ring) are the feedback, mirroring the auto-compact path.
+      confirmation = "";
+      // Drop the empty confirmation row so server truth stays clean.
+      await db.message.delete({ where: { id: cmdMsg.id } }).catch(() => {});
+      // Emit compaction_done so the streaming compaction UI, the summary
+      // row, and the context ring update.
       const postCompactTokens = anchorTokens + summaryTokenEst + tailTokens;
       const summaryMsgPayload = {
         id: created.id,
@@ -2910,17 +2938,9 @@ async function handleCommand(opts: {
         via: "command",
         dropped: summarizeTarget.length - 1,
         keptTokens: postCompactTokens,
-        activePromptTokens: postCompactTokens,
+        activePromptTokens: systemTokensEst + postCompactTokens,
         tokensBefore: plan.tokensBefore,
         tokensAfter: postCompactTokens,
-        summaryMessage: summaryMsgPayload,
-      });
-      emit({
-        type: "context_trimmed",
-        dropped: summarizeTarget.length - 1,
-        keptTokens: postCompactTokens,
-        activePromptTokens: postCompactTokens,
-        via: "command",
         summaryMessage: summaryMsgPayload,
       });
       break;
@@ -3006,19 +3026,25 @@ async function handleCommand(opts: {
       confirmation = `Unknown command: \`/${command.command}\``;
   }
 
-  const tokensOut = estimateTokens(confirmation);
-  await db.message.update({
-    where: { id: cmdMsg.id },
-    data: {
-      content: confirmation,
-      tokensIn: 0,
-      tokensOut,
-      latencyMs: Date.now() - startedAt,
-      createdAt: new Date(),
-    },
-  });
+  // `/compact` deletes its confirmation row on success - nothing to update.
+  if (confirmation) {
+    const tokensOut = estimateTokens(confirmation);
+    await db.message.update({
+      where: { id: cmdMsg.id },
+      data: {
+        content: confirmation,
+        tokensIn: 0,
+        tokensOut,
+        latencyMs: Date.now() - startedAt,
+        createdAt: new Date(),
+      },
+    });
+  }
 
-  emit({ type: "delta", content: confirmation });
+  // Compaction reports through its own summary row and events - no bubble.
+  if (confirmation) {
+    emit({ type: "delta", content: confirmation });
+  }
   emit({ type: "done", messageId: cmdMsg.id });
 }
 
@@ -3646,6 +3672,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         emit,
         startedAt,
         contextConfig: ctxConfig,
+        systemPrompt: conversation.systemPrompt ?? undefined,
         signal,
       });
       return;
@@ -4364,13 +4391,33 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           }
 
           if (summaryText) {
+            const tailTokens = window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
+            const anchorTokens =
+              window[0] && !isCompactionMarker(window[0].content) ? tokenOf(window[0]) : 0;
+            const retainedBudget = resolveRetainedFilesTokenBudget({
+              usableInputBudget: effectiveInputBudget,
+              summaryTokens: estimateTokens(formatCompactionSummaryContent(summaryText), req.model),
+              preservedTailTokens: tailTokens,
+              systemTokens,
+              anchorTokens,
+            });
+            const retained = buildRetainedFilesBlock(window, {
+              maxTokens: retainedBudget,
+              model: req.model,
+              tailStartIndex: cutIndex,
+            });
+            const summaryContent = formatCompactionSummaryContent(summaryText, retained.block);
+            const summaryEstTokens = estimateMessageTokens(
+              { role: "user", content: summaryContent },
+              req.model,
+            );
             // Insert summary message at its real place when compaction ends (not before the message).
             const summaryCreatedAt = new Date();
             const created = await db.message.create({
               data: {
                 conversationId: conversation.id,
                 role: "user",
-                content: `<context_summary compacted="true">\n${summaryText}\n</context_summary>`,
+                content: summaryContent,
                 provider: req.provider,
                 model: req.model,
                 createdAt: summaryCreatedAt,
@@ -4380,14 +4427,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             // Ensure the assistant answer for this turn sorts strictly after the compaction summary in real time.
             const assistantCreatedAt = new Date(summaryCreatedAt.getTime() + 10);
             if (fullContent.trim() || fullThinking.trim() || segments.length > 0) {
+              const closedSegmentsJson = segments.length ? JSON.stringify(segments) : null;
+              const closedToolCallsJson = allToolCalls.length ? JSON.stringify(allToolCalls) : null;
               try {
                 await db.message.update({
                   where: { id: assistantMsg.id },
                   data: {
                     content: fullContent,
                     thinking: fullThinking || null,
-                    toolCalls: allToolCalls.length ? JSON.stringify(allToolCalls) : null,
-                    segments: segments.length ? JSON.stringify(segments) : null,
+                    toolCalls: closedToolCallsJson,
+                    segments: closedSegmentsJson,
                     tokensIn: 0,
                     tokensOut: 0,
                     latencyMs: 0,
@@ -4395,6 +4444,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                     cacheWrites: 0,
                     cacheReads: 0,
                   },
+                });
+                pendingRowUpdates.set(assistantMsg.id, {
+                  content: fullContent,
+                  thinking: fullThinking || null,
+                  toolCalls: closedToolCallsJson,
+                  segments: closedSegmentsJson,
                 });
               } catch {}
               try { emit({ type: "done", messageId: assistantMsg.id }); } catch {}
@@ -4408,6 +4463,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   createdAt: assistantCreatedAt,
                 },
               });
+              if (!cachedRows.some((c) => c.id === rotated.id)) {
+                const rr = toCachedRow(rotated);
+                const idx = cachedRows.findIndex(
+                  (c) => c.createdAt > rotated.createdAt
+                    || (c.createdAt.getTime() === rotated.createdAt.getTime() && c.id > rotated.id),
+                );
+                if (idx === -1) cachedRows.push(rr);
+                else cachedRows.splice(idx, 0, rr);
+                tokenMemo.delete(rotated.id);
+              }
               assistantMsg = rotated;
               fullContent = "";
               fullThinking = "";
@@ -4449,9 +4514,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             tokenMemo.delete(assistantMsg.id);
 
             console.log(`[context] auto-compact complete: ${droppedMsgs.length} messages → 1 summary (history preserved)`);
-            const summaryEstTokens = estimateTokens(summaryText);
-            const tailTokens = window.slice(cutIndex).reduce((s, m) => s + tokenOf(m), 0);
-            const anchorTokens = window[0] ? tokenOf(window[0]) : 0;
             const postCompactTokens = anchorTokens + summaryEstTokens + tailTokens;
             const summaryMsgPayload = {
               id: created.id,
@@ -4468,14 +4530,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               activePromptTokens: systemTokens + postCompactTokens,
               tokensBefore,
               tokensAfter: postCompactTokens,
-              summaryMessage: summaryMsgPayload,
-            });
-            emit({
-              type: "context_trimmed",
-              dropped: droppedMsgs.length - 1,
-              keptTokens: postCompactTokens,
-              activePromptTokens: systemTokens + postCompactTokens,
-              via,
               summaryMessage: summaryMsgPayload,
             });
             return true;
@@ -4710,14 +4764,19 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             }
           }
           if (fullContent.trim() || fullThinking.trim() || segments.length > 0) {
+            const closedSegmentsJson = segments.length ? JSON.stringify(segments) : null;
+            const closedToolCallsJson = allToolCalls.length ? JSON.stringify(allToolCalls) : null;
+            const rotatedCreatedAt = latestQueuedUser?.createdAt
+              ? new Date(Math.max(Date.now(), latestQueuedUser.createdAt.getTime() + 1))
+              : new Date();
             try {
               await db.message.update({
                 where: { id: assistantMsg.id },
                 data: {
                   content: fullContent,
                   thinking: fullThinking || null,
-                  toolCalls: allToolCalls.length ? JSON.stringify(allToolCalls) : null,
-                  segments: segments.length ? JSON.stringify(segments) : null,
+                  toolCalls: closedToolCallsJson,
+                  segments: closedSegmentsJson,
                   tokensIn: 0,
                   tokensOut: 0,
                   latencyMs: 0,
@@ -4725,6 +4784,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   cacheWrites: 0,
                   cacheReads: 0,
                 },
+              });
+              pendingRowUpdates.set(assistantMsg.id, {
+                content: fullContent,
+                thinking: fullThinking || null,
+                toolCalls: closedToolCallsJson,
+                segments: closedSegmentsJson,
               });
             } catch {
               /* best-effort persist */
@@ -4737,6 +4802,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 content: "",
                 provider: req.provider,
                 model: req.model,
+                createdAt: rotatedCreatedAt,
               },
             });
             try { emit({ type: "start", messageId: rotated.id }); } catch {}
@@ -4878,11 +4944,25 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             // Rebuild the working history from the compacted cache so THIS
             // iteration (not just the next one) sees the summary.
             history = mapHistory(applyCompactionWindow(cachedRows));
-            prunedHistory = pruneOldToolOutputs(
-              history,
-              { ...ctxConfig, contextWindow: modelContextWindow },
-              tokenOf,
-            ).messages;
+            const compactedHistoryTokens =
+              history.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
+            if (
+              !hasContextHeadroom({
+                currentInputTokens: compactedHistoryTokens,
+                contextWindow: modelContextWindow,
+                maxOutputTokens: modelMaxOutput,
+                systemTokens,
+                contextConfig: ctxConfig,
+              })
+            ) {
+              prunedHistory = pruneOldToolOutputs(
+                history,
+                { ...ctxConfig, contextWindow: modelContextWindow },
+                tokenOf,
+              ).messages;
+            } else {
+              prunedHistory = history;
+            }
             preTruncationTokens =
               prunedHistory.reduce((sum, m) => sum + tokenOf(m), 0) + systemTokens;
           }
@@ -4940,7 +5020,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         // Build provider-specific message history and resolve reasoning-echo requirements.
         let byok = cachedByok ?? (cachedByok = await resolveProviderAuth(user.id, req.provider).catch(() => null));
         // Determines if reasoning_content must be echoed back on assistant messages.
+        // Ollama's native /api/chat requires assistant `thinking` history replay
+        // (mandatory for gpt-oss) and buildOllamaChatRequestBody maps it from
+        // reasoning_content.
         let echoReasoning =
+          req.provider === "ollama" ||
           requiresReasoningEcho(byok?.baseUrl) ||
           reasoningState.caps?.interleavedField === "reasoning_content";
         echoForEstimates = echoReasoning;
@@ -5138,7 +5222,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               }
               if (chunk.type === "thinking") {
                 iterThinking += chunk.text;
-                fullThinking += chunk.text;
                 liveGeneratedEst += estimateTokens(chunk.text);
                 maybeEmitLiveUsage();
                 emit({ type: "thinking", content: chunk.text });
@@ -5153,7 +5236,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   lastSeg.id.startsWith(`seg-think-${iter}-`)
                 ) {
                   lastSeg.content = (lastSeg.content ?? "") + chunk.text;
+                  fullThinking += chunk.text;
                 } else {
+                  fullThinking += (fullThinking ? "\n\n" : "") + chunk.text;
                   segments.push({
                     kind: "thinking",
                     id: `seg-think-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -5198,7 +5283,11 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           };
 
           try {
-            emit({ type: "thinking_reset" });
+            // Only clear client thinking when retrying a failed attempt of the
+            // same iteration — never wipe previous iterations' reasoning.
+            if (streamAttempt > 0) {
+              emit({ type: "thinking_reset" });
+            }
             // `byok` was resolved once per iteration above (before the message
             // history was built) and is reused across stream attempts.
             if (!byok) {
@@ -5318,16 +5407,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                 req.provider === "ollama" && modelContextWindow
                   ? modelContextInfo.isRuntimeOrUserPinned
                     ? modelContextWindow
-                    : Math.min(
+                    : resolveOllamaNumCtx(
                         modelContextWindow,
-                        Math.pow(
-                          2,
-                          Math.ceil(
-                            Math.log2(
-                              Math.max(1, promptTokens + resolveOutputCapTokens(modelContextWindow, ctxConfig)),
-                            ),
-                          ),
-                        ),
+                        promptTokens + resolveOutputCapTokens(modelContextWindow, ctxConfig),
                       )
                   : undefined;
               const streamGen =
@@ -5469,7 +5551,6 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   // must still start their own segment, or the wire
                   // reconstruction loses step boundaries and goes stale.
                   iterThinking += thinkText;
-                  fullThinking += thinkText;
                   emit({ type: "thinking", content: thinkText });
                   const lastSeg = segments[segments.length - 1];
                   if (
@@ -5479,7 +5560,9 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                     lastSeg.id.startsWith(`seg-think-${iter}-`)
                   ) {
                     lastSeg.content = (lastSeg.content ?? "") + thinkText;
+                    fullThinking += thinkText;
                   } else {
+                    fullThinking += (fullThinking ? "\n\n" : "") + thinkText;
                     segments.push({
                       kind: "thinking",
                       id: `seg-think-${iter}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -6445,14 +6528,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               where: { id: assistantMsg.id },
               data: {
                 content: fullContent,
+                thinking: fullThinking || null,
                 toolCalls: JSON.stringify(allToolCallsForPersist),
                 segments: segments.length ? JSON.stringify(segments) : null,
               },
             });
-            // Mirror into the run cache (content + tool calls) so subsequent
+            // Mirror into the run cache (content + thinking + tool calls) so subsequent
             // iterations see the updated row without a re-read.
             pendingRowUpdates.set(assistantMsg.id, {
               content: fullContent,
+              thinking: fullThinking || null,
               toolCalls: JSON.stringify(allToolCallsForPersist),
               segments: segments.length ? JSON.stringify(segments) : null,
             });
@@ -7342,14 +7427,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
         if (midLoopDrained.length > 0) {
           if (fullContent.trim() || fullThinking.trim() || segments.length > 0 || allToolCalls.length > 0) {
+            const closedSegmentsJson = segments.length ? JSON.stringify(segments) : null;
+            const closedToolCallsJson = allToolCalls.length ? JSON.stringify(allToolCalls) : null;
             try {
               await db.message.update({
                 where: { id: assistantMsg.id },
                 data: {
                   content: fullContent,
                   thinking: fullThinking || null,
-                  toolCalls: allToolCalls.length ? JSON.stringify(allToolCalls) : null,
-                  segments: segments.length ? JSON.stringify(segments) : null,
+                  toolCalls: closedToolCallsJson,
+                  segments: closedSegmentsJson,
                   tokensIn: 0,
                   tokensOut: 0,
                   latencyMs: 0,
@@ -7357,6 +7444,12 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   cacheWrites: 0,
                   cacheReads: 0,
                 },
+              });
+              pendingRowUpdates.set(assistantMsg.id, {
+                content: fullContent,
+                thinking: fullThinking || null,
+                toolCalls: closedToolCallsJson,
+                segments: closedSegmentsJson,
               });
             } catch {
               /* best-effort persist */

@@ -130,6 +130,28 @@ describe("subagent-executor reliability & multimodal outputs", () => {
     expect(report.findings[14]?.file).toBe("src/file-14.ts");
   });
 
+  it("toOpenAIMessages echoes assistant thinking on tool-call and final turns when reasoningEcho is enabled", () => {
+    const msgs: SubagentSession["messages"] = [
+      { role: "user", content: "inspect" },
+      {
+        role: "assistant",
+        content: "",
+        thinking: "plan the read",
+        toolCalls: [{ id: "tc-1", name: "read_file", arguments: '{"path":"a.ts"}' }],
+      },
+      { role: "tool", toolCallId: "tc-1", content: "ok" },
+      { role: "assistant", content: "found it", thinking: "summarize result" },
+      { role: "user", content: "next" },
+    ];
+
+    const payload = toOpenAIMessages(msgs, "sys", true);
+    const assistants = payload.filter((m) => m.role === "assistant");
+    expect(assistants).toHaveLength(2);
+    expect(assistants[0].reasoning_content).toBe("plan the read");
+    expect(assistants[1].reasoning_content).toBe("summarize result");
+    expect(assistants[0].tool_calls?.[0]?.function.name).toBe("read_file");
+  });
+
   it("toOpenAIMessages attaches browser_screenshot image_url parts after tool results for vision models", () => {
     const imgMap = new Map<string, string>([
       ["tc-shot", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="],

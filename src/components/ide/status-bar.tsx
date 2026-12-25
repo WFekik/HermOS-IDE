@@ -66,6 +66,7 @@ export function StatusBar() {
   const toggleShortcutsOpen = useAppStore((s) => s.toggleShortcutsOpen);
   const contextTrimmed = useAppStore((s) => s.contextTrimmed);
   const setContextTrimmed = useAppStore((s) => s.setContextTrimmed);
+  const postCompactionUsage = useAppStore((s) => s.postCompactionUsage);
   const contextConfig = useAppStore((s) => s.contextConfig);
 
   const { theme, cycle } = useThemeToggle();
@@ -276,17 +277,23 @@ export function StatusBar() {
           ? "text-amber-600 dark:text-amber-500"
           : "text-foreground/80";
 
-  // Context ring value: the live per-iteration reading (last execution's
-  // prompt tokens — measured when the provider reports usage, else the
-  // executor's flagged estimate) wins over the one-shot post-trim snapshot
-  // from `context_trimmed`. The snapshot is only a fallback before the
-  // first per-iteration reading of a run exists, so the ring keeps growing
-  // with the actual context instead of freezing at the trim value.
+  // Context ring value: a post-compaction snapshot (`compaction_done`) is the
+  // freshest context state whenever it exists - the next `usage` event clears
+  // it, so a newer live reading always takes back over. The live per-iteration
+  // reading (measured when the provider reports usage, else the executor's
+  // flagged estimate) wins over the one-shot post-trim snapshot from
+  // `context_trimmed`, which is only a fallback before the first per-iteration
+  // reading of a run exists.
   const livePromptTokens = lastPromptTokens > 0 ? lastPromptTokens : null;
-  const ringUsed = livePromptTokens ?? contextTrimmed?.activePromptTokens ?? null;
-  // The post-trim snapshot is always a BPE estimate (the executor has no
-  // measured reading for it), so the fallback path must carry the "~" mark.
-  const ringEstimated = livePromptTokens !== null ? lastPromptTokensEstimated : ringUsed !== null;
+  const postCompactTokens =
+    postCompactionUsage && postCompactionUsage.conversationId === activeConversationId
+      ? postCompactionUsage.promptTokens
+      : null;
+  const ringUsed = postCompactTokens ?? livePromptTokens ?? contextTrimmed?.activePromptTokens ?? null;
+  // The post-compaction and post-trim snapshots are always BPE estimates (the
+  // executor has no measured reading for them), so those paths carry the "~".
+  const ringEstimated =
+    postCompactTokens !== null ? true : livePromptTokens !== null ? lastPromptTokensEstimated : ringUsed !== null;
 
   return (
     <footer

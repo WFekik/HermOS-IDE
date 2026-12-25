@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { buildReport, compactSubagentHistory, toOpenAIMessages } from "./subagent-executor";
 import type { SubagentSessionMessage } from "./subagent-session";
+import { extractCompactionSummary } from "./context";
 import { DEFAULT_SECURITY_SETTINGS } from "@/lib/security-types";
 
 const mocks = vi.hoisted(() => ({
@@ -222,6 +223,121 @@ describe("compactSubagentHistory", () => {
 
     expect(result).toBeNull();
     expect(mocks.runStreamingCompaction).not.toHaveBeenCalled();
+  });
+
+  it("keeps read-then-edited file state in a hidden retained block under the summary", async () => {
+    const fileContent = "export const feature = 1;\n";
+    const editedContent = "export const feature = 42;\n";
+    const messages: SubagentSessionMessage[] = [
+      { role: "user", content: "Read src/feature.ts then bump the constant" },
+      // Read of the file (summarized away).
+      {
+        role: "assistant",
+        content: "Reading",
+        toolCalls: [{ id: "tc-read", name: "read_file", arguments: JSON.stringify({ path: "src/feature.ts" }) }],
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-read",
+        content: JSON.stringify({
+          path: "src/feature.ts",
+          content: fileContent,
+          lines: 1,
+          totalLines: 1,
+          startLine: 1,
+          endLine: 1,
+          truncated: false,
+        }),
+      },
+      // Edit of the same file - the post-edit content must win.
+      {
+        role: "assistant",
+        content: "Editing",
+        toolCalls: [
+          {
+            id: "tc-edit",
+            name: "edit_file",
+            arguments: JSON.stringify({ path: "src/feature.ts", find: "feature = 1", replace: "feature = 42" }),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-edit",
+        content: JSON.stringify({ path: "src/feature.ts", occurrences: 1, newContent: editedContent }),
+      },
+      // Filler turns so the cut covers the work rows.
+      ...Array.from({ length: 12 }, (_, i) => toolTurn(100 + i)).flat(),
+    ];
+
+    const result = await compactSubagentHistory({
+      messages,
+      systemTokens: 100,
+      provider: "openai",
+      model: "gpt-4o",
+      byok: BYOK,
+      maxPromptTokens: 2_000,
+      signal: new AbortController().signal,
+      securitySettings: DEFAULT_SECURITY_SETTINGS,
+    });
+
+    expect(result).not.toBeNull();
+    const marker = result!.messages.find((m) => m.content.includes("<context_summary"));
+    expect(marker?.content).toContain("Anchored summary of earlier work");
+    expect(marker?.content).toContain("<retained_files>");
+    expect(marker?.content).toContain("src/feature.ts");
+    expect(marker?.content).toContain(editedContent);
+    expect(marker?.content).not.toContain("feature = 1;\n");
+    // The retained block is invisible to the summary extraction used by UI.
+    expect(extractCompactionSummary(marker!.content)).not.toContain("retained_files");
+  });
+
+  it("does not duplicate file state already visible in the preserved tail", async () => {
+    const tailContent = "export const tailFile = true;\n";
+    const messages: SubagentSessionMessage[] = [
+      { role: "user", content: "Audit the repo" },
+      // Old read - summarized away, must be retained.
+      {
+        role: "assistant",
+        content: "Reading old file",
+        toolCalls: [{ id: "tc-old", name: "read_file", arguments: JSON.stringify({ path: "src/old.ts" }) }],
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-old",
+        content: JSON.stringify({ path: "src/old.ts", content: "export const old = 1;\n", lines: 1, totalLines: 1, truncated: false }),
+      },
+      ...Array.from({ length: 12 }, (_, i) => toolTurn(200 + i)).flat(),
+      // Tail read - stays verbatim in the preserved turns.
+      {
+        role: "assistant",
+        content: "Reading tail file",
+        toolCalls: [{ id: "tc-tail", name: "read_file", arguments: JSON.stringify({ path: "src/tail.ts" }) }],
+      },
+      {
+        role: "tool",
+        toolCallId: "tc-tail",
+        content: JSON.stringify({ path: "src/tail.ts", content: tailContent, lines: 1, totalLines: 1, truncated: false }),
+      },
+    ];
+
+    const result = await compactSubagentHistory({
+      messages,
+      systemTokens: 100,
+      provider: "openai",
+      model: "gpt-4o",
+      byok: BYOK,
+      maxPromptTokens: 2_000,
+      signal: new AbortController().signal,
+      securitySettings: DEFAULT_SECURITY_SETTINGS,
+    });
+
+    expect(result).not.toBeNull();
+    const marker = result!.messages.find((m) => m.content.includes("<context_summary"));
+    expect(marker?.content).toContain("src/old.ts");
+    expect(marker?.content).not.toContain("src/tail.ts");
+    // The tail keeps its verbatim read.
+    expect(result!.messages[result!.messages.length - 1].content).toContain("tailFile");
   });
 });
 

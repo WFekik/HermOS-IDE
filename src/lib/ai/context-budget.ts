@@ -351,3 +351,12 @@ export function hasContextHeadroom(opts: {
   if (!budget) return false;
   return opts.currentInputTokens < budget.triggerThresholdTokens;
 }
+
+/**
+ * Round `requiredTokens` up to the next power of two, capped at `contextWindow`,
+ * for Ollama's `num_ctx` option.
+ */
+export function resolveOllamaNumCtx(contextWindow: number, requiredTokens: number): number {
+  const ceilPow2 = Math.pow(2, Math.ceil(Math.log2(Math.max(1, requiredTokens))));
+  return Math.min(contextWindow, ceilPow2);
+}

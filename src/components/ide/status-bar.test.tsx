@@ -311,7 +311,152 @@ describe("StatusBar", () => {
     });
     renderStatusBar();
     const trigger = screen.getByTestId("context-window-trigger");
-    // 100k − 25k output reserve − 10k buffer = 65k effective input budget.
+    // 100k - 25k output reserve - 10k buffer = 65k effective input budget.
     expect(trigger.getAttribute("aria-label")).toContain("65k");
+  });
+
+  it("shows the real post-compaction usage on the ring instead of stale pre-compaction tokens", () => {
+    act(() => {
+      useAppStore.setState({
+        selectedProvider: "openai",
+        selectedModel: "gpt-4o",
+        providers: [
+          {
+            id: "openai",
+            name: "OpenAI",
+            description: "Cloud",
+            requiresKey: true,
+            models: [{ id: "gpt-4o", name: "GPT-4o", contextWindow: 100_000 }],
+          },
+        ],
+        activeRuntimeContextByConversation: {},
+        runtimeContextWindows: {},
+        contextConfig: {
+          pruneProtectPercent: 20,
+          compactionBufferPercent: 10,
+          outputTokenCapPercent: 25,
+          tailTurns: 2,
+        },
+        messages: [
+          {
+            id: "m-stale-1",
+            role: "assistant",
+            content: "Done",
+            createdAt: "2026-01-01T00:00:00Z",
+            tokensIn: 80_000,
+            tokensOut: 100,
+            promptTokens: 80_000,
+            model: "gpt-4o",
+            provider: "openai",
+          },
+        ],
+        postCompactionUsage: { conversationId: "conv-1", promptTokens: 62_000 },
+      });
+    });
+    renderStatusBar();
+    const trigger = screen.getByTestId("context-window-trigger");
+    const label = trigger.getAttribute("aria-label") ?? "";
+    expect(label).toContain("62k");
+    expect(label).not.toContain("80k");
+  });
+
+  it("drops the post-compaction snapshot once a fresh usage reading arrives", () => {
+    useAppStore.setState({ postCompactionUsage: { conversationId: "conv-1", promptTokens: 62_000 } });
+    act(() => {
+      useAppStore
+        .getState()
+        .applyUsage("m-live-1", 100, 10, "gpt-4o", "openai", "conv-1", 0, 0, 0, true);
+    });
+    expect(useAppStore.getState().postCompactionUsage).toEqual({
+      conversationId: "conv-1",
+      promptTokens: 62_000,
+    });
+    act(() => {
+      useAppStore
+        .getState()
+        .applyUsage("m-live-1", 100, 10, "gpt-4o", "openai", "conv-1", 63_500, 0, 0, true);
+    });
+    expect(useAppStore.getState().postCompactionUsage).toBeNull();
+  });
+
+  it("ignores finishCompaction post-compaction usage for inactive conversations", () => {
+    act(() => {
+      useAppStore.setState({
+        activeConversationId: "conv-1",
+        postCompactionUsage: { conversationId: "conv-1", promptTokens: 62_000 },
+        compactionByConversation: {
+          "conv-OTHER": {
+            compactionId: "cmp-1",
+            active: true,
+            via: "auto",
+            phase: "summarizing",
+            summaryText: "",
+            startedAt: Date.now(),
+          },
+        },
+      });
+      useAppStore.getState().finishCompaction("conv-OTHER", "cmp-1", {
+        activePromptTokens: 9_000,
+        keptTokens: 9_000,
+      });
+    });
+    expect(useAppStore.getState().postCompactionUsage).toEqual({
+      conversationId: "conv-1",
+      promptTokens: 62_000,
+    });
+  });
+
+  it("ignores a post-compaction snapshot from another conversation", () => {
+    act(() => {
+      useAppStore.setState({
+        selectedProvider: "openai",
+        selectedModel: "gpt-4o",
+        providers: [
+          {
+            id: "openai",
+            name: "OpenAI",
+            description: "Cloud",
+            requiresKey: true,
+            models: [{ id: "gpt-4o", name: "GPT-4o", contextWindow: 100_000 }],
+          },
+        ],
+        activeRuntimeContextByConversation: {},
+        runtimeContextWindows: {},
+        contextConfig: {
+          pruneProtectPercent: 20,
+          compactionBufferPercent: 10,
+          outputTokenCapPercent: 25,
+          tailTurns: 2,
+        },
+        messages: [
+          {
+            id: "m-other-1",
+            role: "assistant",
+            content: "Done",
+            createdAt: "2026-01-01T00:00:00Z",
+            tokensIn: 40_000,
+            tokensOut: 100,
+            promptTokens: 40_000,
+            model: "gpt-4o",
+            provider: "openai",
+          },
+        ],
+        postCompactionUsage: { conversationId: "conv-OTHER", promptTokens: 5_000 },
+      });
+    });
+    renderStatusBar();
+    const trigger = screen.getByTestId("context-window-trigger");
+    const label = trigger.getAttribute("aria-label") ?? "";
+    expect(label).toContain("40k");
+    // The other conversation's snapshot would render as an estimated "~5k".
+    expect(label).not.toContain("~5k");
+  });
+
+  it("clears postCompactionUsage when switching to a fresh conversation", async () => {
+    useAppStore.setState({ postCompactionUsage: { conversationId: "conv-1", promptTokens: 12_000 } });
+    await act(async () => {
+      await useAppStore.getState().selectConversation("pending-new");
+    });
+    expect(useAppStore.getState().postCompactionUsage).toBeNull();
   });
 });

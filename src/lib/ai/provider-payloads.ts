@@ -340,11 +340,31 @@ export function buildOllamaChatRequestBody({
   stream = true,
   extraBody,
 }: BuildOllamaChatRequestBodyOptions): Record<string, unknown> {
+  const toolNamesByCallId = new Map<string, string>();
+  for (const m of messages) {
+    if (m.role !== "assistant" || !Array.isArray(m.tool_calls)) continue;
+    for (const tc of m.tool_calls) {
+      const id = typeof tc?.id === "string" ? tc.id : "";
+      const name = tc?.function?.name ?? tc?.name;
+      if (id && typeof name === "string" && name) toolNamesByCallId.set(id, name);
+    }
+  }
+  const assistantThinking = (m: Record<string, any>): { thinking?: string } => {
+    const thinking =
+      typeof m.reasoning_content === "string" && m.reasoning_content.length > 0
+        ? m.reasoning_content
+        : typeof m.thinking === "string" && m.thinking.length > 0
+          ? m.thinking
+          : undefined;
+    return thinking ? { thinking } : {};
+  };
+
   const mappedMessages = messages.map((m) => {
     if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
       return {
         role: "assistant",
         content: typeof m.content === "string" ? m.content : "",
+        ...assistantThinking(m),
         tool_calls: m.tool_calls.map((tc: any) => {
           let parsedArgs: Record<string, unknown> = {};
           const rawArgs = tc?.function?.arguments ?? tc?.arguments;
@@ -370,6 +390,15 @@ export function buildOllamaChatRequestBody({
       };
     }
 
+    const toolName =
+      m.role === "tool"
+        ? (typeof m.tool_name === "string" && m.tool_name
+            ? m.tool_name
+            : typeof m.tool_call_id === "string"
+              ? toolNamesByCallId.get(m.tool_call_id)
+              : undefined)
+        : undefined;
+
     if (Array.isArray(m.content)) {
       const texts: string[] = [];
       const images: string[] = [];
@@ -388,6 +417,8 @@ export function buildOllamaChatRequestBody({
       return {
         role: m.role,
         content: texts.join("\n"),
+        ...(m.role === "assistant" ? assistantThinking(m) : {}),
+        ...(toolName ? { tool_name: toolName } : {}),
         ...(images.length > 0 ? { images } : {}),
       };
     }
@@ -395,6 +426,8 @@ export function buildOllamaChatRequestBody({
     return {
       role: m.role,
       content: typeof m.content === "string" ? m.content : (m.content == null ? "" : JSON.stringify(m.content)),
+      ...(m.role === "assistant" ? assistantThinking(m) : {}),
+      ...(toolName ? { tool_name: toolName } : {}),
     };
   });
 

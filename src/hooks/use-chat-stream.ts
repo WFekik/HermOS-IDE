@@ -891,7 +891,7 @@ function useChatStreamActionsInternal(
           compactionId: evt.compactionId,
           summaryId: evt.summaryMessage?.id,
         });
-        if (convId === store.activeConversationId && evt.via !== "command" && !evt.error) {
+        if (convId === store.activeConversationId && !evt.error) {
           const dropped = evt.dropped ?? 0;
           toast.info(
             dropped > 0

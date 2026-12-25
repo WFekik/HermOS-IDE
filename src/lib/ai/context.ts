@@ -21,6 +21,7 @@ export {
   resolveUsableInputTokens,
   resolvePreserveRecentBudget,
   resolveEffectiveMaxInputBudget,
+  resolveOllamaNumCtx,
   computeContextBudget,
   isContextOverflow,
   shouldTriggerCompaction,
@@ -195,13 +196,711 @@ export function isCompactionMarker(content: string): boolean {
   return /^\s*<context_summary(?:\s+[^>]*)?>/i.test(content);
 }
 
-/** Extracts raw markdown content from within a `<context_summary>...</context_summary>` block. */
+/**
+ * Extracts raw markdown content from within a `<context_summary>...</context_summary>` block.
+ * Anything after the closing tag (retained file state) is intentionally hidden.
+ */
 export function extractCompactionSummary(content: string | null | undefined): string {
   if (!content) return "";
-  return content
+  const parsed = parseRetainedFilesBlockDetailed(content);
+  const withoutRetained =
+    parsed.end > 0
+      ? content.slice(0, parsed.start) + content.slice(parsed.end)
+      : content;
+  const openMatch = withoutRetained.match(/^\s*<context_summary(?:\s+[^>]*)?>/i);
+  if (openMatch) {
+    const closeIdx = withoutRetained.toLowerCase().lastIndexOf("</context_summary>");
+    if (closeIdx >= openMatch[0].length) {
+      return withoutRetained.slice(openMatch[0].length, closeIdx).trim();
+    }
+  }
+  return withoutRetained
     .replace(/<context_summary(?:\s+[^>]*)?>/gi, "")
     .replace(/<\/context_summary>/gi, "")
     .trim();
+}
+
+export type RetainedFileSource = "read" | "write" | "edit";
+
+export interface RetainedFilePartialRange {
+  startLine: number;
+  endLine: number;
+  totalLines?: number;
+}
+
+export interface RetainedFileEntry {
+  path: string;
+  content: string;
+  source: RetainedFileSource;
+  lines?: number;
+  partial?: RetainedFilePartialRange;
+}
+
+export interface RetainedFileSourceMessage {
+  role: string;
+  content?: string | null;
+  toolCallId?: string | null;
+  toolCalls?: unknown;
+}
+
+interface RetainedFileSnapshot extends RetainedFileEntry {
+  seq: number;
+  visibleInTail: boolean;
+}
+
+/** Share of the usable input budget retained file snapshots may consume. */
+export const RETAINED_FILES_BUDGET_RATIO = 0.2;
+/** Post-compaction target ceiling (below the 95% compaction trigger). */
+const POST_COMPACTION_SAFE_RATIO = 0.85;
+
+/**
+ * Token budget for retained file snapshots: bounded by a share of the usable
+ * budget and by the slack left under the post-compaction ceiling after the
+ * system prompt, summary, task anchor, and preserved tail are accounted for.
+ */
+export function resolveRetainedFilesTokenBudget(opts: {
+  usableInputBudget: number;
+  summaryTokens: number;
+  preservedTailTokens: number;
+  systemTokens?: number;
+  anchorTokens?: number;
+}): number {
+  if (!Number.isFinite(opts.usableInputBudget) || opts.usableInputBudget <= 0) return 0;
+  const ceiling = Math.floor(opts.usableInputBudget * POST_COMPACTION_SAFE_RATIO);
+  const slack =
+    ceiling -
+    Math.max(0, opts.systemTokens ?? 0) -
+    Math.max(0, opts.summaryTokens) -
+    Math.max(0, opts.preservedTailTokens) -
+    Math.max(0, opts.anchorTokens ?? 0);
+  return Math.max(
+    0,
+    Math.min(Math.floor(opts.usableInputBudget * RETAINED_FILES_BUDGET_RATIO), slack),
+  );
+}
+
+export function formatCompactionSummaryContent(summaryText: string, retainedBlock?: string): string {
+  const base = `<context_summary compacted="true">\n${summaryText}\n</context_summary>`;
+  return retainedBlock ? `${base}\n${retainedBlock}` : base;
+}
+
+function countSnapshotLines(content: string): number {
+  if (content.length === 0) return 0;
+  const newlines = content.match(/\n/g)?.length ?? 0;
+  return content.endsWith("\n") ? newlines : newlines + 1;
+}
+
+function normalizeRetainedPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const p = raw.trim().replace(/\\/g, "/");
+  if (!p) return null;
+  const driveMatch = /^([A-Za-z]:)(\/.*|$)/.exec(p);
+  const prefix = driveMatch ? driveMatch[1].toLowerCase() : "";
+  const rest = driveMatch ? driveMatch[2] : p;
+  const isAbsolute = rest.startsWith("/");
+  const segments: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (segments.length > 0 && segments[segments.length - 1] !== "..") {
+        segments.pop();
+      } else if (!isAbsolute) {
+        segments.push("..");
+      }
+      continue;
+    }
+    segments.push(seg);
+  }
+  const normalized = `${prefix}${isAbsolute ? "/" : ""}${segments.join("/")}`;
+  return normalized || null;
+}
+
+function parseObject(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* not JSON */
+    }
+  }
+  return null;
+}
+
+function parseToolCallEntries(raw: unknown): Array<Record<string, unknown>> {
+  let list: unknown = raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      list = JSON.parse(raw) as unknown;
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list.filter(
+    (item): item is Record<string, unknown> => !!item && typeof item === "object",
+  );
+}
+
+function toolCallArgs(tc: Record<string, unknown>): Record<string, unknown> | null {
+  return parseObject(tc.args) ?? parseObject(tc.arguments);
+}
+
+const FILE_TOOL_PATH_KEYS = [
+  "path",
+  "filePath",
+  "file_path",
+  "file",
+  "filename",
+  "targetFile",
+  "TargetFile",
+] as const;
+
+function toolArgPath(args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  for (const key of FILE_TOOL_PATH_KEYS) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return null;
+}
+
+function firstStringArg(args: Record<string, unknown>, keys: readonly string[]): string | null {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string") return value;
+  }
+  return null;
+}
+
+function replaceArgValue(args: Record<string, unknown>): string | null {
+  for (const key of ["replace", "new_string", "newText", "replacement", "ReplacementContent"] as const) {
+    const value = args[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string") return value;
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return null;
+}
+
+function replaceAllArg(args: Record<string, unknown>): boolean {
+  return args.replaceAll === true || args.all === true || args.AllowMultiple === true;
+}
+
+function writeContentArg(args: Record<string, unknown>): string | null {
+  for (const key of ["content", "contents", "text", "data", "code", "file_content", "CodeContent"] as const) {
+    const value = args[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string") return value;
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  return null;
+}
+
+function toolResultHasError(result: Record<string, unknown>): boolean {
+  if (result.ok === false || result.success === false || result.isError === true) return true;
+  if (typeof result.error === "string") return result.error.trim().length > 0;
+  return Boolean(result.error);
+}
+
+function plainTextResultHasError(text: string): boolean {
+  return /(?:^|\r?\n)\s*(?:error|failed|exception)\s*:/i.test(text);
+}
+
+function numberField(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Serializes one retained snapshot with a length-prefixed body so arbitrary file text round-trips exactly. */
+function serializeRetainedEntry(entry: RetainedFileEntry): string {
+  const header = JSON.stringify({
+    path: entry.path,
+    source: entry.source,
+    ...(entry.lines !== undefined ? { lines: entry.lines } : {}),
+    ...(entry.partial ? { partial: entry.partial } : {}),
+    chars: entry.content.length,
+  });
+  return `<<<FILE ${header}>>>\n${entry.content}\n`;
+}
+
+function wrapRetainedEntries(entries: RetainedFileEntry[]): string {
+  return `<retained_files>\n${entries.map(serializeRetainedEntry).join("")}<<<END>>>\n</retained_files>`;
+}
+
+function parseRetainedFilesAt(
+  content: string,
+  blockStart: number,
+): { entries: RetainedFileEntry[]; start: number; end: number } {
+  const result: RetainedFileEntry[] = [];
+  const tag = "<retained_files>";
+  let pos = blockStart + tag.length;
+  if (content[pos] === "\r") pos++;
+  if (content[pos] === "\n") pos++;
+  while (pos < content.length) {
+    if (content.startsWith("<<<END>>>", pos)) {
+      const footerMatch = /^<<<END>>>\r?\n<\/retained_files>\s*$/.exec(content.slice(pos));
+      if (!footerMatch) break;
+      return { entries: result, start: blockStart, end: pos + footerMatch[0].length };
+    }
+    const prefix = "<<<FILE ";
+    if (!content.startsWith(prefix, pos)) break;
+    const lfHeaderEnd = content.indexOf(">>>\n", pos + prefix.length);
+    const crlfHeaderEnd = content.indexOf(">>>\r\n", pos + prefix.length);
+    const useCrlf = crlfHeaderEnd >= 0 && (lfHeaderEnd < 0 || crlfHeaderEnd < lfHeaderEnd);
+    const headerEnd = useCrlf ? crlfHeaderEnd : lfHeaderEnd;
+    if (headerEnd < 0) break;
+    let header: Record<string, unknown>;
+    try {
+      header = JSON.parse(content.slice(pos + prefix.length, headerEnd)) as Record<string, unknown>;
+    } catch {
+      break;
+    }
+    const path = normalizeRetainedPath(header?.path);
+    const chars = header?.chars;
+    if (!path || typeof chars !== "number" || !Number.isInteger(chars) || chars < 0) break;
+    const bodyStart = headerEnd + (useCrlf ? 5 : 4);
+    if (bodyStart + chars > content.length) break;
+    const body = content.slice(bodyStart, bodyStart + chars);
+    pos = bodyStart + chars;
+    if (content[pos] === "\r") pos++;
+    if (content[pos] === "\n") pos++;
+    const partialRaw = parseObject(header.partial);
+    const partial =
+      partialRaw &&
+      numberField(partialRaw.startLine) !== undefined &&
+      numberField(partialRaw.endLine) !== undefined
+        ? {
+            startLine: numberField(partialRaw.startLine)!,
+            endLine: numberField(partialRaw.endLine)!,
+            ...(numberField(partialRaw.totalLines) !== undefined
+              ? { totalLines: numberField(partialRaw.totalLines) }
+              : {}),
+          }
+        : undefined;
+    result.push({
+      path,
+      content: body,
+      source: header.source === "write" || header.source === "edit" ? header.source : "read",
+      ...(numberField(header.lines) !== undefined ? { lines: numberField(header.lines) } : {}),
+      ...(partial ? { partial } : {}),
+    });
+  }
+  return { entries: [], start: blockStart, end: 0 };
+}
+
+function parseRetainedFilesBlockDetailed(content: string | null | undefined): {
+  entries: RetainedFileEntry[];
+  start: number;
+  end: number;
+} {
+  if (!content) return { entries: [], start: 0, end: 0 };
+  const tag = "<retained_files>";
+  const isSummaryMsg = /^\s*<context_summary(?:\s+[^>]*)?>/i.test(content);
+  const candidates: number[] = [];
+  for (let idx = content.indexOf(tag); idx >= 0; idx = content.indexOf(tag, idx + tag.length)) {
+    candidates.push(idx);
+  }
+  // Summary prose or file bodies may quote the tag or </context_summary>;
+  // the real appended block parses cleanly to EOF and, on compaction markers,
+  // immediately follows the closing </context_summary> tag.
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const start = candidates[i];
+    if (isSummaryMsg && !/<\/context_summary>\s*$/i.test(content.slice(0, start))) {
+      continue;
+    }
+    const parsed = parseRetainedFilesAt(content, start);
+    if (parsed.end > 0 && content.slice(parsed.end).trim().length === 0) return parsed;
+  }
+  return { entries: [], start: 0, end: 0 };
+}
+
+/** Parses the hidden retained file block appended after a compaction summary. */
+export function parseRetainedFilesBlock(content: string | null | undefined): RetainedFileEntry[] {
+  return parseRetainedFilesBlockDetailed(content).entries;
+}
+
+function parseLegacyReadFileResult(inner: string): {
+  path: string;
+  content: string;
+  full: boolean;
+  startLine?: number;
+  endLine?: number;
+  totalLines?: number;
+} | null {
+  const match = inner.match(
+    /^File: (.+?) \((.*?)\)\r?\n\r?\n--- FILE CONTENT START ---\r?\n([\s\S]*?)\r?\n--- FILE CONTENT END ---/,
+  );
+  if (!match) return null;
+  const meta = match[2];
+  const totals = meta.match(/(\d+) lines(?: of (\d+))?/);
+  const range = meta.match(/(?:^|,\s*)lines\s+(\d+)-(\d+)(?:\s+of\s+(\d+))?/);
+  const shownLines = totals ? Number(totals[1]) : undefined;
+  const startLine = range ? Number(range[1]) : 1;
+  const endLine = range ? Number(range[2]) : shownLines;
+  const totalLines = range?.[3]
+    ? Number(range[3])
+    : totals?.[2]
+      ? Number(totals[2])
+      : shownLines;
+  const full =
+    startLine === 1 &&
+    (totalLines === undefined ||
+      (endLine !== undefined
+        ? endLine === totalLines
+        : shownLines !== undefined && shownLines === totalLines));
+  return {
+    path: match[1],
+    content: match[3],
+    full,
+    startLine: full ? undefined : startLine,
+    endLine: full ? undefined : endLine,
+    totalLines,
+  };
+}
+
+function applyEditArgs(content: string, args: Record<string, unknown>): string | null {
+  const find = firstStringArg(args, ["find", "old_string", "oldText", "search", "TargetContent"]);
+  const replace = replaceArgValue(args);
+  if (find === null || find.length === 0 || replace === null) return null;
+  if (replaceAllArg(args)) return content.split(find).join(replace);
+  const idx = content.indexOf(find);
+  if (idx < 0) return null;
+  return content.slice(0, idx) + replace + content.slice(idx + find.length);
+}
+
+function extractRetainedSnapshots(
+  messages: RetainedFileSourceMessage[],
+  tailStartIndex?: number,
+): Map<string, RetainedFileSnapshot> {
+  const files = new Map<string, RetainedFileSnapshot>();
+  const metaById = new Map<string, { name: string; args: Record<string, unknown> | null }>();
+  const embeddedApplied = new Set<string>();
+  const tailToolCallIds = new Set<string>();
+  if (tailStartIndex !== undefined) {
+    for (let idx = Math.max(0, tailStartIndex); idx < messages.length; idx++) {
+      const m = messages[idx];
+      if (m.role === "tool" && typeof m.toolCallId === "string" && m.toolCallId) {
+        tailToolCallIds.add(m.toolCallId);
+      }
+    }
+  }
+  let seq = 0;
+
+  const nextSeq = (): number => ++seq;
+  const setFull = (
+    pathRaw: unknown,
+    content: string,
+    source: RetainedFileSource,
+    opts?: { lines?: number; visibleInTail?: boolean },
+  ): void => {
+    const path = normalizeRetainedPath(pathRaw);
+    if (!path) return;
+    files.set(path, {
+      path,
+      content,
+      source,
+      lines: opts?.lines ?? countSnapshotLines(content),
+      seq: nextSeq(),
+      visibleInTail: opts?.visibleInTail === true,
+    });
+  };
+  const setRead = (
+    pathRaw: unknown,
+    content: string,
+    meta: {
+      full: boolean;
+      lines?: number;
+      startLine?: number;
+      endLine?: number;
+      totalLines?: number;
+    },
+    visibleInTail: boolean,
+  ): void => {
+    const path = normalizeRetainedPath(pathRaw);
+    if (!path) return;
+    const existing = files.get(path);
+    if (!meta.full) {
+      if (existing && !existing.partial) return;
+      if (meta.startLine === undefined || meta.endLine === undefined) {
+        // Partial verdict without a known range: the content itself is the
+        // best state available, so keep it as a full snapshot.
+        setFull(path, content, "read", { lines: meta.lines, visibleInTail });
+        return;
+      }
+      files.set(path, {
+        path,
+        content,
+        source: "read",
+        lines: meta.lines ?? countSnapshotLines(content),
+        partial: {
+          startLine: meta.startLine,
+          endLine: meta.endLine,
+          ...(meta.totalLines !== undefined ? { totalLines: meta.totalLines } : {}),
+        },
+        seq: nextSeq(),
+        visibleInTail,
+      });
+      return;
+    }
+    setFull(path, content, "read", { lines: meta.lines, visibleInTail });
+  };
+  const applyArgsFallback = (
+    toolName: string,
+    args: Record<string, unknown> | null,
+    visibleInTail: boolean,
+  ): void => {
+    if (!args) return;
+    const path = normalizeRetainedPath(toolArgPath(args));
+    if (!path) return;
+    if (toolName === "write_file") {
+      const content = writeContentArg(args);
+      if (content !== null) {
+        setFull(path, content, "write", { visibleInTail });
+      } else {
+        files.delete(path);
+      }
+      return;
+    }
+    const existing = files.get(path);
+    if (!existing || existing.partial) {
+      files.delete(path);
+      return;
+    }
+    if (toolName === "edit_file") {
+      const next = applyEditArgs(existing.content, args);
+      if (next === null) files.delete(path);
+      else setFull(path, next, "edit", { visibleInTail });
+      return;
+    }
+    if (toolName === "multi_edit") {
+      if (!Array.isArray(args.edits)) {
+        files.delete(path);
+        return;
+      }
+      let content = existing.content;
+      for (const rawEdit of args.edits) {
+        const edit = parseObject(rawEdit);
+        if (!edit) {
+          files.delete(path);
+          return;
+        }
+        const next = applyEditArgs(content, edit);
+        if (next === null) {
+          files.delete(path);
+          return;
+        }
+        content = next;
+      }
+      setFull(path, content, "edit", { visibleInTail });
+    }
+  };
+  const applyResult = (
+    toolName: string,
+    result: Record<string, unknown>,
+    args: Record<string, unknown> | null,
+    visibleInTail: boolean,
+  ): void => {
+    if (toolResultHasError(result)) return;
+    const path = normalizeRetainedPath(result.path) ?? normalizeRetainedPath(toolArgPath(args));
+    if (toolName === "read_file") {
+      if (typeof result.content !== "string") return;
+      const startLine = numberField(result.startLine);
+      const endLine = numberField(result.endLine);
+      const totalLines = numberField(result.totalLines);
+      const lineCount = numberField(result.lines);
+      const truncated = result.truncated === true;
+      const full =
+        !truncated &&
+        (startLine === undefined || startLine === 1) &&
+        (totalLines === undefined ||
+          (endLine !== undefined
+            ? endLine === totalLines
+            : lineCount === undefined || lineCount === totalLines));
+      setRead(
+        path,
+        result.content,
+        {
+          full,
+          lines: lineCount,
+          startLine,
+          endLine,
+          totalLines,
+        },
+        visibleInTail,
+      );
+      return;
+    }
+    if (toolName === "write_file" || toolName === "edit_file" || toolName === "multi_edit") {
+      if (typeof result.newContent === "string") {
+        setFull(path, result.newContent, toolName === "write_file" ? "write" : "edit", {
+          lines: countSnapshotLines(result.newContent),
+          visibleInTail,
+        });
+      } else {
+        applyArgsFallback(toolName, args, visibleInTail);
+      }
+    }
+  };
+
+  for (let idx = 0; idx < messages.length; idx++) {
+    const msg = messages[idx];
+    const content = typeof msg.content === "string" ? msg.content : "";
+    const inTail = tailStartIndex !== undefined && idx >= tailStartIndex;
+
+    if (msg.role === "user" && isCompactionMarker(content)) {
+      for (const entry of parseRetainedFilesBlock(content)) {
+        const path = normalizeRetainedPath(entry.path);
+        if (!path) continue;
+        files.set(path, {
+          ...entry,
+          path,
+          seq: nextSeq(),
+          visibleInTail: false,
+        });
+      }
+      continue;
+    }
+
+    if (msg.role === "assistant") {
+      for (const tc of parseToolCallEntries(msg.toolCalls)) {
+        const name = typeof tc.name === "string" ? tc.name : "";
+        if (!name) continue;
+        const id = typeof tc.id === "string" ? tc.id : undefined;
+        const args = toolCallArgs(tc);
+        if (id) metaById.set(id, { name, args });
+        const result = parseObject(tc.result);
+        if (!result) continue;
+        const status = typeof tc.status === "string" ? tc.status : "";
+        if (status === "error" || toolResultHasError(result)) continue;
+        if (
+          name === "read_file" ||
+          name === "write_file" ||
+          name === "edit_file" ||
+          name === "multi_edit"
+        ) {
+          const visibleInTail = inTail || (id !== undefined && tailToolCallIds.has(id));
+          applyResult(name, result, args, visibleInTail);
+          if (id) embeddedApplied.add(id);
+        }
+      }
+      continue;
+    }
+
+    if (msg.role !== "tool") continue;
+    let inner = content;
+    let attrName = "";
+    let okAttr = true;
+    const wrapped = content.match(/^\s*<tool_result\b([^>]*)>([\s\S]*?)<\/tool_result>\s*$/i);
+    if (wrapped) {
+      const attrs = wrapped[1];
+      inner = wrapped[2];
+      const nameMatch = attrs.match(/\btool="([^"]*)"/i);
+      if (nameMatch) attrName = nameMatch[1];
+      if (/\bok="false"/i.test(attrs)) okAttr = false;
+    }
+    const meta = msg.toolCallId ? metaById.get(msg.toolCallId) : undefined;
+    const toolName = meta?.name ?? attrName;
+    if (!toolName) continue;
+    if (!okAttr) continue;
+    if (msg.toolCallId && embeddedApplied.has(msg.toolCallId)) continue;
+    const trimmed = inner.trim();
+    const jsonResult = trimmed.startsWith("{") ? parseObject(trimmed) : null;
+    if (jsonResult) {
+      applyResult(toolName, jsonResult, meta?.args ?? null, inTail);
+      continue;
+    }
+    if (toolName === "read_file") {
+      const parsed = parseLegacyReadFileResult(inner);
+      if (parsed) {
+        setRead(
+          parsed.path,
+          parsed.content,
+          {
+            full: parsed.full,
+            startLine: parsed.startLine,
+            endLine: parsed.endLine,
+            totalLines: parsed.totalLines,
+          },
+          inTail,
+        );
+        continue;
+      }
+    }
+    if (toolName === "write_file" || toolName === "edit_file" || toolName === "multi_edit") {
+      if (plainTextResultHasError(inner)) continue;
+      applyArgsFallback(toolName, meta?.args ?? null, inTail);
+    }
+  }
+  return files;
+}
+
+export interface BuildRetainedFilesOptions {
+  maxTokens?: number;
+  model?: string;
+  /** Index where the preserved recent tail starts; file states visible there are not duplicated. */
+  tailStartIndex?: number;
+  /** Optional scrubber applied before computing length-prefixed `chars` headers. */
+  scrub?: (content: string) => string;
+}
+
+/** Builds the hidden `<retained_files>` block holding latest repo file snapshots from history. */
+export function buildRetainedFilesBlock(
+  messages: RetainedFileSourceMessage[],
+  opts: BuildRetainedFilesOptions = {},
+): { block: string; files: number; tokens: number } {
+  const budget =
+    typeof opts.maxTokens === "number" && Number.isFinite(opts.maxTokens)
+      ? Math.max(0, Math.floor(opts.maxTokens))
+      : Number.POSITIVE_INFINITY;
+  if (budget <= 0) return { block: "", files: 0, tokens: 0 };
+  const snapshots = extractRetainedSnapshots(messages, opts.tailStartIndex).values();
+  const candidates = Array.from(snapshots)
+    .filter((entry) => !entry.visibleInTail)
+    .map((entry) => (opts.scrub ? { ...entry, content: opts.scrub(entry.content) } : entry));
+  if (candidates.length === 0) return { block: "", files: 0, tokens: 0 };
+  // Modified files outrank reads; within a tier the most recently touched wins.
+  candidates.sort((a, b) => {
+    const aModified = a.source === "read" ? 0 : 1;
+    const bModified = b.source === "read" ? 0 : 1;
+    if (aModified !== bModified) return bModified - aModified;
+    return b.seq - a.seq;
+  });
+  const emptyTokens = estimateTokens(wrapRetainedEntries([]), opts.model);
+  if (emptyTokens > budget) return { block: "", files: 0, tokens: 0 };
+  let used = emptyTokens;
+  const chosen: RetainedFileSnapshot[] = [];
+  for (const entry of candidates) {
+    if (used >= budget) break;
+    const cost = estimateTokens(serializeRetainedEntry(entry), opts.model);
+    if (used + cost > budget) continue;
+    chosen.push(entry);
+    used += cost;
+  }
+  if (chosen.length === 0) return { block: "", files: 0, tokens: 0 };
+  let block = wrapRetainedEntries([...chosen].sort((a, b) => a.seq - b.seq));
+  let tokens = estimateTokens(block, opts.model);
+  while (tokens > budget && chosen.length > 0) {
+    chosen.pop();
+    if (chosen.length === 0) return { block: "", files: 0, tokens: 0 };
+    block = wrapRetainedEntries([...chosen].sort((a, b) => a.seq - b.seq));
+    tokens = estimateTokens(block, opts.model);
+  }
+  return { block, files: chosen.length, tokens };
 }
 
 interface CompactionTurn {
@@ -414,6 +1113,67 @@ function getEncoderForModel(model?: string): Tiktoken | null {
 // stays fully cached between calls.
 const TOKEN_CACHE_MAX = 5000;
 const tokenCache = new Map<string, number>();
+// js-tiktoken's pure-JS BPE exhibits O(n^2) behavior on long repeated-char
+// runs (e.g., minified code, base64, logs). Chunking large strings keeps
+// estimation O(n) while keeping normal strings exact single-call BPE.
+const TOKEN_CHUNK_THRESHOLD = 1536;
+const TOKEN_CHUNK_TARGET = 1024;
+const TOKEN_CHUNK_MIN_SPLIT = 512;
+
+function setTokenCache(key: string, value: number): void {
+  if (tokenCache.size >= TOKEN_CACHE_MAX) {
+    const iter = tokenCache.keys();
+    const evictCount = Math.max(1, Math.floor(tokenCache.size * 0.02));
+    for (let i = 0; i < evictCount; i++) {
+      const k = iter.next().value;
+      if (k === undefined) break;
+      tokenCache.delete(k);
+    }
+  }
+  tokenCache.set(key, value);
+}
+
+function encodeChunkedTokens(encoder: Tiktoken, text: string, model?: string): number {
+  if (text.length <= TOKEN_CHUNK_THRESHOLD) {
+    return encoder.encode(text).length;
+  }
+  let total = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    let end = Math.min(text.length, pos + TOKEN_CHUNK_TARGET);
+    if (end < text.length) {
+      let split = -1;
+      for (let i = end - 1; i >= pos + TOKEN_CHUNK_MIN_SPLIT; i--) {
+        const ch = text.charCodeAt(i);
+        if (ch === 10 || ch === 32 || ch === 9 || ch === 13) {
+          split = i + 1;
+          break;
+        }
+      }
+      if (split > pos) {
+        end = split;
+      } else {
+        const prev = text.charCodeAt(end - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff && end - 1 > pos) {
+          end -= 1;
+        }
+      }
+    }
+    const chunk = text.slice(pos, end);
+    const ck = tokenCacheKey(chunk, model);
+    let chunkTokens = tokenCache.get(ck);
+    if (chunkTokens === undefined) {
+      chunkTokens = encoder.encode(chunk).length;
+      setTokenCache(ck, chunkTokens);
+    } else {
+      tokenCache.delete(ck);
+      tokenCache.set(ck, chunkTokens);
+    }
+    total += chunkTokens;
+    pos = end;
+  }
+  return total;
+}
 
 /**
  * Cache key without retaining the text itself: two independent 32-bit hashes
@@ -448,23 +1208,14 @@ export function estimateTokens(text: string, model?: string): number {
   let count = 0;
   try {
     const encoder = getEncoderForModel(model);
-    count = encoder ? encoder.encode(text).length : Math.ceil(text.length / 4);
+    count = encoder ? encodeChunkedTokens(encoder, text, model) : Math.ceil(text.length / 4);
   } catch {
     const tiktoken = loadTiktoken();
     const encoder = tiktoken?.getEncoding("cl100k_base");
-    count = encoder ? encoder.encode(text).length : Math.ceil(text.length / 4);
+    count = encoder ? encodeChunkedTokens(encoder, text, "cl100k_base") : Math.ceil(text.length / 4);
   }
 
-  if (tokenCache.size >= TOKEN_CACHE_MAX) {
-    const iter = tokenCache.keys();
-    const evictCount = Math.max(1, Math.floor(tokenCache.size * 0.02));
-    for (let i = 0; i < evictCount; i++) {
-      const k = iter.next().value;
-      if (k === undefined) break;
-      tokenCache.delete(k);
-    }
-  }
-  tokenCache.set(cacheKey, count);
+  setTokenCache(cacheKey, count);
   return count;
 }
 

@@ -49,6 +49,8 @@ export function cleanHeuristicTitle(raw: string): string {
   if (!raw || typeof raw !== "string") return "Chat";
   let text = raw
     .replace(/<context_summary[\s\S]*?<\/context_summary>/gi, "")
+    .replace(/<retained_files>[\s\S]*?<<<END>>>\s*<\/retained_files>/gi, "")
+    .replace(/<retained_files>[\s\S]*?<\/retained_files>/gi, "")
     .replace(/<subagent_report[\s\S]*?<\/subagent_report>/gi, "")
     .replace(/```[\s\S]*?```/g, "")
     .replace(/`([^`]+)`/g, "$1")

@@ -960,6 +960,20 @@ describe("cleanUserMessageContent", () => {
     expect(cleanUserMessageContent(raw)).toBe("Objective:\nUser greeted.");
   });
 
+  it("hides the retained file block appended after a compaction summary", async () => {
+    const { cleanUserMessageContent } = await import("@/components/ide/message-renderer");
+    const raw =
+      '<context_summary compacted="true">\n## Objective\nKeep file state.\n</context_summary>\n<retained_files>\n<<<FILE {"path":"src/a.ts","source":"edit","chars":22}>>>\nexport const a = 42;\n\n<<<END>>>\n</retained_files>';
+    expect(cleanUserMessageContent(raw)).toBe("## Objective\nKeep file state.");
+  });
+
+  it("preserves a compaction summary that quotes </context_summary>", async () => {
+    const { cleanUserMessageContent } = await import("@/components/ide/message-renderer");
+    const raw =
+      '<context_summary compacted="true">\nKeep </context_summary> literal.\n</context_summary>\n<retained_files>\n<<<FILE {"path":"src/a.ts","source":"read","chars":10}>>>\nconst x=1;\n<<<END>>>\n</retained_files>';
+    expect(cleanUserMessageContent(raw)).toBe("Keep </context_summary> literal.");
+  });
+
   it("handles empty or whitespace messages safely", async () => {
     const { cleanUserMessageContent } = await import("@/components/ide/message-renderer");
     expect(cleanUserMessageContent("")).toBe("");

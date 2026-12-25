@@ -901,6 +901,77 @@ describe("Provider Catalog", () => {
         num_predict: 1024,
       });
     });
+
+    it("maps reasoning_content to thinking and derives tool_name for native Ollama history replay", () => {
+      const body = buildOllamaChatRequestBody({
+        model: "gpt-oss:20b",
+        messages: [
+          { role: "user", content: "Check the weather" },
+          {
+            role: "assistant",
+            content: "",
+            reasoning_content: "I need the weather tool first.",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+              },
+            ],
+          },
+          { role: "tool", content: '{"tempC":20}', tool_call_id: "call_1" },
+          {
+            role: "assistant",
+            content: "It is 20C in Paris.",
+            reasoning_content: "The tool returned 20C, so answer directly.",
+          },
+          { role: "user", content: "Thanks" },
+        ],
+      });
+
+      expect(body.messages).toEqual([
+        { role: "user", content: "Check the weather" },
+        {
+          role: "assistant",
+          content: "",
+          thinking: "I need the weather tool first.",
+          tool_calls: [{ function: { name: "get_weather", arguments: { city: "Paris" } } }],
+        },
+        { role: "tool", content: '{"tempC":20}', tool_name: "get_weather" },
+        {
+          role: "assistant",
+          content: "It is 20C in Paris.",
+          thinking: "The tool returned 20C, so answer directly.",
+        },
+        { role: "user", content: "Thanks" },
+      ]);
+    });
+
+    it("falls back to thinking when reasoning_content is empty and preserves tool_name on array-content tool rows", () => {
+      const body = buildOllamaChatRequestBody({
+        model: "gpt-oss:20b",
+        messages: [
+          {
+            role: "assistant",
+            content: "",
+            reasoning_content: "",
+            thinking: "Fallback thought",
+            tool_calls: [
+              { id: "call_img", type: "function", function: { name: "capture", arguments: "{}" } },
+            ],
+          },
+          {
+            role: "tool",
+            tool_call_id: "call_img",
+            content: [{ type: "text", text: "ok" }],
+          },
+        ],
+      });
+
+      const msgs = body.messages as Array<Record<string, unknown>>;
+      expect(msgs[0]).toMatchObject({ thinking: "Fallback thought" });
+      expect(msgs[1]).toMatchObject({ role: "tool", content: "ok", tool_name: "capture" });
+    });
   });
 });
 

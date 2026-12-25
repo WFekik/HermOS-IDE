@@ -27,6 +27,7 @@ import { baseFileName, isMediaFilePath } from "@/lib/dock-tabs";
 import { withInstanceTokenQuery, withInstanceTokenUrl } from "@/lib/instance-token";
 import { useInstanceToken } from "@/hooks/use-instance-token";
 import { useTranslation } from "@/hooks/use-translation";
+import { extractCompactionSummary, isCompactionMarker } from "@/lib/ai/context";
 import type { LiveToolCall } from "@/stores/app-store";
 import { CodeBlock } from "@/components/ide/code-block";
 import { ToolCallCard, ToolResultBody, safeParse, FileTypeIcon, extractFilePath } from "@/components/ide/tool-call-card";
@@ -1477,6 +1478,11 @@ export function preprocessContent(content: string): string {
 
 export function cleanUserMessageContent(content: string): string {
   if (!content) return "";
+  // Marker-anchored compaction rows carry hidden retained-file state after
+  // the closing tag - only the summary body is user-visible.
+  if (isCompactionMarker(content)) {
+    return extractCompactionSummary(content);
+  }
   let base = stripMentionContext(content)
     .replace(/<context_summary(?:\s+[^>]*)?>/gi, "")
     .replace(/<\/context_summary>/gi, "");

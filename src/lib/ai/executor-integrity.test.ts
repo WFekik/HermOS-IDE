@@ -105,6 +105,17 @@ describe("toOpenAIMessagesWithTools — segment-ordered emission", () => {
     expect(wire[4].content).toContain("result two");
   });
 
+  it("echoes reasoning_content on plain assistant turns when reasoning echo is enabled", () => {
+    const history = [
+      { role: "user" as const, content: "first question" },
+      { role: "assistant" as const, content: "first answer", thinking: "first chain of thought" },
+      { role: "user" as const, content: "follow-up question" },
+    ];
+    const out = toOpenAIMessagesWithTools("sys", history as never, undefined, false, true);
+    const assistant = out.find((m) => m.role === "assistant");
+    expect(assistant?.reasoning_content).toBe("first chain of thought");
+  });
+
   it("echoes reasoning_content on every tool chunk and merges text into the next tool chunk", () => {
     const history = [
       { role: "user" as const, content: "go" },
@@ -1680,6 +1691,70 @@ describe("streamOllamaNative /api/chat NDJSON & num_ctx & 404 fallback", () => {
       expect(seenUrls).toContain("http://127.0.0.1:11499/api/chat");
       expect(seenUrls).toContain("http://127.0.0.1:11499/v1/chat/completions");
       expect(fallbackChunks.filter((c) => c.type === "content").map((c) => c.text).join("")).toBe("Fallback OK");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("replays assistant thinking and tool_name in native /api/chat history", async () => {
+    let seenNativeBody: Record<string, any> | undefined;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      seenNativeBody = JSON.parse(String(init?.body ?? "{}"));
+      const line =
+        JSON.stringify({ message: { role: "assistant", content: "Done" }, done: true }) + "\n";
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(line));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/x-ndjson" } },
+      );
+    });
+    try {
+      for await (const _chunk of streamOllamaNative(
+        "http://127.0.0.1:11434/v1",
+        "ollama",
+        "gpt-oss:20b",
+        [
+          { role: "user", content: "check weather" },
+          {
+            role: "assistant",
+            content: "",
+            reasoning_content: "Use weather tool",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "get_weather", arguments: "{}" },
+              },
+            ],
+          },
+          { role: "tool", content: "sunny", tool_call_id: "call_1" },
+          { role: "user", content: "thanks" },
+        ],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        256,
+        "ollama",
+      )) {
+        /* drain */
+      }
+
+      expect(seenNativeBody?.messages).toEqual([
+        { role: "user", content: "check weather" },
+        {
+          role: "assistant",
+          content: "",
+          thinking: "Use weather tool",
+          tool_calls: [{ function: { name: "get_weather", arguments: {} } }],
+        },
+        { role: "tool", content: "sunny", tool_name: "get_weather" },
+        { role: "user", content: "thanks" },
+      ]);
     } finally {
       fetchSpy.mockRestore();
     }

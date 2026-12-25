@@ -788,7 +788,7 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     idempotentHint: true,
     openWorldHint: false,
     description:
-      "Inspect structure, indices, merges, styles, formulas, charts, layout diagnostics, and content of an Office file or PDF and open it in the Office viewer. Pass visual=true to render pages/slides to PNG images for visual inspection (via LibreOffice/PDF rasterizer) and probe available Python Office libraries (python-docx, openpyxl, python-pptx, pymupdf).",
+      "Inspect structure, indices, merges, styles, formulas, charts, images, layout diagnostics, and content of an Office file or PDF and open it in the native Office editor/viewer (.docx uses a live editable Word editor, .pdf uses an interactive PDF editor with annotations/forms/redaction/signatures, .xlsx/.xlsm/.csv/.tsv use Univer canvas editing with static preview for charts/images). Pass visual=true to render pages/slides to PNG images for visual inspection (via LibreOffice/PDF rasterizer) and probe available Python Office libraries.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3246,13 +3246,17 @@ async function runToolImpl(
                 pageRange: renderRange,
               }),
             ]);
+            const pageBuffers = await Promise.all(
+              rendered.pages.map((page) => fs.readFile(page.imagePath).catch(() => null)),
+            );
             const renderedPages: Array<{ pageNumber: number; dataUrl: string; widthPx?: number; heightPx?: number; sizeBytes: number }> = [];
             let totalImageBytes = 0;
             const MAX_RENDER_BYTES = 4 * 1024 * 1024;
-            for (const page of rendered.pages) {
-              const pngBuf = await fs.readFile(page.imagePath).catch(() => null);
+            for (let i = 0; i < rendered.pages.length; i++) {
+              const pngBuf = pageBuffers[i];
               if (!pngBuf) continue;
               if (totalImageBytes + pngBuf.length > MAX_RENDER_BYTES) break;
+              const page = rendered.pages[i];
               totalImageBytes += pngBuf.length;
               renderedPages.push({
                 pageNumber: page.pageNumber,
@@ -3311,17 +3315,20 @@ async function runToolImpl(
           );
           if ("error" in copyRes) return { ok: false, result: { error: copyRes.error } };
           const relPath = path.relative(ws.rootDir, abs).replace(/\\/g, "/");
-          const resolvedOps: DocxEditOperation[] = [];
-          for (const op of parsed.data.operations) {
-            if (op.type === "insert_image") {
-              const { imagePath, ...rest } = op;
-              const imgRes = await resolveOfficeImagePath(ctx.userId, ws.name, imagePath, ws.rootDir);
-              if ("error" in imgRes) return { ok: false, result: { error: imgRes.error } };
-              resolvedOps.push({ ...rest, resolvedImageAbsPath: imgRes.absPath });
-            } else {
-              resolvedOps.push(op as DocxEditOperation);
-            }
-          }
+          const resolvedResults = await Promise.all(
+            parsed.data.operations.map(async (op) => {
+              if (op.type === "insert_image") {
+                const { imagePath, ...rest } = op;
+                const imgRes = await resolveOfficeImagePath(ctx.userId, ws.name, imagePath, ws.rootDir);
+                if ("error" in imgRes) return imgRes;
+                return { op: { ...rest, resolvedImageAbsPath: imgRes.absPath } as DocxEditOperation };
+              }
+              return { op: op as DocxEditOperation };
+            }),
+          );
+          const firstImgErr = resolvedResults.find((r): r is { error: string } => "error" in r);
+          if (firstImgErr) return { ok: false, result: { error: firstImgErr.error } };
+          const resolvedOps = resolvedResults.map((r) => (r as { op: DocxEditOperation }).op);
           const prep = await prepareOfficeWrite(ctx, ws.rootDir, abs, relPath);
           if ("ok" in prep) return prep;
           const res = await editDocxDocument(abs, resolvedOps, {
@@ -3344,7 +3351,13 @@ async function runToolImpl(
             },
           };
         } catch (e) {
-          return { ok: false, result: { error: e instanceof Error ? e.message : "office_edit_docx failed" } };
+          return {
+            ok: false,
+            result: {
+              error: e instanceof Error ? e.message : "office_edit_docx failed",
+              hint: "Run office_inspect on this .docx to verify valid paragraph/table/row indices before retrying.",
+            },
+          };
         }
       }
       case "office_edit_pptx": {
@@ -3367,17 +3380,20 @@ async function runToolImpl(
           );
           if ("error" in copyRes) return { ok: false, result: { error: copyRes.error } };
           const relPath = path.relative(ws.rootDir, abs).replace(/\\/g, "/");
-          const resolvedOps: PptxEditOperation[] = [];
-          for (const op of parsed.data.operations) {
-            if (op.type === "add_image") {
-              const { imagePath, ...rest } = op;
-              const imgRes = await resolveOfficeImagePath(ctx.userId, ws.name, imagePath, ws.rootDir);
-              if ("error" in imgRes) return { ok: false, result: { error: imgRes.error } };
-              resolvedOps.push({ ...rest, resolvedImageAbsPath: imgRes.absPath });
-            } else {
-              resolvedOps.push(op as PptxEditOperation);
-            }
-          }
+          const resolvedResults = await Promise.all(
+            parsed.data.operations.map(async (op) => {
+              if (op.type === "add_image") {
+                const { imagePath, ...rest } = op;
+                const imgRes = await resolveOfficeImagePath(ctx.userId, ws.name, imagePath, ws.rootDir);
+                if ("error" in imgRes) return imgRes;
+                return { op: { ...rest, resolvedImageAbsPath: imgRes.absPath } as PptxEditOperation };
+              }
+              return { op: op as PptxEditOperation };
+            }),
+          );
+          const firstImgErr = resolvedResults.find((r): r is { error: string } => "error" in r);
+          if (firstImgErr) return { ok: false, result: { error: firstImgErr.error } };
+          const resolvedOps = resolvedResults.map((r) => (r as { op: PptxEditOperation }).op);
           const prep = await prepareOfficeWrite(ctx, ws.rootDir, abs, relPath);
           if ("ok" in prep) return prep;
           const res = await editPptxDeck(abs, resolvedOps, {
@@ -3400,7 +3416,13 @@ async function runToolImpl(
             },
           };
         } catch (e) {
-          return { ok: false, result: { error: e instanceof Error ? e.message : "office_edit_pptx failed" } };
+          return {
+            ok: false,
+            result: {
+              error: e instanceof Error ? e.message : "office_edit_pptx failed",
+              hint: "Run office_inspect on this .pptx to verify 1-based slideIndex and 0-based elementIndex values before retrying.",
+            },
+          };
         }
       }
       case "office_edit_xlsx": {
@@ -3423,17 +3445,20 @@ async function runToolImpl(
           );
           if ("error" in copyRes) return { ok: false, result: { error: copyRes.error } };
           const relPath = path.relative(ws.rootDir, abs).replace(/\\/g, "/");
-          const resolvedOps: XlsxEditOperation[] = [];
-          for (const op of parsed.data.operations) {
-            if (op.type === "add_image") {
-              const { imagePath, ...rest } = op;
-              const imgRes = await resolveOfficeImagePath(ctx.userId, ws.name, imagePath, ws.rootDir);
-              if ("error" in imgRes) return { ok: false, result: { error: imgRes.error } };
-              resolvedOps.push({ ...rest, resolvedImageAbsPath: imgRes.absPath });
-            } else {
-              resolvedOps.push(op as XlsxEditOperation);
-            }
-          }
+          const resolvedResults = await Promise.all(
+            parsed.data.operations.map(async (op) => {
+              if (op.type === "add_image") {
+                const { imagePath, ...rest } = op;
+                const imgRes = await resolveOfficeImagePath(ctx.userId, ws.name, imagePath, ws.rootDir);
+                if ("error" in imgRes) return imgRes;
+                return { op: { ...rest, resolvedImageAbsPath: imgRes.absPath } as XlsxEditOperation };
+              }
+              return { op: op as XlsxEditOperation };
+            }),
+          );
+          const firstImgErr = resolvedResults.find((r): r is { error: string } => "error" in r);
+          if (firstImgErr) return { ok: false, result: { error: firstImgErr.error } };
+          const resolvedOps = resolvedResults.map((r) => (r as { op: XlsxEditOperation }).op);
           const prep = await prepareOfficeWrite(ctx, ws.rootDir, abs, relPath);
           if ("ok" in prep) return prep;
           const res = await editXlsxWorkbook(abs, resolvedOps, {
@@ -3456,7 +3481,13 @@ async function runToolImpl(
             },
           };
         } catch (e) {
-          return { ok: false, result: { error: e instanceof Error ? e.message : "office_edit_xlsx failed" } };
+          return {
+            ok: false,
+            result: {
+              error: e instanceof Error ? e.message : "office_edit_xlsx failed",
+              hint: "Run office_inspect on this workbook to verify exact sheet names and cell ranges before retrying.",
+            },
+          };
         }
       }
       case "read_doc": {

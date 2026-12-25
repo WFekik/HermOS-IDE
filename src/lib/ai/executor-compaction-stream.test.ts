@@ -132,7 +132,7 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
     mocks.refreshProviderModels.mockResolvedValue(undefined);
   });
 
-  it("streams /compact live compaction_start -> compaction_delta -> compaction_done + context_trimmed without blocking", async () => {
+  it("streams /compact live compaction_start -> compaction_delta -> compaction_done without a trimmed badge event", async () => {
     const { db } = await import("@/lib/db");
     const providerAuth = await import("@/lib/ai/provider-auth");
     const { executeChat } = await import("@/lib/ai/executor");
@@ -214,7 +214,9 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
       expect(startIdx).toBeGreaterThan(-1);
       expect(deltaIdxs.length).toBeGreaterThanOrEqual(2);
       expect(doneIdx).toBeGreaterThan(deltaIdxs[deltaIdxs.length - 1]);
-      expect(trimmedIdx).toBeGreaterThan(-1);
+      // Compaction owns its summary row + ring update; the orange trimmed
+      // badge is reserved for real middle-message truncation.
+      expect(trimmedIdx).toBe(-1);
 
       const deltaText = events
         .filter((e): e is Extract<ChatStreamEvent, { type: "compaction_delta" }> => e.type === "compaction_delta")
@@ -225,6 +227,174 @@ describe("executeChat streaming compaction & non-blocking local runtime", () => 
       const doneEvt = events[doneIdx] as Extract<ChatStreamEvent, { type: "compaction_done" }>;
       expect(doneEvt.via).toBe("command");
       expect(doneEvt.summaryMessage?.content).toContain("Part 1 summary. Part 2 summary.");
+    } finally {
+      fetchSpy.mockRestore();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("/compact preserves read-then-edited file state in a hidden retained block", async () => {
+    const { db } = await import("@/lib/db");
+    const providerAuth = await import("@/lib/ai/provider-auth");
+    const { executeChat } = await import("@/lib/ai/executor");
+
+    const uid = `u-ret-${Date.now()}`;
+    const convId = `conv-ret-${Date.now()}`;
+    await db.user.create({
+      data: { id: uid, email: `${uid}@example.com` as any, name: "RetainUser", role: "user" },
+    });
+    await db.conversation.create({
+      data: { id: convId, userId: uid, title: "Retained Files", mode: "chat", provider: "ollama", model: "qwen3:8b" },
+    });
+
+    // Turn 1: read a file, then edit it - the post-edit content must survive
+    // compaction even though both rows get summarized away.
+    const fileContent = "export const feature = 1;\nexport const helper = 2;\n";
+    const editedContent = "export const feature = 42;\nexport const helper = 2;\n";
+    const baseTs = Date.now() - 30_000;
+    await db.message.create({
+      data: {
+        conversationId: convId,
+        role: "user",
+        content: "Please read src/feature.ts then bump the feature constant.",
+        createdAt: new Date(baseTs),
+      },
+    });
+    await db.message.create({
+      data: {
+        conversationId: convId,
+        role: "assistant",
+        content: "",
+        toolCalls: JSON.stringify([
+          {
+            id: "tc-read",
+            name: "read_file",
+            args: { path: "src/feature.ts" },
+            status: "done",
+            result: {
+              path: "src/feature.ts",
+              content: fileContent,
+              lines: 2,
+              totalLines: 2,
+              startLine: 1,
+              endLine: 2,
+              truncated: false,
+            },
+          },
+        ]),
+        createdAt: new Date(baseTs + 100),
+      },
+    });
+    await db.message.create({
+      data: {
+        conversationId: convId,
+        role: "tool",
+        toolCallId: "tc-read",
+        content: `<tool_result tool="read_file" ok="true">File: src/feature.ts (68 bytes, 2 lines of 2)\n\n--- FILE CONTENT START ---\n${fileContent}--- FILE CONTENT END ---</tool_result>`,
+        createdAt: new Date(baseTs + 200),
+      },
+    });
+    await db.message.create({
+      data: {
+        conversationId: convId,
+        role: "assistant",
+        content: "",
+        toolCalls: JSON.stringify([
+          {
+            id: "tc-edit",
+            name: "edit_file",
+            args: { path: "src/feature.ts", find: "feature = 1", replace: "feature = 42" },
+            status: "done",
+            result: { path: "src/feature.ts", occurrences: 1, newContent: editedContent },
+          },
+        ]),
+        createdAt: new Date(baseTs + 300),
+      },
+    });
+    await db.message.create({
+      data: {
+        conversationId: convId,
+        role: "tool",
+        toolCallId: "tc-edit",
+        content:
+          '<tool_result tool="edit_file" ok="true">Edited src/feature.ts - 1 replacement made. File updated successfully.</tool_result>',
+        createdAt: new Date(baseTs + 400),
+      },
+    });
+    // Substantive filler turns so the compaction cut summarizes the work rows.
+    for (let i = 0; i < 6; i++) {
+      await db.message.create({
+        data: {
+          conversationId: convId,
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `Follow-up turn ${i} with plenty of substance ${"detail ".repeat(40)}`,
+          createdAt: new Date(baseTs + 1000 + i * 100),
+        },
+      });
+    }
+
+    vi.spyOn(providerAuth, "resolveProviderAuth").mockResolvedValue({
+      provider: "ollama",
+      apiKey: "ollama",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      row: {
+        id: "pk-ret",
+        userId: uid,
+        provider: "ollama",
+        encryptedKey: "",
+        baseUrl: null,
+        models: JSON.stringify([{ id: "qwen3:8b", enabled: true, serverContextWindow: 16384 }]),
+        isActive: true,
+      } as never,
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              JSON.stringify({ message: { role: "assistant", content: "Summarized the feature work." }, done: true }) +
+                "\n",
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+    });
+
+    const events: ChatStreamEvent[] = [];
+    try {
+      await executeChat({
+        user: { id: uid, email: `${uid}@example.com`, name: "RetainUser", role: "user" } as any,
+        req: {
+          conversationId: convId,
+          message: "/compact",
+          provider: "ollama",
+          model: "qwen3:8b",
+          mode: "chat",
+        },
+        emit: (e) => events.push(e),
+      });
+
+      const doneEvt = events.find(
+        (e): e is Extract<ChatStreamEvent, { type: "compaction_done" }> => e.type === "compaction_done",
+      );
+      expect(doneEvt).toBeDefined();
+      const content = doneEvt?.summaryMessage?.content ?? "";
+      expect(content).toContain("Summarized the feature work.");
+      // The summary body is visible; the retained state rides hidden below it.
+      expect(content).toContain("<retained_files>");
+      expect(content).toContain("src/feature.ts");
+      expect(content).toContain(editedContent);
+      // The post-edit content wins over the stale pre-edit read.
+      expect(content).not.toContain("feature = 1;\n");
+      // The empty confirmation row was dropped (tool-call rows are empty by
+      // design - only a bare stub without toolCalls indicates the bubble).
+      const rows = await db.message.findMany({ where: { conversationId: convId }, orderBy: { createdAt: "asc" } });
+      expect(
+        rows.some((m) => m.role === "assistant" && (m.content ?? "").trim() === "" && !m.toolCalls),
+      ).toBe(false);
     } finally {
       fetchSpy.mockRestore();
       vi.restoreAllMocks();

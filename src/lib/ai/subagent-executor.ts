@@ -139,6 +139,9 @@ import {
   buildCompactionPrompt,
   extractCompactionSummary,
   formatToolCallsForTranscript,
+  formatCompactionSummaryContent,
+  buildRetainedFilesBlock,
+  resolveRetainedFilesTokenBudget,
   isCompactionMarker,
   runStreamingCompaction,
   selectCompactionTail,
@@ -149,10 +152,18 @@ import { formatCurrentTime, withTimeMarker } from "./message-time";
 import {
   hasContextHeadroom,
   resolveEffectiveMaxInputBudget,
+  resolveOllamaNumCtx,
+  resolveOutputCapTokens,
   resolvePreserveRecentBudget,
   shouldTriggerCompaction,
   DEFAULT_CONTEXT_CONFIG,
 } from "@/lib/ai/context-budget";
+// Lazy import avoids a circular module init cycle:
+// tools.ts -> subagent-executor.ts -> executor.ts -> tool-parsing.ts -> tools.ts
+async function loadStreamOllamaNative() {
+  const mod = await import("./executor");
+  return mod.streamOllamaNative;
+}
 import type { SecuritySettings } from "@/lib/security-types";
 import { getSecuritySettings } from "@/lib/security-settings";
 import { scrubHistoryForWire, scrubPromptString } from "@/lib/security-scrub";
@@ -564,6 +575,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       }),
     });
     const availableTools = pickTools(session.allowedTools);
+    let toolsRejected = false;
     let loadedIntegrationsVersion = getIntegrationsVersion(session.userId);
     // Resolve workspace once: reused as rootDir for lock-key parity and passed
     // through tool ctx so tool calls skip re-resolving per call.
@@ -750,6 +762,11 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             totalMeasured.cacheReadTokens += chunk.usage.cacheReadTokens ?? 0;
             totalMeasured.cacheWriteTokens += chunk.usage.cacheWriteTokens ?? 0;
           }
+        } else if (chunk.type === "tools_rejected") {
+          if (!toolsRejected) {
+            toolsRejected = true;
+            appendProgress(sessionId, "Provider rejected tool schemas — continuing without tools");
+          }
         } else if (chunk.type === "finish") {
           lastFinishReason = normalizeFinishReason(chunk.reason) ?? lastFinishReason;
         }
@@ -759,7 +776,10 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
       let budgetRetried = false;
       let budgetMaxTokens: number | undefined;
       // Tracks if reasoning_content must be echoed; upgraded on 4xx when thinking text is present.
-      let echoReasoning = requiresReasoningEcho(byok.baseUrl);
+      // Ollama's native /api/chat requires assistant `thinking` history replay
+      // (mandatory for gpt-oss) and buildOllamaChatRequestBody maps it from
+      // reasoning_content.
+      let echoReasoning = session.provider === "ollama" || requiresReasoningEcho(byok.baseUrl);
       let echoUpgraded = false;
       let authRefreshed = false;
       let retryWaitedMs = 0;
@@ -875,9 +895,9 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
 
           // Normalize thinking level; unknown resolves to "auto" allowing provider default.
           const tl = normalizeThinkingLevel(session.thinkingLevel);
+          const promptTokens = (truncatedRes.keptTokens ?? 0) + systemTokens;
 
           if (maxTokens !== undefined && effectiveContextWindow !== undefined && effectiveContextWindow > 0) {
-            const promptTokens = (truncatedRes.keptTokens ?? 0) + systemTokens;
             const remainingBudget = effectiveContextWindow - promptTokens;
             if (remainingBudget > 0) {
               maxTokens = Math.min(maxTokens, remainingBudget);
@@ -890,6 +910,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
             ? "tool_followup"
             : "initial";
 
+          const requestTools = toolsRejected ? [] : availableTools;
           if (session.provider === "anthropic") {
             for await (const chunk of streamAnthropic(
               byok.baseUrl,
@@ -897,7 +918,7 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               byok.model,
               subagentSystemPrompt,
               toAnthropicHistory(truncatedMsgs),
-              availableTools,
+              requestTools,
               maxTokens,
               tl,
               sessionAbort.signal,
@@ -908,26 +929,55 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               consumeChunk(chunk);
             }
           } else {
-            for await (const chunk of streamOpenAICompatible(
-              byok.baseUrl,
-              byok.apiKey,
-              byok.model,
-              toOpenAIMessages(
-                truncatedMsgs,
-                subagentSystemPrompt,
-                echoReasoning,
-                sessionImageMap,
-                supportsVision,
-              ),
-              availableTools,
-              maxTokens,
-              session.provider,
-              tl,
-              sessionId,
-              sessionAbort.signal,
-              turnKind,
-            )) {
-              consumeChunk(chunk);
+            const openAIMessages = toOpenAIMessages(
+              truncatedMsgs,
+              subagentSystemPrompt,
+              echoReasoning,
+              sessionImageMap,
+              supportsVision,
+            );
+            const hasVisionPayload = supportsVision && Boolean(sessionImageMap && sessionImageMap.size > 0);
+            if (session.provider === "ollama") {
+              const ollamaNumCtx =
+                effectiveContextWindow && effectiveContextWindow > 0
+                  ? resolveOllamaNumCtx(
+                      effectiveContextWindow,
+                      promptTokens + resolveOutputCapTokens(effectiveContextWindow, session.contextConfig),
+                    )
+                  : undefined;
+              const streamOllamaNative = await loadStreamOllamaNative();
+              for await (const chunk of streamOllamaNative(
+                byok.baseUrl,
+                byok.apiKey,
+                byok.model,
+                openAIMessages,
+                undefined,
+                sessionAbort.signal,
+                undefined,
+                requestTools,
+                maxTokens,
+                session.provider,
+                sessionId,
+                { initiator: "agent", hasVision: hasVisionPayload, numCtx: ollamaNumCtx },
+              )) {
+                consumeChunk(chunk as StreamChunk);
+              }
+            } else {
+              for await (const chunk of streamOpenAICompatible(
+                byok.baseUrl,
+                byok.apiKey,
+                byok.model,
+                openAIMessages,
+                requestTools,
+                maxTokens,
+                session.provider,
+                tl,
+                sessionId,
+                sessionAbort.signal,
+                turnKind,
+              )) {
+                consumeChunk(chunk);
+              }
             }
           }
           // Clear partial timer and flush buffered update immediately.
@@ -2071,19 +2121,44 @@ export async function compactSubagentHistory(opts: {
       { role: "user", content: prompt },
     ];
     let finishReason: string | undefined;
-    for await (const chunk of streamOpenAICompatible(
-      opts.byok.baseUrl,
-      opts.byok.apiKey,
-      opts.model,
-      wireMessages,
-      [],
-      opts.maxTokens,
-      opts.provider,
-      undefined,
-      undefined,
-      opts.signal,
-      "initial",
-    )) {
+    const summaryNumCtx =
+      opts.provider === "ollama" && opts.contextWindow && opts.contextWindow > 0
+        ? resolveOllamaNumCtx(
+            opts.contextWindow,
+            estimateTokens(COMPACTION_SYSTEM_PROMPT + prompt, opts.model) +
+              (opts.maxTokens ?? 4096),
+          )
+        : undefined;
+    const summaryStream =
+      opts.provider === "ollama"
+        ? (await loadStreamOllamaNative())(
+            opts.byok.baseUrl,
+            opts.byok.apiKey,
+            opts.model,
+            wireMessages,
+            undefined,
+            opts.signal,
+            undefined,
+            undefined,
+            opts.maxTokens,
+            opts.provider,
+            undefined,
+            { initiator: "agent", numCtx: summaryNumCtx },
+          )
+        : streamOpenAICompatible(
+            opts.byok.baseUrl,
+            opts.byok.apiKey,
+            opts.model,
+            wireMessages,
+            [],
+            opts.maxTokens,
+            opts.provider,
+            undefined,
+            undefined,
+            opts.signal,
+            "initial",
+          );
+    for await (const chunk of summaryStream) {
       if (chunk.type === "content" && chunk.text) {
         acc += chunk.text;
         attemptBuffer.push(chunk.text);
@@ -2125,9 +2200,24 @@ export async function compactSubagentHistory(opts: {
   const summaryText = result.summaryText.trim();
   if (!summaryText) return null;
 
+  const anchorTokens = anchorIdx >= 0 ? estimate(messages[anchorIdx]) : 0;
+  const tailTokens = tail.reduce((sum, m) => sum + estimate(m), 0);
+  const retainedBudget = resolveRetainedFilesTokenBudget({
+    usableInputBudget: opts.maxPromptTokens,
+    summaryTokens: estimateTokens(formatCompactionSummaryContent(summaryText), opts.model),
+    preservedTailTokens: tailTokens,
+    systemTokens: opts.systemTokens,
+    anchorTokens,
+  });
+  const retained = buildRetainedFilesBlock(window, {
+    maxTokens: retainedBudget,
+    model: opts.model,
+    tailStartIndex: cutIndex,
+    scrub: (raw) => scrubPromptString(raw, opts.securitySettings) ?? "",
+  });
   const summaryMessage: SubagentSessionMessage = {
     role: "user",
-    content: `<context_summary compacted="true">\n${summaryText}\n</context_summary>`,
+    content: formatCompactionSummaryContent(summaryText, retained.block),
     createdAt: Date.now(),
   };
   // The OpenAI wire converter emits the overridden system prompt only when

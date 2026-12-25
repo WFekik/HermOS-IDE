@@ -2691,4 +2691,30 @@ describe("useAppStore Unit Test Suite", () => {
       });
     });
   });
+
+  it("resetThinking removes only a trailing thinking segment and preserves earlier iterations", () => {
+    const cid = "conv-reset-think";
+    const msg: MessageDTO = {
+      id: "msg-a1",
+      role: "assistant",
+      content: "",
+      thinking: "Step 1 reasoning\n\nStep 2 failed",
+      createdAt: new Date().toISOString(),
+      segments: [
+        { kind: "thinking", id: "s1", content: "Step 1 reasoning" },
+        { kind: "tool_call", id: "s2", toolCallId: "tc-1" },
+        { kind: "thinking", id: "s3", content: "Step 2 failed" },
+      ],
+    };
+    useAppStore.setState({
+      activeConversationId: cid,
+      messages: [msg],
+      messagesByConversation: { [cid]: [msg] },
+    });
+
+    useAppStore.getState().resetThinking("msg-a1", cid);
+    const updated = useAppStore.getState().messages[0];
+    expect(updated.segments).toHaveLength(2);
+    expect(updated.thinking).toBe("Step 1 reasoning");
+  });
 });

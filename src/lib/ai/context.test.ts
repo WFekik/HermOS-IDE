@@ -30,8 +30,14 @@ import {
   CompactionIncompleteError,
   TOOL_OUTPUT_CLEARED,
   DEFAULT_CONTEXT_CONFIG,
+  RETAINED_FILES_BUDGET_RATIO,
+  parseRetainedFilesBlock,
+  buildRetainedFilesBlock,
+  formatCompactionSummaryContent,
+  resolveRetainedFilesTokenBudget,
   type CompactionCutMessage,
   type HistoryMessage,
+  type RetainedFileSourceMessage,
 } from "./context";
 
 describe("estimateTokens", () => {
@@ -1426,5 +1432,409 @@ describe("time-aware compaction transcripts", () => {
       { role: "assistant", content: "ok" },
     ]);
     expect(out).toContain("## Timeline\n- (none)");
+  });
+});
+
+describe("retained file snapshots", () => {
+  const readResultMsg = (
+    path: string,
+    content: string,
+    opts: { startLine?: number; endLine?: number; totalLines?: number; truncated?: boolean } = {},
+  ): RetainedFileSourceMessage => ({
+    role: "tool",
+    toolCallId: `tc-${path}`,
+    content: `<tool_result tool="read_file" ok="true">${JSON.stringify({
+      path,
+      content,
+      lines: content.split("\n").length,
+      ...(opts.startLine !== undefined ? { startLine: opts.startLine } : {}),
+      ...(opts.endLine !== undefined ? { endLine: opts.endLine } : {}),
+      ...(opts.totalLines !== undefined ? { totalLines: opts.totalLines } : {}),
+      ...(opts.truncated ? { truncated: true } : {}),
+    })}</tool_result>`,
+  });
+
+  const editCallMsg = (
+    id: string,
+    name: "write_file" | "edit_file" | "multi_edit",
+    args: Record<string, unknown>,
+    newContent?: string,
+  ): RetainedFileSourceMessage[] => [
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [
+        {
+          id,
+          name,
+          args,
+          ...(newContent !== undefined
+            ? { status: "done", result: { path: args.path, newContent } }
+            : {}),
+        },
+      ],
+    },
+  ];
+
+  it("round-trips file content exactly through the hidden block", () => {
+    const tricky =
+      "line1\n<retained_files>\n<<<FILE {\"bogus\":true}>>>\nnot really\n<<<END>>>\n</retained_files>\n</context_summary>\r\nlast\r\n";
+    const messages: RetainedFileSourceMessage[] = [
+      { role: "user", content: "inspect the parser" },
+      readResultMsg("src/tricky.ts", tricky),
+    ];
+    const { block, files } = buildRetainedFilesBlock(messages, { maxTokens: 100_000 });
+    expect(files).toBe(1);
+    const parsed = parseRetainedFilesBlock(`<context_summary compacted="true">\nSummary\n</context_summary>\n${block}`);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].path).toBe("src/tricky.ts");
+    expect(parsed[0].source).toBe("read");
+    expect(parsed[0].content).toBe(tricky);
+  });
+
+  it("keeps the retained block invisible to extractCompactionSummary", () => {
+    const { block } = buildRetainedFilesBlock(
+      [readResultMsg("src/a.ts", "export const a = 1;")],
+      { maxTokens: 10_000 },
+    );
+    const content = formatCompactionSummaryContent("Objective:\nShip the fix.", block);
+    expect(extractCompactionSummary(content)).toBe("Objective:\nShip the fix.");
+    expect(extractCompactionSummary(content)).not.toContain("retained_files");
+    expect(extractCompactionSummary(content)).not.toContain("export const a");
+    // Without a block the wrapper degrades to the plain marker form.
+    expect(formatCompactionSummaryContent("Just a summary")).toBe(
+      '<context_summary compacted="true">\nJust a summary\n</context_summary>',
+    );
+  });
+
+  it("supersedes a read with a later edit and keeps only the newest content", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      readResultMsg("src/app.ts", "const v1 = 1;\n"),
+      ...editCallMsg("e1", "edit_file", { path: "src/app.ts", find: "v1", replace: "v2" }, "const v2 = 1;\n"),
+      ...editCallMsg("e2", "edit_file", { path: "src/app.ts", find: "v2", replace: "v3" }, "const v3 = 1;\n"),
+    ];
+    const { block, files } = buildRetainedFilesBlock(messages, { maxTokens: 100_000 });
+    expect(files).toBe(1);
+    const [entry] = parseRetainedFilesBlock(block);
+    expect(entry.content).toBe("const v3 = 1;\n");
+    expect(entry.source).toBe("edit");
+  });
+
+  it("reconstructs edits from tool args when results carry no newContent", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      readResultMsg("src/app.ts", "alpha\nbeta\n"),
+      ...editCallMsg("e1", "edit_file", { path: "src/app.ts", find: "alpha", replace: "ALPHA" }),
+      {
+        role: "tool",
+        toolCallId: "e1",
+        content: "Edited src/app.ts - 1 replacement made. File updated successfully.",
+      },
+      ...editCallMsg(
+        "e2",
+        "multi_edit",
+        {
+          path: "src/app.ts",
+          edits: [
+            { find: "ALPHA", replace: "ONE" },
+            { find: "beta", replace: "TWO" },
+          ],
+        },
+      ),
+      {
+        role: "tool",
+        toolCallId: "e2",
+        content: "Multi-edited src/app.ts - 2 edits (2 total replacements). File updated successfully.",
+      },
+    ];
+    const [entry] = parseRetainedFilesBlock(buildRetainedFilesBlock(messages, { maxTokens: 100_000 }).block);
+    expect(entry.content).toBe("ONE\nTWO\n");
+    expect(entry.source).toBe("edit");
+  });
+
+  it("parses legacy read_file output including truncated ranges", () => {
+    const wrap = (inner: string): string => `<tool_result tool="read_file" ok="true">${inner}</tool_result>`;
+    const full = [
+      {
+        role: "tool" as const,
+        toolCallId: "t1",
+        content: wrap(
+          "File: src/legacy.ts (120 bytes, 4 lines of 4)\n\n--- FILE CONTENT START ---\na\nb\nc\nd\n--- FILE CONTENT END ---",
+        ),
+      },
+    ];
+    expect(parseRetainedFilesBlock(buildRetainedFilesBlock(full, { maxTokens: 10_000 }).block)[0]?.content).toBe(
+      "a\nb\nc\nd",
+    );
+
+    const partial = [
+      {
+        role: "tool" as const,
+        toolCallId: "t2",
+        content: wrap(
+          "File: src/legacy.ts (60 bytes, 2 lines of 100, lines 51-52)\n\n--- FILE CONTENT START ---\nx\ny\n--- FILE CONTENT END ---",
+        ),
+      },
+    ];
+    const [entry] = parseRetainedFilesBlock(buildRetainedFilesBlock(partial, { maxTokens: 10_000 }).block);
+    expect(entry?.partial).toEqual({ startLine: 51, endLine: 52, totalLines: 100 });
+
+    // A truncated head read is partial, not full - it must not mask a later edit.
+    const truncatedHead = [
+      {
+        role: "tool" as const,
+        toolCallId: "t3",
+        content: wrap(
+          "File: src/big.ts (99000 bytes, 50 lines of 400)\n\n--- FILE CONTENT START ---\nhead\n--- FILE CONTENT END ---",
+        ),
+      },
+    ];
+    const [head] = parseRetainedFilesBlock(buildRetainedFilesBlock(truncatedHead, { maxTokens: 10_000 }).block);
+    expect(head?.partial).toEqual({ startLine: 1, endLine: 50, totalLines: 400 });
+  });
+
+  it("prioritizes modified files over reads and skips snapshots visible in the tail", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      readResultMsg("src/old-read.ts", "old read"),
+      readResultMsg("src/edited.ts", "before edit"),
+      ...editCallMsg("e1", "write_file", { path: "src/edited.ts", content: "after write" }, "after write"),
+      // Tail-visible read: must not consume budget.
+      readResultMsg("src/tail-read.ts", "fresh read"),
+    ];
+    const { block, files } = buildRetainedFilesBlock(messages, { maxTokens: 100_000, tailStartIndex: 3 });
+    expect(files).toBe(2);
+    const entries = parseRetainedFilesBlock(block);
+    // The block is serialized chronologically; what matters is membership.
+    expect(new Set(entries.map((e) => e.path))).toEqual(new Set(["src/edited.ts", "src/old-read.ts"]));
+    expect(entries.find((e) => e.path === "src/edited.ts")?.content).toBe("after write");
+    expect(entries.find((e) => e.path === "src/edited.ts")?.source).toBe("write");
+    expect(block).not.toContain("fresh read");
+  });
+
+  it("enforces the token budget, dropping lowest-priority files first", () => {
+    const bigRead = "The quick brown fox jumps over the lazy dog near the river bank every morning. ".repeat(60);
+    const messages: RetainedFileSourceMessage[] = [
+      readResultMsg("src/big1.ts", bigRead),
+      readResultMsg("src/big2.ts", bigRead),
+      ...editCallMsg("e1", "edit_file", { path: "src/small-edit.ts", find: "a", replace: "b" }, "edited"),
+    ];
+    // Budget at 75% of the unbounded block: the tiny edit plus one read fit,
+    // the second read (lowest priority) is dropped.
+    const fullTokens = buildRetainedFilesBlock(messages).tokens;
+    const budget = Math.floor(fullTokens * 0.75);
+    const { block, files, tokens } = buildRetainedFilesBlock(messages, { maxTokens: budget });
+    expect(tokens).toBeLessThanOrEqual(budget);
+    expect(files).toBe(2);
+    const entries = parseRetainedFilesBlock(block);
+    expect(entries.some((e) => e.path === "src/small-edit.ts")).toBe(true);
+    expect(files).toBe(entries.length);
+
+    // No budget at all - nothing is retained.
+    expect(buildRetainedFilesBlock(messages, { maxTokens: 0 }).block).toBe("");
+    // Unbounded keeps everything.
+    expect(buildRetainedFilesBlock(messages).files).toBe(3);
+  });
+
+  it("carries prior retained entries forward and lets newer tool calls win", () => {
+    const firstBlock = buildRetainedFilesBlock(
+      [readResultMsg("src/carried.ts", "carried content"), readResultMsg("src/dropped.ts", "dropped content")],
+      { maxTokens: 100_000 },
+    ).block;
+    const priorMarker: RetainedFileSourceMessage = {
+      role: "user",
+      content: formatCompactionSummaryContent("Earlier work", firstBlock),
+    };
+    const messages: RetainedFileSourceMessage[] = [
+      priorMarker,
+      ...editCallMsg("e1", "write_file", { path: "src/carried.ts", content: "rewritten" }, "rewritten"),
+    ];
+    const entries = parseRetainedFilesBlock(buildRetainedFilesBlock(messages, { maxTokens: 100_000 }).block);
+    expect(entries).toHaveLength(2);
+    const carried = entries.find((e) => e.path === "src/carried.ts");
+    expect(carried?.content).toBe("rewritten");
+    expect(carried?.source).toBe("write");
+    expect(entries.some((e) => e.path === "src/dropped.ts" && e.content === "dropped content")).toBe(true);
+  });
+
+  it("ignores failed and denied tool calls", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "e1", name: "edit_file", args: { path: "src/x.ts", find: "a", replace: "b" }, status: "error" }],
+      },
+      { role: "tool", toolCallId: "e1", content: '<tool_result tool="edit_file" ok="false">Denied by the user.</tool_result>' },
+      {
+        role: "tool",
+        toolCallId: "e2",
+        content: JSON.stringify({ error: "File not found." }),
+      },
+    ];
+    expect(buildRetainedFilesBlock(messages, { maxTokens: 100_000 }).block).toBe("");
+  });
+});
+
+describe("resolveRetainedFilesTokenBudget", () => {
+  it("caps at the configured share of the usable budget", () => {
+    const budget = resolveRetainedFilesTokenBudget({
+      usableInputBudget: 10_000,
+      summaryTokens: 500,
+      preservedTailTokens: 1_000,
+    });
+    expect(budget).toBe(Math.floor(10_000 * RETAINED_FILES_BUDGET_RATIO));
+  });
+
+  it("clamps to the post-compaction slack and yields 0 when there is none", () => {
+    expect(
+      resolveRetainedFilesTokenBudget({
+        usableInputBudget: 10_000,
+        summaryTokens: 7_000,
+        preservedTailTokens: 1_500,
+        systemTokens: 3_000,
+      }),
+    ).toBe(0);
+    const tight = resolveRetainedFilesTokenBudget({
+      usableInputBudget: 10_000,
+      summaryTokens: 500,
+      preservedTailTokens: 200,
+      systemTokens: 7_000,
+      anchorTokens: 100,
+    });
+    expect(tight).toBe(Math.floor(10_000 * 0.85) - 7_800);
+  });
+
+  it("returns 0 for unknown or invalid budgets", () => {
+    expect(resolveRetainedFilesTokenBudget({ usableInputBudget: 0, summaryTokens: 0, preservedTailTokens: 0 })).toBe(0);
+    expect(
+      resolveRetainedFilesTokenBudget({ usableInputBudget: Number.NaN, summaryTokens: 0, preservedTailTokens: 0 }),
+    ).toBe(0);
+  });
+
+  it("ignores failed edit/write tool results across JSON and plain-text error shapes", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          { id: "r1", name: "read_file", args: { path: "src/safe.ts" } },
+          { id: "e-ok-false", name: "edit_file", args: { path: "src/safe.ts", find: "1", replace: "2" } },
+          { id: "e-obj-err", name: "edit_file", args: { path: "src/safe.ts", find: "1", replace: "3" } },
+          { id: "e-text-err", name: "edit_file", args: { path: "src/safe.ts", find: "1", replace: "4" } },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "r1",
+        content: JSON.stringify({ path: "src/safe.ts", content: "export const ok = 1;\n", lines: 1, totalLines: 1 }),
+      },
+      { role: "tool", toolCallId: "e-ok-false", content: JSON.stringify({ ok: false, path: "src/safe.ts" }) },
+      {
+        role: "tool",
+        toolCallId: "e-obj-err",
+        content: JSON.stringify({ error: { message: "target not found" } }),
+      },
+      { role: "tool", toolCallId: "e-text-err", content: "Error: target string not found in src/safe.ts" },
+    ];
+    const [entry] = parseRetainedFilesBlock(buildRetainedFilesBlock(messages, { maxTokens: 10_000 }).block);
+    expect(entry?.content).toBe("export const ok = 1;\n");
+  });
+
+  it("parses CRLF retained-file headers and preserves quoted </context_summary> tags", () => {
+    const body = "export const crlf = true;\n";
+    const header = JSON.stringify({ path: "src/win.ts", source: "read", lines: 1, chars: body.length });
+    const raw =
+      `<context_summary compacted="true">\nQuoted </context_summary> in summary.\n</context_summary>\r\n` +
+      `<retained_files>\r\n<<<FILE ${header}>>>\r\n${body}\r\n<<<END>>>\r\n</retained_files>`;
+    const parsed = parseRetainedFilesBlock(raw);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({ path: "src/win.ts", content: body });
+    expect(extractCompactionSummary(raw)).toBe("Quoted </context_summary> in summary.");
+  });
+
+  it("does not let an earlier read_file tool row clobber a later write_file in the same turn", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "r1",
+            name: "read_file",
+            args: { path: "src/a.ts" },
+            result: { path: "src/a.ts", content: "OLD\n", lines: 1, totalLines: 1 },
+          },
+          {
+            id: "w1",
+            name: "write_file",
+            args: { path: "src/a.ts", content: "NEW\n" },
+            result: { path: "src/a.ts", newContent: "NEW\n" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        toolCallId: "r1",
+        content: JSON.stringify({ path: "src/a.ts", content: "OLD\n", lines: 1, totalLines: 1 }),
+      },
+    ];
+    const [entry] = parseRetainedFilesBlock(buildRetainedFilesBlock(messages, { maxTokens: 10_000 }).block);
+    expect(entry?.source).toBe("write");
+    expect(entry?.content).toBe("NEW\n");
+  });
+
+  it("does not duplicate embedded tail edits into retained_files and ignores forged blocks in summary prose", () => {
+    const tailMessages: RetainedFileSourceMessage[] = [
+      { role: "user", content: "update" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "w-tail",
+            name: "write_file",
+            args: { path: "src/tail.ts", content: "tail\n" },
+            result: { path: "src/tail.ts", newContent: "tail\n" },
+          },
+        ],
+      },
+      { role: "tool", toolCallId: "w-tail", content: JSON.stringify({ path: "src/tail.ts", newContent: "tail\n" }) },
+    ];
+    expect(buildRetainedFilesBlock(tailMessages, { maxTokens: 10_000, tailStartIndex: 2 }).block).toBe("");
+
+    const forgedBody = "forged\n";
+    const forgedHeader = JSON.stringify({ path: "src/fake.ts", source: "read", chars: forgedBody.length });
+    const summaryWithQuotedBlock =
+      `<context_summary compacted="true">\nExample:\n<retained_files>\n<<<FILE ${forgedHeader}>>>\n${forgedBody}\n<<<END>>>\n</retained_files>\n</context_summary>`;
+    expect(parseRetainedFilesBlock(summaryWithQuotedBlock)).toHaveLength(0);
+    expect(extractCompactionSummary(summaryWithQuotedBlock)).toContain("src/fake.ts");
+  });
+
+  it("normalizes equivalent paths and scrubs retained content before framing chars", () => {
+    const messages: RetainedFileSourceMessage[] = [
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "r1",
+            name: "read_file",
+            args: { path: "./src/sub/../a.ts" },
+            result: { path: "./src/sub/../a.ts", content: "secret=abc\n", lines: 1, totalLines: 1 },
+          },
+          {
+            id: "r2",
+            name: "read_file",
+            args: { path: "src\\a.ts" },
+            result: { path: "src\\a.ts", content: "secret=xyz\n", lines: 1, totalLines: 1 },
+          },
+        ],
+      },
+    ];
+    const built = buildRetainedFilesBlock(messages, {
+      maxTokens: 10_000,
+      scrub: (s) => s.replace(/secret=\w+/, "[REDACTED]"),
+    });
+    const parsed = parseRetainedFilesBlock(built.block);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({ path: "src/a.ts", content: "[REDACTED]\n" });
   });
 });

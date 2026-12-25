@@ -491,6 +491,12 @@ export interface AppState {
   /** Trim details when middle messages were dropped to fit the context window. */
   contextTrimmed: { dropped: number; keptTokens: number; activePromptTokens?: number } | null;
   setContextTrimmed: (info: { dropped: number; keptTokens: number; activePromptTokens?: number } | null) => void;
+  /**
+   * Post-compaction prompt-token reading (`compaction_done`), kept until the
+   * next measured `usage` event supersedes it. Compaction must not feed the
+   * trimmed-indicator badge - it renders its own summary row in the chat.
+   */
+  postCompactionUsage: { conversationId: string; promptTokens: number } | null;
   /** Per-conversation live compaction streaming progress. */
   compactionByConversation: Record<string, CompactionProgressState | null>;
   /** Runtime-detected context windows keyed by `${provider}:${model}`. */
@@ -1234,6 +1240,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   /* Context-trimmed indicator — null until the backend emits a
      `context_trimmed` SSE event for the active conversation. */
   contextTrimmed: null,
+  postCompactionUsage: null,
   compactionByConversation: {},
   runtimeContextWindows: {},
   activeRuntimeContextByConversation: {},
@@ -1488,6 +1495,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       fileWatchConnected: false,
       // Clear the context-trimmed indicator so the next user starts fresh.
       contextTrimmed: null,
+      postCompactionUsage: null,
       // Clear the recent-commands list so the next user starts fresh.
       recentCommands: [],
       // Clear checkpoints so the next user starts clean.
@@ -2418,6 +2426,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         activeConversationId: id,
         contextTrimmed: null,
+        postCompactionUsage: null,
         preTurnCheckpointId: null,
         activeSubagentId: null,
         subagents: [],
@@ -2453,6 +2462,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // Reset conversation-scoped transient state
     set({
       contextTrimmed: null,
+      postCompactionUsage: null,
       preTurnCheckpointId: null,
       activeSubagentId: null,
       rateLimitRetry: null,
@@ -2888,7 +2898,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         const segments = (msg.segments ?? []).slice();
         const tail = segments[segments.length - 1];
         if (tail && tail.kind === "thinking") segments.pop();
-        return { ...msg, thinking: "", segments };
+        const remainingThinking = segments
+          .filter((seg): seg is { kind: "thinking"; id: string; content: string } => seg.kind === "thinking")
+          .map((seg) => seg.content)
+          .join("\n\n");
+        return { ...msg, thinking: remainingThinking, segments };
       });
       if (updated === msgs) return s;
       const patch: Partial<AppState> = {
@@ -3250,12 +3264,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           [conversationId]: null,
         },
       };
-      if (conversationId === s.activeConversationId && result && (result.dropped !== undefined || result.keptTokens !== undefined)) {
-        patch.contextTrimmed = {
-          dropped: result.dropped ?? 0,
-          keptTokens: result.keptTokens ?? 0,
-          activePromptTokens: result.activePromptTokens,
-        };
+      const postCompactTokens = result?.activePromptTokens ?? result?.keptTokens ?? 0;
+      if (conversationId === s.activeConversationId && postCompactTokens > 0) {
+        patch.postCompactionUsage = { conversationId, promptTokens: postCompactTokens };
       }
       if (result?.summaryMessage) {
         const msgs = s.messagesByConversation[conversationId] ?? (conversationId === s.activeConversationId ? s.messages : []);
@@ -3314,6 +3325,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (updated !== msgs) {
         patch.messagesByConversation = { ...s.messagesByConversation, [convId]: updated };
         if (convId === s.activeConversationId) patch.messages = updated;
+      }
+      // A fresh non-zero per-iteration reading supersedes the post-compaction snapshot.
+      if (
+        s.postCompactionUsage?.conversationId === convId &&
+        typeof promptTokens === "number" &&
+        promptTokens > 0
+      ) {
+        patch.postCompactionUsage = null;
       }
       if (typeof contextWindow === "number" && contextWindow > 0) {
         const runtimeKey = `${provider}:${model}`;

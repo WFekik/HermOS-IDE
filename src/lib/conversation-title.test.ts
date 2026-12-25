@@ -66,6 +66,24 @@ describe("conversation-title", () => {
       expect(cleanHeuristicTitle("   \n\t  ")).toBe("Chat");
       expect(cleanHeuristicTitle("```\n```")).toBe("Chat");
     });
+
+    it("never leaks hidden retained file state into a title", () => {
+      const raw =
+        'Fix auth\n<retained_files>\n<<<FILE {"path":"src/auth.ts","source":"edit","chars":20}>>>\nexpected title text\n<<<END>>>\n</retained_files>';
+      expect(cleanHeuristicTitle(raw)).toBe("Fix Auth");
+    });
+
+    it("strips retained_files even when file content quotes a closing tag", () => {
+      const raw =
+        'Update parser\n<retained_files>\n<<<FILE {"path":"src/context.ts","source":"edit","chars":60}>>>\nconst close = "</retained_files>";\nsecret leaked body\n<<<END>>>\n</retained_files>';
+      expect(cleanHeuristicTitle(raw)).toBe("Update Parser");
+    });
+
+    it("strips multiple retained_files blocks without swallowing intervening prose", () => {
+      const raw =
+        '<retained_files>\n<<<FILE {"path":"a.ts","source":"read","chars":1}>>>\na\n<<<END>>>\n</retained_files>\nBuild dashboard\n<retained_files>\n<<<FILE {"path":"b.ts","source":"read","chars":1}>>>\nb\n<<<END>>>\n</retained_files>';
+      expect(cleanHeuristicTitle(raw)).toBe("Build Dashboard");
+    });
   });
 
   describe("isInstructionEchoTitle", () => {
