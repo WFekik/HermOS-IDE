@@ -203,17 +203,16 @@ describe("ToolCallCard — command labels & background states", () => {
     expect(card.classList.contains("rounded-xl")).toBe(true);
   });
 
-  it("renders failed shell commands with calm amber/neutral classes instead of red alert styling", () => {
+  it("renders failed shell commands with neutral styling instead of amber or red alerts", () => {
     render(<ToolCallCard tc={shellTc("error")} />);
     const card = screen.getByTestId("tool-call-card");
-    expect(card.className).not.toContain("border-red-500");
-    expect(card.className).not.toContain("bg-red-500");
+    expect(card.className).not.toMatch(/border-red-500|bg-red-500|amber/);
     expect(screen.getByText("Command failed")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { expanded: false }));
     const exitBadge = screen.getByText(/^exit 1$/i);
-    expect(exitBadge.className).not.toContain("text-red-500");
-    expect(exitBadge.className).toContain("amber");
+    expect(exitBadge.className).not.toMatch(/text-red-500|amber/);
+    expect(exitBadge.className).toContain("text-muted-foreground");
   });
 
   it("shows an inline Stop button for running background commands and stops without expanding", () => {

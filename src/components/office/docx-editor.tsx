@@ -365,6 +365,95 @@ export function DocxNativeEditor({
     };
   }, [buffer, reloadNonce]);
 
+  // Select embedded Word charts as objects on tap/click instead of placing a text caret.
+  React.useEffect(() => {
+    const container = shellRef.current;
+    if (!container || !buffer) return;
+    const chartCheckCache = new Map<string, boolean>();
+    let selectedImg: HTMLImageElement | null = null;
+
+    const isChartImg = (node: EventTarget | null): node is HTMLImageElement => {
+      if (!(node instanceof HTMLImageElement)) return false;
+      const src = node.getAttribute("src") || "";
+      if (!src.startsWith("data:image/svg+xml;base64,")) return false;
+      let matched = chartCheckCache.get(src);
+      if (matched === undefined) {
+        try {
+          const decoded = atob(src.slice("data:image/svg+xml;base64,".length));
+          matched = decoded.includes("<!--hermos-chart:");
+        } catch {
+          matched = false;
+        }
+        if (chartCheckCache.size >= 64) {
+          const oldest = chartCheckCache.keys().next().value;
+          if (oldest !== undefined) chartCheckCache.delete(oldest);
+        }
+        chartCheckCache.set(src, matched);
+      }
+      if (matched) node.dataset.hermosChart = "true";
+      return matched;
+    };
+
+    const tagAllCharts = () => {
+      container.querySelectorAll("img").forEach((img) => {
+        isChartImg(img);
+      });
+    };
+
+    const clearSelection = () => {
+      if (selectedImg) {
+        delete selectedImg.dataset.hermosChartSelected;
+        selectedImg = null;
+      }
+    };
+
+    const onPointerDown = (e: MouseEvent) => {
+      if (isChartImg(e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (selectedImg && selectedImg !== e.target) {
+          delete selectedImg.dataset.hermosChartSelected;
+        }
+        selectedImg = e.target;
+        selectedImg.dataset.hermosChartSelected = "true";
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && active.isContentEditable) {
+          active.blur();
+        }
+        return;
+      }
+      clearSelection();
+    };
+
+    const onClick = (e: MouseEvent) => {
+      if (isChartImg(e.target)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && selectedImg) {
+        clearSelection();
+      }
+    };
+
+    tagAllCharts();
+    const observer =
+      typeof MutationObserver !== "undefined" ? new MutationObserver(tagAllCharts) : null;
+    observer?.observe(container, { childList: true, subtree: true });
+    container.addEventListener("mousedown", onPointerDown, true);
+    container.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      observer?.disconnect();
+      container.removeEventListener("mousedown", onPointerDown, true);
+      container.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKeyDown);
+      clearSelection();
+    };
+  }, [buffer, reloadNonce]);
+
   const handleEditorChange = React.useCallback(() => {
     if (!initializedRef.current) {
       initializedRef.current = true;

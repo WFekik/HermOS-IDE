@@ -221,13 +221,9 @@ export const ToolCallCard = React.memo(function ToolCallCard({ tc, defaultOpen }
           ? "w-full rounded-xl border border-border/45 bg-muted/35"
           : "w-fit max-w-full rounded-full border border-transparent bg-muted/50 hover:bg-muted/75",
         effectiveStatus === "error" &&
-          (isShellOp
-            ? open
-              ? "border-amber-500/30 bg-amber-500/[0.04]"
-              : "bg-amber-500/[0.08] hover:bg-amber-500/[0.12]"
-            : open
-              ? "border-border/55 bg-muted/45"
-              : "bg-muted/60 hover:bg-muted/80"),
+          (open
+            ? "border-border/55 bg-muted/45"
+            : "bg-muted/60 hover:bg-muted/80"),
       )}
     >
       <div className={cn("flex items-center gap-1.5 px-3 py-1.5", open ? "w-full" : "w-auto max-w-full")}>
@@ -1333,7 +1329,7 @@ export function ToolResultBody({
           ) : endedLabel && effectiveExitCode == null ? (
             <Badge
               variant="outline"
-              className="text-[10px] h-4 font-mono border-0 text-amber-700 dark:text-amber-300 bg-amber-500/10"
+              className="text-[10px] h-4 font-mono border-0 text-muted-foreground bg-muted/80"
             >
               {endedLabel}
             </Badge>
@@ -1344,7 +1340,7 @@ export function ToolResultBody({
                 "text-[10px] h-4 font-mono border-0",
                 (effectiveExitCode ?? (reconciledState === "failed" || tc.ok === false ? 1 : 0)) === 0
                   ? "text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/20"
-                  : "text-amber-700 dark:text-amber-300 bg-amber-500/10 border-amber-500/20",
+                  : "text-muted-foreground bg-muted/80 border-border/50",
               )}
             >
               {t("exit_code", {
@@ -1364,7 +1360,7 @@ export function ToolResultBody({
           <CopyableOutput
             label="stderr"
             text={stderrText}
-            className="text-amber-400/90"
+            className="text-muted-foreground"
           />
         )}
         {(!stdoutText || stdoutText.trim().length === 0) &&
@@ -1649,11 +1645,8 @@ export function ToolResultBody({
     }
 
     if (tc.ok === false) {
-      const shellErrorClass = SHELL_OP_TOOLS.has(tc.name)
-        ? "text-amber-700 dark:text-amber-300 bg-amber-500/5"
-        : "text-red-400 bg-red-500/5";
       return (
-        <pre className={cn("font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto", shellErrorClass)}>
+        <pre className="font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto text-muted-foreground bg-black/5 dark:bg-black/30">
           {formatResult(tc.result)}
         </pre>
       );
@@ -1664,17 +1657,14 @@ export function ToolResultBody({
 
   // Generic JSON result — terminal-style fallback.
   const resultText = formatResult(tc.result);
-  const genericErrorClass = SHELL_OP_TOOLS.has(tc.name)
-    ? "text-amber-700 dark:text-amber-300 bg-amber-500/5"
-    : "text-red-400 bg-red-500/5";
   return (
     <div>
       <pre
         className={cn(
-          "font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto",
+          "font-mono text-[11px] whitespace-pre-wrap break-words rounded px-2 py-1.5 max-h-96 overflow-y-auto bg-black/5 dark:bg-black/30",
           tc.ok === false
-            ? genericErrorClass
-            : "text-zinc-500 dark:text-zinc-400 bg-black/5 dark:bg-black/30",
+            ? "text-muted-foreground"
+            : "text-zinc-500 dark:text-zinc-400",
         )}
       >
         {typeof resultText === "string" && /\u001b\[/.test(resultText) ? parseAnsi(resultText) : resultText}
@@ -1957,9 +1947,6 @@ function ToolPillIcon({
     return <Square className="size-3 text-muted-foreground/80 shrink-0" />;
   }
   if (status === "error") {
-    if (isShellOp) {
-      return <AlertTriangle className="size-3.5 text-amber-600/80 dark:text-amber-400/80 shrink-0" />;
-    }
     return <XCircle className="size-3.5 text-muted-foreground/80 shrink-0" />;
   }
   return <ToolIcon name={name} className="size-3.5 text-muted-foreground shrink-0" />;

@@ -5101,6 +5101,10 @@ export async function editDocxDocument(
 // PPTX Live Surgical Editing
 // ---------------------------------------------------------------------------
 
+export type PptxBorderDash = "solid" | "dash" | "dot" | "dashDot" | "lgDash";
+export type PptxTextAlign = "left" | "center" | "right" | "justify";
+export type PptxVerticalAlign = "top" | "center" | "bottom";
+
 export type PptxEditOperation =
   | {
       type: "append_slide";
@@ -5113,6 +5117,11 @@ export type PptxEditOperation =
       titleColor?: string;
       textColor?: string;
       fontFamily?: string;
+      titleFontSizePt?: number;
+      bodyFontSizePt?: number;
+      italic?: boolean;
+      align?: PptxTextAlign;
+      lineSpacing?: number;
     }
   | {
       type: "update_slide_text";
@@ -5120,6 +5129,11 @@ export type PptxEditOperation =
       title?: string;
       body?: string[];
       bullets?: string[];
+      titleColor?: string;
+      textColor?: string;
+      fontFamily?: string;
+      italic?: boolean;
+      align?: PptxTextAlign;
     }
   | {
       type: "replace_text";
@@ -5156,14 +5170,32 @@ export type PptxEditOperation =
       widthPct: number;
       heightPct: number;
       text?: string;
+      paragraphs?: string[];
+      bullet?: boolean;
+      bulletChar?: string;
       fillColor?: string;
+      noFill?: boolean;
       borderColor?: string;
+      noBorder?: boolean;
       borderWidthPt?: number;
+      borderDash?: PptxBorderDash;
+      opacity?: number;
+      rotationDeg?: number;
+      cornerRadius?: number;
+      shadow?: boolean;
       textColor?: string;
       fontSizePt?: number;
       bold?: boolean;
+      italic?: boolean;
+      underline?: boolean;
+      strike?: boolean;
+      letterSpacingPt?: number;
+      lineSpacing?: number;
+      spaceBeforePt?: number;
+      spaceAfterPt?: number;
       fontFamily?: string;
-      align?: "left" | "center" | "right";
+      align?: PptxTextAlign;
+      verticalAlign?: PptxVerticalAlign;
     }
   | {
       type: "update_element";
@@ -5171,16 +5203,34 @@ export type PptxEditOperation =
       elementIndex: number;
       text?: string;
       paragraphs?: string[];
+      bullet?: boolean;
+      bulletChar?: string;
       leftPct?: number;
       topPct?: number;
       widthPct?: number;
       heightPct?: number;
       fillColor?: string;
+      noFill?: boolean;
       borderColor?: string;
+      noBorder?: boolean;
+      borderWidthPt?: number;
+      borderDash?: PptxBorderDash;
+      opacity?: number;
+      rotationDeg?: number;
+      shadow?: boolean;
       textColor?: string;
       fontSizePt?: number;
       bold?: boolean;
-      align?: "left" | "center" | "right";
+      italic?: boolean;
+      underline?: boolean;
+      strike?: boolean;
+      letterSpacingPt?: number;
+      lineSpacing?: number;
+      spaceBeforePt?: number;
+      spaceAfterPt?: number;
+      fontFamily?: string;
+      align?: PptxTextAlign;
+      verticalAlign?: PptxVerticalAlign;
     }
   | {
       type: "delete_element";
@@ -5240,33 +5290,92 @@ function buildPptxParagraphXml(
   opts: {
     fontSizeHundredthsPt?: number;
     bold?: boolean;
+    italic?: boolean;
+    underline?: boolean;
+    strike?: boolean;
+    letterSpacingPt?: number;
+    lineSpacing?: number;
+    spaceBeforePt?: number;
+    spaceAfterPt?: number;
     colorHex?: string;
     bullet?: boolean;
+    bulletChar?: string;
     fontFamily?: string;
-    align?: "left" | "center" | "right";
+    align?: PptxTextAlign;
   } = {},
 ): string {
   const sz = opts.fontSizeHundredthsPt ?? 1800;
-  const boldAttr = opts.bold ? ` b="1"` : "";
+  const rPrAttrs = [
+    `lang="en-US"`,
+    `sz="${sz}"`,
+    opts.bold ? `b="1"` : "",
+    opts.italic ? `i="1"` : "",
+    opts.underline ? `u="sng"` : "",
+    opts.strike ? `strike="sngStrike"` : "",
+    opts.letterSpacingPt !== undefined
+      ? `spc="${Math.round(opts.letterSpacingPt * 100)}"`
+      : "",
+    `dirty="0"`,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const colorHex = normalizeHex6(opts.colorHex)?.slice(1) ?? "1E293B";
   const colorXml = `<a:solidFill><a:srgbClr val="${colorHex}"/></a:solidFill>`;
   const fontXml = opts.fontFamily
-    ? `<a:latin typeface="${escapeXmlText(opts.fontFamily)}"/>`
+    ? `<a:latin typeface="${escapeXmlText(opts.fontFamily)}"/><a:ea typeface="${escapeXmlText(opts.fontFamily)}"/><a:cs typeface="${escapeXmlText(opts.fontFamily)}"/>`
     : "";
   const algnAttr =
     opts.align === "center"
       ? ` algn="ctr"`
       : opts.align === "right"
       ? ` algn="r"`
+      : opts.align === "justify"
+      ? ` algn="just"`
       : opts.align === "left"
       ? ` algn="l"`
       : "";
-  const pPrXml = opts.bullet
-    ? `<a:pPr marL="342900" indent="-228600"${algnAttr}><a:buChar char="•"/></a:pPr>`
-    : algnAttr
-    ? `<a:pPr${algnAttr}/>`
-    : "";
-  return `<a:p>${pPrXml}<a:r><a:rPr lang="en-US" sz="${sz}"${boldAttr} dirty="0">${colorXml}${fontXml}</a:rPr><a:t>${escapeXmlText(text)}</a:t></a:r></a:p>`;
+  const pPrChildren: string[] = [];
+  if (opts.lineSpacing !== undefined && Number.isFinite(opts.lineSpacing) && opts.lineSpacing > 0) {
+    const pctVal = Math.round(Math.max(50, Math.min(400, opts.lineSpacing * 100)) * 1000);
+    pPrChildren.push(`<a:lnSpc><a:spcPct val="${pctVal}"/></a:lnSpc>`);
+  }
+  if (opts.spaceBeforePt !== undefined && opts.spaceBeforePt >= 0) {
+    pPrChildren.push(`<a:spcBef><a:spcPts val="${Math.round(opts.spaceBeforePt * 100)}"/></a:spcBef>`);
+  }
+  if (opts.spaceAfterPt !== undefined && opts.spaceAfterPt >= 0) {
+    pPrChildren.push(`<a:spcAft><a:spcPts val="${Math.round(opts.spaceAfterPt * 100)}"/></a:spcAft>`);
+  }
+  let pPrAttrs = algnAttr;
+  if (opts.bullet) {
+    pPrAttrs = ` marL="342900" indent="-228600"${algnAttr}`;
+    const ch = escapeXmlText((opts.bulletChar || "•").slice(0, 4));
+    pPrChildren.push(`<a:buChar char="${ch}"/>`);
+  }
+  const pPrXml =
+    pPrChildren.length > 0
+      ? `<a:pPr${pPrAttrs}>${pPrChildren.join("")}</a:pPr>`
+      : pPrAttrs
+      ? `<a:pPr${pPrAttrs}/>`
+      : "";
+  return `<a:p>${pPrXml}<a:r><a:rPr ${rPrAttrs}>${colorXml}${fontXml}</a:rPr><a:t>${escapeXmlText(text)}</a:t></a:r></a:p>`;
+}
+
+function verticalAnchorAttr(align?: PptxVerticalAlign): string {
+  if (align === "top") return "t";
+  if (align === "bottom") return "b";
+  return "ctr";
+}
+
+function buildAlphaXml(opacity?: number): string {
+  if (opacity === undefined || !Number.isFinite(opacity)) return "";
+  const clamped = Math.max(0, Math.min(1, opacity));
+  if (clamped >= 1) return "";
+  return `<a:alpha val="${Math.round(clamped * 100000)}"/>`;
+}
+
+function buildPptxShadowXml(enabled?: boolean): string {
+  if (!enabled) return "";
+  return `<a:effectLst><a:outerShdw blurRad="63500" dist="25400" dir="5400000" algn="tl" rotWithShape="0"><a:srgbClr val="000000"><a:alpha val="22000"/></a:srgbClr></a:outerShdw></a:effectLst>`;
 }
 
 function buildPptxShapeXml(opts: {
@@ -5279,25 +5388,51 @@ function buildPptxShapeXml(opts: {
   cx: number;
   cy: number;
   fillHex?: string;
+  noFill?: boolean;
   borderHex?: string;
+  noBorder?: boolean;
   borderWidthEmu?: number;
+  borderDash?: PptxBorderDash;
+  opacity?: number;
+  rotationDeg?: number;
+  cornerRadius?: number;
+  shadow?: boolean;
+  verticalAlign?: PptxVerticalAlign;
   paragraphsXml: string;
 }): string {
   const nvPr = opts.phType ? `<p:nvPr><p:ph type="${opts.phType}"/></p:nvPr>` : "<p:nvPr/>";
   const geom = escapeXmlText(opts.geometry || "rect");
-  const fillXml = opts.fillHex
-    ? `<a:solidFill><a:srgbClr val="${opts.fillHex}"/></a:solidFill>`
+  const avLst =
+    geom === "roundRect" && opts.cornerRadius !== undefined
+      ? `<a:avLst><a:gd name="adj" fmla="val ${Math.round(Math.max(0, Math.min(0.5, opts.cornerRadius)) * 100000)}"/></a:avLst>`
+      : `<a:avLst/>`;
+  const rotAttr =
+    opts.rotationDeg !== undefined && Number.isFinite(opts.rotationDeg)
+      ? ` rot="${Math.round(opts.rotationDeg * 60000)}"`
+      : "";
+  const alphaXml = buildAlphaXml(opts.opacity);
+  const fillXml = opts.noFill
+    ? `<a:noFill/>`
+    : opts.fillHex
+    ? `<a:solidFill><a:srgbClr val="${opts.fillHex}">${alphaXml}</a:srgbClr></a:solidFill>`
     : "";
-  const lnXml = opts.borderHex
-    ? `<a:ln w="${opts.borderWidthEmu ?? 12700}"><a:solidFill><a:srgbClr val="${opts.borderHex}"/></a:solidFill></a:ln>`
+  const dashXml =
+    opts.borderDash && opts.borderDash !== "solid"
+      ? `<a:prstDash val="${opts.borderDash}"/>`
+      : "";
+  const lnXml = opts.noBorder
+    ? `<a:ln><a:noFill/></a:ln>`
+    : opts.borderHex
+    ? `<a:ln w="${opts.borderWidthEmu ?? 12700}"><a:solidFill><a:srgbClr val="${opts.borderHex}"/></a:solidFill>${dashXml}</a:ln>`
     : "";
+  const anchor = verticalAnchorAttr(opts.verticalAlign);
 
   return (
     `<p:sp>` +
     `<p:nvSpPr><p:cNvPr id="${opts.id}" name="${escapeXmlText(opts.name)}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr>${nvPr}</p:nvSpPr>` +
-    `<p:spPr><a:xfrm><a:off x="${opts.x}" y="${opts.y}"/><a:ext cx="${opts.cx}" cy="${opts.cy}"/></a:xfrm>` +
-    `<a:prstGeom prst="${geom}"><a:avLst/></a:prstGeom>${fillXml}${lnXml}</p:spPr>` +
-    `<p:txBody><a:bodyPr wrap="square" anchor="ctr"/><a:lstStyle/>${opts.paragraphsXml}</p:txBody>` +
+    `<p:spPr><a:xfrm${rotAttr}><a:off x="${opts.x}" y="${opts.y}"/><a:ext cx="${opts.cx}" cy="${opts.cy}"/></a:xfrm>` +
+    `<a:prstGeom prst="${geom}">${avLst}</a:prstGeom>${fillXml}${lnXml}${buildPptxShadowXml(opts.shadow)}</p:spPr>` +
+    `<p:txBody><a:bodyPr wrap="square" anchor="${anchor}"/><a:lstStyle/>${opts.paragraphsXml}</p:txBody>` +
     `</p:sp>`
   );
 }
@@ -5319,6 +5454,11 @@ function buildPptxSlideXml(opts: {
   titleColor?: string;
   textColor?: string;
   fontFamily?: string;
+  titleFontSizePt?: number;
+  bodyFontSizePt?: number;
+  italic?: boolean;
+  align?: PptxTextAlign;
+  lineSpacing?: number;
 }): string {
   const shapes: string[] = [];
   const marginX = Math.round(opts.cx * 0.06);
@@ -5339,8 +5479,14 @@ function buildPptxSlideXml(opts: {
         cx: contentW,
         cy: titleH,
         paragraphsXml: buildPptxParagraphXml(opts.title, {
-          fontSizeHundredthsPt: isTitleLayout ? 3600 : 2800,
+          fontSizeHundredthsPt: opts.titleFontSizePt
+            ? Math.round(opts.titleFontSizePt * 100)
+            : isTitleLayout
+            ? 3600
+            : 2800,
           bold: true,
+          italic: opts.italic,
+          align: opts.align,
           colorHex: opts.titleColor ?? "0F172A",
           fontFamily: opts.fontFamily,
         }),
@@ -5354,7 +5500,12 @@ function buildPptxSlideXml(opts: {
     const pXml = opts.lines
       .map((line) =>
         buildPptxParagraphXml(line, {
-          fontSizeHundredthsPt: 1800,
+          fontSizeHundredthsPt: opts.bodyFontSizePt
+            ? Math.round(opts.bodyFontSizePt * 100)
+            : 1800,
+          italic: opts.italic,
+          align: opts.align,
+          lineSpacing: opts.lineSpacing,
           colorHex: opts.textColor ?? "334155",
           bullet: opts.bulletMode,
           fontFamily: opts.fontFamily,
@@ -5537,6 +5688,11 @@ export async function editPptxDeck(
         titleColor: op.titleColor,
         textColor: op.textColor,
         fontFamily: op.fontFamily,
+        titleFontSizePt: op.titleFontSizePt,
+        bodyFontSizePt: op.bodyFontSizePt,
+        italic: op.italic,
+        align: op.align,
+        lineSpacing: op.lineSpacing,
       });
 
       if (dropInitialBlankSlide && opIdx === 0) {
@@ -5722,7 +5878,10 @@ export async function editPptxDeck(
         const pXml = buildPptxParagraphXml(op.title, {
           fontSizeHundredthsPt: 2800,
           bold: true,
-          colorHex: "0F172A",
+          italic: op.italic,
+          align: op.align,
+          fontFamily: op.fontFamily,
+          colorHex: op.titleColor ?? "0F172A",
         });
         if (titleSpanIdx >= 0) {
           const sp = spSpans[titleSpanIdx];
@@ -5754,7 +5913,10 @@ export async function editPptxDeck(
           .map((line) =>
             buildPptxParagraphXml(line, {
               fontSizeHundredthsPt: 1800,
-              colorHex: "334155",
+              italic: op.italic,
+              align: op.align,
+              fontFamily: op.fontFamily,
+              colorHex: op.textColor ?? "334155",
               bullet: isBullets,
             }),
           )
@@ -5811,15 +5973,30 @@ export async function editPptxDeck(
       const cx = Math.max(10000, Math.round((op.widthPct / 100) * slideCx));
       const cy = Math.max(10000, Math.round((op.heightPct / 100) * slideCy));
 
-      const pXml = op.text
-        ? buildPptxParagraphXml(op.text, {
-            fontSizeHundredthsPt: Math.round((op.fontSizePt ?? 16) * 100),
-            bold: op.bold,
-            colorHex: op.textColor ?? "0F172A",
-            fontFamily: op.fontFamily,
-            align: op.align ?? "center",
-          })
-        : `<a:p><a:endParaRPr lang="en-US"/></a:p>`;
+      const pLines = op.paragraphs ?? (op.text !== undefined ? [op.text] : []);
+      const pXml =
+        pLines.length > 0
+          ? pLines
+              .map((line) =>
+                buildPptxParagraphXml(line, {
+                  fontSizeHundredthsPt: Math.round((op.fontSizePt ?? 16) * 100),
+                  bold: op.bold,
+                  italic: op.italic,
+                  underline: op.underline,
+                  strike: op.strike,
+                  letterSpacingPt: op.letterSpacingPt,
+                  lineSpacing: op.lineSpacing,
+                  spaceBeforePt: op.spaceBeforePt,
+                  spaceAfterPt: op.spaceAfterPt,
+                  bullet: op.bullet,
+                  bulletChar: op.bulletChar,
+                  colorHex: op.textColor ?? "0F172A",
+                  fontFamily: op.fontFamily,
+                  align: op.align ?? "center",
+                }),
+              )
+              .join("")
+          : `<a:p><a:endParaRPr lang="en-US"/></a:p>`;
 
       const shapeId = 100 + findTopLevelSlideElementSpans(slideXml).length + opIdx;
       const shapeXml = buildPptxShapeXml({
@@ -5831,8 +6008,16 @@ export async function editPptxDeck(
         cx,
         cy,
         fillHex: normalizeHex6(op.fillColor)?.slice(1),
+        noFill: op.noFill,
         borderHex: normalizeHex6(op.borderColor)?.slice(1),
+        noBorder: op.noBorder,
         borderWidthEmu: op.borderWidthPt ? Math.round(op.borderWidthPt * EMU_PER_POINT) : undefined,
+        borderDash: op.borderDash,
+        opacity: op.opacity,
+        rotationDeg: op.rotationDeg,
+        cornerRadius: op.cornerRadius,
+        shadow: op.shadow,
+        verticalAlign: op.verticalAlign,
         paragraphsXml: pXml,
       });
 
@@ -5894,39 +6079,97 @@ export async function editPptxDeck(
           if (op.heightPct !== undefined) {
             xfrmXml = xfrmXml.replace(/\bcy="[^"]*"/, `cy="${Math.max(10000, Math.round((op.heightPct / 100) * slideCy))}"`);
           }
+          if (op.rotationDeg !== undefined && Number.isFinite(op.rotationDeg)) {
+            const rot = Math.round(op.rotationDeg * 60000);
+            if (/\brot="[^"]*"/.test(xfrmXml)) {
+              xfrmXml = xfrmXml.replace(/\brot="[^"]*"/, `rot="${rot}"`);
+            } else {
+              xfrmXml = xfrmXml.replace(/<(a|p):xfrm/, `<$1:xfrm rot="${rot}"`);
+            }
+          }
+          elXml = elXml.slice(0, xfrmSpans[0].start) + xfrmXml + elXml.slice(xfrmSpans[0].end);
+        }
+      } else if (op.rotationDeg !== undefined && Number.isFinite(op.rotationDeg)) {
+        const xfrmSpans =
+          findBalancedElementSpans(elXml, "a:xfrm").length > 0
+            ? findBalancedElementSpans(elXml, "a:xfrm")
+            : findBalancedElementSpans(elXml, "p:xfrm");
+        if (xfrmSpans.length > 0) {
+          let xfrmXml = elXml.slice(xfrmSpans[0].start, xfrmSpans[0].end);
+          const rot = Math.round(op.rotationDeg * 60000);
+          if (/\brot="[^"]*"/.test(xfrmXml)) {
+            xfrmXml = xfrmXml.replace(/\brot="[^"]*"/, `rot="${rot}"`);
+          } else {
+            xfrmXml = xfrmXml.replace(/<(a|p):xfrm/, `<$1:xfrm rot="${rot}"`);
+          }
           elXml = elXml.slice(0, xfrmSpans[0].start) + xfrmXml + elXml.slice(xfrmSpans[0].end);
         }
       }
 
-      if (op.fillColor) {
-        const hex = normalizeHex6(op.fillColor)?.slice(1);
-        if (hex) {
-          const spPrSpans = findBalancedElementSpans(elXml, "p:spPr");
-          if (spPrSpans.length > 0) {
-            let spPr = elXml.slice(spPrSpans[0].start, spPrSpans[0].end);
-            const fillTag = `<a:solidFill><a:srgbClr val="${hex}"/></a:solidFill>`;
-            spPr = spPr
-              .replace(/<a:noFill\s*\/>/g, "")
-              .replace(/<a:solidFill>[\s\S]*?<\/a:solidFill>/g, "");
-            const closeIdx = spPr.lastIndexOf("</p:spPr>");
-            spPr = spPr.slice(0, closeIdx) + fillTag + spPr.slice(closeIdx);
-            elXml = elXml.slice(0, spPrSpans[0].start) + spPr + elXml.slice(spPrSpans[0].end);
+      if (op.noFill || op.fillColor) {
+        const spPrSpans = findBalancedElementSpans(elXml, "p:spPr");
+        if (spPrSpans.length > 0) {
+          let spPr = elXml.slice(spPrSpans[0].start, spPrSpans[0].end);
+          spPr = spPr
+            .replace(/<a:noFill\s*\/>/g, "")
+            .replace(/<a:solidFill>[\s\S]*?<\/a:solidFill>/g, "");
+          const closeIdx = spPr.lastIndexOf("</p:spPr>");
+          if (op.noFill) {
+            spPr = spPr.slice(0, closeIdx) + `<a:noFill/>` + spPr.slice(closeIdx);
+          } else {
+            const hex = normalizeHex6(op.fillColor)?.slice(1);
+            if (hex) {
+              const fillTag = `<a:solidFill><a:srgbClr val="${hex}">${buildAlphaXml(op.opacity)}</a:srgbClr></a:solidFill>`;
+              spPr = spPr.slice(0, closeIdx) + fillTag + spPr.slice(closeIdx);
+            }
           }
+          elXml = elXml.slice(0, spPrSpans[0].start) + spPr + elXml.slice(spPrSpans[0].end);
         }
       }
 
-      if (op.borderColor) {
-        const hex = normalizeHex6(op.borderColor)?.slice(1);
-        if (hex) {
-          const spPrSpans = findBalancedElementSpans(elXml, "p:spPr");
-          if (spPrSpans.length > 0) {
-            let spPr = elXml.slice(spPrSpans[0].start, spPrSpans[0].end);
-            const lnTag = `<a:ln w="12700"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill></a:ln>`;
-            spPr = spPr.replace(/<a:ln\b[^>]*?(?:\/>|>[\s\S]*?<\/a:ln>)/g, "");
-            const closeIdx = spPr.lastIndexOf("</p:spPr>");
-            spPr = spPr.slice(0, closeIdx) + lnTag + spPr.slice(closeIdx);
-            elXml = elXml.slice(0, spPrSpans[0].start) + spPr + elXml.slice(spPrSpans[0].end);
+      if (op.noBorder || op.borderColor) {
+        const spPrSpans = findBalancedElementSpans(elXml, "p:spPr");
+        if (spPrSpans.length > 0) {
+          let spPr = elXml.slice(spPrSpans[0].start, spPrSpans[0].end);
+          spPr = spPr.replace(/<a:ln\b[^>]*?(?:\/>|>[\s\S]*?<\/a:ln>)/g, "");
+          const closeIdx = spPr.lastIndexOf("</p:spPr>");
+          if (op.noBorder) {
+            spPr = spPr.slice(0, closeIdx) + `<a:ln><a:noFill/></a:ln>` + spPr.slice(closeIdx);
+          } else {
+            const hex = normalizeHex6(op.borderColor)?.slice(1);
+            if (hex) {
+              const widthEmu = op.borderWidthPt ? Math.round(op.borderWidthPt * EMU_PER_POINT) : 12700;
+              const dashXml =
+                op.borderDash && op.borderDash !== "solid"
+                  ? `<a:prstDash val="${op.borderDash}"/>`
+                  : "";
+              const lnTag = `<a:ln w="${widthEmu}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill>${dashXml}</a:ln>`;
+              spPr = spPr.slice(0, closeIdx) + lnTag + spPr.slice(closeIdx);
+            }
           }
+          elXml = elXml.slice(0, spPrSpans[0].start) + spPr + elXml.slice(spPrSpans[0].end);
+        }
+      }
+
+      if (op.shadow !== undefined) {
+        const spPrSpans = findBalancedElementSpans(elXml, "p:spPr");
+        if (spPrSpans.length > 0) {
+          let spPr = elXml.slice(spPrSpans[0].start, spPrSpans[0].end);
+          spPr = spPr.replace(/<a:effectLst\b[^>]*?(?:\/>|>[\s\S]*?<\/a:effectLst>)/g, "");
+          if (op.shadow) {
+            const closeIdx = spPr.lastIndexOf("</p:spPr>");
+            spPr = spPr.slice(0, closeIdx) + buildPptxShadowXml(true) + spPr.slice(closeIdx);
+          }
+          elXml = elXml.slice(0, spPrSpans[0].start) + spPr + elXml.slice(spPrSpans[0].end);
+        }
+      }
+
+      if (op.verticalAlign) {
+        const anchor = verticalAnchorAttr(op.verticalAlign);
+        if (/<a:bodyPr\b[^>]*\banchor="[^"]*"/.test(elXml)) {
+          elXml = elXml.replace(/(<a:bodyPr\b[^>]*\banchor=")[^"]*"/, `$1${anchor}"`);
+        } else {
+          elXml = elXml.replace(/<a:bodyPr\b/, `<a:bodyPr anchor="${anchor}"`);
         }
       }
 
@@ -5937,6 +6180,16 @@ export async function editPptxDeck(
             buildPptxParagraphXml(line, {
               fontSizeHundredthsPt: op.fontSizePt ? Math.round(op.fontSizePt * 100) : 1800,
               bold: op.bold,
+              italic: op.italic,
+              underline: op.underline,
+              strike: op.strike,
+              letterSpacingPt: op.letterSpacingPt,
+              lineSpacing: op.lineSpacing,
+              spaceBeforePt: op.spaceBeforePt,
+              spaceAfterPt: op.spaceAfterPt,
+              bullet: op.bullet,
+              bulletChar: op.bulletChar,
+              fontFamily: op.fontFamily,
               colorHex: op.textColor,
               align: op.align,
             }),

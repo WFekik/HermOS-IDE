@@ -331,7 +331,9 @@ const SetCellsOpSchema = z.object({
 });
 
 const HexColorOpt = z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional();
-const AlignOpt = z.enum(["left", "center", "right"]).optional();
+const AlignOpt = z.enum(["left", "center", "right", "justify"]).optional();
+const VAlignOpt = z.enum(["top", "center", "bottom"]).optional();
+const DashOpt = z.enum(["solid", "dash", "dot", "dashDot", "lgDash"]).optional();
 const PptxOpSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("append_slide"),
@@ -344,6 +346,11 @@ const PptxOpSchema = z.discriminatedUnion("type", [
     titleColor: HexColorOpt,
     textColor: HexColorOpt,
     fontFamily: z.string().max(100).optional(),
+    titleFontSizePt: z.number().min(8).max(120).optional(),
+    bodyFontSizePt: z.number().min(6).max(72).optional(),
+    italic: z.boolean().optional(),
+    align: AlignOpt,
+    lineSpacing: z.number().min(0.5).max(4).optional(),
   }),
   z.object({
     type: z.literal("duplicate_slide"),
@@ -375,21 +382,39 @@ const PptxOpSchema = z.discriminatedUnion("type", [
     type: z.literal("add_shape"),
     slideIndex: z.number().int().min(1).max(500),
     geometry: z
-      .enum(["rect", "roundRect", "ellipse", "triangle", "rightArrow", "diamond", "line"])
+      .enum(["rect", "roundRect", "ellipse", "triangle", "rightArrow", "leftArrow", "upArrow", "downArrow", "diamond", "line"])
       .optional(),
     leftPct: z.number().min(0).max(100),
     topPct: z.number().min(0).max(100),
     widthPct: z.number().min(1).max(100),
     heightPct: z.number().min(1).max(100),
     text: z.string().max(10_000).optional(),
+    paragraphs: z.array(z.string().max(4000)).max(200).optional(),
+    bullet: z.boolean().optional(),
+    bulletChar: z.string().max(4).optional(),
     fillColor: HexColorOpt,
+    noFill: z.boolean().optional(),
     borderColor: HexColorOpt,
+    noBorder: z.boolean().optional(),
     borderWidthPt: z.number().min(0).max(20).optional(),
+    borderDash: DashOpt,
+    opacity: z.number().min(0).max(1).optional(),
+    rotationDeg: z.number().min(-360).max(360).optional(),
+    cornerRadius: z.number().min(0).max(0.5).optional(),
+    shadow: z.boolean().optional(),
     textColor: HexColorOpt,
     fontSizePt: z.number().min(4).max(200).optional(),
     bold: z.boolean().optional(),
+    italic: z.boolean().optional(),
+    underline: z.boolean().optional(),
+    strike: z.boolean().optional(),
+    letterSpacingPt: z.number().min(-10).max(40).optional(),
+    lineSpacing: z.number().min(0.5).max(4).optional(),
+    spaceBeforePt: z.number().min(0).max(200).optional(),
+    spaceAfterPt: z.number().min(0).max(200).optional(),
     fontFamily: z.string().max(100).optional(),
     align: AlignOpt,
+    verticalAlign: VAlignOpt,
   }),
   z.object({
     type: z.literal("update_element"),
@@ -397,16 +422,34 @@ const PptxOpSchema = z.discriminatedUnion("type", [
     elementIndex: z.number().int().min(0).max(500),
     text: z.string().max(10_000).optional(),
     paragraphs: z.array(z.string().max(4000)).max(200).optional(),
+    bullet: z.boolean().optional(),
+    bulletChar: z.string().max(4).optional(),
     leftPct: z.number().min(0).max(100).optional(),
     topPct: z.number().min(0).max(100).optional(),
     widthPct: z.number().min(1).max(100).optional(),
     heightPct: z.number().min(1).max(100).optional(),
     fillColor: HexColorOpt,
+    noFill: z.boolean().optional(),
     borderColor: HexColorOpt,
+    noBorder: z.boolean().optional(),
+    borderWidthPt: z.number().min(0).max(20).optional(),
+    borderDash: DashOpt,
+    opacity: z.number().min(0).max(1).optional(),
+    rotationDeg: z.number().min(-360).max(360).optional(),
+    shadow: z.boolean().optional(),
     textColor: HexColorOpt,
     fontSizePt: z.number().min(4).max(200).optional(),
     bold: z.boolean().optional(),
+    italic: z.boolean().optional(),
+    underline: z.boolean().optional(),
+    strike: z.boolean().optional(),
+    letterSpacingPt: z.number().min(-10).max(40).optional(),
+    lineSpacing: z.number().min(0.5).max(4).optional(),
+    spaceBeforePt: z.number().min(0).max(200).optional(),
+    spaceAfterPt: z.number().min(0).max(200).optional(),
+    fontFamily: z.string().max(100).optional(),
     align: AlignOpt,
+    verticalAlign: VAlignOpt,
   }),
   z.object({
     type: z.literal("delete_element"),

@@ -458,8 +458,12 @@ html[data-macos-desktop="true"] [data-composer-bar] {
 .dark .hermos-pptx-shell .pptx-editor,
 .hermos-pptx-shell .pptx-editor.dark,
 .hermos-pptx-shell .pptx-editor.dark .pptx-editor {
+  color-scheme: light;
+  color: var(--foreground);
+  background-color: var(--background);
   --doc-surface: var(--card);
   --doc-popover-bg: var(--popover);
+  --doc-popover-fg: var(--popover-foreground);
   --doc-card: var(--card);
   --doc-bg: var(--background);
   --doc-bg-subtle: var(--muted);
@@ -473,6 +477,9 @@ html[data-macos-desktop="true"] [data-composer-bar] {
   --doc-on-primary: var(--brand-foreground);
   --doc-toggle-active-bg: color-mix(in srgb, var(--brand) 22%, transparent);
   --doc-toggle-active-fg: var(--brand);
+  --doc-tooltip-bg: var(--popover);
+  --doc-tooltip-text: var(--popover-foreground);
+  --doc-review-card-active-bg: color-mix(in srgb, var(--brand) 14%, var(--card));
   --doc-text: var(--foreground);
   --doc-text-muted: var(--muted-foreground);
   --doc-text-subtle: var(--muted-foreground);
@@ -486,16 +493,57 @@ html[data-macos-desktop="true"] [data-composer-bar] {
   --doc-link: var(--brand);
   --doc-page-bg: #ffffff;
   --doc-caret: #111827;
+  --doc-scrollbar-thumb: color-mix(in srgb, var(--muted-foreground) 40%, transparent);
+  --doc-scrollbar-thumb-hover: color-mix(in srgb, var(--muted-foreground) 65%, transparent);
+  --doc-scrollbar-track: transparent;
+}
+
+.dark .hermos-docx-shell .ep-root,
+.hermos-docx-shell .ep-root.dark,
+.hermos-docx-shell .ep-root.dark .ep-root,
+.dark .hermos-pptx-shell .pptx-editor,
+.hermos-pptx-shell .pptx-editor.dark,
+.hermos-pptx-shell .pptx-editor.dark .pptx-editor {
+  color-scheme: dark;
+  --doc-surface: var(--card);
+  --doc-bg: var(--background);
+  --doc-text: var(--foreground);
 }
 
 .hermos-pptx-shell .pptx-editor {
   width: 100%;
   height: 100%;
+  color: var(--foreground);
+  background-color: var(--background);
 }
 
 .hermos-pptx-shell .pptx-toolbar {
   flex-wrap: wrap;
   row-gap: 2px;
+  background-color: var(--card);
+  border-color: var(--border);
+  color: var(--foreground);
+}
+
+.hermos-pptx-shell .pptx-editor button,
+.hermos-pptx-shell .pptx-editor select,
+.hermos-pptx-shell .pptx-editor input,
+.hermos-pptx-shell .pptx-editor textarea {
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.hermos-docx-shell img[data-hermos-chart="true"] {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: outline-color 120ms ease, box-shadow 120ms ease;
+}
+
+.hermos-docx-shell img[data-hermos-chart-selected="true"] {
+  outline: 2px solid var(--brand) !important;
+  outline-offset: 2px;
+  border-radius: 2px;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--brand) 16%, transparent);
 }
 
 /* Override Eigenpal's hsl(var(--token)) utilities so HermOS hex/oklch tokens render natively. */
@@ -673,6 +721,7 @@ html[data-macos-desktop="true"] [data-composer-bar] {
 
 /* Map EmbedPDF viewer chrome tokens directly to HermOS variables for instant theme switches. */
 .hermos-pdf-shell {
+  color-scheme: light;
   --embedpdf-host-accent: var(--brand);
   --embedpdf-host-background: var(--background);
   --embedpdf-host-surface: var(--card);
@@ -685,4 +734,8 @@ html[data-macos-desktop="true"] [data-composer-bar] {
   --embedpdf-host-page-background: #ffffff;
   --embedpdf-host-tooltip: var(--popover);
   --embedpdf-host-tooltip-text: var(--popover-foreground);
+}
+
+.dark .hermos-pdf-shell {
+  color-scheme: dark;
 }

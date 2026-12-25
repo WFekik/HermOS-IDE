@@ -148,4 +148,37 @@ describe("DocxNativeEditor", () => {
       expect(onSaved).toHaveBeenCalledWith(1700000001789);
     });
   });
+
+  it("selects embedded chart images on tap instead of placing a text caret", async () => {
+    const ab = new TextEncoder().encode("PK\x03\x04dummy-docx").buffer;
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => ab,
+    } as unknown as Response);
+
+    const { container } = render(
+      <DocxNativeEditor docPath="chart.docx" onSaved={vi.fn()} />,
+    );
+
+    const img = await waitFor(() => {
+      const el = container.querySelector("img");
+      if (!el) throw new Error("image not mounted");
+      return el;
+    });
+
+    const chartSvg = `<svg xmlns="http://www.w3.org/2000/svg"><!--hermos-chart:42--></svg>`;
+    img.setAttribute("src", `data:image/svg+xml;base64,${btoa(chartSvg)}`);
+
+    const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    img.dispatchEvent(mousedown);
+
+    expect(mousedown.defaultPrevented).toBe(true);
+    expect(img.dataset.hermosChart).toBe("true");
+    expect(img.dataset.hermosChartSelected).toBe("true");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(img.dataset.hermosChartSelected).toBeUndefined();
+  });
 });

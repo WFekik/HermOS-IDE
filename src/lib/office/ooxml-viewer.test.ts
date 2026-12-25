@@ -1108,4 +1108,73 @@ describe("ooxml-viewer", () => {
       expect(summary.slides[0].diagnostics?.textOverflow?.length).toBeGreaterThan(0);
     }
   });
+
+  it("writes rich PPTX typography, spacing, border dash, opacity, rotation, shadow, and vertical alignment", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hermos-pptx-rich-"));
+    tempDirs.push(dir);
+    const pptxPath = path.join(dir, "rich.pptx");
+
+    await editPptxDeck(pptxPath, [
+      {
+        type: "append_slide",
+        title: "Styled Deck",
+        body: ["Intro line"],
+        titleFontSizePt: 34,
+        bodyFontSizePt: 16,
+        fontFamily: "Segoe UI",
+        lineSpacing: 1.3,
+        align: "left",
+      },
+      {
+        type: "add_shape",
+        slideIndex: 1,
+        geometry: "roundRect",
+        leftPct: 10,
+        topPct: 40,
+        widthPct: 50,
+        heightPct: 30,
+        paragraphs: ["Key Metric", "42% YoY"],
+        bullet: true,
+        bulletChar: "▸",
+        fillColor: "#112233",
+        opacity: 0.85,
+        borderColor: "#33E3F0",
+        borderWidthPt: 2,
+        borderDash: "dash",
+        rotationDeg: 15,
+        cornerRadius: 0.2,
+        shadow: true,
+        textColor: "#FFFFFF",
+        fontSizePt: 14,
+        bold: true,
+        italic: true,
+        underline: true,
+        strike: true,
+        letterSpacingPt: 1.5,
+        lineSpacing: 1.25,
+        spaceBeforePt: 4,
+        spaceAfterPt: 6,
+        fontFamily: "Calibri",
+        align: "justify",
+        verticalAlign: "bottom",
+      },
+    ]);
+
+    const zip = new AdmZip(await fs.readFile(pptxPath));
+    const slideXml = zip.getEntry("ppt/slides/slide1.xml")?.getData().toString("utf8") ?? "";
+    expect(slideXml).toContain('i="1"');
+    expect(slideXml).toContain('u="sng"');
+    expect(slideXml).toContain('strike="sngStrike"');
+    expect(slideXml).toContain('spc="150"');
+    expect(slideXml).toContain('algn="just"');
+    expect(slideXml).toContain('anchor="b"');
+    expect(slideXml).toContain('rot="900000"');
+    expect(slideXml).toContain('<a:alpha val="85000"/>');
+    expect(slideXml).toContain('<a:prstDash val="dash"/>');
+    expect(slideXml).toContain("<a:outerShdw");
+    expect(slideXml).toContain('<a:buChar char="▸"/>');
+    expect(slideXml).toContain('<a:lnSpc><a:spcPct val="125000"/></a:lnSpc>');
+    expect(slideXml).toContain('typeface="Segoe UI"');
+    expect(slideXml).toContain('typeface="Calibri"');
+  });
 });

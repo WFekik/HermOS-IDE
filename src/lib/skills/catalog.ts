@@ -61,7 +61,7 @@ export const OFFICE_DOCUMENTS_SKILL: SkillCatalogEntry = {
     "## 4. Surgical Edits by Format",
     "- **DOCX (`office_edit_docx`)**: `replace_text` (`scope: \"all\" | \"body\" | \"headers_footers\"`), `clone_table_row`, `merge_table_cells`, `update_table` (`setCells` with `bold`, `italic`, `fontFamily`, `fontSizePt`, `color`, `fill`, `align`, `vAlign`, `borders`), `insert_image`, and `copy_block` / `anchor`.",
     "- **XLSX (`office_edit_xlsx`)**: `set_cells`, `apply_style` (style every cell in a merge range), `merge_cells`, `insert_rows`/`delete_rows` (formula-safe), `add_chart`, and `add_image`.",
-    "- **PPTX (`office_edit_pptx`)**: 1-based `slideIndex`, 0-based `elementIndex`, percentage coordinates (`leftPct`, `topPct`, `widthPct`, `heightPct`), legible text (>=10pt), zero overlaps, strong contrast.",
+    "- **PPTX (`office_edit_pptx`)**: 1-based `slideIndex`, 0-based `elementIndex`, percentage coordinates (`leftPct`, `topPct`, `widthPct`, `heightPct`), full typography & shape styling (`fontFamily`, `fontSizePt`, `bold`, `italic`, `underline`, `strike`, `letterSpacingPt`, `lineSpacing`, `spaceBeforePt`, `spaceAfterPt`, `bullet`, `align`, `verticalAlign`, `fillColor`, `noFill`, `borderColor`, `noBorder`, `borderDash`, `opacity`, `rotationDeg`, `cornerRadius`, `shadow`), legible text (>=10pt), zero overlaps, strong contrast.",
     "",
     "## 5. Verify Visually & Structurally After Editing",
     "- Re-run `office_inspect({ path, visual: true })` after edits to visually verify rendered pages/slides (no clipping, overlap, overflow, or broken formatting) and confirm `formulaErrors` is empty and `diagnostics` reports zero `outOfBounds`, `overlaps`, `textOverflow`, or `lowContrast`.",
