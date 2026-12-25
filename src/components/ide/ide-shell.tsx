@@ -72,6 +72,7 @@ import { useChatStreamActions } from "@/hooks/use-chat-stream";
 import { subscribeBrowserEvents } from "@/lib/browser-client";
 import { useIsTablet, useIsMobile } from "@/hooks/use-mobile";
 import { useSubagentPermissionStream } from "@/hooks/use-subagent-permissions";
+import { installAudioUnlock } from "@/lib/sounds";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { isMacPlatform } from "@/lib/platform";
@@ -123,6 +124,7 @@ export function IdeShell() {
   // Subagent tool approvals are user-scoped: a worker blocked on a decision
   // in a background conversation must still reach the user.
   useSubagentPermissionStream();
+  React.useEffect(() => installAudioUnlock(), []);
 
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);

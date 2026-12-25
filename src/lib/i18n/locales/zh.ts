@@ -1399,6 +1399,20 @@ export const zh: Record<string, string> = {
   "offline_models_hint": "尚未加载模型。请在服务器运行时获取，或在下方手动添加模型 ID。",
   "local_server_unreachable": "无法连接到 {url} 的本地服务器。请确认服务已启动，或手动添加模型。",
   "local_key_not_needed": "本地服务器无需 API 密钥",
+  "sound_notifications": "声音通知",
+  "sound_notifications_desc": "在智能体和子智能体事件发生时播放轻柔提示音。",
+  "sound_volume": "音量",
+  "sound_only_unfocused": "仅在窗口失焦时播放",
+  "sound_only_unfocused_desc": "仅当 HermOS 处于后台时播放提示音。",
+  "sound_event_attention": "需要处理",
+  "sound_event_attention_desc": "权限请求和智能体提问。",
+  "sound_event_done": "智能体完成",
+  "sound_event_done_desc": "当主智能体完成运行时。",
+  "sound_event_subagent_done": "子智能体完成",
+  "sound_event_subagent_done_desc": "当后台子智能体完成时。",
+  "sound_event_error": "运行失败",
+  "sound_event_error_desc": "当智能体或子智能体遇到错误时。",
+  "sound_preview": "试听提示音",
 };
 
 export default zh;

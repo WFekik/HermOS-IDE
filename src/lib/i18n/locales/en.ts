@@ -1399,6 +1399,20 @@ export const en: Record<string, string> = {
   "offline_models_hint": "No models loaded yet. Fetch from the server when running, or add a model ID manually below.",
   "local_server_unreachable": "Could not reach local server at {url}. Make sure it is running, or add models manually.",
   "local_key_not_needed": "No API key needed for local servers",
+  "sound_notifications": "Sound notifications",
+  "sound_notifications_desc": "Play subtle audio chimes for agent and subagent events.",
+  "sound_volume": "Volume",
+  "sound_only_unfocused": "Only when window is unfocused",
+  "sound_only_unfocused_desc": "Play sounds only when HermOS is in the background.",
+  "sound_event_attention": "Needs attention",
+  "sound_event_attention_desc": "Permission requests and agent questions.",
+  "sound_event_done": "Agent finished",
+  "sound_event_done_desc": "When the main agent completes its run.",
+  "sound_event_subagent_done": "Subagent finished",
+  "sound_event_subagent_done_desc": "When a background subagent completes.",
+  "sound_event_error": "Run failed",
+  "sound_event_error_desc": "When an agent or subagent encounters an error.",
+  "sound_preview": "Preview sound",
 };
 
 export default en;

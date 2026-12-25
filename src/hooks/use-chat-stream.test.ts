@@ -44,6 +44,12 @@ vi.mock("sonner", () => ({
   },
 }));
 
+const playSoundSpy = vi.fn((_kind: string, _opts?: unknown) => true);
+vi.mock("@/lib/sounds", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sounds")>();
+  return { ...actual, playSound: (kind: string, opts?: unknown) => playSoundSpy(kind, opts) };
+});
+
 function getHookInstance() {
   let instance: ReturnType<typeof useChatStream> | null = null;
   function TestComponent() {
@@ -757,6 +763,34 @@ describe("useChatStream — M3 Adversarial Tests", () => {
       expect(afterDone.questionPromptsByConversation[convId]).toBeUndefined();
       expect(afterDone.questionPromptsByConversation[otherConvId]?.id).toBe("q-other");
       expect(afterDone.questionPrompt?.id).toBe("q-other");
+    });
+
+    it("plays attention, done, and error chimes cleanly without chiming done after a fatal error", async () => {
+      playSoundSpy.mockClear();
+      const hook = getHookInstance();
+      const permChunks = [
+        'data: {"type":"start","messageId":"msg-snd-1"}\n\n',
+        `data: {"type":"tool_call_permission","approvalId":"pa_0123456789abcdef","toolCallId":"tc-1","toolName":"run_command","action":"command.run","target":"npm test","createdAt":${Date.now()},"ttlMs":60000}\n\n`,
+        'data: {"type":"tool_call_question","questionId":"q-snd-1","toolCallId":"tc-2","question":"Continue?"}\n\n',
+        'data: {"type":"done","messageId":"msg-snd-1","final":false}\n\n',
+        'data: {"type":"done","messageId":"msg-snd-1","final":true}\n\n',
+      ];
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(createMockStreamResponse(permChunks));
+      await hook.stream({ conversationId: convId } as any, "run tests");
+      expect(playSoundSpy).toHaveBeenCalledWith("attention", expect.objectContaining({ dedupeKey: "perm:pa_0123456789abcdef" }));
+      expect(playSoundSpy).toHaveBeenCalledWith("attention", expect.objectContaining({ dedupeKey: "quest:q-snd-1" }));
+      expect(playSoundSpy.mock.calls.filter((c) => c[0] === "done")).toHaveLength(1);
+
+      playSoundSpy.mockClear();
+      const errChunks = [
+        'data: {"type":"start","messageId":"msg-snd-err"}\n\n',
+        'data: {"type":"error","message":"Provider exploded"}\n\n',
+        'data: {"type":"done","messageId":"msg-snd-err","final":true}\n\n',
+      ];
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(createMockStreamResponse(errChunks));
+      await hook.stream({ conversationId: convId } as any, "trigger error");
+      expect(playSoundSpy).toHaveBeenCalledWith("error", expect.objectContaining({ dedupeKey: expect.stringContaining("err:") }));
+      expect(playSoundSpy.mock.calls.some((c) => c[0] === "done")).toBe(false);
     });
 
     it("cancels pending stop() refreshMessages timer when a new stream starts on the same conversation", async () => {

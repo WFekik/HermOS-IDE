@@ -1399,6 +1399,20 @@ export const de: Record<string, string> = {
   "offline_models_hint": "Noch keine Modelle geladen. Rufen Sie sie vom laufenden Server ab oder fügen Sie unten manuell eine Modell-ID hinzu.",
   "local_server_unreachable": "Lokaler Server unter {url} nicht erreichbar. Stellen Sie sicher, dass er läuft, oder fügen Sie Modelle manuell hinzu.",
   "local_key_not_needed": "Kein API-Schlüssel für lokale Server erforderlich",
+  "sound_notifications": "Tonbenachrichtigungen",
+  "sound_notifications_desc": "Spielt dezente Töne für Agenten- und Subagenten-Ereignisse ab.",
+  "sound_volume": "Lautstärke",
+  "sound_only_unfocused": "Nur im Hintergrund",
+  "sound_only_unfocused_desc": "Töne nur abspielen, wenn HermOS nicht im Fokus ist.",
+  "sound_event_attention": "Aufmerksamkeit erforderlich",
+  "sound_event_attention_desc": "Berechtigungsanfragen und Fragen des Agenten.",
+  "sound_event_done": "Agent fertig",
+  "sound_event_done_desc": "Wenn der Hauptagent seinen Durchlauf beendet.",
+  "sound_event_subagent_done": "Subagent fertig",
+  "sound_event_subagent_done_desc": "Wenn ein Hintergrund-Subagent abgeschlossen ist.",
+  "sound_event_error": "Durchlauf fehlgeschlagen",
+  "sound_event_error_desc": "Wenn ein Agent oder Subagent auf einen Fehler stößt.",
+  "sound_preview": "Ton testen",
 };
 
 export default de;

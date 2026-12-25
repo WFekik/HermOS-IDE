@@ -1399,6 +1399,20 @@ export const ru: Record<string, string> = {
   "offline_models_hint": "Модели ещё не загружены. Загрузите их с запущенного сервера или добавьте ID модели вручную ниже.",
   "local_server_unreachable": "Не удалось подключиться к локальному серверу по адресу {url}. Убедитесь, что он запущен, или добавьте модели вручную.",
   "local_key_not_needed": "Для локальных серверов ключ API не требуется",
+  "sound_notifications": "Звуковые уведомления",
+  "sound_notifications_desc": "Воспроизводить ненавязчивые звуки для событий агента и субагентов.",
+  "sound_volume": "Громкость",
+  "sound_only_unfocused": "Только в фоновом режиме",
+  "sound_only_unfocused_desc": "Воспроизводить звуки только когда HermOS не в фокусе.",
+  "sound_event_attention": "Требуется внимание",
+  "sound_event_attention_desc": "Запросы разрешений и вопросы агента.",
+  "sound_event_done": "Агент завершил работу",
+  "sound_event_done_desc": "Когда основной агент завершает выполнение.",
+  "sound_event_subagent_done": "Субагент завершил работу",
+  "sound_event_subagent_done_desc": "Когда фоновый субагент завершает задачу.",
+  "sound_event_error": "Ошибка выполнения",
+  "sound_event_error_desc": "Когда агент или субагент завершается с ошибкой.",
+  "sound_preview": "Прослушать звук",
 };
 
 export default ru;

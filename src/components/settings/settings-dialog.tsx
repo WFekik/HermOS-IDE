@@ -26,6 +26,9 @@ import {
   X,
   Download,
   Database,
+  Volume2,
+  VolumeX,
+  Play,
 } from "lucide-react";
 import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { LANGUAGES, tOr, type SupportedLanguage } from "@/lib/i18n";
@@ -67,6 +70,7 @@ import { cn } from "@/lib/utils";
 import type { AgentMode, ProviderId } from "@/lib/types";
 import { DEFAULT_CONTEXT_CONFIG, CONTEXT_PERCENT_BOUNDS } from "@/lib/ai/context-budget";
 import { openExternalUrl } from "@/lib/open-external";
+import { playSound, type SoundEventKind } from "@/lib/sounds";
 import { fetchWithInstanceToken, withInstanceTokenQuery } from "@/lib/instance-token";
 import { useInstanceToken } from "@/hooks/use-instance-token";
 
@@ -1008,6 +1012,8 @@ function AgentTab() {
   const plugins = useAppStore((s) => s.plugins);
   const enabledTools = useAppStore((s) => s.enabledTools);
   const setEnabledTools = useAppStore((s) => s.setEnabledTools);
+  const soundSettings = useAppStore((s) => s.soundSettings);
+  const setSoundSettings = useAppStore((s) => s.setSoundSettings);
   const [toolQuery, setToolQuery] = React.useState("");
 
   // Buffer system prompt typing locally so global store subscribers never re-render per keystroke.
@@ -1283,6 +1289,124 @@ function AgentTab() {
           className="min-h-[110px] text-xs font-mono"
         />
       </div>
+
+      <Separator />
+
+      <div className="space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <Label htmlFor="sound-notifications-toggle" className="text-sm font-medium flex items-center gap-1.5">
+              {soundSettings.enabled ? (
+                <Volume2 className="size-3.5 text-muted-foreground" />
+              ) : (
+                <VolumeX className="size-3.5 text-muted-foreground" />
+              )}
+              {t("sound_notifications")}
+            </Label>
+            <p className="text-xs text-muted-foreground">{t("sound_notifications_desc")}</p>
+          </div>
+          <Switch
+            id="sound-notifications-toggle"
+            checked={soundSettings.enabled}
+            onCheckedChange={(checked) => setSoundSettings({ enabled: checked })}
+          />
+        </div>
+
+        <div className={cn("rounded-xl border bg-card/40 divide-y", !soundSettings.enabled && "opacity-60")}>
+          <div className="px-3.5 py-3 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <Label className="text-xs font-medium">{t("sound_volume")}</Label>
+              <span className="font-mono text-[11px] text-muted-foreground">
+                {Math.round(soundSettings.volume * 100)}%
+              </span>
+            </div>
+            <Slider
+              min={0}
+              max={100}
+              step={5}
+              value={[Math.round(soundSettings.volume * 100)]}
+              disabled={!soundSettings.enabled}
+              onValueChange={(v) => setSoundSettings({ volume: (v[0] ?? 50) / 100 })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <div className="space-y-0.5">
+              <Label htmlFor="sound-only-unfocused" className="text-xs font-medium">
+                {t("sound_only_unfocused")}
+              </Label>
+              <p className="text-[11px] text-muted-foreground">{t("sound_only_unfocused_desc")}</p>
+            </div>
+            <Switch
+              id="sound-only-unfocused"
+              checked={soundSettings.onlyWhenUnfocused}
+              disabled={!soundSettings.enabled}
+              onCheckedChange={(checked) => setSoundSettings({ onlyWhenUnfocused: checked })}
+            />
+          </div>
+
+          {(
+            [
+              {
+                kind: "attention" as SoundEventKind,
+                key: "attention" as const,
+                label: t("sound_event_attention"),
+                desc: t("sound_event_attention_desc"),
+              },
+              {
+                kind: "done" as SoundEventKind,
+                key: "done" as const,
+                label: t("sound_event_done"),
+                desc: t("sound_event_done_desc"),
+              },
+              {
+                kind: "subagent_done" as SoundEventKind,
+                key: "subagentDone" as const,
+                label: t("sound_event_subagent_done"),
+                desc: t("sound_event_subagent_done_desc"),
+              },
+              {
+                kind: "error" as SoundEventKind,
+                key: "error" as const,
+                label: t("sound_event_error"),
+                desc: t("sound_event_error_desc"),
+              },
+            ]
+          ).map((row) => (
+            <div key={row.kind} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+              <div className="space-y-0.5 min-w-0">
+                <Label htmlFor={`sound-event-${row.kind}`} className="text-xs font-medium">
+                  {row.label}
+                </Label>
+                <p className="text-[11px] text-muted-foreground">{row.desc}</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+                  aria-label={`${t("sound_preview")} ${row.label}`}
+                  title={t("sound_preview")}
+                  onClick={() => playSound(row.kind, { settings: soundSettings, force: true })}
+                >
+                  <Play className="size-3.5" />
+                </Button>
+                <Switch
+                  id={`sound-event-${row.kind}`}
+                  checked={soundSettings.events[row.key]}
+                  disabled={!soundSettings.enabled}
+                  onCheckedChange={(checked) =>
+                    setSoundSettings({ events: { [row.key]: checked } })
+                  }
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <Separator />
 
       <div className="grid gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">

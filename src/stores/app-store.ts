@@ -53,6 +53,17 @@ import {
 import { DEFAULT_CONTEXT_CONFIG, type ContextConfig } from "@/lib/ai/context-budget";
 import { DEFAULT_SECURITY_SETTINGS, type SecuritySettings } from "@/lib/security-types";
 import {
+  DEFAULT_SOUND_SETTINGS,
+  type SoundSettings,
+  type SoundSettingsPatch,
+  collectSubagentTransitionAlerts,
+  loadSoundSettings,
+  mergeSoundSettings,
+  playSound,
+  sanitizeSoundSettingsPatch,
+  saveSoundSettings,
+} from "@/lib/sounds";
+import {
   type ConversationWidth,
   type ThemeColorConfig,
   DEFAULT_LIGHT_THEME,
@@ -470,6 +481,10 @@ export interface AppState {
   securitySettings: SecuritySettings;
   setSecuritySettings: (cfg: Partial<SecuritySettings>) => void;
 
+  /** Notification sound settings for agent and subagent lifecycle events. */
+  soundSettings: SoundSettings;
+  setSoundSettings: (patch: SoundSettingsPatch) => void;
+
   /** Fetch and reconcile server-authoritative security settings. */
   refreshSecuritySettings: () => Promise<void>;
 
@@ -538,7 +553,11 @@ export interface AppState {
   refreshSubagents: (conversationId: string) => Promise<void>;
   /** Set subagents directly from SSE data (no API call). */
   /** Store-action replacement for direct setState in subagents panel (HMR-safe). */
-  setSubagentsForConversation: (conversationId: string, list: Subagent[]) => void;
+  setSubagentsForConversation: (
+    conversationId: string,
+    list: Subagent[],
+    opts?: { isSnapshot?: boolean },
+  ) => void;
   /** Apply snapshot, update, or partial events from the multiplexed SSE stream. */
   applySubagentStreamEvent: (evt: SubagentStreamEvent) => void;
   prepareSubagentsStream: (conversationId: string) => void;
@@ -1231,6 +1250,9 @@ export const useAppStore = create<AppState>((set, get) => ({
      applied by hydrateAppearance(). */
   securitySettings: { ...DEFAULT_SECURITY_SETTINGS },
 
+  /* Notification sounds — defaults; stored values applied by hydrateAppearance(). */
+  soundSettings: { ...DEFAULT_SOUND_SETTINGS, events: { ...DEFAULT_SOUND_SETTINGS.events } },
+
   /* Split editor — closed by default. The user opens it via the
      "Split editor" button in the editor header or the ⌘\ shortcut. */
   splitEditorOpen: false,
@@ -1312,6 +1334,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       language,
       contextConfig: loadContextConfig(),
       securitySettings: loadSecuritySettings(),
+      soundSettings: loadSoundSettings(),
       recentCommands: loadRecentCommands(),
       systemPrompt: loadSystemPrompt(),
     });
@@ -4546,6 +4569,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
   },
 
+  setSoundSettings: (patch) => {
+    const clean = sanitizeSoundSettingsPatch(patch);
+    if (!clean) {
+      console.warn("[settings] refusing invalid soundSettings patch");
+      return;
+    }
+    const next = mergeSoundSettings(get().soundSettings, clean);
+    saveSoundSettings(next);
+    set({ soundSettings: next });
+  },
+
   refreshSecuritySettings: async () => {
     const mySeq = securitySettingsSeq;
     try {
@@ -4693,10 +4727,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
 
-  setSubagentsForConversation: (conversationId, list) => {
+  setSubagentsForConversation: (conversationId, list, opts) => {
     const sorted = list.slice().sort(
       (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
+    const alerts = collectSubagentTransitionAlerts(conversationId, sorted, {
+      isSnapshot: opts?.isSnapshot,
+    });
+    const soundSettings = get().soundSettings;
     set((s) => {
       const sameConv = s.subagentsConversationId === conversationId;
       const subagentsById: Record<string, Subagent> = {};
@@ -4718,11 +4756,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         subagentsError: null,
       };
     });
+    for (const alert of alerts) {
+      playSound(alert.kind, { settings: soundSettings, dedupeKey: alert.dedupeKey });
+    }
   },
 
   applySubagentStreamEvent: (evt) => {
     if (evt.type === "snapshot" || evt.type === "update") {
-      get().setSubagentsForConversation(evt.conversationId, evt.subagents);
+      get().setSubagentsForConversation(evt.conversationId, evt.subagents, {
+        isSnapshot: evt.type === "snapshot",
+      });
       return;
     }
     if (evt.type === "partial") {

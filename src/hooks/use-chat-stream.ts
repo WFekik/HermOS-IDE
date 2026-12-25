@@ -19,6 +19,7 @@ import {
   shouldAutoFocusBrowserTab,
 } from "@/lib/dock-tabs";
 import { probeServerRun, pollBackgroundRun, type RunReattachHandle } from "@/lib/run-reattach";
+import { playSound } from "@/lib/sounds";
 import type { AttachmentDTO, ChatRequest, ChatStreamEvent, MessageDTO } from "@/lib/types";
 
 /**
@@ -92,6 +93,9 @@ const stopRefreshTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
 // Background reattach polls for conversations whose SSE connection dropped
 // while the server-side executor kept running (see scheduleRunReattach).
 const reattachHandles: Map<string, RunReattachHandle> = new Map();
+// Conversations that emitted a fatal error during the active stream turn so
+// a trailing `done { final: true }` does not also chime completion.
+const streamErrorConversations: Set<string> = new Set();
 
 function cancelStopRefreshTimer(conversationId: string): void {
   const timer = stopRefreshTimers.get(conversationId);
@@ -154,6 +158,21 @@ function scheduleRunReattach(convId: string): void {
     const st2 = useAppStore.getState();
     st2.setStreaming(false, convId);
     st2.setStreamingMessageId(null, convId);
+    const settledMsgs =
+      st2.messagesByConversation[convId] ??
+      (st2.activeConversationId === convId ? st2.messages : []);
+    const lastAssistant = [...settledMsgs].reverse().find((m) => m.role === "assistant");
+    if (lastAssistant && !lastAssistant.error) {
+      playSound("done", {
+        settings: st2.soundSettings,
+        dedupeKey: `done:${convId}:${lastAssistant.id}`,
+      });
+    } else if (lastAssistant?.error) {
+      playSound("error", {
+        settings: st2.soundSettings,
+        dedupeKey: `err:${convId}:${lastAssistant.id}`,
+      });
+    }
     // A run that settled in the background still needs its title; otherwise
     // the conversation stays "New conversation" until the next send.
     try {
@@ -179,8 +198,28 @@ function scheduleRunReattach(convId: string): void {
       // ChatView's effect already recovers prompts for the ACTIVE conversation
       // on the same cadence — only recover here for background conversations.
       if (st.activeConversationId === convId) return;
-      void st.recoverQuestionPrompt(convId);
-      void st.recoverPermissionPrompt(convId);
+      const prevQId = st.questionPromptsByConversation[convId]?.id;
+      const prevPId = st.permissionPromptsByConversation[convId]?.id;
+      void st.recoverQuestionPrompt(convId).then(() => {
+        const next = useAppStore.getState();
+        const nextQId = next.questionPromptsByConversation[convId]?.id;
+        if (nextQId && nextQId !== prevQId) {
+          playSound("attention", {
+            settings: next.soundSettings,
+            dedupeKey: `quest:${nextQId}`,
+          });
+        }
+      });
+      void st.recoverPermissionPrompt(convId).then(() => {
+        const next = useAppStore.getState();
+        const nextPId = next.permissionPromptsByConversation[convId]?.id;
+        if (nextPId && nextPId !== prevPId) {
+          playSound("attention", {
+            settings: next.soundSettings,
+            dedupeKey: `perm:${nextPId}`,
+          });
+        }
+      });
     },
     onSettled: () => {
       void finalize();
@@ -211,6 +250,10 @@ function scheduleRunReattach(convId: string): void {
         const st2 = useAppStore.getState();
         st2.setStreaming(false, convId);
         st2.setStreamingMessageId(null, convId);
+        playSound("error", {
+          settings: st2.soundSettings,
+          dedupeKey: `lost:${convId}`,
+        });
         toast.error(
           tOr(
             "lost_connection_toast",
@@ -736,6 +779,10 @@ function useChatStreamActionsInternal(
           convId,
         );
         if (!accepted) break;
+        playSound("attention", {
+          settings: useAppStore.getState().soundSettings,
+          dedupeKey: `perm:${parsed.approvalId}`,
+        });
 
         if (convId !== store.activeConversationId) {
           const session =
@@ -793,6 +840,10 @@ function useChatStreamActionsInternal(
           },
           convId,
         );
+        playSound("attention", {
+          settings: useAppStore.getState().soundSettings,
+          dedupeKey: `quest:${evt.questionId}`,
+        });
 
         if (convId !== store.activeConversationId) {
           const session =
@@ -973,6 +1024,13 @@ function useChatStreamActionsInternal(
         if (evt.final) {
           clearBrowserActivityForConversation(convId);
           store.setPreTurnCheckpoint(evt.preTurnCheckpointId ?? null);
+          const finishedId = evt.messageId || messageIdFallback.id;
+          if (!streamErrorConversations.has(convId)) {
+            playSound("done", {
+              settings: useAppStore.getState().soundSettings,
+              dedupeKey: `done:${convId}:${finishedId}`,
+            });
+          }
           // A run can only finish after its pending question resolved
           // (answered, timed out, or cancelled) — drop any stale card.
           const qState = useAppStore.getState();
@@ -1168,7 +1226,12 @@ function useChatStreamActionsInternal(
           qState.setQuestionPrompt(null, convId);
         }
         const id = messageIdFallback.id;
+        streamErrorConversations.add(convId);
         if (id) store.appendAssistantError(id, evt.message, convId);
+        playSound("error", {
+          settings: useAppStore.getState().soundSettings,
+          dedupeKey: `err:${convId}:${id}:${evt.message.slice(0, 48)}`,
+        });
         onErrorRef.current?.(evt.message);
         toast.error(`Agent error: ${evt.message}`);
         break;
@@ -1230,6 +1293,7 @@ function useChatStreamActionsInternal(
 
     const controller = new AbortController();
     activeStreamControllers.set(convId, controller);
+    streamErrorConversations.delete(convId);
 
     // UI language rides along for response-language detection fallback —
     // the message text itself decides first (see detectPromptLanguage).
@@ -1300,6 +1364,11 @@ function useChatStreamActionsInternal(
           startedAt: Date.now(),
         });
         rateLimited = true;
+        streamErrorConversations.add(convId);
+        playSound("error", {
+          settings: useAppStore.getState().soundSettings,
+          dedupeKey: `rl:${convId}:${fallback.id}`,
+        });
         onErrorRef.current?.(msg);
         toast.error(`Rate limit exceeded — retry in ${Math.ceil(retryAfterMs / 1000)}s`);
       } else {
@@ -1315,7 +1384,12 @@ function useChatStreamActionsInternal(
           scheduleRunReattach(convId);
         } else if (!controller.signal.aborted) {
           const id = fallback.id;
+          streamErrorConversations.add(convId);
           if (id) st.appendAssistantError(id, msg, convId);
+          playSound("error", {
+            settings: useAppStore.getState().soundSettings,
+            dedupeKey: `err:${convId}:${id}:${msg.slice(0, 48)}`,
+          });
           onErrorRef.current?.(msg);
           toast.error(`Agent error: ${msg}`);
           st.setRateLimitRetry(null);
@@ -1323,7 +1397,10 @@ function useChatStreamActionsInternal(
       }
     } finally {
       const isCurrentController = activeStreamControllers.get(convId) === controller;
-      if (isCurrentController) activeStreamControllers.delete(convId);
+      if (isCurrentController) {
+        activeStreamControllers.delete(convId);
+        streamErrorConversations.delete(convId);
+      }
       clearBrowserActivityForConversation(convId);
       const st = useAppStore.getState();
       if (isCurrentController) st.clearCompaction(convId);
@@ -1390,6 +1467,7 @@ function useChatStreamActionsInternal(
 
       const controller = new AbortController();
       activeStreamControllers.set(conversationId, controller);
+      streamErrorConversations.delete(conversationId);
 
       const fallback = { id: crypto.randomUUID() };
       let rateLimited = false;
@@ -1426,6 +1504,11 @@ function useChatStreamActionsInternal(
             startedAt: Date.now(),
           });
           rateLimited = true;
+          streamErrorConversations.add(conversationId);
+          playSound("error", {
+            settings: useAppStore.getState().soundSettings,
+            dedupeKey: `rl:${conversationId}:${fallback.id}`,
+          });
           onErrorRef.current?.(msg);
           toast.error(`Rate limit exceeded — retry in ${Math.ceil(retryAfterMs / 1000)}s`);
         } else {
@@ -1434,13 +1517,21 @@ function useChatStreamActionsInternal(
             reattached = true;
             scheduleRunReattach(conversationId);
           } else if (!controller.signal.aborted) {
+            streamErrorConversations.add(conversationId);
+            playSound("error", {
+              settings: useAppStore.getState().soundSettings,
+              dedupeKey: `err:${conversationId}:${fallback.id}:${msg.slice(0, 48)}`,
+            });
             onErrorRef.current?.(msg);
             toast.error(msg);
           }
         }
       } finally {
         const isCurrentController = activeStreamControllers.get(conversationId) === controller;
-        if (isCurrentController) activeStreamControllers.delete(conversationId);
+        if (isCurrentController) {
+          activeStreamControllers.delete(conversationId);
+          streamErrorConversations.delete(conversationId);
+        }
         clearBrowserActivityForConversation(conversationId);
         const st = useAppStore.getState();
         const id = fallback.id;

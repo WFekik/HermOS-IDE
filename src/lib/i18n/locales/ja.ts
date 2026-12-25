@@ -1399,6 +1399,20 @@ export const ja: Record<string, string> = {
   "offline_models_hint": "モデルがまだ読み込まれていません。サーバー起動時に取得するか、下からモデル ID を手動で追加してください。",
   "local_server_unreachable": "{url} のローカルサーバーに接続できませんでした。起動しているか確認するか、モデルを手動で追加してください。",
   "local_key_not_needed": "ローカルサーバーには API キーは不要です",
+  "sound_notifications": "サウンド通知",
+  "sound_notifications_desc": "エージェントやサブエージェントのイベント時に控えめな通知音を鳴らします。",
+  "sound_volume": "音量",
+  "sound_only_unfocused": "非フォーカス時のみ再生",
+  "sound_only_unfocused_desc": "HermOS がバックグラウンドにあるときだけ音を鳴らします。",
+  "sound_event_attention": "対応が必要",
+  "sound_event_attention_desc": "権限リクエストとエージェントからの質問。",
+  "sound_event_done": "エージェント完了",
+  "sound_event_done_desc": "メインエージェントの実行が完了したとき。",
+  "sound_event_subagent_done": "サブエージェント完了",
+  "sound_event_subagent_done_desc": "バックグラウンドのサブエージェントが完了したとき。",
+  "sound_event_error": "実行失敗",
+  "sound_event_error_desc": "エージェントまたはサブエージェントでエラーが発生したとき。",
+  "sound_preview": "サウンドを試聴",
 };
 
 export default ja;

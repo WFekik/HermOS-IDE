@@ -1399,6 +1399,20 @@ export const ar: Record<string, string> = {
   "offline_models_hint": "لم يتم تحميل أي نماذج بعد. اجلبها من الخادم عند تشغيله، أو أضف معرّف نموذج يدويًا أدناه.",
   "local_server_unreachable": "تعذر الوصول إلى الخادم المحلي على {url}. تأكد من تشغيله، أو أضف النماذج يدويًا.",
   "local_key_not_needed": "لا يلزم مفتاح API للخوادم المحلية",
+  "sound_notifications": "التنبيهات الصوتية",
+  "sound_notifications_desc": "تشغيل نغمات هادئة لأحداث الوكيل والوكلاء الفرعيين.",
+  "sound_volume": "مستوى الصوت",
+  "sound_only_unfocused": "فقط عندما تكون النافذة غير نشطة",
+  "sound_only_unfocused_desc": "تشغيل الأصوات فقط عندما يكون HermOS في الخلفية.",
+  "sound_event_attention": "يحتاج إلى انتباه",
+  "sound_event_attention_desc": "طلبات الأذونات وأسئلة الوكيل.",
+  "sound_event_done": "اكتمل الوكيل",
+  "sound_event_done_desc": "عندما ينهي الوكيل الرئيسي تشغيله.",
+  "sound_event_subagent_done": "اكتمل الوكيل الفرعي",
+  "sound_event_subagent_done_desc": "عندما ينهي وكيل فرعي في الخلفية عمله.",
+  "sound_event_error": "فشل التشغيل",
+  "sound_event_error_desc": "عندما يواجه وكيل أو وكيل فرعي خطأً.",
+  "sound_preview": "معاينة الصوت",
 };
 
 export default ar;

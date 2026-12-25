@@ -5,8 +5,15 @@ import { render, cleanup, act } from "@testing-library/react";
 import { useSubagentPermissionStream } from "./use-subagent-permissions";
 import { useAppStore } from "@/stores/app-store";
 
-const { toastMock } = vi.hoisted(() => ({ toastMock: vi.fn() }));
+const { toastMock, playSoundMock } = vi.hoisted(() => ({
+  toastMock: vi.fn(),
+  playSoundMock: vi.fn(() => true),
+}));
 vi.mock("sonner", () => ({ toast: toastMock }));
+vi.mock("@/lib/sounds", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sounds")>();
+  return { ...actual, playSound: playSoundMock };
+});
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -97,6 +104,10 @@ describe("useSubagentPermissionStream", () => {
     const [message, options] = toastMock.mock.calls[0];
     expect(message).toBe("Permission requested");
     expect((options as { description: string }).description).toContain("Background chat");
+    expect(playSoundMock).toHaveBeenCalledWith(
+      "attention",
+      expect.objectContaining({ dedupeKey: "perm:pa_0123456789abcdef" }),
+    );
   });
 
   it("does not toast for the conversation the user is looking at", async () => {
@@ -110,6 +121,10 @@ describe("useSubagentPermissionStream", () => {
 
     expect(useAppStore.getState().permissionPrompt?.id).toBe("pa_0123456789abcdef");
     expect(toastMock).not.toHaveBeenCalled();
+    expect(playSoundMock).toHaveBeenCalledWith(
+      "attention",
+      expect.objectContaining({ dedupeKey: "perm:pa_0123456789abcdef" }),
+    );
   });
 
   it("ignores malformed frames", async () => {
@@ -123,6 +138,7 @@ describe("useSubagentPermissionStream", () => {
 
     expect(useAppStore.getState().permissionPromptsByConversation).toEqual({});
     expect(toastMock).not.toHaveBeenCalled();
+    expect(playSoundMock).not.toHaveBeenCalled();
   });
 
   it("closes the stream on unmount", async () => {

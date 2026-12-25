@@ -4,8 +4,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { SettingsDialog } from "./settings-dialog";
 import { useAppStore, DEFAULT_SYSTEM_PROMPT } from "@/stores/app-store";
+import { DEFAULT_SOUND_SETTINGS } from "@/lib/sounds";
 // @ts-ignore
 import splashControlsJs from "../../../public/tauri-window-controls.js?raw";
+
+const { playSoundMock } = vi.hoisted(() => ({ playSoundMock: vi.fn(() => true) }));
+vi.mock("@/lib/sounds", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/sounds")>();
+  return {
+    ...actual,
+    playSound: playSoundMock,
+  };
+});
 
 vi.mock("@/components/settings/permissions-settings", () => ({
   PermissionsSettings: () => null,
@@ -26,8 +36,18 @@ afterEach(() => {
 
 describe("SettingsDialog — Agent tools & macOS splash chrome", () => {
   beforeEach(() => {
+    playSoundMock.mockClear();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
     useAppStore.setState({
       language: "en",
+      soundSettings: { ...DEFAULT_SOUND_SETTINGS, events: { ...DEFAULT_SOUND_SETTINGS.events } },
       selectedProvider: "openai",
       selectedModel: "gpt-4o",
       composerMode: "agent",
@@ -227,5 +247,38 @@ describe("SettingsDialog — Agent tools & macOS splash chrome", () => {
     expect(outputSlider).toBeTruthy();
     fireEvent.keyDown(outputSlider!, { key: "ArrowRight" });
     expect(screen.getByText("16%")).toBeTruthy();
+  });
+
+  it("toggles sound notification settings and previews chimes from Agent settings", () => {
+    render(
+      <SettingsDialog
+        open
+        onOpenChange={vi.fn()}
+        tab="agent"
+        onTabChange={vi.fn()}
+      />,
+    );
+
+    const previewBtn = screen.getByRole("button", { name: /Preview sound Needs attention/i });
+    fireEvent.click(previewBtn);
+    expect(playSoundMock).toHaveBeenCalledWith(
+      "attention",
+      expect.objectContaining({ force: true }),
+    );
+
+    const subagentToggle = document.getElementById("sound-event-subagent_done");
+    expect(subagentToggle).toBeTruthy();
+    fireEvent.click(subagentToggle!);
+    expect(useAppStore.getState().soundSettings.events.subagentDone).toBe(false);
+
+    const unfocusedToggle = document.getElementById("sound-only-unfocused");
+    expect(unfocusedToggle).toBeTruthy();
+    fireEvent.click(unfocusedToggle!);
+    expect(useAppStore.getState().soundSettings.onlyWhenUnfocused).toBe(true);
+
+    const masterToggle = document.getElementById("sound-notifications-toggle");
+    expect(masterToggle).toBeTruthy();
+    fireEvent.click(masterToggle!);
+    expect(useAppStore.getState().soundSettings.enabled).toBe(false);
   });
 });

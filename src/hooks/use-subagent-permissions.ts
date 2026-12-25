@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { useAppStore } from "@/stores/app-store";
 import { parseSubagentPermissionEvent } from "@/lib/permission-prompt-events";
 import { subscribeHubSubagentPermissions } from "@/lib/events-hub";
+import { playSound } from "@/lib/sounds";
 import { t } from "@/lib/i18n";
 
 /**
@@ -45,6 +46,10 @@ export function useSubagentPermissionStream(): void {
         conversationId,
       );
       if (!accepted) return;
+      playSound("attention", {
+        settings: state.soundSettings,
+        dedupeKey: `perm:${event.permission.approvalId}`,
+      });
       if (conversationId === state.activeConversationId) return;
 
       const lang = state.language;
