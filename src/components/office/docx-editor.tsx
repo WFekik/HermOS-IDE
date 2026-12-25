@@ -15,6 +15,7 @@ import {
   type EmbeddedChartSrcInfo,
   type PreparedDocxDocument,
 } from "@/components/office/docx-charts";
+import { findResizableImageAtPoint, hasNativeResizableElement } from "@/components/office/docx-chart-hit";
 import { maskMergedCellResizeHandles } from "@/components/office/docx-table-handles";
 
 const CONVERTIBLE_DATA_URI_RE =
@@ -383,15 +384,17 @@ export function DocxNativeEditor({
     };
   }, [buffer, reloadNonce]);
 
-  // Tag embedded Word charts for crisp resize re-rendering and only use fallback
-  // tap-to-select when Eigenpal does not already provide a native resizable image wrapper.
+  // Tag embedded Word charts for crisp resize re-rendering and sense charts/images
+  // across their full bounds even when an empty paragraph or cell overlay covers them.
   React.useEffect(() => {
     const container = shellRef.current;
     if (!container || !buffer) return;
     const chartInfoCache = new Map<string, EmbeddedChartSrcInfo | null>();
     let selectedImg: HTMLImageElement | null = null;
-    const NATIVE_IMG_SELECTOR =
-      ".layout-run-image, .layout-block-image, .layout-page-floating-image, .layout-cell-floating-image";
+    let hoveredEl: HTMLElement | null = null;
+    let redispatching = false;
+    let suppressNextClick = false;
+    let suppressClickTimer: number | null = null;
 
     const getChartInfo = (node: EventTarget | null): EmbeddedChartSrcInfo | null => {
       if (!(node instanceof HTMLImageElement)) return null;
@@ -410,13 +413,8 @@ export function DocxNativeEditor({
       return info;
     };
 
-    const hasNativeResizableWrapper = (img: HTMLImageElement): boolean => {
-      if (img.classList.contains("layout-run-image") && img.dataset.pmStart !== undefined) {
-        return true;
-      }
-      const wrapper = img.closest<HTMLElement>(NATIVE_IMG_SELECTOR);
-      return Boolean(wrapper && wrapper.dataset.pmStart !== undefined);
-    };
+    const resolveImageNode = (el: HTMLElement): HTMLImageElement | null =>
+      el instanceof HTMLImageElement ? el : el.querySelector("img");
 
     const readCommittedSize = (img: HTMLImageElement): { w: number; h: number } => {
       const styleW = Number.parseFloat(img.style.width);
@@ -449,6 +447,14 @@ export function DocxNativeEditor({
       });
     };
 
+    const clearHover = () => {
+      if (hoveredEl) {
+        delete hoveredEl.dataset.hermosChartHovered;
+        hoveredEl = null;
+      }
+      delete container.dataset.hermosOverChart;
+    };
+
     const clearSelection = () => {
       if (selectedImg) {
         delete selectedImg.dataset.hermosChartSelected;
@@ -456,36 +462,134 @@ export function DocxNativeEditor({
       }
     };
 
+    const clearDomRangeInsideShell = () => {
+      const sel = window.getSelection?.();
+      if (!sel || sel.isCollapsed) return;
+      if (
+        (sel.anchorNode && container.contains(sel.anchorNode)) ||
+        (sel.focusNode && container.contains(sel.focusNode))
+      ) {
+        sel.removeAllRanges();
+      }
+    };
+
+    const clearClickSuppression = () => {
+      suppressNextClick = false;
+      if (suppressClickTimer !== null) {
+        window.clearTimeout(suppressClickTimer);
+        suppressClickTimer = null;
+      }
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (e.target instanceof HTMLImageElement) getChartInfo(e.target);
+      const hit = findResizableImageAtPoint(container, e.clientX, e.clientY, e.target);
+      if (hit === hoveredEl) return;
+      clearHover();
+      if (hit) {
+        hoveredEl = hit;
+        hit.dataset.hermosChartHovered = "true";
+        container.dataset.hermosOverChart = "true";
+      }
+    };
+
+    const onMouseLeave = () => {
+      clearHover();
+    };
+
     const onPointerDown = (e: MouseEvent) => {
-      const target = e.target;
-      if (target instanceof HTMLImageElement && getChartInfo(target)) {
+      if (redispatching) return;
+      clearClickSuppression();
+      if (e.button !== 0) return;
+
+      const directTarget = e.target;
+      if (directTarget instanceof HTMLImageElement) getChartInfo(directTarget);
+
+      const hit = findResizableImageAtPoint(container, e.clientX, e.clientY, directTarget);
+      if (!hit) {
+        clearSelection();
+        return;
+      }
+
+      const img = resolveImageNode(hit);
+      const isChart = Boolean(img && getChartInfo(img));
+      const isNative = hasNativeResizableElement(hit);
+      const isDirectHit = e.target instanceof Node && (hit === e.target || hit.contains(e.target));
+      clearDomRangeInsideShell();
+
+      if (isDirectHit) {
         // Let Eigenpal handle native selection and 8-handle resizing whenever mapped.
-        if (hasNativeResizableWrapper(target)) {
+        if (isNative) {
           clearSelection();
           return;
         }
-        e.preventDefault();
-        e.stopPropagation();
-        if (selectedImg && selectedImg !== target) {
+        if (isChart && img) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (selectedImg && selectedImg !== img) {
+            delete selectedImg.dataset.hermosChartSelected;
+          }
+          selectedImg = img;
+          selectedImg.dataset.hermosChartSelected = "true";
+          const active = document.activeElement;
+          if (active instanceof HTMLElement && active.isContentEditable) {
+            active.blur();
+          }
+        }
+        return;
+      }
+
+      // Click was intercepted by an empty paragraph/cell wrapper over the chart or image.
+      e.preventDefault();
+      e.stopPropagation();
+      suppressNextClick = true;
+      suppressClickTimer = window.setTimeout(clearClickSuppression, 400);
+
+      if (isNative) {
+        clearSelection();
+        redispatching = true;
+        try {
+          hit.dispatchEvent(
+            new MouseEvent("mousedown", {
+              bubbles: true,
+              cancelable: true,
+              clientX: e.clientX,
+              clientY: e.clientY,
+              button: 0,
+              buttons: 1,
+            }),
+          );
+        } finally {
+          redispatching = false;
+        }
+        return;
+      }
+
+      if (isChart && img) {
+        if (selectedImg && selectedImg !== img) {
           delete selectedImg.dataset.hermosChartSelected;
         }
-        selectedImg = target;
+        selectedImg = img;
         selectedImg.dataset.hermosChartSelected = "true";
         const active = document.activeElement;
         if (active instanceof HTMLElement && active.isContentEditable) {
           active.blur();
         }
-        return;
       }
-      clearSelection();
     };
 
     const onClick = (e: MouseEvent) => {
+      if (suppressNextClick) {
+        clearClickSuppression();
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const target = e.target;
       if (
         target instanceof HTMLImageElement &&
         getChartInfo(target) &&
-        !hasNativeResizableWrapper(target)
+        !hasNativeResizableElement(target)
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -509,14 +613,20 @@ export function DocxNativeEditor({
       attributes: true,
       attributeFilter: ["width", "height", "style"],
     });
+    container.addEventListener("mousemove", onMouseMove, true);
+    container.addEventListener("mouseleave", onMouseLeave);
     container.addEventListener("mousedown", onPointerDown, true);
     container.addEventListener("click", onClick, true);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       observer?.disconnect();
+      clearClickSuppression();
+      container.removeEventListener("mousemove", onMouseMove, true);
+      container.removeEventListener("mouseleave", onMouseLeave);
       container.removeEventListener("mousedown", onPointerDown, true);
       container.removeEventListener("click", onClick, true);
       window.removeEventListener("keydown", onKeyDown);
+      clearHover();
       clearSelection();
     };
   }, [buffer, prepared, reloadNonce]);

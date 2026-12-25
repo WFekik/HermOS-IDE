@@ -567,9 +567,27 @@ html[data-macos-desktop="true"] [data-composer-bar] {
 .hermos-docx-shell .layout-run-image:hover,
 .hermos-docx-shell .layout-block-image img:hover,
 .hermos-docx-shell .layout-page-floating-image img:hover,
-.hermos-docx-shell .layout-cell-floating-image img:hover {
-  outline: 1.5px solid color-mix(in srgb, var(--brand) 55%, transparent);
-  outline-offset: 1px;
+.hermos-docx-shell .layout-cell-floating-image img:hover,
+.hermos-docx-shell [data-hermos-chart-hovered="true"] {
+  outline: 1.5px solid color-mix(in srgb, var(--brand) 60%, transparent);
+  outline-offset: -1.5px;
+}
+
+.hermos-docx-shell[data-hermos-over-chart="true"] .layout-page,
+.hermos-docx-shell[data-hermos-over-chart="true"] .layout-page * {
+  cursor: grab !important;
+}
+
+.hermos-docx-shell[data-hermos-over-chart="true"] .layout-page:active,
+.hermos-docx-shell[data-hermos-over-chart="true"] .layout-page *:active {
+  cursor: grabbing !important;
+}
+
+/* Eigenpal's updateSelectionOverlay paints selection-rect-* on ResizeObserver ticks even for image NodeSelections. */
+.hermos-docx-shell:has(.image-selection-overlay:not([style*="visibility: hidden"]):not([style*="visibility:hidden"]))
+  [data-testid="selection-overlay"]
+  [data-testid^="selection-rect-"] {
+  display: none !important;
 }
 
 .hermos-docx-shell img[data-hermos-chart-selected="true"] {
