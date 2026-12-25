@@ -3007,19 +3007,145 @@ async function handleCommand(opts: {
       emit({ type: "ui_action", action: "sync_selection" });
       break;
     }
+    case "mode": {
+      const target = command.args.trim().toLowerCase();
+      if (target !== "agent" && target !== "architect" && target !== "chat") {
+        confirmation =
+          "Usage: `/mode <agent|architect|chat>`\n- `agent` — autonomous tools & edits\n- `architect` — read-only planning & inspection\n- `chat` — conversation only (tools disabled)";
+        break;
+      }
+      await db.conversation.update({
+        where: { id: conversationId },
+        data: { mode: target },
+      });
+      confirmation = `Switched mode to **${target}**.`;
+      emit({ type: "ui_action", action: "sync_selection" });
+      break;
+    }
+    case "git": {
+      const ws =
+        (await getActiveWorkspace(user.id)) ??
+        (await ensureDefaultWorkspace(user.id).catch(() => null));
+      if (!ws?.rootDir) {
+        confirmation = "No active workspace.";
+        break;
+      }
+      try {
+        const st = await gitStatus(ws.rootDir);
+        const branchLine = `**${st.branch || "(detached)"}**${st.ahead ? ` · ahead ${st.ahead}` : ""}${st.behind ? ` · behind ${st.behind}` : ""}`;
+        const section = (label: string, items: Array<{ path: string }>) =>
+          items.length > 0
+            ? `\n\n**${label} (${items.length})**\n${items
+                .slice(0, 20)
+                .map((f) => `- \`${f.path}\``)
+                .join("\n")}${items.length > 20 ? `\n- … +${items.length - 20} more` : ""}`
+            : "";
+        const clean =
+          st.staged.length === 0 && st.modified.length === 0 && st.untracked.length === 0;
+        confirmation = clean
+          ? `Git: ${branchLine} — working tree clean.`
+          : `Git: ${branchLine}${section("Staged", st.staged)}${section("Modified", st.modified)}${section("Untracked", st.untracked)}`;
+      } catch (err) {
+        confirmation = `Git status unavailable: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      break;
+    }
+    case "files": {
+      const ws =
+        (await getActiveWorkspace(user.id)) ??
+        (await ensureDefaultWorkspace(user.id).catch(() => null));
+      if (!ws?.rootDir) {
+        confirmation = "No active workspace.";
+        break;
+      }
+      const rel = command.args.trim() || ".";
+      const abs = safePath(user.id, ws.name, rel, ws.rootDir);
+      if (!abs) {
+        confirmation = `Invalid workspace path: \`${rel}\`.`;
+        break;
+      }
+      try {
+        const { readdir } = await import("node:fs/promises");
+        const entries = await readdir(abs, { withFileTypes: true });
+        entries.sort((a, b) => {
+          if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
+        const shown = entries.slice(0, 80);
+        confirmation =
+          shown.length === 0
+            ? `Directory \`${rel}\` is empty.`
+            : `**Files in \`${rel}\`** (${entries.length})\n` +
+              shown
+                .map((e) => `- \`${e.isDirectory() ? `${e.name}/` : e.name}\``)
+                .join("\n") +
+              (entries.length > shown.length ? `\n- … +${entries.length - shown.length} more` : "");
+      } catch {
+        confirmation = `Directory not found: \`${rel}\`.`;
+      }
+      break;
+    }
+    case "context": {
+      const allMessages = await db.message.findMany({
+        where: { conversationId },
+        orderBy: { createdAt: "asc" },
+      });
+      const conv = await db.conversation.findUnique({ where: { id: conversationId } }).catch(() => null);
+      const activeProvider = (conv?.provider ?? req.provider) as ProviderId;
+      const activeModel = conv?.model ?? req.model;
+      const windowMsgs = applyCompactionWindow(allMessages).filter(
+        (m) => m.id !== cmdMsg.id && m.id !== persistedUserId,
+      );
+      const estTokens = windowMsgs.reduce(
+        (sum, m) =>
+          sum +
+          estimateMessageTokens(
+            {
+              role: m.role,
+              content: m.content,
+              toolCalls: m.toolCalls as any,
+              thinking: m.thinking,
+              attachments: m.attachments as any,
+              createdAt: m.createdAt,
+            },
+            activeModel,
+          ),
+        0,
+      );
+      const systemEst = systemPrompt ? estimateTokens(systemPrompt, activeModel) : 0;
+      const used = estTokens + systemEst;
+      const ctxWin = (await getModelContextWindow(user.id, activeProvider, activeModel)) || undefined;
+      const usable = resolveEffectiveMaxInputBudget({ contextWindow: ctxWin, contextConfig });
+      const pct = usable && usable > 0 ? Math.round((used / usable) * 100) : null;
+      confirmation = [
+        `**Context** · \`${activeProvider}/${activeModel}\``,
+        `- Messages: ${allMessages.filter((m) => m.id !== cmdMsg.id && m.id !== persistedUserId).length} total (${windowMsgs.length} in active window)`,
+        `- Active tokens: ~${used.toLocaleString()} (system ~${systemEst.toLocaleString()}, history ~${estTokens.toLocaleString()})`,
+        usable
+          ? `- Usable budget: ${usable.toLocaleString()}${ctxWin ? ` (of ${ctxWin.toLocaleString()} window)` : ""} — **${pct}% used**`
+          : `- Window: unknown for this model`,
+      ].join("\n");
+      break;
+    }
     case "help": {
       confirmation = `**Commands**
-- \`/clear\` — delete all messages in this conversation
-- \`/compact [focus]\` — summarize the conversation, optionally prioritizing specific details to keep
-- \`/agent <name>\` — switch to an agent preset
+- \`/compact [focus]\` — summarize prior turns to free context window
+- \`/clear\` — delete all messages in this conversation (\`/new\`, \`/reset\`)
+- \`/mode <agent|architect|chat>\` — switch conversation mode
 - \`/model <provider>/<model>\` — switch provider + model
+- \`/git\` — show live branch, staged, modified, and untracked files
+- \`/files [path]\` — list files in a workspace directory
+- \`/context\` — show active token usage and context budget
 - \`/help\` — show this help
 
 **Mentions**
-- \`@file:<path>\` — embed a workspace file's content as context
-- \`@skill:<name>\` — mark a skill as available to the agent
-- \`@mcp:<server>\` — surface an MCP server's tools
-- \`@agent:<name>\` — use an agent preset's system prompt for this turn`;
+- \`@file:<path>\` — embed a workspace file's content
+- \`@folder:<path>\` — list a workspace folder's contents
+- \`@git\` — include live git status in this turn
+- \`@terminal\` — include the currently running command's output
+- \`@rule\` — include workspace rules (\`AGENTS.md\` / \`.agents/rules\`)
+- \`@skill:<name>\` — attach skill instructions or plugin tools
+- \`@mcp:<server>\` — surface a connected MCP server's tools`;
       break;
     }
     default:

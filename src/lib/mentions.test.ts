@@ -66,7 +66,21 @@ describe("Slash command parser", () => {
 
   it("leaves ambiguous or unknown slashes as plain text", () => {
     expect(parseCommands("/c")).toBeNull();
+    expect(parseCommands("/m")).toBeNull();
     expect(parseCommands("/boost Fix the UI")).toBeNull();
     expect(parseCommands("/usr/local/bin")).toBeNull();
+  });
+
+  it("parses new real slash commands and standalone context mentions", () => {
+    expect(parseCommands("/git")).toMatchObject({ command: "git", args: "" });
+    expect(parseCommands("/status")).toMatchObject({ command: "git", args: "" });
+    expect(parseCommands("/mode architect")).toMatchObject({ command: "mode", args: "architect" });
+    expect(parseCommands("/files src/lib")).toMatchObject({ command: "files", args: "src/lib" });
+    expect(parseCommands("/ls")).toMatchObject({ command: "files", args: "" });
+    expect(parseCommands("/ctx")).toMatchObject({ command: "context", args: "" });
+
+    const ctxMentions = parseMentions("Check @git and @terminal plus @rule before editing");
+    expect(ctxMentions.map((m) => m.type)).toEqual(["git", "terminal", "rule"]);
+    expect(parseMentions("email me at user@github.com")).toHaveLength(0);
   });
 });

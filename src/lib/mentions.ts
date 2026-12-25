@@ -38,9 +38,12 @@ const TYPED_MENTION_RE =
 
 // Matches bare file mentions requiring relative/absolute prefix or dot-extension.
 const BARE_FILE_MENTION_RE =
-  /@(?:\.{1,2}\/[^\s@<>[\]{}`|\\()'",;:!]+|[a-zA-Z0-9._\-/\\]+\.[a-zA-Z][a-zA-Z0-9]*)/g;
+  /(?<![A-Za-z0-9._-])@(?:\.{1,2}\/[^\s@<>[\]{}`|\\()'",;:!]+|[a-zA-Z0-9._\-/\\]+\.[a-zA-Z][a-zA-Z0-9]*)/g;
 
-const KNOWN_COMMANDS = new Set(["clear", "compact", "agent", "model", "help"]);
+// Matches bare standalone context mentions (`@git`, `@terminal`, `@rule`).
+const CONTEXT_MENTION_RE = /(?<![A-Za-z0-9._-])@(git|terminal|rule)(?![A-Za-z0-9_:])/gi;
+
+const KNOWN_COMMANDS = new Set(["clear", "compact", "mode", "model", "git", "files", "context", "agent", "help"]);
 
 /** Common shorthands for the built-in slash commands. */
 const COMMAND_ALIASES: Record<string, string> = {
@@ -48,6 +51,10 @@ const COMMAND_ALIASES: Record<string, string> = {
   reset: "clear",
   compress: "compact",
   commands: "help",
+  status: "git",
+  ls: "files",
+  ctx: "context",
+  tokens: "context",
   agents: "agent",
   models: "model",
 };
@@ -79,7 +86,19 @@ export function parseMentions(text: string): ParsedMention[] {
     taken.push([start, end]);
   }
 
-  // 2. Bare file-path mentions.
+  // 2. Standalone context mentions (@git, @terminal, @rule).
+  CONTEXT_MENTION_RE.lastIndex = 0;
+  while ((m = CONTEXT_MENTION_RE.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (overlaps(start, end)) continue;
+    const type = m[1].toLowerCase() as MentionType;
+    if (out.some((x) => x.type === type)) continue;
+    out.push({ type, id: type, raw: m[0], startIndex: start, endIndex: end });
+    taken.push([start, end]);
+  }
+
+  // 3. Bare file-path mentions.
   BARE_FILE_MENTION_RE.lastIndex = 0;
   while ((m = BARE_FILE_MENTION_RE.exec(text)) !== null) {
     const start = m.index;
