@@ -72,12 +72,40 @@ describe("RealXlsxViewer drawing overlays", () => {
 
     const images = screen.getAllByTestId("xlsx-image-overlay");
     expect(images).toHaveLength(1);
-    expect(images[0].getAttribute("alt")).toBe("Company logo");
-    expect(images[0].getAttribute("src")).toContain("data:image/png;base64,");
+    const imgEl = images[0].querySelector("img");
+    expect(imgEl?.getAttribute("alt")).toBe("Company logo");
+    expect(imgEl?.getAttribute("src")).toContain("data:image/png;base64,");
     expect(images[0].style.left).toBe("462px");
     expect(images[0].style.top).toBe("50px");
     expect(images[0].style.width).toBe("80px");
     expect(images[0].style.height).toBe("40px");
+    expect(images[0].style.cursor).toBe("grab");
+  });
+
+  it("supports selecting, moving, and resizing charts with grab cursor and 8 handles", () => {
+    render(<RealXlsxViewer view={makeView()} />);
+
+    const chart = screen.getByTestId("xlsx-chart-overlay");
+    expect(chart.style.cursor).toBe("grab");
+    expect(chart.querySelectorAll("[data-resize-handle]")).toHaveLength(0);
+
+    fireEvent.pointerDown(chart, { button: 0, clientX: 200, clientY: 80 });
+    expect(chart.getAttribute("data-selected")).toBe("true");
+    expect(chart.querySelectorAll("[data-resize-handle]")).toHaveLength(8);
+
+    fireEvent.pointerMove(window, { clientX: 240, clientY: 110 });
+    fireEvent.pointerUp(window);
+    expect(chart.style.left).toBe("190px");
+    expect(chart.style.top).toBe("80px");
+
+    const seHandle = chart.querySelector('[data-resize-handle="se"]') as HTMLElement;
+    fireEvent.pointerDown(seHandle, { button: 0, clientX: 398, clientY: 176 });
+    fireEvent.pointerMove(window, { clientX: 450, clientY: 200 });
+    fireEvent.pointerUp(window);
+    expect(Number.parseInt(chart.style.width, 10)).toBeGreaterThan(208);
+
+    fireEvent.keyDown(screen.getByRole("grid"), { key: "Escape" });
+    expect(chart.getAttribute("data-selected")).toBeNull();
   });
 
   it("rescales overlays with zoom while keeping cell alignment", () => {

@@ -165,6 +165,8 @@ export function DocxNativeEditor({
     let raf = 0;
     const fitToWidth = () => {
       raf = 0;
+      // Defer heavy page zoom relayout until panel drag completes so resizing stays smooth at 60fps.
+      if (document.body.dataset.resizing === "true") return;
       const ref = editorRef.current;
       if (!ref || typeof ref.setZoom !== "function") return;
       const pageEl = shell.querySelector<HTMLElement>(".layout-page");
@@ -177,15 +179,26 @@ export function DocxNativeEditor({
       ref.setZoom(nextZoom);
     };
     const schedule = () => {
-      if (raf) return;
+      if (raf || document.body.dataset.resizing === "true") return;
       raf = requestAnimationFrame(fitToWidth);
     };
     const observer = new ResizeObserver(schedule);
     observer.observe(shell);
+    const bodyObserver =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            if (document.body.dataset.resizing !== "true") schedule();
+          })
+        : null;
+    bodyObserver?.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["data-resizing"],
+    });
     schedule();
     return () => {
       if (raf) cancelAnimationFrame(raf);
       observer.disconnect();
+      bodyObserver?.disconnect();
     };
   }, [buffer, reloadNonce]);
 

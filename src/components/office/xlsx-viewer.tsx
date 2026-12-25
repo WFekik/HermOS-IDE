@@ -22,6 +22,7 @@ import type {
   XlsxSheetView,
 } from "@/lib/office/ooxml-viewer";
 import { OfficeChart } from "@/components/office/office-chart";
+import { XlsxDrawingBox } from "@/components/office/xlsx-drawing-box";
 import { isSafeImageDataUri } from "@/components/office/image-uri";
 
 const HEADER_HEIGHT_PX = 26;
@@ -349,6 +350,15 @@ export function RealXlsxViewer({
     top: 0,
     height: 0,
   });
+  const [selectedDrawingKey, setSelectedDrawingKey] = React.useState<string | null>(null);
+  const [drawingOverrides, setDrawingOverrides] = React.useState<
+    Record<string, { left: number; top: number; width: number; height: number }>
+  >({});
+
+  React.useEffect(() => {
+    setSelectedDrawingKey(null);
+    setDrawingOverrides({});
+  }, [activeSheetIdx, view]);
 
   const gridContainerRef = React.useRef<HTMLDivElement | null>(null);
   const scrollRafRef = React.useRef<number | null>(null);
@@ -793,6 +803,7 @@ export function RealXlsxViewer({
   }, [deferredSearchQuery, activeSheetIdx]);
 
   const handleSelectCell = React.useCallback((row: number, col: number) => {
+    setSelectedDrawingKey(null);
     setSelectedPos({ row, col });
     gridContainerRef.current?.focus({ preventScroll: true });
   }, []);
@@ -872,7 +883,10 @@ export function RealXlsxViewer({
           }
         }
       } else if (e.key === "Escape") {
-        if (searchQuery) {
+        if (selectedDrawingKey) {
+          e.preventDefault();
+          setSelectedDrawingKey(null);
+        } else if (searchQuery) {
           e.preventDefault();
           setSearchQuery("");
         } else {
@@ -880,7 +894,7 @@ export function RealXlsxViewer({
         }
       }
     },
-    [activeSheet, visibleRows, displayCols, selectedPos, jumpToCell, searchQuery],
+    [activeSheet, visibleRows, displayCols, selectedPos, jumpToCell, searchQuery, selectedDrawingKey],
   );
 
   if (!activeSheet) {
@@ -1142,46 +1156,84 @@ export function RealXlsxViewer({
             }}
             className="pointer-events-none absolute top-0 left-0 z-[5]"
           >
-            {overlayItems.map((item) =>
-              item.kind === "image" ? (
-                <img
-                  key={item.key}
-                  data-testid="xlsx-image-overlay"
-                  src={item.dataUri}
-                  alt={item.image.alt || "Spreadsheet image"}
-                  loading="lazy"
-                  decoding="async"
-                  style={{
-                    position: "absolute",
-                    left: `${item.left}px`,
-                    top: `${item.top}px`,
-                    width: `${item.width}px`,
-                    height: `${item.height}px`,
-                  }}
-                  className="select-none object-contain"
-                />
-              ) : (
-                <OfficeChart
+            {overlayItems.map((item) => {
+              const override = drawingOverrides[item.key];
+              const left = override ? override.left * zoom : item.left;
+              const top = override ? override.top * zoom : item.top;
+              const width = override ? override.width * zoom : item.width;
+              const height = override ? override.height * zoom : item.height;
+              const updateFrame = (next: {
+                left: number;
+                top: number;
+                width: number;
+                height: number;
+              }) => {
+                const safeZoom = zoom > 0 ? zoom : 1;
+                setDrawingOverrides((prev) => ({
+                  ...prev,
+                  [item.key]: {
+                    left: next.left / safeZoom,
+                    top: next.top / safeZoom,
+                    width: next.width / safeZoom,
+                    height: next.height / safeZoom,
+                  },
+                }));
+              };
+
+              if (item.kind === "image") {
+                return (
+                  <XlsxDrawingBox
+                    key={item.key}
+                    testId="xlsx-image-overlay"
+                    label={item.image.alt || "Spreadsheet image"}
+                    left={left}
+                    top={top}
+                    width={width}
+                    height={height}
+                    selected={selectedDrawingKey === item.key}
+                    onSelect={() => setSelectedDrawingKey(item.key)}
+                    onChangeFrame={updateFrame}
+                  >
+                    <img
+                      src={item.dataUri}
+                      alt={item.image.alt || "Spreadsheet image"}
+                      draggable={false}
+                      loading="lazy"
+                      decoding="async"
+                      className="w-full h-full select-none object-contain pointer-events-none"
+                    />
+                  </XlsxDrawingBox>
+                );
+              }
+
+              return (
+                <XlsxDrawingBox
                   key={item.key}
                   testId="xlsx-chart-overlay"
-                  chartType={item.chart.chartType}
-                  title={item.chart.title}
-                  categories={item.chart.categories}
-                  series={item.chart.series}
-                  xAxis={item.chart.xAxis}
-                  yAxis={item.chart.yAxis}
-                  scatterStyle={item.chart.scatterStyle}
-                  style={{
-                    position: "absolute",
-                    left: `${item.left}px`,
-                    top: `${item.top}px`,
-                    width: `${item.width}px`,
-                    height: `${item.height}px`,
-                  }}
-                  className="pointer-events-auto bg-white border border-slate-200 rounded-md shadow-sm p-2 flex flex-col overflow-hidden"
-                />
-              ),
-            )}
+                  label={item.chart.title || `${item.chart.chartType} chart`}
+                  left={left}
+                  top={top}
+                  width={width}
+                  height={height}
+                  selected={selectedDrawingKey === item.key}
+                  onSelect={() => setSelectedDrawingKey(item.key)}
+                  onChangeFrame={updateFrame}
+                >
+                  <OfficeChart
+                    chartType={item.chart.chartType}
+                    title={item.chart.title}
+                    categories={item.chart.categories}
+                    series={item.chart.series}
+                    xAxis={item.chart.xAxis}
+                    yAxis={item.chart.yAxis}
+                    scatterStyle={item.chart.scatterStyle}
+                    width={Math.max(80, Math.round(width))}
+                    height={Math.max(60, Math.round(height))}
+                    className="w-full h-full bg-white border border-slate-200 rounded-md shadow-sm p-2 flex flex-col overflow-hidden pointer-events-none select-none"
+                  />
+                </XlsxDrawingBox>
+              );
+            })}
           </div>
         )}
       </div>

@@ -20,6 +20,8 @@ interface InlineEditAnchor {
   x: number;
   y: number;
   width: number;
+  height: number;
+  fontSize: number;
   originalText: string;
 }
 
@@ -97,17 +99,66 @@ function clampInlinePosition(
   x: number,
   y: number,
   width: number,
+  height: number,
   viewportWidth: number,
   viewportHeight: number,
-): { x: number; y: number; width: number } {
-  const clampedWidth = Math.max(160, Math.min(420, width));
-  const maxLeft = Math.max(8, viewportWidth - clampedWidth - 8);
-  const maxTop = Math.max(8, viewportHeight - 40);
+): { x: number; y: number; width: number; height: number } {
+  const clampedHeight = Math.max(14, Math.min(48, Math.round(height)));
+  const clampedWidth = Math.max(40, Math.min(viewportWidth > 64 ? viewportWidth - 64 : 600, Math.round(width)));
+  const maxLeft = Math.max(4, viewportWidth - clampedWidth - 48);
+  const maxTop = Math.max(4, viewportHeight - clampedHeight - 4);
   return {
-    x: viewportWidth > 0 ? Math.max(8, Math.min(maxLeft, x)) : Math.max(8, x),
-    y: viewportHeight > 0 ? Math.max(8, Math.min(maxTop, y)) : Math.max(8, y),
+    x: viewportWidth > 0 ? Math.max(4, Math.min(maxLeft, Math.round(x))) : Math.max(4, Math.round(x)),
+    y: viewportHeight > 0 ? Math.max(4, Math.min(maxTop, Math.round(y))) : Math.max(4, Math.round(y)),
     width: clampedWidth,
+    height: clampedHeight,
   };
+}
+
+function findEmbedPdfStageSurface(
+  composedPath: EventTarget[],
+  stage: ReturnType<Viewer["tryGet"]> | null,
+): HTMLElement | null {
+  const stageObj = stage as
+    | (NonNullable<ReturnType<Viewer["tryGet"]>> & {
+        getViewportSize?: () => { width: number; height: number };
+      })
+    | null;
+  const vpSize = stageObj?.getViewportSize?.();
+  let fallback: HTMLElement | null = null;
+  for (const node of composedPath) {
+    if (!(node instanceof HTMLElement)) continue;
+    const isSurfaceStyle =
+      node.style.touchAction === "none" &&
+      node.style.overflow === "hidden" &&
+      node.style.position === "relative";
+    if (isSurfaceStyle && !fallback) fallback = node;
+    if (vpSize && vpSize.width > 0 && vpSize.height > 0) {
+      const r = node.getBoundingClientRect();
+      if (
+        isSurfaceStyle &&
+        Math.abs(r.width - vpSize.width) <= 3 &&
+        Math.abs(r.height - vpSize.height) <= 3
+      ) {
+        return node;
+      }
+    }
+  }
+  if (fallback) return fallback;
+  if (vpSize && vpSize.width > 0 && vpSize.height > 0) {
+    for (const node of composedPath) {
+      if (!(node instanceof HTMLElement)) continue;
+      const r = node.getBoundingClientRect();
+      if (
+        Math.abs(r.width - vpSize.width) <= 2 &&
+        Math.abs(r.height - vpSize.height) <= 2 &&
+        node.style.position === "relative"
+      ) {
+        return node;
+      }
+    }
+  }
+  return null;
 }
 
 function isInteractiveChromeEvent(e: React.PointerEvent<HTMLDivElement>): boolean {
@@ -151,6 +202,7 @@ export function PdfNativeEditor({
   const detachSelectionRef = React.useRef<(() => void) | null>(null);
   const pointerDownRef = React.useRef<{ x: number; y: number } | null>(null);
   const lastPointerRef = React.useRef<{ x: number; y: number } | null>(null);
+  const stageSurfaceRef = React.useRef<HTMLElement | null>(null);
   const originalBytesRef = React.useRef<Uint8Array | null>(null);
   const rollbackStackRef = React.useRef<Uint8Array[]>([]);
   const savingRef = React.useRef(false);
@@ -197,10 +249,16 @@ export function PdfNativeEditor({
       const vpRect = viewportRef.current?.getBoundingClientRect();
       const vpW = vpRect?.width ?? 0;
       const vpH = vpRect?.height ?? 0;
+      const surfaceRect = stageSurfaceRef.current?.isConnected
+        ? stageSurfaceRef.current.getBoundingClientRect()
+        : undefined;
+      const offsetX = surfaceRect && vpRect ? surfaceRect.left - vpRect.left : 0;
+      const offsetY = surfaceRect && vpRect ? surfaceRect.top - vpRect.top : 0;
 
       let rawX = lastPointerRef.current?.x ?? 24;
       let rawY = lastPointerRef.current?.y ?? 64;
-      let rawWidth = Math.max(180, Math.min(420, text.length * 7.5 + 76));
+      let rawWidth = Math.max(48, Math.min(420, text.length * 7.2 + 8));
+      let rawHeight = 18;
 
       const anchor = sel.getAnchor?.();
       const stage = viewer.tryGet("stage");
@@ -210,17 +268,25 @@ export function PdfNativeEditor({
           anchor.bounds,
         );
         if (projected) {
-          rawWidth = Math.max(180, Math.min(420, projected.width + 76));
-          if (!lastPointerRef.current) {
-            rawX = projected.x;
-            rawY = projected.y;
-          }
+          // Convert stage-local coordinates to viewportRef coordinates so toolbars/sidebars never shift placement.
+          rawX = projected.x + offsetX;
+          rawY = projected.y + offsetY;
+          rawWidth = Math.max(40, projected.width + 6);
+          rawHeight = Math.max(14, projected.height + 2);
         }
       }
 
-      const pos = clampInlinePosition(rawX - 18, rawY - 14, rawWidth, vpW, vpH);
+      const pos = clampInlinePosition(rawX, rawY, rawWidth, rawHeight, vpW, vpH);
+      const fontSize = Math.max(9, Math.min(28, Math.round(pos.height * 0.78)));
       setReplacementText(text);
-      setInlineEdit({ x: pos.x, y: pos.y, width: pos.width, originalText: text });
+      setInlineEdit({
+        x: pos.x,
+        y: pos.y,
+        width: pos.width,
+        height: pos.height,
+        fontSize,
+        originalText: text,
+      });
     },
     [clearInlineEdit],
   );
@@ -343,6 +409,7 @@ export function PdfNativeEditor({
       detachSelectionRef.current?.();
       detachSelectionRef.current = null;
       viewerRef.current = null;
+      stageSurfaceRef.current = null;
     };
     // Only reload on path/workspace change or explicit reload.
   }, [docPath, workspaceId, reloadNonce]);
@@ -557,7 +624,18 @@ export function PdfNativeEditor({
       const stage = viewer.tryGet("stage");
       const selection = viewer.tryGet("selection");
       if (!stage || !selection || typeof stage.getPageAt !== "function") return;
-      const hit = stage.getPageAt({ x: upX, y: upY });
+
+      // Resolve EmbedPDF's inner stage surface (may live inside Shadow DOM) so toolbar/sidebar offsets match exactly.
+      const composedPath =
+        typeof e.nativeEvent.composedPath === "function" ? e.nativeEvent.composedPath() : [];
+      const cachedSurface = stageSurfaceRef.current?.isConnected ? stageSurfaceRef.current : null;
+      const surface = findEmbedPdfStageSurface(composedPath, stage) ?? cachedSurface;
+      stageSurfaceRef.current = surface;
+      const surfaceRect = surface?.getBoundingClientRect() ?? rect;
+      const stageX = e.clientX - surfaceRect.left;
+      const stageY = e.clientY - surfaceRect.top;
+
+      const hit = stage.getPageAt({ x: stageX, y: stageY });
       if (!hit) return;
 
       const selected =
@@ -708,9 +786,9 @@ export function PdfNativeEditor({
             style={{
               left: `${inlineEdit.x}px`,
               top: `${inlineEdit.y}px`,
-              width: `${inlineEdit.width}px`,
+              height: `${inlineEdit.height}px`,
             }}
-            className="absolute z-30 flex items-center gap-1 rounded-md border border-brand/70 bg-white px-1.5 py-0.5 shadow-lg ring-2 ring-brand/25"
+            className="absolute z-30 flex items-center"
           >
             <input
               ref={inlineInputRef}
@@ -728,27 +806,35 @@ export function PdfNativeEditor({
               }}
               placeholder="Empty to erase"
               aria-label="Edit selected PDF text"
-              className="h-6 flex-1 min-w-0 bg-transparent text-xs text-neutral-900 placeholder:text-neutral-400 focus:outline-none"
+              style={{
+                width: `${inlineEdit.width}px`,
+                height: `${inlineEdit.height}px`,
+                fontSize: `${inlineEdit.fontSize}px`,
+                lineHeight: `${inlineEdit.height}px`,
+              }}
+              className="bg-white text-neutral-900 px-0.5 m-0 border-0 border-b border-brand rounded-none outline-none shadow-none placeholder:text-neutral-400"
             />
-            <button
-              type="button"
-              disabled={replacing}
-              aria-label="Apply inline PDF edit"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleApplyInlineEdit()}
-              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-brand text-brand-foreground hover:opacity-90 disabled:opacity-50"
-            >
-              {replacing ? <Loader2 className="size-3 animate-spin" /> : <Check className="size-3" />}
-            </button>
-            <button
-              type="button"
-              aria-label="Cancel inline PDF edit"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={clearInlineEdit}
-              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900"
-            >
-              <X className="size-3" />
-            </button>
+            <div className="ms-1 flex items-center gap-0.5 rounded bg-popover/95 border border-border/70 px-0.5 py-0.5 shadow-sm">
+              <button
+                type="button"
+                disabled={replacing}
+                aria-label="Apply inline PDF edit"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleApplyInlineEdit()}
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm bg-brand text-brand-foreground hover:opacity-90 disabled:opacity-50"
+              >
+                {replacing ? <Loader2 className="size-2.5 animate-spin" /> : <Check className="size-2.5" />}
+              </button>
+              <button
+                type="button"
+                aria-label="Cancel inline PDF edit"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={clearInlineEdit}
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <X className="size-2.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>

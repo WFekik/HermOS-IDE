@@ -402,6 +402,15 @@ body[data-resizing="true"] [class*="backdrop-blur"],
   -webkit-backdrop-filter: none !important;
 }
 
+body[data-resizing="true"] .hermos-docx-shell,
+body[data-resizing="true"] .hermos-pptx-shell,
+body[data-resizing="true"] .hermos-pdf-shell,
+body[data-resizing="true"] [data-testid="real-xlsx-viewer"] {
+  contain: strict;
+  content-visibility: auto;
+  pointer-events: none !important;
+}
+
 [data-slot="resizable-panel"] {
   contain: layout;
 }
@@ -532,11 +541,35 @@ html[data-macos-desktop="true"] [data-composer-bar] {
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.hermos-docx-shell img[data-hermos-chart="true"] {
-  cursor: pointer;
-  user-select: none;
-  -webkit-user-select: none;
+.hermos-docx-shell img[data-hermos-chart="true"],
+.hermos-docx-shell .layout-run-image,
+.hermos-docx-shell .layout-block-image,
+.hermos-docx-shell .layout-block-image img,
+.hermos-docx-shell .layout-page-floating-image,
+.hermos-docx-shell .layout-page-floating-image img,
+.hermos-docx-shell .layout-cell-floating-image,
+.hermos-docx-shell .layout-cell-floating-image img {
+  cursor: grab !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
   transition: outline-color 120ms ease, box-shadow 120ms ease;
+}
+
+.hermos-docx-shell img[data-hermos-chart="true"]:active,
+.hermos-docx-shell .layout-run-image:active,
+.hermos-docx-shell .layout-block-image img:active,
+.hermos-docx-shell .layout-page-floating-image img:active,
+.hermos-docx-shell .layout-cell-floating-image img:active {
+  cursor: grabbing !important;
+}
+
+.hermos-docx-shell img[data-hermos-chart="true"]:hover,
+.hermos-docx-shell .layout-run-image:hover,
+.hermos-docx-shell .layout-block-image img:hover,
+.hermos-docx-shell .layout-page-floating-image img:hover,
+.hermos-docx-shell .layout-cell-floating-image img:hover {
+  outline: 1.5px solid color-mix(in srgb, var(--brand) 55%, transparent);
+  outline-offset: 1px;
 }
 
 .hermos-docx-shell img[data-hermos-chart-selected="true"] {

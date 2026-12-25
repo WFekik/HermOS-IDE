@@ -39,6 +39,7 @@ const selectionMock = vi.hoisted(() => ({
 const stageMock = vi.hoisted(() => ({
   getPageAt: vi.fn(() => ({ ref: 0, point: { x: 110, y: 125 }, scale: 1, rotation: 0, zoom: 1 })),
   pageRectToViewport: vi.fn(() => ({ x: 140, y: 160, width: 150, height: 18 })),
+  getViewportSize: vi.fn(() => ({ width: 600, height: 500 })),
 }));
 
 const commandsMock = vi.hoisted(() => ({
@@ -156,6 +157,57 @@ describe("PdfNativeEditor", () => {
     await waitFor(() => {
       expect((screen.getByRole("button", { name: /Undo/i }) as HTMLButtonElement).disabled).toBe(true);
     });
+  });
+
+  it("maps clicks and inline editor placement using the inner EmbedPDF stage surface offset", async () => {
+    render(<PdfNativeEditor docPath="offset.pdf" updatedAt={1000} onSaved={vi.fn()} />);
+    const viewer = await screen.findByTestId("mock-embedpdf-viewer");
+    const viewport = viewer.parentElement as HTMLElement;
+    vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 80,
+      right: 900,
+      bottom: 640,
+      width: 800,
+      height: 560,
+      x: 100,
+      y: 80,
+      toJSON: () => ({}),
+    });
+
+    const surface = document.createElement("div");
+    surface.style.position = "relative";
+    surface.style.overflow = "hidden";
+    surface.style.touchAction = "none";
+    vi.spyOn(surface, "getBoundingClientRect").mockReturnValue({
+      left: 300,
+      top: 140,
+      right: 900,
+      bottom: 640,
+      width: 600,
+      height: 500,
+      x: 300,
+      y: 140,
+      toJSON: () => ({}),
+    });
+    viewer.appendChild(surface);
+
+    fireEvent.pointerDown(surface, { clientX: 350, clientY: 200, button: 0 });
+    fireEvent.pointerUp(surface, { clientX: 350, clientY: 200, button: 0 });
+
+    await waitFor(() => {
+      // Stage-relative point: (350 - 300, 200 - 140) = (50, 60), NOT (250, 120).
+      expect(stageMock.getPageAt).toHaveBeenCalledWith({ x: 50, y: 60 });
+    });
+
+    const editor = await screen.findByTestId("pdf-inline-editor");
+    // Projected (140, 160) + stage offset (300 - 100, 140 - 80) = (340, 220).
+    expect(editor.style.left).toBe("340px");
+    expect(editor.style.top).toBe("220px");
+    // No chunky floating ring box around the inline input.
+    const input = screen.getByLabelText("Edit selected PDF text");
+    expect(input.className).not.toContain("ring-2");
+    expect(input.className).not.toContain("shadow-lg");
   });
 
   it("supports drag selection commit and Revert rollback", async () => {
