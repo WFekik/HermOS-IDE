@@ -90,24 +90,24 @@ function escapeRegExp(s: string): string {
 
 async function findBinaryOnPath(names: string[]): Promise<string | null> {
   const lookupCmd = process.platform === "win32" ? "where" : "which";
-  for (const name of names) {
-    try {
-      const { stdout } = await execFileAsync(lookupCmd, [name], {
-        timeout: 2000,
-        windowsHide: true,
-      });
-      const firstLine = stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find(Boolean);
-      if (firstLine && (await isExecutableFile(firstLine))) {
-        return firstLine;
+  const checks = await Promise.all(
+    names.map(async (name) => {
+      try {
+        const { stdout } = await execFileAsync(lookupCmd, [name], {
+          timeout: 2000,
+          windowsHide: true,
+        });
+        const firstLine = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean);
+        return firstLine && (await isExecutableFile(firstLine)) ? firstLine : null;
+      } catch {
+        return null;
       }
-    } catch {
-      // Binary not on PATH; continue probing.
-    }
-  }
-  return null;
+    }),
+  );
+  return checks.find((p): p is string => p !== null) ?? null;
 }
 
 async function probeAutoLibreOfficeBinary(): Promise<string | null> {
@@ -315,13 +315,14 @@ export async function convertOfficeWithLibreOffice(
       .filter((name) => expectedRe.test(name) || name.toLowerCase().endsWith(extSuffix))
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 
-    const outputFiles: string[] = [];
-    for (const name of matched) {
-      const src = path.join(stagingDir, name);
-      const dst = path.join(outputDir, name);
-      await fs.copyFile(src, dst);
-      outputFiles.push(dst);
-    }
+    const outputFiles = await Promise.all(
+      matched.map(async (name) => {
+        const src = path.join(stagingDir, name);
+        const dst = path.join(outputDir, name);
+        await fs.copyFile(src, dst);
+        return dst;
+      }),
+    );
 
     return {
       available: true,
@@ -362,34 +363,36 @@ async function collectRenderedPngMetadata(
   pngPaths: string[],
   startPage: number,
 ): Promise<RenderedOfficePage[]> {
-  const pages: RenderedOfficePage[] = [];
-  for (let i = 0; i < pngPaths.length; i++) {
-    const imgPath = pngPaths[i];
-    const stat = await fs.stat(imgPath).catch(() => null);
-    if (!stat || !stat.isFile() || stat.size === 0) continue;
-    const head = Buffer.alloc(Math.min(4096, stat.size));
-    try {
-      const fh = await fs.open(imgPath, "r");
+  const results = await Promise.all(
+    pngPaths.map(async (imgPath, i): Promise<RenderedOfficePage | null> => {
+      const stat = await fs.stat(imgPath).catch(() => null);
+      if (!stat || !stat.isFile() || stat.size === 0) return null;
+      const head = Buffer.alloc(Math.min(4096, stat.size));
       try {
-        await fh.read(head, 0, head.length, 0);
-      } finally {
-        await fh.close();
+        const fh = await fs.open(imgPath, "r");
+        try {
+          await fh.read(head, 0, head.length, 0);
+        } finally {
+          await fh.close();
+        }
+      } catch {
+        /* ignore header read failure */
       }
-    } catch {
-      /* ignore header read failure */
-    }
-    const dims = inferRasterDimensionsPx(head, ".png");
-    const pageMatch = /-(\d+)\.png$/i.exec(path.basename(imgPath));
-    const pageNumber = pageMatch ? Number(pageMatch[1]) : startPage + i;
-    pages.push({
-      pageNumber,
-      imagePath: imgPath,
-      widthPx: dims.width,
-      heightPx: dims.height,
-      sizeBytes: stat.size,
-    });
-  }
-  return pages.sort((a, b) => a.pageNumber - b.pageNumber);
+      const dims = inferRasterDimensionsPx(head, ".png");
+      const pageMatch = /-(\d+)\.png$/i.exec(path.basename(imgPath));
+      const pageNumber = pageMatch ? Number(pageMatch[1]) : startPage + i;
+      return {
+        pageNumber,
+        imagePath: imgPath,
+        widthPx: dims.width,
+        heightPx: dims.height,
+        sizeBytes: stat.size,
+      };
+    }),
+  );
+  return results
+    .filter((p): p is RenderedOfficePage => p !== null)
+    .sort((a, b) => a.pageNumber - b.pageNumber);
 }
 
 /**

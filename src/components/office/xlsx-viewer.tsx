@@ -16,9 +16,13 @@ import { cn } from "@/lib/utils";
 import type {
   RealXlsxView,
   XlsxCellView,
+  XlsxChartView,
+  XlsxImageView,
   XlsxMergeRange,
   XlsxSheetView,
 } from "@/lib/office/ooxml-viewer";
+import { OfficeChart } from "@/components/office/office-chart";
+import { isSafeImageDataUri } from "@/components/office/image-uri";
 
 const HEADER_HEIGHT_PX = 26;
 const ROW_NUM_COL_WIDTH_PX = 46;
@@ -63,6 +67,39 @@ function formatFormulaInput(cell: XlsxCellView | undefined): string {
 function cellDomId(sheetIndex: number, row: number, col: number): string {
   return `xlsx-cell-${sheetIndex}-${row}-${col}`;
 }
+
+function parseCellRef(ref?: string): { row: number; col: number } | null {
+  if (!ref) return null;
+  const m = /^\$?([A-Za-z]{1,3})\$?(\d{1,7})$/.exec(ref.trim());
+  if (!m) return null;
+  let col = 0;
+  for (const ch of m[1].toUpperCase()) {
+    col = col * 26 + (ch.charCodeAt(0) - 64);
+  }
+  const row = Number(m[2]);
+  return row >= 1 && col >= 1 ? { row, col } : null;
+}
+
+type XlsxOverlayItem =
+  | {
+      kind: "chart";
+      key: string;
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+      chart: XlsxChartView;
+    }
+  | {
+      kind: "image";
+      key: string;
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+      image: XlsxImageView;
+      dataUri: string;
+    };
 
 function isLightColorHex(hex?: string): boolean {
   if (!hex) return true;
@@ -475,6 +512,129 @@ export function RealXlsxViewer({
       totalNonFrozenHeightPx: accY,
     };
   }, [activeSheet, displayCols, frozenRowsList, nonFrozenRows, zoom]);
+
+  const { overlayItems, overlayBounds } = React.useMemo<{
+    overlayItems: XlsxOverlayItem[];
+    overlayBounds: { width: number; height: number };
+  }>(() => {
+    if (!activeSheet) return { overlayItems: [], overlayBounds: { width: 0, height: 0 } };
+    const charts = activeSheet.charts ?? [];
+    const images = activeSheet.images ?? [];
+    if (charts.length === 0 && images.length === 0) {
+      return { overlayItems: [], overlayBounds: { width: 0, height: 0 } };
+    }
+
+    const defaultRowHeight = Math.max(20, Math.round(DEFAULT_ROW_HEIGHT_PX * zoom));
+    const defaultColWidth = Math.max(44, Math.round(DEFAULT_COL_WIDTH_PX * zoom));
+
+    const items: XlsxOverlayItem[] = [];
+    let maxOverlayRow = 1;
+    const rawImages = images.map((image) => {
+      const dataUri = isSafeImageDataUri(image.dataUri) ? image.dataUri!.trim() : undefined;
+      const from = dataUri ? parseCellRef(image.fromCell) : null;
+      const to = from ? parseCellRef(image.toCell) : null;
+      if (from && from.row > maxOverlayRow) maxOverlayRow = from.row;
+      if (to && to.row > maxOverlayRow) maxOverlayRow = to.row;
+      return { image, dataUri, from, to };
+    });
+    const rawCharts = charts.map((chart) => {
+      const from = parseCellRef(chart.fromCell);
+      const to = from ? parseCellRef(chart.toCell) : null;
+      if (from && from.row > maxOverlayRow) maxOverlayRow = from.row;
+      if (to && to.row > maxOverlayRow) maxOverlayRow = to.row;
+      return { chart, from, to };
+    });
+
+    const prefixRows = Math.min(Math.max(activeSheet.rowCount, MIN_DISPLAY_ROWS), maxOverlayRow, 50_000);
+    const colPrefix = new Float64Array(displayCols + 2);
+    colPrefix[1] = ROW_NUM_COL_WIDTH_PX;
+    for (let c = 1; c <= displayCols; c++) {
+      colPrefix[c + 1] = colPrefix[c] + (colWidthScaled[c] ?? defaultColWidth);
+    }
+    const rowPrefix = new Float64Array(prefixRows + 2);
+    rowPrefix[1] = HEADER_HEIGHT_PX;
+    for (let r = 1; r <= prefixRows; r++) {
+      const h = hiddenRowsSet.has(r) ? 0 : (rowHeightScaled[r] ?? defaultRowHeight);
+      rowPrefix[r + 1] = rowPrefix[r] + h;
+    }
+    const colLeft = (col: number): number =>
+      col <= displayCols
+        ? colPrefix[col]
+        : colPrefix[displayCols + 1] + (col - displayCols - 1) * defaultColWidth;
+    const rowTop = (row: number): number =>
+      row <= prefixRows
+        ? rowPrefix[row]
+        : rowPrefix[prefixRows + 1] + (row - prefixRows - 1) * defaultRowHeight;
+
+    let maxRight = 0;
+    let maxBottom = 0;
+
+    rawImages.forEach(({ image, dataUri, from, to }, i) => {
+      if (!dataUri || !from) return;
+      const hasAbsOffset = image.offsetXPx !== undefined || image.offsetYPx !== undefined;
+      const left = hasAbsOffset
+        ? ROW_NUM_COL_WIDTH_PX + Math.round((image.offsetXPx ?? 0) * zoom)
+        : colLeft(from.col) + Math.round((image.fromOffsetXPx ?? 0) * zoom);
+      const top = hasAbsOffset
+        ? HEADER_HEIGHT_PX + Math.round((image.offsetYPx ?? 0) * zoom)
+        : rowTop(from.row) + Math.round((image.fromOffsetYPx ?? 0) * zoom);
+      let width = !hasAbsOffset && to ? colLeft(to.col) + Math.round((image.toOffsetXPx ?? 0) * zoom) - left : 0;
+      let height = !hasAbsOffset && to ? rowTop(to.row) + Math.round((image.toOffsetYPx ?? 0) * zoom) - top : 0;
+      if (!(width > 0)) width = Math.round((image.widthPx ?? 160) * zoom);
+      if (!(height > 0)) height = Math.round((image.heightPx ?? 120) * zoom);
+      const w = Math.max(24, width);
+      const h = Math.max(16, height);
+      maxRight = Math.max(maxRight, left + w + 16);
+      maxBottom = Math.max(maxBottom, top + h + 16);
+      items.push({
+        kind: "image",
+        key: `image-${i}`,
+        left,
+        top,
+        width: w,
+        height: h,
+        image,
+        dataUri,
+      });
+    });
+
+    rawCharts.forEach(({ chart, from, to }, i) => {
+      if (!from) return;
+      const hasAbsOffset = chart.offsetXPx !== undefined || chart.offsetYPx !== undefined;
+      const left = hasAbsOffset
+        ? ROW_NUM_COL_WIDTH_PX + Math.round((chart.offsetXPx ?? 0) * zoom)
+        : colLeft(from.col) + Math.round((chart.fromOffsetXPx ?? 0) * zoom);
+      const top = hasAbsOffset
+        ? HEADER_HEIGHT_PX + Math.round((chart.offsetYPx ?? 0) * zoom)
+        : rowTop(from.row) + Math.round((chart.fromOffsetYPx ?? 0) * zoom);
+      let width = !hasAbsOffset && to ? colLeft(to.col) + Math.round((chart.toOffsetXPx ?? 0) * zoom) - left : 0;
+      let height = !hasAbsOffset && to ? rowTop(to.row) + Math.round((chart.toOffsetYPx ?? 0) * zoom) - top : 0;
+      if (!(width > 0)) width = Math.round((chart.widthPx ?? 480) * zoom);
+      if (!(height > 0)) height = Math.round((chart.heightPx ?? 300) * zoom);
+      const w = Math.max(32, width);
+      const h = Math.max(24, height);
+      maxRight = Math.max(maxRight, left + w + 16);
+      maxBottom = Math.max(maxBottom, top + h + 16);
+      items.push({
+        kind: "chart",
+        key: `chart-${i}`,
+        left,
+        top,
+        width: w,
+        height: h,
+        chart,
+      });
+    });
+
+    return { overlayItems: items, overlayBounds: { width: maxRight, height: maxBottom } };
+  }, [
+    activeSheet,
+    displayCols,
+    colWidthScaled,
+    rowHeightScaled,
+    hiddenRowsSet,
+    zoom,
+  ]);
 
   // Measure viewport height on mount/resize
   React.useEffect(() => {
@@ -973,6 +1133,57 @@ export function RealXlsxViewer({
             )}
           </tbody>
         </table>
+        {overlayItems.length > 0 && (
+          <div
+            data-testid="xlsx-drawing-layer"
+            style={{
+              width: overlayBounds.width > 0 ? `${overlayBounds.width}px` : undefined,
+              height: overlayBounds.height > 0 ? `${overlayBounds.height}px` : undefined,
+            }}
+            className="pointer-events-none absolute top-0 left-0 z-[5]"
+          >
+            {overlayItems.map((item) =>
+              item.kind === "image" ? (
+                <img
+                  key={item.key}
+                  data-testid="xlsx-image-overlay"
+                  src={item.dataUri}
+                  alt={item.image.alt || "Spreadsheet image"}
+                  loading="lazy"
+                  decoding="async"
+                  style={{
+                    position: "absolute",
+                    left: `${item.left}px`,
+                    top: `${item.top}px`,
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                  }}
+                  className="select-none object-contain"
+                />
+              ) : (
+                <OfficeChart
+                  key={item.key}
+                  testId="xlsx-chart-overlay"
+                  chartType={item.chart.chartType}
+                  title={item.chart.title}
+                  categories={item.chart.categories}
+                  series={item.chart.series}
+                  xAxis={item.chart.xAxis}
+                  yAxis={item.chart.yAxis}
+                  scatterStyle={item.chart.scatterStyle}
+                  style={{
+                    position: "absolute",
+                    left: `${item.left}px`,
+                    top: `${item.top}px`,
+                    width: `${item.width}px`,
+                    height: `${item.height}px`,
+                  }}
+                  className="pointer-events-auto bg-white border border-slate-200 rounded-md shadow-sm p-2 flex flex-col overflow-hidden"
+                />
+              ),
+            )}
+          </div>
+        )}
       </div>
 
       {/* Bottom Interactive Sheet Tabs & Stats Bar */}

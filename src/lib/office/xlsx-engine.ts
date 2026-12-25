@@ -1,7 +1,9 @@
 import path from "path";
 import fs from "fs/promises";
 import { existsSync } from "fs";
+import crypto from "crypto";
 import AdmZip from "adm-zip";
+import type { OfficeChartModel, OfficeChartSeries } from "./chart-model";
 import {
   DEFAULT_THEME_COLORS,
   EMU_PER_PIXEL,
@@ -81,26 +83,34 @@ export interface XlsxMergeRange {
   endCol: number;
 }
 
-export interface XlsxChartSeriesView {
-  name: string;
-  values: number[];
-  color?: string;
+export interface XlsxChartSeriesView extends OfficeChartSeries {
   formula?: string;
   catFormula?: string;
 }
 
-export interface XlsxChartView {
-  chartType: "bar" | "col" | "line" | "pie" | "doughnut" | "area" | "scatter" | "other";
-  title?: string;
+export interface XlsxChartView extends Omit<OfficeChartModel, "series"> {
   fromCell?: string;
   toCell?: string;
-  categories: string[];
+  fromOffsetXPx?: number;
+  fromOffsetYPx?: number;
+  toOffsetXPx?: number;
+  toOffsetYPx?: number;
+  offsetXPx?: number;
+  offsetYPx?: number;
+  widthPx?: number;
+  heightPx?: number;
   series: XlsxChartSeriesView[];
 }
 
 export interface XlsxImageView {
   fromCell?: string;
   toCell?: string;
+  fromOffsetXPx?: number;
+  fromOffsetYPx?: number;
+  toOffsetXPx?: number;
+  toOffsetYPx?: number;
+  offsetXPx?: number;
+  offsetYPx?: number;
   alt?: string;
   widthPx?: number;
   heightPx?: number;
@@ -2869,28 +2879,76 @@ export function parseXlsxBuffer(
           if (!Number.isFinite(c) || !Number.isFinite(r)) return undefined;
           return formatCellRef(r + 1, c + 1);
         };
+        const anchorToOffsets = (
+          anchorNode: XmlNode | undefined,
+        ): { x?: number; y?: number } => {
+          if (!anchorNode) return {};
+          const rawX = Number(firstChild(anchorNode, "colOff")?.text ?? "");
+          const rawY = Number(firstChild(anchorNode, "rowOff")?.text ?? "");
+          return {
+            ...(Number.isFinite(rawX) && rawX > 0
+              ? { x: Math.round(rawX / EMU_PER_PIXEL) }
+              : {}),
+            ...(Number.isFinite(rawY) && rawY > 0
+              ? { y: Math.round(rawY / EMU_PER_PIXEL) }
+              : {}),
+          };
+        };
         for (const anchor of [
           ...childElements(drawingDoc, "twoCellAnchor"),
           ...childElements(drawingDoc, "oneCellAnchor"),
+          ...childElements(drawingDoc, "absoluteAnchor"),
         ]) {
-          const fromCell = anchorToRef(firstChild(anchor, "from"));
-          const toCell = anchorToRef(firstChild(anchor, "to"));
-          const chartRefNode = collectDescendants(anchor, "chart")[0];
-          const chartRelId = chartRefNode?.attrs["r:id"] || chartRefNode?.attrs.id;
-          if (chartRelId) {
+          const fromNode = firstChild(anchor, "from");
+          const toNode = firstChild(anchor, "to");
+          const fromCell =
+            anchorToRef(fromNode) ??
+            (anchor.local === "absoluteAnchor" ? "A1" : undefined);
+          const toCell = anchorToRef(toNode);
+          const fromOff = anchorToOffsets(fromNode);
+          const toOff = anchorToOffsets(toNode);
+          const anchorPos = anchor.local === "absoluteAnchor" ? firstChild(anchor, "pos") : undefined;
+          const posX = numAttr(anchorPos, "x");
+          const posY = numAttr(anchorPos, "y");
+          const MAX_ANCHOR_PX = 100_000;
+          const clampPx = (v: number, min = 0) => Math.max(min, Math.min(MAX_ANCHOR_PX, Math.round(v)));
+          const offsetXPx = posX !== undefined ? clampPx(posX / EMU_PER_PIXEL) : undefined;
+          const offsetYPx = posY !== undefined ? clampPx(posY / EMU_PER_PIXEL) : undefined;
+          const anchorExt = firstChild(anchor, "ext");
+          const anchorCx = numAttr(anchorExt, "cx");
+          const anchorCy = numAttr(anchorExt, "cy");
+          const anchorWidthPx = anchorCx
+            ? clampPx(anchorCx / EMU_PER_PIXEL, 16)
+            : undefined;
+          const anchorHeightPx = anchorCy
+            ? clampPx(anchorCy / EMU_PER_PIXEL, 16)
+            : undefined;
+          for (const chartRefNode of collectDescendants(anchor, "chart")) {
+            const chartRelId = chartRefNode.attrs["r:id"] || chartRefNode.attrs.id;
+            if (!chartRelId) continue;
             const cRel = drawingRels.get(chartRelId);
-            const chartPath = cRel && !cRel.external ? resolveZipTarget(drawingPath, cRel.target) : null;
-            const parsedChart = chartPath ? parseDrawingChartXml(zip, chartPath, themeColors) : null;
+            const chartPath =
+              cRel && !cRel.external ? resolveZipTarget(drawingPath, cRel.target) : null;
+            const parsedChart = chartPath
+              ? parseDrawingChartXml(zip, chartPath, themeColors)
+              : null;
             if (parsedChart) {
               charts.push({
                 ...parsedChart,
                 ...(fromCell ? { fromCell } : {}),
                 ...(toCell ? { toCell } : {}),
+                ...(fromOff.x !== undefined ? { fromOffsetXPx: fromOff.x } : {}),
+                ...(fromOff.y !== undefined ? { fromOffsetYPx: fromOff.y } : {}),
+                ...(toOff.x !== undefined ? { toOffsetXPx: toOff.x } : {}),
+                ...(toOff.y !== undefined ? { toOffsetYPx: toOff.y } : {}),
+                ...(offsetXPx !== undefined ? { offsetXPx } : {}),
+                ...(offsetYPx !== undefined ? { offsetYPx } : {}),
+                ...(anchorWidthPx ? { widthPx: anchorWidthPx } : {}),
+                ...(anchorHeightPx ? { heightPx: anchorHeightPx } : {}),
               });
             }
           }
-          const picNode = firstChild(anchor, "pic");
-          if (picNode) {
+          for (const picNode of collectDescendants(anchor, "pic")) {
             const blip = collectDescendants(picNode, "blip")[0];
             const imgRelId = blip?.attrs["r:embed"] || blip?.attrs.embed;
             const iRel = imgRelId ? drawingRels.get(imgRelId) : undefined;
@@ -2901,15 +2959,23 @@ export function parseXlsxBuffer(
                 : undefined;
             const cNvPr = collectDescendants(picNode, "cNvPr")[0];
             const alt = cNvPr?.attrs.descr || cNvPr?.attrs.name || undefined;
-            const extNode = firstChild(anchor, "ext") ?? collectDescendants(picNode, "ext")[0];
-            const cx = numAttr(extNode, "cx");
-            const cy = numAttr(extNode, "cy");
+            const spPrNode = firstChild(picNode, "spPr");
+            const xfrmNode = spPrNode ? firstChild(spPrNode, "xfrm") : undefined;
+            const picExt = xfrmNode ? firstChild(xfrmNode, "ext") : collectDescendants(picNode, "ext").find((n) => numAttr(n, "cx") !== undefined || numAttr(n, "cy") !== undefined);
+            const cx = numAttr(picExt, "cx") ?? numAttr(anchorExt, "cx");
+            const cy = numAttr(picExt, "cy") ?? numAttr(anchorExt, "cy");
             images.push({
               ...(fromCell ? { fromCell } : {}),
               ...(toCell ? { toCell } : {}),
+              ...(fromOff.x !== undefined ? { fromOffsetXPx: fromOff.x } : {}),
+              ...(fromOff.y !== undefined ? { fromOffsetYPx: fromOff.y } : {}),
+              ...(toOff.x !== undefined ? { toOffsetXPx: toOff.x } : {}),
+              ...(toOff.y !== undefined ? { toOffsetYPx: toOff.y } : {}),
+              ...(offsetXPx !== undefined ? { offsetXPx } : {}),
+              ...(offsetYPx !== undefined ? { offsetYPx } : {}),
               ...(alt ? { alt } : {}),
-              ...(cx ? { widthPx: Math.max(16, Math.round(cx / EMU_PER_PIXEL)) } : {}),
-              ...(cy ? { heightPx: Math.max(16, Math.round(cy / EMU_PER_PIXEL)) } : {}),
+              ...(cx ? { widthPx: clampPx(cx / EMU_PER_PIXEL, 16) } : {}),
+              ...(cy ? { heightPx: clampPx(cy / EMU_PER_PIXEL, 16) } : {}),
               ...(dataUri ? { dataUri } : {}),
             });
           }
@@ -5200,7 +5266,14 @@ export async function editXlsxWorkbook(
   if (isDelimited) {
     const delim = ext === ".tsv" ? "\t" : ",";
     const textOut = serializeCsvText(sheets[0], delim);
-    await fs.writeFile(absPath, textOut, "utf8");
+    const tmpPath = path.join(path.dirname(absPath), `.${path.basename(absPath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmpPath, textOut, "utf8");
+      await fs.rename(tmpPath, absPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
     notifyOfficeFileMutated(absPath);
   } else {
     const zip = existingZip ?? new AdmZip();
@@ -5569,7 +5642,14 @@ export async function editXlsxWorkbook(
       `</workbook>`;
     zip.addFile("xl/workbook.xml", Buffer.from(wbXml, "utf8"));
 
-    await fs.writeFile(absPath, zip.toBuffer());
+    const tmpPath = path.join(path.dirname(absPath), `.${path.basename(absPath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmpPath, zip.toBuffer());
+      await fs.rename(tmpPath, absPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
     notifyOfficeFileMutated(absPath);
   }
 

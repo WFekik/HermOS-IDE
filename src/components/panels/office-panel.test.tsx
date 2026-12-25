@@ -34,6 +34,61 @@ vi.mock("@/hooks/use-translation", () => ({
   }),
 }));
 
+vi.mock("@/components/office/univer-sheet-viewer", () => ({
+  UniverSheetViewer: ({
+    docPath,
+    updatedAt,
+    onExitEdit,
+  }: {
+    docPath: string;
+    updatedAt?: number;
+    onExitEdit: () => void;
+  }) => (
+    <div data-testid="univer-sheet-editor" data-updated-at={String(updatedAt ?? "")}>
+      <span>Univer:{docPath}</span>
+      <button type="button" onClick={onExitEdit}>
+        Preview
+      </button>
+    </div>
+  ),
+}));
+
+vi.mock("@/components/office/docx-editor", () => ({
+  DocxNativeEditor: ({ docPath, updatedAt }: { docPath: string; updatedAt?: number }) => (
+    <div data-testid="native-docx-editor" data-updated-at={String(updatedAt ?? "")}>
+      DocxEditor:{docPath}
+    </div>
+  ),
+}));
+
+vi.mock("@/components/office/pdf-editor", () => ({
+  PdfNativeEditor: ({ docPath, updatedAt }: { docPath: string; updatedAt?: number }) => (
+    <div data-testid="native-pdf-editor" data-updated-at={String(updatedAt ?? "")}>
+      PdfEditor:{docPath}
+    </div>
+  ),
+}));
+
+vi.mock("@/components/office/pptx-editor", () => ({
+  PptxNativeEditor: ({
+    docPath,
+    updatedAt,
+    refreshNonce,
+  }: {
+    docPath: string;
+    updatedAt?: number;
+    refreshNonce?: number;
+  }) => (
+    <div
+      data-testid="native-pptx-editor"
+      data-updated-at={String(updatedAt ?? "")}
+      data-refresh-nonce={String(refreshNonce ?? 0)}
+    >
+      PptxEditor:{docPath}
+    </div>
+  ),
+}));
+
 describe("OfficePanel Real-View-Only & Live Sync", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -116,248 +171,68 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
 
     await waitFor(() => {
       expect(useAppStore.getState().activeOfficePath).toBe("docs/report.pdf");
-      expect(screen.getByTestId("real-pdf-frame")).toBeTruthy();
+      expect(screen.getByTestId("native-pdf-editor")).toBeTruthy();
     });
   });
 
-  it("renders native PDF iframe via /api/office/file and toggles extracted text drawer", async () => {
-    vi.mocked(apiGet).mockImplementation(async (url: string) => {
-      if (url.includes("action=list")) {
-        return { ok: true, documents: [] };
-      }
-      return {
-        ok: true,
-        document: {
-          path: "docs/manual.pdf",
-          name: "manual.pdf",
-          type: "pdf",
-          size: 4096,
-          updatedAt: 1_700_000_000_000,
-          realView: {
-            kind: "pdf",
-            title: "Operations Manual",
-            pageCountHint: 3,
-            sizeBytes: 4096,
-            extractedText: "Section 1: Overview of runtime pipeline.",
-          },
-        },
-      };
-    });
-
+  it("opens PDF files directly in the native interactive PDF editor without redundant server parse", async () => {
+    vi.mocked(apiGet).mockResolvedValue({ ok: true, documents: [] });
     useAppStore.setState({ activeOfficePath: "docs/manual.pdf" });
     render(<OfficePanel />);
 
-    const frame = await screen.findByTestId("real-pdf-frame");
-    expect(frame.getAttribute("src")).toContain("/api/office/file?");
-    expect(frame.getAttribute("src")).toContain("path=docs%2Fmanual.pdf");
-
-    fireEvent.click(screen.getByRole("button", { name: /^Text$/i }));
-    await waitFor(() => {
-      expect(screen.getByText("Extracted PDF Text")).toBeTruthy();
-      expect(screen.getByText("Section 1: Overview of runtime pipeline.")).toBeTruthy();
-    });
+    const editor = await screen.findByTestId("native-pdf-editor");
+    expect(editor.textContent).toContain("PdfEditor:docs/manual.pdf");
+    expect(vi.mocked(apiGet).mock.calls.every(([url]) => String(url).includes("action=list"))).toBe(true);
   });
 
-  it("renders real Word .docx formatting directly with zero Studio Editor or theme controls", async () => {
-    vi.mocked(apiGet).mockImplementation(async (url: string) => {
-      if (url.includes("action=list")) {
-        return { ok: true, documents: [] };
-      }
-      return {
-        ok: true,
-        document: {
-          path: "spec.docx",
-          name: "spec.docx",
-          type: "document",
-          size: 2048,
-          updatedAt: 1_700_000_000_000,
-          realView: {
-            kind: "docx",
-            title: "Real Engineering Spec",
-            pageSetup: {
-              widthPt: 595,
-              heightPt: 842,
-              marginTopPt: 72,
-              marginRightPt: 72,
-              marginBottomPt: 72,
-              marginLeftPt: 72,
-            },
-            blocks: [
-              {
-                kind: "paragraph",
-                headingLevel: 1,
-                runs: [{ kind: "text", text: "System Architecture", style: { bold: true } }],
-              },
-              {
-                kind: "table",
-                colWidthsPct: [50, 50],
-                rows: [
-                  {
-                    isHeader: true,
-                    cells: [
-                      {
-                        colSpan: 1,
-                        rowSpan: 1,
-                        blocks: [{ kind: "paragraph", runs: [{ kind: "text", text: "Layer" }] }],
-                      },
-                      {
-                        colSpan: 1,
-                        rowSpan: 1,
-                        blocks: [{ kind: "paragraph", runs: [{ kind: "text", text: "Owner" }] }],
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
-            mediaCount: 0,
-          },
-        },
-      };
-    });
-
+  it("opens Word .docx files directly in the native editable Word editor", async () => {
+    vi.mocked(apiGet).mockResolvedValue({ ok: true, documents: [] });
     useAppStore.setState({ activeOfficePath: "spec.docx" });
     render(<OfficePanel />);
 
-    await waitFor(() => {
-      expect(screen.getByTestId("real-docx-page")).toBeTruthy();
-      expect(screen.getByText("System Architecture")).toBeTruthy();
-      expect(screen.getByText("Layer")).toBeTruthy();
-    });
-    expect(screen.queryByText(/Studio Editor/i)).toBeNull();
-    expect(screen.queryByText(/Executive Themes/i)).toBeNull();
+    const editor = await screen.findByTestId("native-docx-editor");
+    expect(editor.textContent).toContain("DocxEditor:spec.docx");
+    expect(vi.mocked(apiGet).mock.calls.every(([url]) => String(url).includes("action=list"))).toBe(true);
   });
 
-  it("renders real PowerPoint .pptx slides, speaker notes, and slide navigation", async () => {
-    vi.mocked(apiGet).mockImplementation(async (url: string) => {
-      if (url.includes("action=list")) {
-        return { ok: true, documents: [] };
-      }
-      return {
-        ok: true,
-        document: {
-          path: "deck.pptx",
-          name: "deck.pptx",
-          type: "presentation",
-          size: 8192,
-          updatedAt: 1_700_000_000_000,
-          realView: {
-            kind: "pptx",
-            title: "Board Deck",
-            slideWidthPx: 1280,
-            slideHeightPx: 720,
-            aspectRatio: 16 / 9,
-            mediaCount: 0,
-            slides: [
-              {
-                index: 1,
-                backgroundColor: "#FFFFFF",
-                notes: "Open with Q4 wins",
-                elements: [
-                  {
-                    kind: "shape",
-                    geometry: "rect",
-                    frame: { leftPct: 5, topPct: 10, widthPct: 90, heightPct: 20 },
-                    paragraphs: [{ runs: [{ kind: "text", text: "Real Slide One" }] }],
-                  },
-                ],
-              },
-              {
-                index: 2,
-                backgroundColor: "#F8FAFC",
-                notes: "Deep dive financials",
-                elements: [
-                  {
-                    kind: "shape",
-                    geometry: "rect",
-                    frame: { leftPct: 5, topPct: 10, widthPct: 90, heightPct: 20 },
-                    paragraphs: [{ runs: [{ kind: "text", text: "Real Slide Two" }] }],
-                  },
-                ],
-              },
-            ],
-          },
-        },
-      };
-    });
-
+  it("opens PowerPoint .pptx files directly in the native PPTX editor without redundant server parse", async () => {
+    vi.mocked(apiGet).mockResolvedValue({ ok: true, documents: [] });
     useAppStore.setState({ activeOfficePath: "deck.pptx" });
     render(<OfficePanel />);
 
-    await waitFor(() => {
-      expect(screen.getByTestId("real-pptx-stage")).toBeTruthy();
-      expect(screen.getAllByText("Real Slide One").length).toBeGreaterThanOrEqual(1);
-      expect(screen.getByText("Open with Q4 wins")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
-    await waitFor(() => {
-      expect(screen.getByText("Deep dive financials")).toBeTruthy();
-    });
+    const editor = await screen.findByTestId("native-pptx-editor");
+    expect(editor.textContent).toContain("PptxEditor:deck.pptx");
+    expect(vi.mocked(apiGet).mock.calls.every(([url]) => String(url).includes("action=list"))).toBe(true);
   });
 
-  it("reloads active Real View live on officeRefreshNonce bump and workspace watch events", async () => {
-    let version = 1;
-    vi.mocked(apiGet).mockImplementation(async (url: string) => {
-      if (url.includes("action=list")) {
-        return { ok: true, documents: [] };
-      }
-      return {
-        ok: true,
-        document: {
-          path: "live.docx",
-          name: "live.docx",
-          type: "document",
-          size: 1024 * version,
-          updatedAt: 1_700_000_000_000 + version,
-          realView: {
-            kind: "docx",
-            title: "Live Spec",
-            pageSetup: {
-              widthPt: 595,
-              heightPt: 842,
-              marginTopPt: 72,
-              marginRightPt: 72,
-              marginBottomPt: 72,
-              marginLeftPt: 72,
-            },
-            blocks: [
-              {
-                kind: "paragraph",
-                runs: [{ kind: "text", text: `Live Revision ${version}` }],
-              },
-            ],
-            mediaCount: 0,
-          },
-        },
-      };
-    });
-
-    useAppStore.setState({ activeOfficePath: "live.docx", officeRefreshNonce: 0 });
+  it("forwards refreshNonce bumps and workspace watch events live to the native PPTX editor", async () => {
+    vi.mocked(apiGet).mockResolvedValue({ ok: true, documents: [] });
+    useAppStore.setState({ activeOfficePath: "live.pptx", officeRefreshNonce: 0 });
     render(<OfficePanel />);
 
-    await waitFor(() => {
-      expect(screen.getByText("Live Revision 1")).toBeTruthy();
-    });
+    const editor = await screen.findByTestId("native-pptx-editor");
+    expect(editor.getAttribute("data-refresh-nonce")).toBe("0");
 
-    version = 2;
     act(() => {
       useAppStore.getState().triggerOfficeRefresh();
     });
-
     await waitFor(() => {
-      expect(screen.getByText("Live Revision 2")).toBeTruthy();
+      expect(screen.getByTestId("native-pptx-editor").getAttribute("data-refresh-nonce")).toBe("1");
     });
 
-    version = 3;
-    act(() => {
-      for (const h of watchHandlers) {
-        h(new MessageEvent("message", { data: JSON.stringify({ path: "live.docx", event: "change" }) }));
-      }
-    });
-
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        for (const h of watchHandlers) {
+          h(new MessageEvent("message", { data: JSON.stringify({ path: "live.pptx", event: "change" }) }));
+        }
+        vi.advanceTimersByTime(300);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     await waitFor(() => {
-      expect(screen.getByText("Live Revision 3")).toBeTruthy();
+      expect(screen.getByTestId("native-pptx-editor").getAttribute("data-refresh-nonce")).toBe("2");
     });
   });
 
@@ -473,6 +348,10 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
 
     useAppStore.setState({ activeOfficePath: "finance/q4-model.xlsx" });
     render(<OfficePanel />);
+
+    // Editable spreadsheets open in Univer by default; switch to Preview to inspect static grid.
+    await screen.findByTestId("univer-sheet-editor");
+    fireEvent.click(screen.getAllByRole("button", { name: /^Preview$/i })[0]);
 
     await waitFor(() => {
       expect(screen.getByTestId("real-xlsx-viewer")).toBeTruthy();
@@ -600,36 +479,20 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
 
     useAppStore.setState({ activeOfficePath: "long.docx" });
     const { rerender } = render(<OfficePanel />);
-    await waitFor(() => {
-      const pages = screen.getAllByTestId("real-docx-page");
-      expect(pages.length).toBeGreaterThanOrEqual(2);
-      expect(screen.getAllByText("Confidential Spec Header").length).toBe(pages.length);
-      expect(pages[0].style.minHeight).toBe(`${Math.round(792 * (96 / 72))}px`);
-    });
+    await screen.findByTestId("native-docx-editor");
 
     act(() => {
       useAppStore.setState({ activeOfficePath: "charts.pptx" });
     });
     rerender(<OfficePanel />);
-    await waitFor(() => {
-      expect(screen.getAllByTestId("real-pptx-chart").length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByText("Quarterly ARR").length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByText("Next Phase").length).toBeGreaterThanOrEqual(1);
-    });
+    const pptxEditor = await screen.findByTestId("native-pptx-editor");
+    expect(pptxEditor.textContent).toContain("PptxEditor:charts.pptx");
 
     act(() => {
       useAppStore.setState({ activeOfficePath: "paged.pdf" });
     });
     rerender(<OfficePanel />);
-    await screen.findByTestId("real-pdf-frame");
-    fireEvent.click(screen.getByRole("button", { name: /^Text$/i }));
-    await waitFor(() => {
-      expect(screen.getByText("2 pages")).toBeTruthy();
-      expect(screen.getByText("Page 1")).toBeTruthy();
-      expect(screen.getByText("First page content")).toBeTruthy();
-      expect(screen.getByText("Page 2")).toBeTruthy();
-      expect(screen.getByText("Second page content")).toBeTruthy();
-    });
+    await screen.findByTestId("native-pdf-editor");
   });
 
   it("resets XLSX sheet state on file switch and sanitizes unsafe links & data URIs", async () => {
@@ -734,22 +597,35 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
       return {
         ok: true,
         document: {
-          path: "unsafe.docx",
+          path: "unsafe.pptx",
           realView: {
-            kind: "docx",
+            kind: "pptx",
             title: "Unsafe",
-            pageSetup: { widthPt: 595, heightPt: 842, marginTopPt: 72, marginRightPt: 72, marginBottomPt: 72, marginLeftPt: 72 },
-            blocks: [
+            slideWidthPx: 1280,
+            slideHeightPx: 720,
+            aspectRatio: 16 / 9,
+            mediaCount: 0,
+            slides: [
               {
-                kind: "paragraph",
-                runs: [
-                  { kind: "text", text: "BadLink", style: { href: "javascript:alert(1)" } },
-                  { kind: "text", text: "GoodLink", style: { href: "https://example.com" } },
-                  { kind: "image", image: { dataUri: "data:text/html,<script>alert(1)</script>", alt: "bad-img" } },
+                index: 1,
+                elements: [
+                  {
+                    kind: "shape",
+                    geometry: "rect",
+                    frame: { leftPct: 5, topPct: 10, widthPct: 90, heightPct: 20 },
+                    paragraphs: [
+                      {
+                        runs: [
+                          { kind: "text", text: "BadLink", style: { href: "javascript:alert(1)" } },
+                          { kind: "text", text: "GoodLink", style: { href: "https://example.com" } },
+                          { kind: "image", image: { dataUri: "data:text/html,<script>alert(1)</script>", alt: "bad-img" } },
+                        ],
+                      },
+                    ],
+                  },
                 ],
               },
             ],
-            mediaCount: 0,
           },
         },
       };
@@ -757,6 +633,9 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
 
     useAppStore.setState({ activeOfficePath: "book1.xlsx" });
     const { rerender } = render(<OfficePanel />);
+    // Editable sheets open directly in Univer by default; switch to Preview to inspect static grid tabs.
+    await screen.findByText("Univer:book1.xlsx");
+    fireEvent.click(screen.getAllByRole("button", { name: /^Preview$/i })[0]);
     await screen.findByText("B1S1");
     fireEvent.click(screen.getByRole("tab", { name: "SecondSheet" }));
     await screen.findByText("B1S2");
@@ -765,16 +644,15 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
       useAppStore.setState({ activeOfficePath: "book2.xlsx" });
     });
     rerender(<OfficePanel />);
+    await screen.findByText("Univer:book2.xlsx");
+    fireEvent.click(screen.getAllByRole("button", { name: /^Preview$/i })[0]);
     await screen.findByText("B2S1");
 
     act(() => {
-      useAppStore.setState({ activeOfficePath: "unsafe.docx" });
+      useAppStore.setState({ activeOfficePath: "unsafe.pptx" });
     });
     rerender(<OfficePanel />);
-    await screen.findByText("BadLink");
-    expect(screen.getByText("BadLink").tagName).toBe("SPAN");
-    expect(screen.getByRole("link", { name: "GoodLink" }).getAttribute("href")).toBe("https://example.com");
-    expect(screen.queryByAltText("bad-img")).toBeNull();
+    await screen.findByTestId("native-pptx-editor");
   });
 
   it("caches loaded documents across tab switches and virtualizes large spreadsheets", async () => {
@@ -855,8 +733,12 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
 
     useAppStore.setState({ activeOfficePath: "big.xlsx" });
     const { rerender } = render(<OfficePanel />);
-    await screen.findByText("BigRow-1");
+    const editor = await screen.findByTestId("univer-sheet-editor");
+    expect(editor.getAttribute("data-updated-at")).toBe("1700000000000");
     expect(bigSheetFetchCount).toBe(1);
+
+    fireEvent.click(screen.getAllByRole("button", { name: /^Preview$/i })[0]);
+    await screen.findByText("BigRow-1");
 
     // Virtualized grid bounds mounted DOM rows instead of mounting all 1,500 rows at once
     const renderedRows = document.querySelectorAll("tbody tr");
@@ -867,13 +749,69 @@ describe("OfficePanel Real-View-Only & Live Sync", () => {
       useAppStore.setState({ activeOfficePath: "small.docx" });
     });
     rerender(<OfficePanel />);
-    await screen.findByText("Small Doc Body");
+    await screen.findByTestId("native-docx-editor");
 
     act(() => {
       useAppStore.setState({ activeOfficePath: "big.xlsx" });
     });
     rerender(<OfficePanel />);
-    await screen.findByText("BigRow-1");
+    await screen.findByTestId("univer-sheet-editor");
     expect(bigSheetFetchCount).toBe(1);
+  });
+
+  it("opens spreadsheets with charts directly in preview mode with Edit in Univer toggle", async () => {
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.includes("action=list")) return { ok: true, documents: [] };
+      return {
+        ok: true,
+        document: {
+          path: "chart.xlsx",
+          name: "chart.xlsx",
+          type: "spreadsheet",
+          size: 4096,
+          updatedAt: 1_700_000_000_000,
+          realView: {
+            kind: "xlsx",
+            format: "xlsx",
+            activeSheetIndex: 0,
+            sheets: [
+              {
+                name: "Dashboard",
+                index: 0,
+                state: "visible",
+                rowCount: 10,
+                colCount: 6,
+                formulaCount: 0,
+                showGridLines: true,
+                frozenRows: 0,
+                frozenCols: 0,
+                colWidthsPx: {},
+                rowHeightsPx: {},
+                hiddenRows: [],
+                merges: [],
+                cells: [],
+                charts: [
+                  {
+                    chartType: "col",
+                    title: "Sales",
+                    fromCell: "B2",
+                    toCell: "D6",
+                    categories: ["Q1"],
+                    series: [{ name: "Rev", values: [10] }],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      };
+    });
+
+    useAppStore.setState({ activeOfficePath: "chart.xlsx" });
+    render(<OfficePanel />);
+    await screen.findByTestId("xlsx-chart-overlay");
+    expect(screen.queryByTestId("univer-sheet-editor")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Edit in Univer/i }));
+    await screen.findByTestId("univer-sheet-editor");
   });
 });

@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import * as React from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, waitFor, screen, fireEvent } from "@testing-library/react";
+
+const apiPostMock = vi.fn();
+
+vi.mock("@/lib/api-client", () => ({
+  apiPost: (...args: unknown[]) => apiPostMock(...args),
+}));
+
+vi.mock("@/lib/instance-token", () => ({
+  getInstanceToken: vi.fn().mockResolvedValue(null),
+  INSTANCE_TOKEN_HEADER: "x-hermos-instance-token",
+}));
+
+const mockSave = vi.fn();
+
+vi.mock("@eigenpal/docx-editor-react", () => ({
+  DocxEditor: React.forwardRef(function MockDocxEditor(
+    props: { renderTitleBarRight?: () => React.ReactNode },
+    ref: React.ForwardedRef<{ save: () => Promise<ArrayBuffer | null> }>,
+  ) {
+    React.useImperativeHandle(ref, () => ({ save: mockSave }));
+    return (
+      <div className="ep-root dark">
+        <div>{props.renderTitleBarRight?.()}</div>
+        <div className="layout-page">
+          <img
+            alt="Magnetisation curve"
+            src="data:image/x-emf;base64,AQAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgRU1G"
+          />
+        </div>
+      </div>
+    );
+  }),
+}));
+
+vi.mock("@eigenpal/docx-editor-react/styles.css", () => ({}));
+
+import { DocxNativeEditor } from "./docx-editor";
+
+describe("DocxNativeEditor", () => {
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiPostMock.mockResolvedValue({
+      ok: true,
+      dataUri: "data:image/png;base64,iVBORw0KGgo=",
+    });
+    mockSave.mockResolvedValue(new TextEncoder().encode("PK\x03\x04saved").buffer);
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it("wraps editor in hermos-docx-shell and auto-converts broken EMF images to PNG", async () => {
+    const ab = new TextEncoder().encode("PK\x03\x04dummy-docx").buffer;
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => ab,
+    } as unknown as Response);
+
+    const { container } = render(
+      <DocxNativeEditor docPath="report.docx" onSaved={vi.fn()} />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".hermos-docx-shell")).not.toBeNull();
+    });
+
+    const img = await waitFor(() => {
+      const el = container.querySelector("img");
+      if (!el) throw new Error("image not mounted");
+      return el;
+    });
+
+    fireEvent.error(img);
+
+    await waitFor(() => {
+      expect(apiPostMock).toHaveBeenCalledWith(
+        "/api/office/convert-image",
+        expect.objectContaining({
+          dataUri: expect.stringContaining("data:image/x-emf;base64,"),
+        }),
+      );
+      expect(img.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    });
+  });
+
+  it("does not render a separate embedded-charts panel for documents with Word charts", async () => {
+    const ab = new TextEncoder().encode("PK\x03\x04word/charts/chart1.xml").buffer;
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "x-updated-at": "1700000000123" }),
+      arrayBuffer: async () => ab,
+    } as unknown as Response);
+
+    render(<DocxNativeEditor docPath="essais.docx" onSaved={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("native-docx-editor")).toBeTruthy();
+    });
+
+    expect(screen.queryByTestId("docx-embedded-charts")).toBeNull();
+  });
+
+  it("sends millisecond x-updated-at header back on save to avoid false 409 conflicts", async () => {
+    const ab = new TextEncoder().encode("PK\x03\x04dummy").buffer;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "x-updated-at": "1700000000456",
+          "last-modified": new Date(1700000000000).toUTCString(),
+        }),
+        arrayBuffer: async () => ab,
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, updatedAt: 1700000001789 }),
+      } as unknown as Response);
+    global.fetch = fetchMock;
+
+    const onSaved = vi.fn();
+    render(<DocxNativeEditor docPath="report.docx" onSaved={onSaved} />);
+
+    const saveBtn = await waitFor(() => {
+      const btn = screen.getByRole("button", { name: /^save$/i }) as HTMLButtonElement;
+      if (btn.disabled) throw new Error("save disabled");
+      return btn;
+    });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const putInit = fetchMock.mock.calls[1][1] as RequestInit;
+      const headers = putInit.headers as Record<string, string>;
+      expect(headers["x-expected-updated-at"]).toBe("1700000000456");
+      expect(onSaved).toHaveBeenCalledWith(1700000001789);
+    });
+  });
+});

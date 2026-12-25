@@ -2,11 +2,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 import path from "node:path";
 
-const { statMock, parseRealViewMock, extractPlainTextMock, safePathMock } = vi.hoisted(() => ({
+const { statMock, parseRealViewMock, extractPlainTextMock, safePathMock, editXlsxMock, editPptxMock } = vi.hoisted(() => ({
   statMock: vi.fn(),
   parseRealViewMock: vi.fn(),
   extractPlainTextMock: vi.fn(),
   safePathMock: vi.fn(),
+  editXlsxMock: vi.fn(),
+  editPptxMock: vi.fn(),
 }));
 
 vi.mock("@/lib/session", () => ({
@@ -32,6 +34,8 @@ vi.mock("@/lib/office/ooxml-viewer", async () => {
     ...actual,
     parseOfficeRealView: parseRealViewMock,
     extractPlainTextFromRealView: extractPlainTextMock,
+    editXlsxWorkbook: editXlsxMock,
+    editPptxDeck: editPptxMock,
   };
 });
 
@@ -67,7 +71,7 @@ vi.mock("fs/promises", () => {
   };
 });
 
-import { GET } from "./route";
+import { GET, POST } from "./route";
 
 describe("GET /api/office/document", () => {
   beforeEach(() => {
@@ -232,5 +236,109 @@ describe("GET /api/office/document", () => {
     expect(typeof renderBody.ok).toBe("boolean");
     expect(typeof renderBody.method).toBe("string");
     expect(Array.isArray(renderBody.renderedPages)).toBe(true);
+  });
+});
+
+describe("POST /api/office/document", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    safePathMock.mockImplementation((_uid: string, _ws: string, rel: string) =>
+      path.join("C:/ws", rel),
+    );
+    editXlsxMock.mockResolvedValue({ ok: true });
+  });
+
+  it("rejects non-spreadsheet extensions and stale expectedUpdatedAt with 409", async () => {
+    statMock.mockResolvedValue({ isFile: () => true, size: 1024, mtimeMs: 5000 });
+    const docxRes = await POST(
+      new NextRequest("http://127.0.0.1:3000/api/office/document", {
+        method: "POST",
+        body: JSON.stringify({
+          path: "notes.docx",
+          operations: [{ type: "set_cells", sheet: "Sheet1", cells: { A1: "hi" } }],
+        }),
+      }),
+    );
+    expect(docxRes.status).toBe(400);
+    expect(editXlsxMock).not.toHaveBeenCalled();
+
+    const conflictRes = await POST(
+      new NextRequest("http://127.0.0.1:3000/api/office/document", {
+        method: "POST",
+        body: JSON.stringify({
+          path: "data.xlsx",
+          expectedUpdatedAt: 4000,
+          operations: [{ type: "set_cells", sheet: "Sheet1", cells: { A1: 42 } }],
+        }),
+      }),
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(editXlsxMock).not.toHaveBeenCalled();
+
+    const invalidRefRes = await POST(
+      new NextRequest("http://127.0.0.1:3000/api/office/document", {
+        method: "POST",
+        body: JSON.stringify({
+          path: "data.xlsx",
+          operations: [{ type: "set_cells", sheet: "Sheet1", cells: { A0: 42 } }],
+        }),
+      }),
+    );
+    expect(invalidRefRes.status).toBe(400);
+    expect(editXlsxMock).not.toHaveBeenCalled();
+  });
+
+  it("applies validated set_cells operations and returns updated mtime", async () => {
+    statMock
+      .mockResolvedValueOnce({ isFile: () => true, size: 1024, mtimeMs: 5000 })
+      .mockResolvedValueOnce({ isFile: () => true, size: 1050, mtimeMs: 6000 });
+    const res = await POST(
+      new NextRequest("http://127.0.0.1:3000/api/office/document", {
+        method: "POST",
+        body: JSON.stringify({
+          path: "data.xlsx",
+          expectedUpdatedAt: 5000,
+          operations: [{ type: "set_cells", sheet: "Sheet1", cells: { A1: "Total", B1: 42 } }],
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ ok: true, updatedAt: 6000, modifiedCells: 2 });
+    expect(editXlsxMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies validated PPTX operations via editPptxDeck and returns refreshed realView", async () => {
+    editPptxMock.mockResolvedValueOnce({ slides: 2 });
+    parseRealViewMock.mockResolvedValueOnce({
+      kind: "pptx",
+      slideWidthPx: 960,
+      slideHeightPx: 540,
+      slides: [],
+    });
+    statMock
+      .mockResolvedValueOnce({ isFile: () => true, size: 2048, mtimeMs: 7000 })
+      .mockResolvedValueOnce({ isFile: () => true, size: 2100, mtimeMs: 8000 });
+
+    const res = await POST(
+      new NextRequest("http://127.0.0.1:3000/api/office/document", {
+        method: "POST",
+        body: JSON.stringify({
+          path: "deck.pptx",
+          expectedUpdatedAt: 7000,
+          operations: [
+            { type: "append_slide", title: "Summary", layout: "content" },
+            { type: "update_element", slideIndex: 1, elementIndex: 0, paragraphs: ["Updated"] },
+          ],
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.updatedAt).toBe(8000);
+    expect(body.modifiedOps).toBe(2);
+    expect(body.realView.kind).toBe("pptx");
+    expect(editPptxMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -33,7 +33,7 @@ vi.mock("@/lib/workspace", async () => {
   };
 });
 
-import { GET } from "./route";
+import { GET, PUT } from "./route";
 
 describe("/api/office/file", () => {
   let outsideFile = "";
@@ -159,5 +159,105 @@ describe("/api/office/file", () => {
       }),
     );
     expect(badRangeRes.status).toBe(416);
+  });
+
+  it("PUT saves valid .docx and .pdf atomically with magic-byte and optimistic concurrency checks", async () => {
+    const docxPath = path.join(wsRoot, "spec.docx");
+    const pdfPath = path.join(wsRoot, "report.pdf");
+    const initialDocxStat = await fs.stat(docxPath);
+    const initialPdfStat = await fs.stat(pdfPath);
+
+    // Rejects unsupported extensions
+    const badExtRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=.env", {
+        method: "PUT",
+        body: Buffer.from("PK\x03\x04fake"),
+      }),
+    );
+    expect(badExtRes.status).toBe(400);
+
+    // Rejects bad magic bytes
+    const badMagicRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=report.pdf", {
+        method: "PUT",
+        body: Buffer.from("not-a-pdf"),
+      }),
+    );
+    expect(badMagicRes.status).toBe(400);
+
+    // Rejects malformed optimistic concurrency header with 400
+    const badHeaderRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=spec.docx", {
+        method: "PUT",
+        headers: { "x-expected-updated-at": "123abc" },
+        body: Buffer.from("PK\x03\x04updated"),
+      }),
+    );
+    expect(badHeaderRes.status).toBe(400);
+
+    // Rejects stale optimistic concurrency timestamp with 409
+    const conflictRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=spec.docx", {
+        method: "PUT",
+        headers: { "x-expected-updated-at": String(Math.round(initialDocxStat.mtimeMs) - 5000) },
+        body: Buffer.from("PK\x03\x04updated"),
+      }),
+    );
+    expect(conflictRes.status).toBe(409);
+
+    // Saves valid DOCX
+    const docxBytes = Buffer.from("PK\x03\x04updated-docx");
+    const okDocxRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=spec.docx", {
+        method: "PUT",
+        headers: { "x-expected-updated-at": String(Math.round(initialDocxStat.mtimeMs)) },
+        body: docxBytes,
+      }),
+    );
+    expect(okDocxRes.status).toBe(200);
+    expect(await fs.readFile(docxPath)).toEqual(docxBytes);
+
+    // GET emits millisecond X-Updated-At header matching PUT optimistic concurrency
+    const getDocxRes = await GET(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=spec.docx"),
+    );
+    expect(getDocxRes.status).toBe(200);
+    const body = await okDocxRes.json();
+    expect(getDocxRes.headers.get("x-updated-at")).toBe(String(body.updatedAt));
+
+    // Saves valid PDF
+    const pdfBytes = Buffer.from("%PDF-1.7\n%%EOF\n");
+    const okPdfRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=report.pdf", {
+        method: "PUT",
+        headers: { "x-expected-updated-at": String(Math.round(initialPdfStat.mtimeMs)) },
+        body: pdfBytes,
+      }),
+    );
+    expect(okPdfRes.status).toBe(200);
+    expect(await fs.readFile(pdfPath)).toEqual(pdfBytes);
+
+    // Saves valid PPTX (ZIP signature) and rejects invalid magic bytes
+    const pptxPath = path.join(wsRoot, "deck.pptx");
+    await fs.writeFile(pptxPath, Buffer.from("PK\x03\x04pptx"));
+    const initialPptxStat = await fs.stat(pptxPath);
+    const badPptxRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=deck.pptx", {
+        method: "PUT",
+        body: Buffer.from("not-a-pptx"),
+      }),
+    );
+    expect(badPptxRes.status).toBe(400);
+
+    const pptxBytes = Buffer.from("PK\x03\x04updated-pptx");
+    const okPptxRes = await PUT(
+      new NextRequest("http://127.0.0.1:3000/api/office/file?path=deck.pptx", {
+        method: "PUT",
+        headers: { "x-expected-updated-at": String(Math.round(initialPptxStat.mtimeMs)) },
+        body: pptxBytes,
+      }),
+    );
+    expect(okPptxRes.status).toBe(200);
+    expect(await fs.readFile(pptxPath)).toEqual(pptxBytes);
   });
 });

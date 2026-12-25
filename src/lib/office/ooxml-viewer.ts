@@ -47,6 +47,7 @@ import {
   upsertRelationship,
   upsertXmlChild,
 } from "./xml-utils";
+import type { OfficeChartModel, OfficeChartSeries } from "./chart-model";
 import {
   EditOfficeFileOptions,
   RealXlsxView,
@@ -159,11 +160,17 @@ export interface RealInlineImage {
   heightPx?: number;
 }
 
+export interface RealInlineChart extends OfficeChartModel {
+  widthPx?: number;
+  heightPx?: number;
+}
+
 export type RealInlineSegment =
   | { kind: "text"; text: string; style?: RealRunStyle }
   | { kind: "break" }
   | { kind: "tab" }
-  | { kind: "image"; image: RealInlineImage };
+  | { kind: "image"; image: RealInlineImage }
+  | { kind: "chart"; chart: RealInlineChart };
 
 export interface DocxPageSetup {
   widthPt: number;
@@ -325,26 +332,11 @@ export interface PptxTableElement {
   rows: PptxTableCell[][];
 }
 
-export interface PptxChartSeries {
-  name: string;
-  values: number[];
-  color?: string;
-}
+export type PptxChartSeries = OfficeChartSeries;
 
-export interface PptxChartElement {
+export interface PptxChartElement extends Omit<OfficeChartModel, "series"> {
   kind: "chart";
   frame: PptxFrame;
-  chartType:
-    | "bar"
-    | "col"
-    | "line"
-    | "pie"
-    | "doughnut"
-    | "area"
-    | "scatter"
-    | "other";
-  title?: string;
-  categories: string[];
   series: PptxChartSeries[];
 }
 
@@ -711,6 +703,7 @@ function parseDocxRunNode(
   href?: string,
   extractedTextboxNodes?: XmlNode[],
   stylesMap?: Map<string, DocxStyleDef>,
+  themeColors: Record<string, string> = {},
 ): RealInlineSegment[] {
   const segments: RealInlineSegment[] = [];
   const rPr = firstChild(rNode, "rPr");
@@ -745,6 +738,33 @@ function parseDocxRunNode(
         const txbxs = collectDescendants(child, "txbxContent");
         if (txbxs.length > 0) {
           extractedTextboxNodes.push(...txbxs);
+        }
+      }
+
+      const chartRef = collectDescendants(child, "chart")[0];
+      if (chartRef) {
+        const chartRelId = chartRef.attrs["r:id"] || chartRef.attrs.id;
+        const chartRel = chartRelId ? rels.get(chartRelId) : undefined;
+        const chartPath =
+          chartRel && !chartRel.external
+            ? resolveZipTarget("word/document.xml", chartRel.target)
+            : null;
+        const parsedChart = chartPath
+          ? parseDrawingChartXml(zip, chartPath, themeColors)
+          : null;
+        if (parsedChart) {
+          const extent = collectDescendants(child, "extent")[0];
+          const cx = numAttr(extent, "cx");
+          const cy = numAttr(extent, "cy");
+          segments.push({
+            kind: "chart",
+            chart: {
+              ...parsedChart,
+              ...(cx ? { widthPx: Math.max(120, Math.round(cx / EMU_PER_PIXEL)) } : {}),
+              ...(cy ? { heightPx: Math.max(80, Math.round(cy / EMU_PER_PIXEL)) } : {}),
+            },
+          });
+          continue;
         }
       }
 
@@ -803,6 +823,7 @@ function parseDocxParagraph(
   rels: Map<string, RelEntry>,
   mediaState: MediaLoaderState,
   extractedTextboxNodes?: XmlNode[],
+  themeColors: Record<string, string> = {},
 ): DocxParagraphBlock {
   const { styles, defaultParaStyleId, docDefaultPPr, docDefaultRPr } = parsedStyles;
   const pPr = firstChild(pNode, "pPr");
@@ -885,7 +906,7 @@ function parseDocxParagraph(
     for (const child of expandAlternateContent(nodes)) {
       if (child.local === "r") {
         mergedP.runs.push(
-          ...parseDocxRunNode(zip, child, inheritedR, rels, mediaState, href, extractedTextboxNodes, styles),
+          ...parseDocxRunNode(zip, child, inheritedR, rels, mediaState, href, extractedTextboxNodes, styles, themeColors),
         );
       } else if (child.local === "hyperlink") {
         const rId = child.attrs["r:id"] || child.attrs.id;
@@ -946,6 +967,7 @@ function parseDocxTable(
   numCounters: Map<string, number>,
   rels: Map<string, RelEntry>,
   mediaState: MediaLoaderState,
+  themeColors: Record<string, string> = {},
 ): DocxTableBlock {
   const tblPr = firstChild(tblNode, "tblPr");
   const tblBorders = firstChild(tblPr, "tblBorders");
@@ -984,10 +1006,10 @@ function parseDocxTable(
   const collectCellParagraphs = (container: XmlNode, out: DocxParagraphBlock[]) => {
     for (const c of expandAlternateContent(container.children)) {
       if (c.local === "p") {
-        out.push(parseDocxParagraph(zip, c, parsedStyles, numbering, numCounters, rels, mediaState));
+        out.push(parseDocxParagraph(zip, c, parsedStyles, numbering, numCounters, rels, mediaState, undefined, themeColors));
       } else if (c.local === "tbl") {
         for (const nestedP of collectDescendants(c, "p")) {
-          out.push(parseDocxParagraph(zip, nestedP, parsedStyles, numbering, numCounters, rels, mediaState));
+          out.push(parseDocxParagraph(zip, nestedP, parsedStyles, numbering, numCounters, rels, mediaState, undefined, themeColors));
         }
       } else if (c.local === "sdt") {
         const sdtContent = firstChild(c, "sdtContent");
@@ -1117,6 +1139,7 @@ export function parseDocxBuffer(buf: Buffer): RealDocxView {
   const numbering = parseDocxNumbering(zip);
   const rels = parseRelationships(zip, "word/_rels/document.xml.rels");
   const mediaState: MediaLoaderState = { cache: new Map(), count: 0, totalBytes: 0 };
+  const docxThemeColors = parseThemeColors(zip, "word/theme/theme1.xml").colors;
   const numCounters = new Map<string, number>();
 
   const sectPr = firstChild(body, "sectPr") ?? collectDescendants(body, "sectPr")[0];
@@ -1179,6 +1202,7 @@ export function parseDocxBuffer(buf: Buffer): RealDocxView {
           rels,
           mediaState,
           textboxNodes,
+          docxThemeColors,
         );
         if (parsed.runs.length > 0 || textboxNodes.length === 0) {
           blocks.push(parsed);
@@ -1188,7 +1212,7 @@ export function parseDocxBuffer(buf: Buffer): RealDocxView {
         }
       } else if (child.local === "tbl") {
         blocks.push(
-          parseDocxTable(zip, child, styles, numbering, numCounters, rels, mediaState),
+          parseDocxTable(zip, child, styles, numbering, numCounters, rels, mediaState, docxThemeColors),
         );
       } else if (child.local === "sdt") {
         const sdtContent = firstChild(child, "sdtContent");
@@ -1845,7 +1869,8 @@ function parsePptxTreeNodes(
       const ln = firstChild(spPr, "ln");
       const borderColor = firstChild(ln, "noFill")
         ? undefined
-        : resolveDrawingColor(firstChild(ln, "solidFill"), themeColors);
+        : resolveDrawingColor(firstChild(ln, "solidFill"), themeColors) ??
+          resolveDrawingColor(firstChild(firstChild(node, "style"), "lnRef"), themeColors);
       const lnW = numAttr(ln, "w");
       const borderWidthPx = borderColor
         ? Math.max(1, Math.round((lnW ?? 12700) / EMU_PER_PIXEL))
@@ -1978,14 +2003,7 @@ function parsePptxTreeNodes(
             elements.push({
               kind: "chart",
               frame,
-              chartType: parsedChart.chartType,
-              ...(parsedChart.title ? { title: parsedChart.title } : {}),
-              categories: parsedChart.categories,
-              series: parsedChart.series.map(({ name, values, color }) => ({
-                name,
-                values,
-                ...(color ? { color } : {}),
-              })),
+              ...parsedChart,
             });
             continue;
           }
@@ -3131,6 +3149,13 @@ export function summarizeOfficeRealView(
       if (block.kind === "paragraph") {
         const style = summarizeRunStyle(block.runs);
         const imageCount = block.runs.filter((r) => r.kind === "image").length;
+        const charts = block.runs
+          .filter((r): r is Extract<RealInlineSegment, { kind: "chart" }> => r.kind === "chart")
+          .map((r) => ({
+            chartType: r.chart.chartType,
+            ...(r.chart.title ? { title: r.chart.title } : {}),
+            seriesCount: r.chart.series.length,
+          }));
         return {
           type: "paragraph" as const,
           bodyIndex,
@@ -3142,6 +3167,7 @@ export function summarizeOfficeRealView(
           align: block.align,
           ...(style ? { style } : {}),
           ...(imageCount > 0 ? { imageCount } : {}),
+          ...(charts.length > 0 ? { chartCount: charts.length, charts } : {}),
           text: runsToPlainText(block.runs),
         };
       }

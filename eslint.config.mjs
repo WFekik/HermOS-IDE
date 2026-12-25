@@ -50,7 +50,7 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
     "@typescript-eslint/no-require-imports": "off",
   },
 }, {
-  ignores: ["node_modules/**", ".next/**", ".next-build/**", "out/**", "build/**", "src-tauri/**", "next-env.d.ts", "examples/**", "skills"]
+  ignores: ["node_modules/**", ".next/**", ".next-build/**", "out/**", "build/**", "src-tauri/**", "next-env.d.ts", "examples/**", "skills", "public/embedpdf/**"]
 }];
 
 export default eslintConfig;

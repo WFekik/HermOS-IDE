@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import path from "path";
 import os from "os";
 import fs from "fs/promises";
+import { z } from "zod";
 import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { resolveWorkspace, ensureDefaultWorkspace, safePath } from "@/lib/workspace";
@@ -10,6 +11,9 @@ import {
   extractPlainTextFromRealView,
   sliceXlsxViewWindow,
   extractXlsxSheetWindow,
+  editXlsxWorkbook,
+  editPptxDeck,
+  type PptxEditOperation,
 } from "@/lib/office/ooxml-viewer";
 import { inferOfficeDocType, type OfficeDocType } from "@/lib/office/types";
 import { renderOfficePagesToPng } from "@/lib/office/libreoffice";
@@ -311,4 +315,222 @@ export const GET = withErrorHandler(async (req: NextRequest): Promise<Response> 
     docEtag,
     req,
   );
+});
+
+const OFFICE_WRITE_EXTS = new Set([".xlsx", ".xlsm", ".csv", ".tsv"]);
+const PPTX_WRITE_EXTS = new Set([".pptx"]);
+const MAX_EDIT_BODY_BYTES = 20 * 1024 * 1024;
+const CELL_REF_RE = /^\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}$/;
+const CellValueSchema = z.union([z.string().max(10_000), z.number().finite(), z.boolean(), z.null()]);
+const SetCellsOpSchema = z.object({
+  type: z.literal("set_cells"),
+  sheet: z.string().min(1).max(100).optional(),
+  cells: z
+    .record(z.string().regex(CELL_REF_RE), CellValueSchema)
+    .refine((obj) => Object.keys(obj).length <= 5000, "Too many cells in single edit operation."),
+});
+
+const HexColorOpt = z.string().regex(/^#?[0-9a-fA-F]{6}$/).optional();
+const AlignOpt = z.enum(["left", "center", "right"]).optional();
+const PptxOpSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("append_slide"),
+    title: z.string().max(500).optional(),
+    body: z.array(z.string().max(4000)).max(50).optional(),
+    bullets: z.array(z.string().max(1000)).max(50).optional(),
+    notes: z.string().max(10_000).optional(),
+    layout: z.enum(["title", "content", "blank"]).optional(),
+    backgroundColor: HexColorOpt,
+    titleColor: HexColorOpt,
+    textColor: HexColorOpt,
+    fontFamily: z.string().max(100).optional(),
+  }),
+  z.object({
+    type: z.literal("duplicate_slide"),
+    slideIndex: z.number().int().min(1).max(500),
+    insertAt: z.number().int().min(1).max(500).optional(),
+  }),
+  z.object({
+    type: z.literal("delete_slide"),
+    slideIndex: z.number().int().min(1).max(500),
+  }),
+  z.object({
+    type: z.literal("reorder_slide"),
+    fromIndex: z.number().int().min(1).max(500),
+    toIndex: z.number().int().min(1).max(500),
+  }),
+  z.object({
+    type: z.literal("replace_text"),
+    search: z.string().min(1).max(1000),
+    replace: z.string().max(4000),
+    slideIndex: z.number().int().min(1).max(500).optional(),
+    all: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("set_notes"),
+    slideIndex: z.number().int().min(1).max(500),
+    notes: z.string().max(10_000),
+  }),
+  z.object({
+    type: z.literal("add_shape"),
+    slideIndex: z.number().int().min(1).max(500),
+    geometry: z
+      .enum(["rect", "roundRect", "ellipse", "triangle", "rightArrow", "diamond", "line"])
+      .optional(),
+    leftPct: z.number().min(0).max(100),
+    topPct: z.number().min(0).max(100),
+    widthPct: z.number().min(1).max(100),
+    heightPct: z.number().min(1).max(100),
+    text: z.string().max(10_000).optional(),
+    fillColor: HexColorOpt,
+    borderColor: HexColorOpt,
+    borderWidthPt: z.number().min(0).max(20).optional(),
+    textColor: HexColorOpt,
+    fontSizePt: z.number().min(4).max(200).optional(),
+    bold: z.boolean().optional(),
+    fontFamily: z.string().max(100).optional(),
+    align: AlignOpt,
+  }),
+  z.object({
+    type: z.literal("update_element"),
+    slideIndex: z.number().int().min(1).max(500),
+    elementIndex: z.number().int().min(0).max(500),
+    text: z.string().max(10_000).optional(),
+    paragraphs: z.array(z.string().max(4000)).max(200).optional(),
+    leftPct: z.number().min(0).max(100).optional(),
+    topPct: z.number().min(0).max(100).optional(),
+    widthPct: z.number().min(1).max(100).optional(),
+    heightPct: z.number().min(1).max(100).optional(),
+    fillColor: HexColorOpt,
+    borderColor: HexColorOpt,
+    textColor: HexColorOpt,
+    fontSizePt: z.number().min(4).max(200).optional(),
+    bold: z.boolean().optional(),
+    align: AlignOpt,
+  }),
+  z.object({
+    type: z.literal("delete_element"),
+    slideIndex: z.number().int().min(1).max(500),
+    elementIndex: z.number().int().min(0).max(500),
+  }),
+  z.object({
+    type: z.literal("add_table"),
+    slideIndex: z.number().int().min(1).max(500),
+    leftPct: z.number().min(0).max(100).optional(),
+    topPct: z.number().min(0).max(100).optional(),
+    widthPct: z.number().min(1).max(100).optional(),
+    heightPct: z.number().min(1).max(100).optional(),
+    headers: z.array(z.string().max(500)).min(1).max(20),
+    rows: z.array(z.array(z.string().max(2000)).max(20)).max(100),
+    headerFill: HexColorOpt,
+    zebraFill: HexColorOpt,
+    borderColor: HexColorOpt,
+    fontSizePt: z.number().min(4).max(72).optional(),
+  }),
+]);
+
+const SaveOfficeBodySchema = z.object({
+  path: z.string().min(1).max(1024),
+  workspaceId: z.string().min(1).max(200).optional(),
+  expectedUpdatedAt: z.number().int().positive().optional(),
+  operations: z.array(z.union([SetCellsOpSchema, PptxOpSchema])).min(1).max(50),
+});
+
+export const POST = withErrorHandler(async (req: NextRequest): Promise<Response> => {
+  let user;
+  try {
+    user = await requireUser();
+  } catch {
+    return unauthorized();
+  }
+
+  const limited = await withRateLimit(req, `office-doc-write:${user.id}`, {
+    capacity: 30,
+    refillPerSec: 30 / 60,
+  });
+  if (limited) return limited;
+
+  const contentLen = Number.parseInt(req.headers.get("content-length") || "", 10);
+  if (Number.isFinite(contentLen) && contentLen > MAX_EDIT_BODY_BYTES) {
+    return apiError("Edit request body exceeds size limit.", 413);
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return apiError("Invalid JSON request body.", 400);
+  }
+
+  const parsed = SaveOfficeBodySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return apiError(parsed.error.issues[0]?.message ?? "Invalid Office edit payload.", 400);
+  }
+
+  const { path: docPath, workspaceId, expectedUpdatedAt, operations } = parsed.data;
+  if (docPath.includes("\u0000")) {
+    return apiError("Invalid path.", 400);
+  }
+
+  const ws = (await resolveWorkspace(user.id, workspaceId)) ?? (await ensureDefaultWorkspace(user.id));
+  const abs = safePath(user.id, ws.name, docPath, ws.rootDir);
+  if (!abs) {
+    return apiError("Document not found.", 404);
+  }
+
+  const ext = path.extname(abs).toLowerCase();
+  const isXlsx = OFFICE_WRITE_EXTS.has(ext);
+  const isPptx = PPTX_WRITE_EXTS.has(ext);
+  if (!isXlsx && !isPptx) {
+    return apiError("Interactive saving is only supported for spreadsheets and presentations (.xlsx, .xlsm, .csv, .tsv, .pptx).", 400);
+  }
+
+  const stat = await fs.stat(abs).catch(() => null);
+  if (!stat || !stat.isFile()) {
+    return apiError("Document not found.", 404);
+  }
+  if (stat.size > MAX_OFFICE_FILE_BYTES) {
+    return apiError("Office file exceeds maximum edit size.", 413);
+  }
+
+  const currentUpdatedAt = Math.round(stat.mtimeMs);
+  if (expectedUpdatedAt !== undefined && currentUpdatedAt !== expectedUpdatedAt) {
+    return apiError(
+      "Document was modified on disk (for example by the agent). Reload before saving.",
+      409,
+    );
+  }
+
+  if (isPptx) {
+    const pptxOps = operations.filter((op) => op.type !== "set_cells");
+    if (pptxOps.length !== operations.length) {
+      return apiError("Presentation edits must only contain PPTX operations.", 400);
+    }
+    const editRes = await editPptxDeck(abs, pptxOps as PptxEditOperation[]);
+    const [nextStat, nextView] = await Promise.all([
+      fs.stat(abs).catch(() => stat),
+      parseOfficeRealView(abs),
+    ]);
+    return NextResponse.json({
+      ok: true,
+      updatedAt: Math.round(nextStat.mtimeMs),
+      modifiedOps: pptxOps.length,
+      summary: editRes,
+      realView: nextView,
+    });
+  }
+
+  const xlsxOps = operations.filter((op) => op.type === "set_cells");
+  if (xlsxOps.length !== operations.length) {
+    return apiError("Spreadsheet edits must only contain set_cells operations.", 400);
+  }
+  await editXlsxWorkbook(abs, xlsxOps);
+  const nextStat = await fs.stat(abs).catch(() => stat);
+  const modifiedCells = xlsxOps.reduce((sum, op) => sum + Object.keys(op.cells).length, 0);
+
+  return NextResponse.json({
+    ok: true,
+    updatedAt: Math.round(nextStat.mtimeMs),
+    modifiedCells,
+  });
 });

@@ -387,7 +387,10 @@ describe("xlsx-engine", () => {
     expect(sheet.images?.[0]).toMatchObject({
       fromCell: "E18",
       alt: "Stamp",
+      widthPx: 80,
+      heightPx: 40,
     });
+    expect(sheet.images?.[0].dataUri).toMatch(/^data:image\/png;base64,/);
 
     await expect(
       editXlsxWorkbook(outPath, [
@@ -460,5 +463,53 @@ describe("xlsx-engine", () => {
     expect(b2?.evaluatedValue).toBe(30);
     expect(c1?.formattedValue).toBe("1904-01-01");
     expect(c2?.evaluatedValue).toBe("two");
+  });
+
+  it("extracts absoluteAnchor EMU pos offsets for spreadsheet overlays", async () => {
+    const { default: JSZip } = await import("jszip");
+    const wbZip = new JSZip();
+    wbZip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`);
+    wbZip.file("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+    wbZip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+    wbZip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rIdDraw"/></worksheet>`);
+    wbZip.file("xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>`);
+    // 9525 EMU = 1px -> 952500 = 100px, 381000 = 40px
+    wbZip.file("xl/drawings/drawing1.xml", `<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:absoluteAnchor><xdr:pos x="952500" y="381000"/><xdr:ext cx="1905000" cy="1143000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="FloatLogo"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImg"/></xdr:blipFill><xdr:spPr><a:xfrm><a:ext cx="762000" cy="381000"/></a:xfrm></xdr:spPr></xdr:pic></xdr:absoluteAnchor></xdr:wsDr>`);
+    wbZip.file("xl/drawings/_rels/drawing1.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/logo.png"/></Relationships>`);
+    wbZip.file("xl/media/logo.png", Buffer.from("iVBORw0KGgo=", "base64"));
+
+    const parsed = await parseXlsxBuffer(await wbZip.generateAsync({ type: "nodebuffer" }));
+    expect(parsed.sheets[0].images?.[0]).toMatchObject({
+      fromCell: "A1",
+      offsetXPx: 100,
+      offsetYPx: 40,
+      widthPx: 80,
+      heightPx: 40,
+      alt: "FloatLogo",
+    });
+  });
+
+  it("extracts colOff and rowOff EMU offsets for twoCellAnchor charts and images", async () => {
+    const { default: JSZip } = await import("jszip");
+    const wbZip = new JSZip();
+    wbZip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`);
+    wbZip.file("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+    wbZip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+    wbZip.file("xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rIdDraw"/></worksheet>`);
+    wbZip.file("xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>`);
+    wbZip.file("xl/drawings/drawing1.xml", `<?xml version="1.0" encoding="UTF-8"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>114300</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>76200</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>190500</xdr:colOff><xdr:row>10</xdr:row><xdr:rowOff>133350</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="OffsetImg"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImg"/></xdr:blipFill><xdr:spPr/></xdr:pic></xdr:twoCellAnchor></xdr:wsDr>`);
+    wbZip.file("xl/drawings/_rels/drawing1.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/offset.png"/></Relationships>`);
+    wbZip.file("xl/media/offset.png", Buffer.from("iVBORw0KGgo=", "base64"));
+
+    const parsed = await parseXlsxBuffer(await wbZip.generateAsync({ type: "nodebuffer" }));
+    expect(parsed.sheets[0].images?.[0]).toMatchObject({
+      fromCell: "B3",
+      toCell: "E11",
+      fromOffsetXPx: 12,
+      fromOffsetYPx: 8,
+      toOffsetXPx: 20,
+      toOffsetYPx: 14,
+      alt: "OffsetImg",
+    });
   });
 });
