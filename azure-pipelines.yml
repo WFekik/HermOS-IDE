@@ -307,3 +307,41 @@ jobs:
         env:
           GITHUB_TOKEN: $(GITHUB_TOKEN)
           RELEASE_TAG: $(Build.SourceBranchName)
+
+  - job: website
+    dependsOn: [windows, macos, linux]
+    pool:
+      vmImage: "ubuntu-22.04"
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/v'))
+    steps:
+      - task: UseNode@1
+        inputs:
+          version: "$(NODE_VERSION)"
+      - script: |
+          set -euo pipefail
+          TAG="${BUILD_SOURCEBRANCHNAME#v}"
+
+          git config user.name "HermOS CI"
+          git config user.email "ci@hermos-ide@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:$(GITHUB_TOKEN)@github.com/WFekik/HermOS-IDE.git"
+
+          git fetch origin gh-pages
+          git checkout gh-pages
+
+          # Replace the gh-pages working tree with the current website content.
+          git rm -r . --ignore-unmatch
+          git clean -fd
+          cp -r hermos-website/* .
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No website changes to deploy; skipping commit."
+            exit 0
+          fi
+
+          git commit -m "chore(website): deploy v$TAG site content [skip ci]"
+          git push origin gh-pages
+        displayName: "Deploy website to gh-pages"
+        env:
+          GITHUB_TOKEN: $(GITHUB_TOKEN)
