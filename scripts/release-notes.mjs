@@ -5,6 +5,23 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v1.7.0" || tag === "1.7.0") {
+    return `### HermOS IDE ${tag}
+
+Local-first desktop IDE with autonomous subagent execution, native OOXML/PDF editing, integrated browser control, and offline-ready plugins, skills, and MCP catalogs.
+
+#### Highlights
+- **Native Office & PDF Editing**: Edit \`.docx\`, \`.pptx\`, \`.xlsx\`, and \`.pdf\` natively with atomic saves, magic-byte checks, optimistic concurrency, and light/dark theming.
+- **Word-Faithful Charts & Tables**: DOCX charts render with full borders, log/linear scales, gridlines, readable labels, live SVG resize re-rendering, saved extents, full-area hover/select sensing, hidden stale blue selection rects, and merged-cell handle clipping.
+- **PPTX & XLSX Polish**: Richer PPTX typography, spacing, bullets, opacity, rotation, borders, and shadows; XLSX charts/images use \`grab\`/\`grabbing\` drag-move and 8-handle zoom-safe resize boxes.
+- **Accurate PDF Inline Editing**: Offline-bundled EmbedPDF WASM/workers, Shadow DOM stage-surface coordinate alignment, and a flush inline text editor with undo/revert rollback.
+- **Real \`/\` & \`@\` Composer Commands**: Replaced hardcoded agent presets with actionable \`/\` commands (\`/compact\`, \`/git\`, \`/context\`, \`/files\`, \`/mode\`, \`/model\`, \`/clear\`, \`/help\`) and live \`@\` mentions.
+- **Alerts, Theme & UX**: Added Web Audio agent/subagent chimes with Settings controls, refreshed monochrome cyan branding, F11 fullscreen, smoother Office panel resizing, and neutral failed commands.
+- **AI Runtime & Security**: Retained compaction file snapshots, Ollama native replay/\`num_ctx\`, accurate post-compaction usage ring, consolidated Dependabot trees, and safe npm/Cargo upgrades (0 high/critical npm vulns).
+
+#### Downloads & Verification
+Windows: install from the [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) - updates are delivered by the Store. macOS and Linux installers continue to be published here, with auto-update integrity covered by minisign signatures.`;
+  }
   if (tag === "v1.6.2" || tag === "1.6.2") {
     return `### HermOS IDE ${tag}
 
