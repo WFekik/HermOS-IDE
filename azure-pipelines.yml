@@ -232,8 +232,28 @@ jobs:
           HERMOS_MACOS_UNIVERSAL: "1"
       - script: node scripts/ensure-extra-prisma-engines.mjs darwin
         displayName: "Fetch Prisma engines (macOS)"
-      - script: npx tauri build --target universal-apple-darwin --bundles app,dmg -- --locked
-        displayName: "Build Tauri (macOS universal)"
+      - script: npx tauri build --target universal-apple-darwin --bundles app -- --locked
+        displayName: "Build Tauri app (macOS universal)"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_ENV_PLATFORM: "darwin"
+      - script: |
+          for i in 1 2 3; do
+            if npx tauri bundle --target universal-apple-darwin --bundles dmg --verbose; then
+              exit 0
+            fi
+            echo "DMG bundling attempt $i failed (hdiutil eject race), retrying in 5s..."
+            hdiutil info | awk '
+              /^image-path[[:space:]]*:/ { path=$3 }
+              /^\/dev\/disk/ && path ~ /\/bundle\/dmg\/rw\./ { print $1 }
+            ' | while read -r dev; do
+              hdiutil detach -force "$dev" >/dev/null 2>&1 || true
+            done
+            sleep 5
+          done
+          exit 1
+        displayName: "Bundle DMG (macOS universal, with retry)"
         env:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
