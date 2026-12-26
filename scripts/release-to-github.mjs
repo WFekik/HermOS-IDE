@@ -8,15 +8,19 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { getReleaseBody } from "./release-notes.mjs";
+import { createGitHubClient, isUnsetPipelineVariable } from "./lib/github-release-client.mjs";
 
 const TOKEN = process.env.GITHUB_TOKEN;
 const TAG = process.env.RELEASE_TAG;
 const fullRepo = process.env.HERMOS_REPO || process.env.GITHUB_REPOSITORY || "WFekik/HermOS-IDE";
 const [OWNER, REPO] = fullRepo.split("/");
 const API = process.env.GITHUB_API_URL || "https://api.github.com";
+const UPLOADS = process.env.GITHUB_UPLOADS_URL || "https://uploads.github.com";
 
-if (!TOKEN) {
-  console.error("GITHUB_TOKEN is required");
+if (!TOKEN || isUnsetPipelineVariable(TOKEN)) {
+  console.error(
+    "GITHUB_TOKEN is required. Set the GITHUB_TOKEN pipeline variable to a GitHub PAT with Contents: Read and write.",
+  );
   process.exit(1);
 }
 if (!TAG) {
@@ -32,55 +36,28 @@ if (!OWNER || !REPO) {
   process.exit(1);
 }
 
-const headers = {
-  Authorization: `Bearer ${TOKEN}`,
-  Accept: "application/vnd.github+json",
-  "X-GitHub-Api-Version": "2022-11-28",
-  "User-Agent": "hermos-release",
-};
-
-async function ghJson(method, urlPath, body) {
-  const res = await fetch(API + urlPath, {
-    method,
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`${method} ${urlPath} -> ${res.status}: ${text.slice(0, 500)}`);
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch (e) {
-    throw new Error(`${method} ${urlPath} -> ${res.status}: non-JSON response: ${text.slice(0, 500)}`);
-  }
-}
-
+const github = createGitHubClient({ token: TOKEN, apiBase: API, uploadsBase: UPLOADS });
+const identity = await github.preflight(fullRepo);
+console.log(`[github] authenticated as ${identity.login} with write access to ${fullRepo}`);
 
 async function getOrCreateRelease() {
-  try {
-    const existing = await ghJson("GET", `/repos/${OWNER}/${REPO}/releases/tags/${TAG}`);
-    if (existing && existing.id) {
-      // Keep release body up to date with rich notes
-      try {
-        await ghJson("PATCH", `/repos/${OWNER}/${REPO}/releases/${existing.id}`, {
-          name: `HermOS IDE ${TAG}`,
-          body: getReleaseBody(TAG),
-        });
-      } catch {
-        /* best-effort body update */
-      }
+  const { release, created } = await github.ensureRelease(fullRepo, {
+    tag: TAG,
+    name: `HermOS IDE ${TAG}`,
+    body: getReleaseBody(TAG),
+  });
+  if (!created) {
+    // Keep release body up to date with rich notes
+    try {
+      await github.patchRelease(fullRepo, release.id, {
+        name: `HermOS IDE ${TAG}`,
+        body: getReleaseBody(TAG),
+      });
+    } catch {
+      /* best-effort body update */
     }
-    return existing;
-  } catch (e) {
-    if (!String(e.message).includes("404")) throw e;
-    return ghJson("POST", `/repos/${OWNER}/${REPO}/releases`, {
-      tag_name: TAG,
-      name: `HermOS IDE ${TAG}`,
-      body: getReleaseBody(TAG),
-      draft: false,
-      prerelease: false,
-    });
   }
+  return release;
 }
 
 function collectBundleFiles(dir, out = []) {
@@ -104,7 +81,6 @@ if (files.length === 0) {
 }
 
 const release = await getOrCreateRelease();
-const existing = new Map((release.assets || []).map((a) => [a.name, a.id]));
 
 for (const file of files) {
   const name = path.basename(file);
@@ -125,26 +101,8 @@ for (const file of files) {
     console.log(`Skipping non-artifact ${name}`);
     continue;
   }
-  // Handle GitHub normalizing spaces to dots (HermOS IDE -> HermOS.IDE)
-  const normalizedDot = name.replace(/ /g, ".");
-  const normalizedSpace = name.replace(/\./g, " ");
-  const existingId =
-    existing.get(name) ?? existing.get(normalizedDot) ?? existing.get(normalizedSpace);
-  if (existingId) {
-    await ghJson("DELETE", `/repos/${OWNER}/${REPO}/releases/assets/${existingId}`);
-    console.log(`Removed stale asset ${name} (was ${existing.has(name) ? name : normalizedDot})`);
-  }
   const data = fs.readFileSync(file);
-  const url = `https://uploads.github.com/repos/${OWNER}/${REPO}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/octet-stream" },
-    body: data,
-  });
-  if (!res.ok) {
-    console.error(`Failed to upload ${name}: ${res.status} ${await res.text()}`);
-    process.exit(1);
-  }
+  await github.uploadAsset(fullRepo, release.id, name, data, "application/octet-stream");
   console.log(`Uploaded ${name} (${(data.length / 1024 / 1024).toFixed(2)} MB)`);
 }
 
@@ -155,19 +113,8 @@ for (const file of files) {
  * hex`); sbom.json is a direct-dependency manifest (npm + cargo, versions
  * pinned from lockfiles — not a full transitive SBOM, documented as such).
  */
-async function uploadTextAsset(releaseId, existingByName, name, content, contentType) {
-  const stale = existingByName.get(name);
-  if (stale) {
-    await ghJson("DELETE", `/repos/${OWNER}/${REPO}/releases/assets/${stale}`);
-    console.log(`Removed stale asset ${name}`);
-  }
-  const url = `https://uploads.github.com/repos/${OWNER}/${REPO}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { ...headers, "Content-Type": contentType },
-    body: Buffer.from(content, "utf-8"),
-  });
-  if (!res.ok) throw new Error(`Failed to upload ${name}: ${res.status} ${await res.text()}`);
+async function uploadTextAsset(releaseId, name, content, contentType) {
+  await github.uploadAsset(fullRepo, releaseId, name, Buffer.from(content, "utf-8"), contentType);
   console.log(`Uploaded ${name}`);
 }
 
@@ -193,32 +140,28 @@ async function uploadTextAsset(releaseId, existingByName, name, content, content
   // job runs this script against the same release, and a per-job replace
   // leaves the last job's manifest missing every other platform's files.
   // Only this job's own lines are swapped; other platforms' lines survive.
-  const existingSums = existing.get("SHA256SUMS");
-  if (existingSums) {
+  const fresh = await github.getRelease(fullRepo, release.id);
+  const existingSums = (fresh.assets || []).find((a) => a.name === "SHA256SUMS");
+  if (existingSums?.id) {
     try {
-      const sumRes = await fetch(
-        `${API}/repos/${OWNER}/${REPO}/releases/assets/${existingSums}`,
-        {
-          headers: { ...headers, Accept: "application/octet-stream" },
-          signal: AbortSignal.timeout(15000),
-        },
+      const prev = await github.fetchAsset(
+        `${API}/repos/${OWNER}/${REPO}/releases/assets/${existingSums.id}`,
+        { accept: "application/octet-stream", timeoutMs: 15_000 },
       );
-      if (sumRes.ok) {
-        const prevLines = (await sumRes.text())
-          .split("\n")
-          .filter((l) => l.trim().length > 0)
-          .filter((l) => {
-            const m = /^SHA256 \((.+)\) = /.exec(l);
-            return !(m && currentNames.has(m[1]));
-          });
-        lines.push(...prevLines);
-      }
+      const prevLines = prev
+        .split("\n")
+        .filter((l) => l.trim().length > 0)
+        .filter((l) => {
+          const m = /^SHA256 \((.+)\) = /.exec(l);
+          return !(m && currentNames.has(m[1]));
+        });
+      lines.push(...prevLines);
     } catch (e) {
       console.warn("Could not merge existing SHA256SUMS; publishing this job's lines only:", e.message);
     }
   }
   lines.sort();
-  await uploadTextAsset(release.id, existing, "SHA256SUMS", lines.join("\n") + "\n", "text/plain");
+  await uploadTextAsset(release.id, "SHA256SUMS", lines.join("\n") + "\n", "text/plain");
 }
 
 {
@@ -238,7 +181,7 @@ async function uploadTextAsset(releaseId, existingByName, name, content, content
     }
   } catch { /* manifest is best-effort */ }
   sbom.note = "Direct-dependency manifest (npm ranges from package.json, cargo pins from Cargo.lock). Not a full transitive CycloneDX SBOM — see THIRD-PARTY-NOTICE.md.";
-  await uploadTextAsset(release.id, existing, "sbom.json", JSON.stringify(sbom, null, 2) + "\n", "application/json");
+  await uploadTextAsset(release.id, "sbom.json", JSON.stringify(sbom, null, 2) + "\n", "application/json");
 }
 
 /**
@@ -302,7 +245,7 @@ async function updateLatestJson(releaseId) {
     platforms: {},
   };
 
-  const refreshed = await ghJson("GET", `/repos/${OWNER}/${REPO}/releases/${releaseId}`);
+  const refreshed = await github.getRelease(fullRepo, releaseId);
   const assets = refreshed.assets || [];
 
   // Seed from the existing manifest so sequential/overlapping publisher jobs
@@ -312,15 +255,14 @@ async function updateLatestJson(releaseId) {
   const priorLatest = assets.find((a) => a.name === "latest.json");
   if (priorLatest) {
     try {
-      const priorRes = await fetch(priorLatest.browser_download_url, {
-        headers: { Authorization: `Bearer ${TOKEN}`, Accept: "application/octet-stream", "User-Agent": "hermos-release" },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (priorRes.ok) {
-        const prev = JSON.parse(await priorRes.text());
-        if (prev && typeof prev === "object" && prev.platforms && typeof prev.platforms === "object") {
-          latest.platforms = { ...prev.platforms };
-        }
+      const prior = JSON.parse(
+        await github.fetchAsset(priorLatest.browser_download_url, {
+          accept: "application/octet-stream",
+          timeoutMs: 15_000,
+        }),
+      );
+      if (prior && typeof prior === "object" && prior.platforms && typeof prior.platforms === "object") {
+        latest.platforms = { ...prior.platforms };
       }
     } catch (e) {
       console.warn("Could not read existing latest.json; proceeding without merge:", e.message);
@@ -339,19 +281,12 @@ async function updateLatestJson(releaseId) {
     if (!binaryAsset) continue;
 
     try {
-      const sigRes = await fetch(asset.browser_download_url, {
-        headers: {
-          Authorization: `Bearer ${TOKEN}`,
-          Accept: "application/octet-stream",
-          "User-Agent": "hermos-release",
-        },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!sigRes.ok) {
-        console.warn(`Skipping ${asset.name}: sig fetch ${sigRes.status}`);
-        continue;
-      }
-      const signature = (await sigRes.text()).trim();
+      const signature = (
+        await github.fetchAsset(asset.browser_download_url, {
+          accept: "application/octet-stream",
+          timeoutMs: 15_000,
+        })
+      ).trim();
       if (!signature) {
         console.warn(`Skipping ${asset.name}: empty signature`);
         continue;
@@ -389,24 +324,14 @@ async function updateLatestJson(releaseId) {
   }
 
   const latestJsonContent = JSON.stringify(latest, null, 2);
-  const existingLatest = assets.find((a) => a.name === "latest.json");
-  if (existingLatest) {
-    await ghJson("DELETE", `/repos/${OWNER}/${REPO}/releases/assets/${existingLatest.id}`);
-    console.log("Replacing existing latest.json in release...");
-  }
-
-  const uploadUrl = `https://uploads.github.com/repos/${OWNER}/${REPO}/releases/${releaseId}/assets?name=latest.json`;
-  const res = await fetch(uploadUrl, {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: Buffer.from(latestJsonContent, "utf-8"),
-  });
-
-  if (res.ok) {
-    console.log("[updater] Published auto-updater manifest latest.json to release!");
-  } else {
-    throw new Error(`Failed to upload latest.json: ${res.status} ${await res.text()}`);
-  }
+  await github.uploadAsset(
+    fullRepo,
+    releaseId,
+    "latest.json",
+    Buffer.from(latestJsonContent, "utf-8"),
+    "application/json",
+  );
+  console.log("[updater] Published auto-updater manifest latest.json to release!");
 }
 
 // Windows ships exclusively through the Microsoft Store (no .sig artifacts
