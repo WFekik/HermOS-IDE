@@ -207,6 +207,41 @@ function applyVersion(newVersion) {
   console.log(`✓ Synchronized HermOS version to v${parsed.raw}`);
 }
 
+// Tauri's CLI aborts `tauri build` when the npm `@tauri-apps/api` and the Rust
+// `tauri` crate are on different major/minor lines (e.g. 2.13.0 vs 2.12.2).
+// Dependabot bumps the npm and cargo trees in separate PRs, so enforce the
+// alignment here - `version check` gates the CI test job on every PR.
+function readTauriMinor(name, spec) {
+  const m = String(spec || "").match(/(\d+)\.(\d+)/);
+  if (!m) throw new Error(`${name} has no parseable major.minor version: "${spec}"`);
+  return `${m[1]}.${m[2]}`;
+}
+
+function checkTauriVersionAlignment() {
+  const pkg = JSON.parse(fs.readFileSync(PKG_PATH, "utf-8"));
+  const apiSpec =
+    pkg.dependencies?.["@tauri-apps/api"] ?? pkg.devDependencies?.["@tauri-apps/api"];
+  const cargo = fs.readFileSync(CARGO_TOML_PATH, "utf-8");
+  const crateSpec = cargo.match(/^tauri\s*=\s*\{[^}]*\bversion\s*=\s*"([^"]+)"/m)?.[1];
+  if (!apiSpec) {
+    console.error("✗ @tauri-apps/api is missing from package.json");
+    process.exit(1);
+  }
+  if (!crateSpec) {
+    console.error("✗ Could not locate the tauri dependency version in src-tauri/Cargo.toml");
+    process.exit(1);
+  }
+  const apiMinor = readTauriMinor("@tauri-apps/api", apiSpec);
+  const crateMinor = readTauriMinor("tauri crate", crateSpec);
+  if (apiMinor !== crateMinor) {
+    console.error(
+      `✗ Tauri version mismatch: tauri crate (${crateSpec}) vs @tauri-apps/api (${apiSpec}) — must share major.minor`,
+    );
+    process.exit(1);
+  }
+  console.log(`✓ Tauri npm/Rust packages aligned at ${apiMinor}`);
+}
+
 const action = process.argv[2] || "get";
 const arg = process.argv[3];
 
@@ -236,6 +271,7 @@ try {
       process.exit(1);
     }
     console.log(`✓ All project files are in lockstep at version v${norm(vers.packageJson)}`);
+    checkTauriVersionAlignment();
   } else if (action === "sync") {
     const vers = readVersions();
     const target = vers.packageJson;

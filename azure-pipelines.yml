@@ -134,8 +134,21 @@ jobs:
       - task: UseNode@1
         inputs:
           version: "$(NODE_VERSION)"
-      - script: "npm ci --no-audit --no-fund --ignore-scripts=false --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000"
-        displayName: "npm ci"
+      - script: |
+          setlocal enabledelayedexpansion
+          set ci_failed=1
+          for /l %%i in (1,1,3) do (
+            npm ci --no-audit --no-fund --ignore-scripts=false --fetch-retries=5 --fetch-retry-mintimeout=20000 --fetch-retry-maxtimeout=120000
+            if !errorlevel! equ 0 (
+              set ci_failed=0
+              goto :npm_ci_done
+            )
+            echo npm ci attempt %%i failed, retrying in 10s...
+            timeout /t 10 /nobreak >nul
+          )
+          :npm_ci_done
+          exit /b %ci_failed%
+        displayName: "npm ci (with network retry)"
       - script: node scripts/provision-node-sidecar.mjs
         displayName: "Provision Node sidecar"
       - script: npx tauri build --no-bundle -- --locked
