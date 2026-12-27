@@ -147,4 +147,39 @@ describe("events-hub", () => {
 
     expect(MockEventSource.instances).toHaveLength(0);
   });
+
+  it("notifies todo listeners on connect, disconnect, reconnect, and late subscribe", async () => {
+    vi.useFakeTimers();
+    try {
+      const onStatus = vi.fn();
+      const onError = vi.fn();
+      const unsub = subscribeHubTodos("conv-hub-todo", { onStatus, onError });
+      await Promise.resolve();
+
+      expect(MockEventSource.instances).toHaveLength(1);
+      const first = MockEventSource.instances[0];
+      first.open();
+      expect(onStatus).toHaveBeenLastCalledWith(true);
+
+      first.onerror?.();
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onStatus).toHaveBeenLastCalledWith(false);
+
+      vi.advanceTimersByTime(2_000);
+      expect(MockEventSource.instances).toHaveLength(2);
+      const second = MockEventSource.instances[1];
+      second.open();
+      expect(onStatus).toHaveBeenLastCalledWith(true);
+
+      const lateStatus = vi.fn();
+      const unsubLate = subscribeHubTodos("conv-hub-todo", { onStatus: lateStatus });
+      expect(lateStatus).toHaveBeenCalledWith(true);
+
+      unsubLate();
+      unsub();
+      await Promise.resolve();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

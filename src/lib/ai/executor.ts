@@ -5431,19 +5431,28 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             // If the model is still "auto" (no static catalog), try the first
             // stored model from the user's provider key.
             if (apiModel === "auto" && byok) {
-              try {
-                const pkRow = await db.providerKey.findUnique({
-                  where: { userId_provider: { userId: user.id, provider: req.provider } },
-                  select: { models: true },
-                });
-                if (pkRow?.models) {
-                  const parsed = JSON.parse(pkRow.models);
-                  if (Array.isArray(parsed)) {
-                    const first = parsed.find((m: any) => m.id && m.id !== "auto" && m.enabled !== false);
-                    if (first?.id) apiModel = first.id;
+              const readFirstStoredModel = async (): Promise<string | undefined> => {
+                try {
+                  const pkRow = await db.providerKey.findUnique({
+                    where: { userId_provider: { userId: user.id, provider: req.provider } },
+                    select: { models: true },
+                  });
+                  if (pkRow?.models) {
+                    const parsed = JSON.parse(pkRow.models);
+                    if (Array.isArray(parsed)) {
+                      const first = parsed.find((m: any) => m.id && m.id !== "auto" && m.enabled !== false);
+                      if (first?.id) return first.id;
+                    }
                   }
-                }
-              } catch { /* fall through */ }
+                } catch { /* fall through */ }
+                return undefined;
+              };
+              apiModel = (await readFirstStoredModel()) ?? apiModel;
+              if (apiModel === "auto" && !refreshedModelsForProvider.has(req.provider)) {
+                refreshedModelsForProvider.add(req.provider);
+                await refreshProviderModels(user.id, req.provider as any).catch(() => {});
+                apiModel = (await readFirstStoredModel()) ?? apiModel;
+              }
             }
             if (apiModel === "auto") {
               emit({

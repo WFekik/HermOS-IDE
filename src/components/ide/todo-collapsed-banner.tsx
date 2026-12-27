@@ -125,6 +125,9 @@ export function TodoCollapsedBanner({ conversationId }: TodoCollapsedBannerProps
       onError: () => {
         if (isMounted) setStreamError(true);
       },
+      onStatus: (connected) => {
+        if (isMounted && connected) setStreamError(false);
+      },
     });
 
     return () => {

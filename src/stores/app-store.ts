@@ -230,6 +230,10 @@ let hydrateInFlight: Promise<void> | null = null;
 let selectConversationSeq = 0;
 let gitRefreshInFlight: Promise<void> | null = null;
 let gitRefreshQueued = false;
+let providerCatalogGeneration = 0;
+
+const BOOT_DEFAULT_PROVIDER: ProviderId = "puter";
+const BOOT_DEFAULT_MODEL = "auto";
 
 const DEFAULT_LOCAL_USER: UserDTO = {
   id: "desktop-user",
@@ -942,8 +946,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsTab: "providers",
 
   composerMode: "agent",
-  selectedProvider: "puter",
-  selectedModel: "auto",
+  selectedProvider: BOOT_DEFAULT_PROVIDER,
+  selectedModel: BOOT_DEFAULT_MODEL,
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   enabledTools: [],
   composerDraft: "",
@@ -1384,7 +1388,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       const deferred = () => {
-        void get().refreshProviderKeys().catch(() => {});
+        void (async () => {
+          const syncGeneration = providerCatalogGeneration;
+          let synced: ProviderInfo[] = [];
+          try {
+            const data = await apiGet<{ providers: ProviderInfo[] }>("/api/providers?sync=1");
+            synced = data?.providers ?? [];
+          } catch {
+            /* fail-open: normal provider list is already painted */
+          }
+          await get().refreshProviderKeys().catch(() => {});
+          if (synced.length === 0 || syncGeneration !== providerCatalogGeneration) return;
+          const st = get();
+          const patch: Partial<AppState> = { providers: synced };
+          // First-open convenience: only replace the untouched boot selection
+          // when no conversation is active and the default provider has no key.
+          if (
+            !st.activeConversationId &&
+            st.selectedProvider === BOOT_DEFAULT_PROVIDER &&
+            st.selectedModel === BOOT_DEFAULT_MODEL
+          ) {
+            const current = synced.find((p) => p.id === st.selectedProvider);
+            const hasKeyForCurrent = st.providerKeys.some(
+              (k) => k.provider === st.selectedProvider && k.hasKey,
+            );
+            if (current?.requiresKey && !hasKeyForCurrent) {
+              const readyKeyless = synced.find((p) => !p.requiresKey && p.models.length > 0);
+              if (readyKeyless) {
+                patch.selectedProvider = readyKeyless.id;
+                patch.selectedModel = "auto";
+              }
+            }
+          }
+          providerCatalogGeneration++;
+          set(patch);
+        })();
         void get().refreshMcpServers().catch(() => {});
         void get().refreshPlugins().catch(() => {});
         void get().refreshSkills().catch(() => {});
@@ -1914,8 +1952,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   clearOpenFolderDialogRequest: () => set({ openFolderDialogRequested: false }),
 
   refreshProviders: async () => {
+    const refreshGeneration = providerCatalogGeneration;
     try {
       const data = await apiGet<{ providers: ProviderInfo[] }>("/api/providers");
+      if (refreshGeneration !== providerCatalogGeneration) return;
+      providerCatalogGeneration++;
       set({ providers: data?.providers ?? [] });
     } catch (e) {
       console.error("[store] refreshProviders failed:", e);
@@ -6104,6 +6145,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   saveProviderKey: async (req) => {
     const res = await apiPost<{ key: ProviderKeyDTO }>("/api/providers/keys", req);
     const saved = res.key;
+    providerCatalogGeneration++;
     set((s) => {
       const others = s.providerKeys.filter((k) => k.provider !== req.provider);
       return { providerKeys: [...others, saved] };
@@ -6112,6 +6154,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   removeProviderKey: async (provider) => {
     await apiDelete(`/api/providers/keys/${encodeURIComponent(provider)}`);
+    providerCatalogGeneration++;
     set((s) => ({ providerKeys: s.providerKeys.filter((k) => k.provider !== provider) }));
   },
 

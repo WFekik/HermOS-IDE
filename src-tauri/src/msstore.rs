@@ -160,8 +160,8 @@ async fn start_windows_store_update(app: tauri::AppHandle) -> Result<StoreUpdate
         Ok(state) => {
           if let Some(message) = store_update_failure_message(state) {
             fail(message);
-          } else if state == windows::Services::Store::StorePackageUpdateState::Completed {
-            log::info!("[msstore] Store update staged; restart required");
+          } else if store_update_is_ready(state) {
+            log::info!("[msstore] Store update completed; restart required");
             let _ = app.emit("msstore-update-ready", ());
           } else {
             log::info!("[msstore] Store update operation completed: {state:?}");
@@ -174,6 +174,13 @@ async fn start_windows_store_update(app: tauri::AppHandle) -> Result<StoreUpdate
   });
 
   Ok(StoreUpdateResponse::status(StoreUpdateStatus::Started))
+}
+
+#[cfg(target_os = "windows")]
+fn store_update_is_ready(state: windows::Services::Store::StorePackageUpdateState) -> bool {
+    use windows::Services::Store::StorePackageUpdateState as State;
+
+    state == State::Completed
 }
 
 #[cfg(target_os = "windows")]
@@ -247,5 +254,17 @@ mod tests {
         .expect("Wi-Fi requirement")
         .contains("Wi-Fi")
     );
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn marks_only_completed_store_updates_as_ready() {
+    use windows::Services::Store::StorePackageUpdateState as State;
+
+    assert!(store_update_is_ready(State::Completed));
+    assert!(!store_update_is_ready(State::Pending));
+    assert!(!store_update_is_ready(State::Downloading));
+    assert!(!store_update_is_ready(State::Deploying));
+    assert!(!store_update_is_ready(State::Canceled));
   }
 }

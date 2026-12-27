@@ -51,6 +51,10 @@ async function fetchAndPersistModels(
   t: (key: string, params?: Record<string, string | number>) => string,
   localUrl?: string,
 ): Promise<number> {
+  const refreshCatalog = async () => {
+    await useAppStore.getState().refreshProviderKeys();
+    await useAppStore.getState().refreshProviders();
+  };
   const loadId = toast.loading(t("auto_fetching_models", { provider: providerName }));
   try {
     const { apiPost, apiPatch } = await import("@/lib/api-client");
@@ -66,6 +70,7 @@ async function fetchAndPersistModels(
       } else {
         toast.dismiss(loadId);
       }
+      await refreshCatalog();
       return 0;
     }
     if (res?.keptStale) {
@@ -73,8 +78,7 @@ async function fetchAndPersistModels(
       // Just sync the store so the picker reflects known data; never PATCH
       // the echoed list back (that would reset enabled/thinking overrides).
       toast.dismiss(loadId);
-      await useAppStore.getState().refreshProviderKeys();
-      await useAppStore.getState().refreshProviders();
+      await refreshCatalog();
       return res.models?.length ?? 0;
     }
     if (res && res.models && res.models.length > 0) {
@@ -87,12 +91,12 @@ async function fetchAndPersistModels(
       await apiPatch(`/api/providers/keys/${encodeURIComponent(providerId)}`, {
         models: modelsToSave,
       });
-      await useAppStore.getState().refreshProviderKeys();
-      await useAppStore.getState().refreshProviders();
+      await refreshCatalog();
       toast.success(t("models_loaded_count", { count: res.models.length }), { id: loadId });
       return res.models.length;
     }
     toast.dismiss(loadId);
+    await refreshCatalog();
     return 0;
   } catch {
     if (localUrl) {
@@ -100,6 +104,7 @@ async function fetchAndPersistModels(
     } else {
       toast.dismiss(loadId);
     }
+    await refreshCatalog();
     return 0;
   }
 }
@@ -183,8 +188,6 @@ export function ProvidersTab() {
       setCustomUrl("");
       setCustomKey("");
       setAddCustomOpen(false);
-      await useAppStore.getState().refreshProviderKeys();
-      await useAppStore.getState().refreshProviders();
       // A custom endpoint with no models can't be picked in the chat
       // panel — pull its OpenAI-compatible model list now (same as the
       // per-card save flow). Failure keeps the provider; models can be
@@ -323,8 +326,9 @@ export function ProvidersTab() {
           </div>
           <div className="grid sm:grid-cols-2 gap-2.5">
             <div className="grid gap-1">
-              <Label className="text-xs">{t("provider_name")}</Label>
+              <Label htmlFor="custom-provider-name" className="text-xs">{t("provider_name")}</Label>
               <Input
+                id="custom-provider-name"
                 placeholder={t("custom_provider_name_hint")}
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
@@ -332,8 +336,9 @@ export function ProvidersTab() {
               />
             </div>
             <div className="grid gap-1">
-              <Label className="text-xs">{t("base_url")}</Label>
+              <Label htmlFor="custom-provider-url" className="text-xs">{t("base_url")}</Label>
               <Input
+                id="custom-provider-url"
                 placeholder={t("custom_provider_url_hint")}
                 value={customUrl}
                 onChange={(e) => setCustomUrl(e.target.value)}
@@ -342,11 +347,12 @@ export function ProvidersTab() {
             </div>
           </div>
           <div className="grid gap-1">
-            <Label className="text-xs">{t("api_key_optional")}</Label>
-              <Input
-                type="password"
-                placeholder={t("custom_provider_key_hint")}
-                value={customKey}
+            <Label htmlFor="custom-provider-key" className="text-xs">{t("api_key_optional")}</Label>
+            <Input
+              id="custom-provider-key"
+              type="password"
+              placeholder={t("custom_provider_key_hint")}
+              value={customKey}
               onChange={(e) => setCustomKey(e.target.value)}
               className="h-8 text-xs font-mono"
             />
@@ -488,6 +494,9 @@ export function isSafeVerificationUri(uri: unknown): uri is string {
   if (!trimmed || /[\r\n\0]/.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
+    // Reject embedded credentials (user:pass@host) — never navigate to a URL
+    // that leaks auth material in the URI itself.
+    if (parsed.username || parsed.password) return false;
     if (parsed.protocol === "https:") return true;
     if (parsed.protocol === "http:") {
       const host = parsed.hostname.toLowerCase();
@@ -558,9 +567,7 @@ function CopilotAuthPanel({
         enterpriseDomain: res.enterpriseDomain,
       });
     } catch (e) {
-      const msg = e instanceof Error ? e.message : t("copilot_signin_start_failed");
-      setFlowError(msg);
-      toast.error(msg);
+      setFlowError(e instanceof Error ? e.message : t("copilot_signin_start_failed"));
     } finally {
       setStarting(false);
     }
@@ -595,6 +602,7 @@ function CopilotAuthPanel({
     let cancelled = false;
     let timerId: number | undefined;
     let currentInterval = deviceFlow.intervalSec;
+    let currentDelay = currentInterval;
 
     const scheduleNext = (delaySec: number) => {
       if (cancelled) return;
@@ -620,18 +628,18 @@ function CopilotAuthPanel({
           ...(deviceFlow.enterpriseDomain ? { enterpriseDomain: deviceFlow.enterpriseDomain } : {}),
         });
         if (cancelled) return;
+        currentDelay = currentInterval;
 
         if (res.status === "authorized") {
           setDeviceFlow(null);
           setFlowError(null);
-          await useAppStore.getState().refreshProviderKeys();
-          await useAppStore.getState().refreshProviders();
           toast.success(tRef.current("provider_key_saved", { name: provider.name }));
           await fetchAndPersistModels(provider.id, provider.name, tRef.current);
           return;
         }
         if (res.status === "slow_down") {
           currentInterval = Math.max(currentInterval + 5, res.interval ?? 10);
+          currentDelay = currentInterval;
           scheduleNext(currentInterval);
           return;
         }
@@ -647,12 +655,10 @@ function CopilotAuthPanel({
               ? tRef.current("copilot_auth_denied")
               : res.errorDescription || res.error || tRef.current("copilot_auth_failed");
         setFlowError(msg);
-      } catch (e) {
+      } catch {
         if (cancelled) return;
-        setDeviceFlow(null);
-        const msg = e instanceof Error ? e.message : tRef.current("copilot_auth_complete_failed");
-        setFlowError(msg);
-        toast.error(msg);
+        currentDelay = Math.min(Math.max(currentDelay * 2, currentInterval), 60);
+        scheduleNext(currentDelay);
       }
     };
 
@@ -701,6 +707,7 @@ function CopilotAuthPanel({
               variant="ghost"
               className="h-8 text-xs text-muted-foreground gap-1"
               aria-expanded={enterpriseOpen}
+              aria-controls="copilot-enterprise-domain-section"
               onClick={() => setEnterpriseOpen((v) => !v)}
             >
               {t("copilot_enterprise_domain")}
@@ -712,6 +719,7 @@ function CopilotAuthPanel({
               variant="ghost"
               className="h-8 text-xs text-muted-foreground gap-1"
               aria-expanded={tokenFallbackOpen}
+              aria-controls={`copilot-token-fallback-${provider.id}-section`}
               onClick={() => setTokenFallbackOpen((v) => !v)}
             >
               <KeyRound className="size-3" />
@@ -720,7 +728,7 @@ function CopilotAuthPanel({
           </div>
 
           {enterpriseOpen && (
-            <div className="grid gap-1">
+            <div id="copilot-enterprise-domain-section" className="grid gap-1">
               <Label htmlFor="copilot-enterprise-domain" className="text-[11px]">
                 {t("copilot_enterprise_domain_label")}
               </Label>
@@ -744,7 +752,7 @@ function CopilotAuthPanel({
           )}
 
           {tokenFallbackOpen && (
-            <div className="rounded-lg border bg-muted/20 p-2.5 grid gap-2">
+            <div id={`copilot-token-fallback-${provider.id}-section`} className="rounded-lg border bg-muted/20 p-2.5 grid gap-2">
               <div className="grid gap-1">
                 <Label htmlFor={`key-${provider.id}`} className="text-[11px]">
                   {t("copilot_token_label")}
@@ -821,6 +829,493 @@ function CopilotAuthPanel({
   );
 }
 
+function KiloAuthPanel({
+  provider,
+  keyInfo,
+  apiKey,
+  setApiKey,
+  saving,
+  onSaveToken,
+}: {
+  provider: ProviderInfo;
+  keyInfo?: ProviderKeyDTO;
+  apiKey: string;
+  setApiKey: React.Dispatch<React.SetStateAction<string>>;
+  saving: boolean;
+  onSaveToken: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [tokenFallbackOpen, setTokenFallbackOpen] = React.useState(false);
+  const [starting, setStarting] = React.useState(false);
+  const [copiedCode, setCopiedCode] = React.useState(false);
+  const [flowError, setFlowError] = React.useState<string | null>(null);
+  const [deviceFlow, setDeviceFlow] = React.useState<{
+    flowId: string;
+    userCode: string;
+    verificationUrl: string;
+    intervalSec: number;
+    expiresAtMs: number;
+  } | null>(null);
+
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+  const copyTimerRef = React.useRef<number | undefined>(undefined);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const startDeviceFlow = async () => {
+    setStarting(true);
+    setFlowError(null);
+    setCopiedCode(false);
+    try {
+      const { apiPost } = await import("@/lib/api-client");
+      const res = await apiPost<{
+        flowId: string;
+        userCode: string;
+        verificationUrl: string;
+        expiresIn: number;
+        interval: number;
+      }>("/api/providers/kilo/device", {});
+      setDeviceFlow({
+        flowId: res.flowId,
+        userCode: res.userCode,
+        verificationUrl: res.verificationUrl,
+        intervalSec: Math.max(2, res.interval || 3),
+        expiresAtMs: Date.now() + (res.expiresIn || 600) * 1000,
+      });
+    } catch (e) {
+      setFlowError(e instanceof Error ? e.message : t("kilo_signin_start_failed"));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const copyCode = async () => {
+    if (!deviceFlow?.userCode) return;
+    try {
+      await navigator.clipboard.writeText(deviceFlow.userCode);
+      setCopiedCode(true);
+      if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      toast.error(t("copy_failed"));
+    }
+  };
+
+  React.useEffect(() => {
+    if (!deviceFlow) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+    let currentDelay = deviceFlow.intervalSec;
+
+    const scheduleNext = (delaySec: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(runPoll, delaySec * 1000);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (Date.now() >= deviceFlow.expiresAtMs) {
+        setDeviceFlow(null);
+        setFlowError(tRef.current("kilo_code_expired"));
+        return;
+      }
+      try {
+        const { apiPost } = await import("@/lib/api-client");
+        const res = await apiPost<{
+          status: "pending" | "expired" | "denied" | "error" | "authorized";
+          error?: string;
+        }>("/api/providers/kilo/poll", { flowId: deviceFlow.flowId });
+        if (cancelled) return;
+        currentDelay = deviceFlow.intervalSec;
+
+        if (res.status === "authorized") {
+          setDeviceFlow(null);
+          setFlowError(null);
+          toast.success(tRef.current("provider_key_saved", { name: provider.name }));
+          await fetchAndPersistModels(provider.id, provider.name, tRef.current);
+          return;
+        }
+        if (res.status === "pending") {
+          scheduleNext(deviceFlow.intervalSec);
+          return;
+        }
+        setDeviceFlow(null);
+        setFlowError(
+          res.status === "expired"
+            ? tRef.current("kilo_code_expired")
+            : res.status === "denied"
+              ? tRef.current("kilo_auth_denied")
+              : res.error || tRef.current("kilo_auth_failed"),
+        );
+      } catch {
+        if (cancelled) return;
+        currentDelay = Math.min(Math.max(currentDelay * 2, deviceFlow.intervalSec), 60);
+        scheduleNext(currentDelay);
+      }
+    };
+
+    scheduleNext(deviceFlow.intervalSec);
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [deviceFlow, provider.id, provider.name]);
+
+  if (keyInfo?.hasKey) {
+    return (
+      <div className="mt-3 grid gap-2">
+        <ProviderActions
+          provider={provider}
+          connected
+          removeSuccessMessage={t("provider_key_removed", { name: provider.name })}
+        />
+        <ProviderModels key="connected" provider={provider.id} keyInfo={keyInfo} />
+      </div>
+    );
+  }
+
+  const safeVerificationUri =
+    deviceFlow && isSafeVerificationUri(deviceFlow.verificationUrl)
+      ? deviceFlow.verificationUrl.trim()
+      : null;
+
+  return (
+    <div className="mt-3 grid gap-2.5">
+      {!deviceFlow ? (
+        <div className="grid gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="default"
+              className="h-8 gap-1.5 text-xs"
+              onClick={startDeviceFlow}
+              disabled={starting}
+            >
+              {starting ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />}
+              {t("kilo_sign_in")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 text-xs text-muted-foreground gap-1"
+              aria-expanded={tokenFallbackOpen}
+              aria-controls={`kilo-token-fallback-${provider.id}-section`}
+              onClick={() => setTokenFallbackOpen((v) => !v)}
+            >
+              <KeyRound className="size-3" />
+              {t("oauth_use_api_key_instead")}
+            </Button>
+          </div>
+
+          {flowError && (
+            <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive flex items-center justify-between gap-2">
+              <span>{flowError}</span>
+              <Button size="sm" variant="outline" className="h-6 text-[11px] shrink-0" onClick={startDeviceFlow} disabled={starting}>
+                {t("retry")}
+              </Button>
+            </div>
+          )}
+
+          {tokenFallbackOpen && (
+            <div id={`kilo-token-fallback-${provider.id}-section`} className="rounded-lg border bg-muted/20 p-2.5 grid gap-1">
+              <Label htmlFor={`key-${provider.id}`} className="text-[11px]">
+                {t("api_key_required")}
+              </Label>
+              <div className="flex gap-1.5">
+                <Input
+                  id={`key-${provider.id}`}
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={t("paste_api_key")}
+                  className="h-8 text-xs font-mono flex-1"
+                />
+                <Button size="sm" className="h-8 bg-brand text-white hover:bg-brand/90" onClick={onSaveToken} disabled={saving}>
+                  {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+                  {t("save")}
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="rounded-lg border border-brand/40 bg-brand/[0.03] p-3 grid gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium">{t("kilo_enter_code_prompt")}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-[11px] text-muted-foreground"
+              onClick={() => setDeviceFlow(null)}
+            >
+              {t("cancel")}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="rounded-md border bg-background px-3 py-1.5 font-mono text-sm font-semibold tracking-widest select-all">
+              {deviceFlow.userCode}
+            </code>
+            <Button type="button" size="sm" variant="outline" className="h-8 text-xs gap-1.5" onClick={copyCode}>
+              {copiedCode ? <Check className="size-3.5 text-brand" /> : <Copy className="size-3.5" />}
+              {copiedCode ? t("copied") : t("copy")}
+            </Button>
+            {safeVerificationUri && (
+              <a
+                href={safeVerificationUri}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-md bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand/90"
+              >
+                {t("kilo_open")} <ExternalLink className="size-3" />
+              </a>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <Loader2 className="size-3 animate-spin" />
+            <span>{t("kilo_waiting_auth")}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OpenRouterAuthPanel({
+  provider,
+  keyInfo,
+  apiKey,
+  setApiKey,
+  saving,
+  onSaveToken,
+}: {
+  provider: ProviderInfo;
+  keyInfo?: ProviderKeyDTO;
+  apiKey: string;
+  setApiKey: React.Dispatch<React.SetStateAction<string>>;
+  saving: boolean;
+  onSaveToken: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [tokenFallbackOpen, setTokenFallbackOpen] = React.useState(false);
+  const [starting, setStarting] = React.useState(false);
+  const [flowError, setFlowError] = React.useState<string | null>(null);
+  const [popupBlocked, setPopupBlocked] = React.useState(false);
+  const [pkceFlow, setPkceFlow] = React.useState<{
+    state: string;
+    authUrl: string;
+    expiresAtMs: number;
+  } | null>(null);
+
+  const tRef = React.useRef(t);
+  React.useEffect(() => {
+    tRef.current = t;
+  }, [t]);
+
+  const startPkceFlow = async () => {
+    setStarting(true);
+    setFlowError(null);
+    setPopupBlocked(false);
+    try {
+      const { apiPost } = await import("@/lib/api-client");
+      const origin = typeof window !== "undefined" ? window.location.origin : undefined;
+      const res = await apiPost<{
+        state: string;
+        authUrl: string;
+        expiresIn: number;
+      }>("/api/providers/openrouter/start", origin ? { callbackOrigin: origin } : {});
+      if (!isSafeVerificationUri(res.authUrl)) {
+        throw new Error(t("openrouter_invalid_auth_url"));
+      }
+      setPkceFlow({
+        state: res.state,
+        authUrl: res.authUrl,
+        expiresAtMs: Date.now() + (res.expiresIn || 600) * 1000,
+      });
+      if (typeof window !== "undefined") {
+        const popup = window.open(res.authUrl, "_blank", "noopener,noreferrer");
+        setPopupBlocked(popup === null);
+      }
+    } catch (e) {
+      setFlowError(e instanceof Error ? e.message : t("openrouter_signin_start_failed"));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  React.useEffect(() => {
+    if (!pkceFlow) return;
+    let cancelled = false;
+    let timerId: number | undefined;
+    let currentDelay = 2;
+
+    const scheduleNext = (delaySec: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(runPoll, delaySec * 1000);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (Date.now() >= pkceFlow.expiresAtMs) {
+        setPkceFlow(null);
+        setFlowError(tRef.current("openrouter_code_expired"));
+        return;
+      }
+      try {
+        const { apiPost } = await import("@/lib/api-client");
+        const res = await apiPost<{
+          status: "pending" | "authorized" | "expired" | "error";
+          error?: string;
+        }>("/api/providers/openrouter/poll", { state: pkceFlow.state });
+        if (cancelled) return;
+        currentDelay = 2;
+
+        if (res.status === "authorized") {
+          setPkceFlow(null);
+          setFlowError(null);
+          toast.success(tRef.current("provider_key_saved", { name: provider.name }));
+          await fetchAndPersistModels(provider.id, provider.name, tRef.current);
+          return;
+        }
+        if (res.status === "pending") {
+          scheduleNext(2);
+          return;
+        }
+        setPkceFlow(null);
+        setFlowError(
+          res.status === "expired"
+            ? tRef.current("openrouter_code_expired")
+            : res.error || tRef.current("openrouter_auth_failed"),
+        );
+      } catch {
+        if (cancelled) return;
+        currentDelay = Math.min(Math.max(currentDelay * 2, 2), 60);
+        scheduleNext(currentDelay);
+      }
+    };
+
+    scheduleNext(2);
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [pkceFlow, provider.id, provider.name]);
+
+  if (keyInfo?.hasKey) {
+    return (
+      <div className="mt-3 grid gap-2">
+        <ProviderActions
+          provider={provider}
+          connected
+          removeSuccessMessage={t("provider_key_removed", { name: provider.name })}
+        />
+        <ProviderModels key="connected" provider={provider.id} keyInfo={keyInfo} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-3 grid gap-2.5">
+      {!pkceFlow ? (
+        <div className="grid gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="default"
+              className="h-8 gap-1.5 text-xs"
+              onClick={startPkceFlow}
+              disabled={starting}
+            >
+              {starting ? <Loader2 className="size-3.5 animate-spin" /> : <Plug className="size-3.5" />}
+              {t("openrouter_sign_in")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 text-xs text-muted-foreground gap-1"
+              aria-expanded={tokenFallbackOpen}
+              aria-controls={`openrouter-token-fallback-${provider.id}-section`}
+              onClick={() => setTokenFallbackOpen((v) => !v)}
+            >
+              <KeyRound className="size-3" />
+              {t("oauth_use_api_key_instead")}
+            </Button>
+          </div>
+
+          {flowError && (
+            <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive flex items-center justify-between gap-2">
+              <span>{flowError}</span>
+              <Button size="sm" variant="outline" className="h-6 text-[11px] shrink-0" onClick={startPkceFlow} disabled={starting}>
+                {t("retry")}
+              </Button>
+            </div>
+          )}
+
+          {tokenFallbackOpen && (
+            <div id={`openrouter-token-fallback-${provider.id}-section`} className="rounded-lg border bg-muted/20 p-2.5 grid gap-1">
+              <Label htmlFor={`key-${provider.id}`} className="text-[11px]">
+                {t("api_key_required")}
+              </Label>
+              <div className="flex gap-1.5">
+                <Input
+                  id={`key-${provider.id}`}
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={t("paste_api_key")}
+                  className="h-8 text-xs font-mono flex-1"
+                />
+                <Button size="sm" className="h-8 bg-brand text-white hover:bg-brand/90" onClick={onSaveToken} disabled={saving}>
+                  {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+                  {t("save")}
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="rounded-lg border border-brand/40 bg-brand/[0.03] p-3 grid gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium inline-flex items-center gap-1.5">
+              <Loader2 className="size-3.5 animate-spin" />
+              {t("openrouter_complete_in_browser")}
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-[11px] text-muted-foreground"
+              onClick={() => setPkceFlow(null)}
+            >
+              {t("cancel")}
+            </Button>
+          </div>
+          {popupBlocked && (
+            <p className="text-[11px] text-muted-foreground">{t("openrouter_popup_blocked")}</p>
+          )}
+          {isSafeVerificationUri(pkceFlow.authUrl) && (
+            <a
+              href={pkceFlow.authUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex w-fit items-center gap-1.5 rounded-md bg-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-brand/90"
+            >
+              {t("openrouter_reopen")} <ExternalLink className="size-3" />
+            </a>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const ProviderCard = React.memo(function ProviderCard({ provider, keyInfo }: { provider: ProviderInfo; keyInfo?: ProviderKeyDTO }) {
   const { t } = useTranslation();
   const save = useAppStore((s) => s.saveProviderKey);
@@ -870,15 +1365,20 @@ const ProviderCard = React.memo(function ProviderCard({ provider, keyInfo }: { p
     }
   };
 
-  // Local model servers take no credential: connecting stores an empty key
-  // (plus an optional endpoint override) and pulls the model list.
-  const connectLocal = async () => {
+  // Keyless local model servers take no credential: connecting stores an empty
+  // key (plus an optional endpoint override) and pulls the live model list.
+  const connectKeyless = async () => {
     setSaving(true);
     try {
       const targetUrl = baseUrl.trim() || provider.baseUrl || undefined;
       await save({ provider: provider.id, apiKey: "", baseUrl: baseUrl.trim() || undefined });
       toast.success(t("provider_key_saved", { name: provider.name }));
-      await fetchAndPersistModels(provider.id, provider.name, t, targetUrl);
+      await fetchAndPersistModels(
+        provider.id,
+        provider.name,
+        t,
+        isLocal ? targetUrl : undefined,
+      );
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("provider_key_save_failed"));
     } finally {
@@ -980,6 +1480,24 @@ const ProviderCard = React.memo(function ProviderCard({ provider, keyInfo }: { p
           saving={saving}
           onSaveToken={saveKey}
         />
+      ) : provider.id === "kilo" ? (
+        <KiloAuthPanel
+          provider={provider}
+          keyInfo={keyInfo}
+          apiKey={apiKey}
+          setApiKey={setApiKey}
+          saving={saving}
+          onSaveToken={saveKey}
+        />
+      ) : provider.id === "openrouter" ? (
+        <OpenRouterAuthPanel
+          provider={provider}
+          keyInfo={keyInfo}
+          apiKey={apiKey}
+          setApiKey={setApiKey}
+          saving={saving}
+          onSaveToken={saveKey}
+        />
       ) : !provider.requiresKey ? (
         <div className="mt-3 grid gap-2">
           <div className="flex items-end gap-1.5">
@@ -995,7 +1513,7 @@ const ProviderCard = React.memo(function ProviderCard({ provider, keyInfo }: { p
                 className="h-8 text-xs font-mono"
               />
             </div>
-            <Button size="sm" variant="secondary" className="h-8" onClick={connectLocal} disabled={saving}>
+            <Button size="sm" variant="secondary" className="h-8" onClick={connectKeyless} disabled={saving}>
               {saving ? <Loader2 className="size-3.5 animate-spin" /> : keyInfo?.hasKey ? <Save className="size-3.5" /> : <Plug className="size-3.5" />}
               {keyInfo?.hasKey ? t("save") : t("connect")}
             </Button>

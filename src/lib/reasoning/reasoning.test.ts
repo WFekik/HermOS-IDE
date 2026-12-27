@@ -466,4 +466,8 @@ describe("getReasoningLevels", () => {
     const levels = getReasoningLevels({ providerId: "github-copilot" });
     expect(levels.map((l) => l.value)).toEqual(["off", "default", "minimal", "low", "medium", "high", "xhigh", "max"]);
   });
+
+  it("kilo uses custom_effort scheme cleanly", () => {
+    expect(resolveSchemeId("kilo")).toBe("custom_effort");
+  });
 });

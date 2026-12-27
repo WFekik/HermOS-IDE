@@ -51,14 +51,16 @@ export const PROVIDERS: Record<ProviderId, ProviderInfoWithFlags> = {
   openrouter: {
     id: "openrouter",
     name: "OpenRouter",
-    description: "Bring your own OpenRouter key. Access 300+ models through one API.",
+    description:
+      "Sign in with OpenRouter (OAuth PKCE) or paste your key. Access 300+ models, including 25+ permanent :free models with no credit card required.",
     docsUrl: "https://openrouter.ai/docs",
     baseUrl: "https://openrouter.ai/api/v1",
+    free: true,
     requiresKey: true,
     supportsNativeFunctionCalling: true,
     reasoningScheme: "openrouter_reasoning",
     supportsVision: true,
-    models: [], // Models are fetched live from the provider after the user saves their API key
+    models: [], // Free models auto-previewed; full catalog fetched live after sign-in
   },
   openai: {
     id: "openai",
@@ -172,6 +174,20 @@ export const PROVIDERS: Record<ProviderId, ProviderInfoWithFlags> = {
     supportsVision: true,
     models: [], // Models are fetched live from the provider after the user saves their API key
   },
+  kilo: {
+    id: "kilo",
+    name: "Kilo Gateway",
+    description:
+      "Sign in with a free Kilo account (device flow, no credit card) for kilo-auto/free and :free models. Free auto-routing may log prompts on partner infrastructure — avoid sending secrets.",
+    docsUrl: "https://kilo.ai/docs/gateway",
+    baseUrl: "https://api.kilo.ai/api/gateway",
+    free: true,
+    requiresKey: true,
+    supportsNativeFunctionCalling: true,
+    reasoningScheme: "custom_effort",
+    supportsVision: true,
+    models: [], // Free models auto-previewed; full catalog fetched live after sign-in
+  },
   ollama: {
     id: "ollama",
     name: "Ollama (local)",
@@ -231,8 +247,9 @@ export function listProviders(): ProviderInfoWithFlags[] {
 }
 
 /**
- * Providers that need no API key (local model servers). Their endpoint is
- * reached with an empty credential and no Authorization header.
+ * Providers that need no API key (local model servers and anonymous cloud
+ * endpoints). Their endpoint is reached with an empty credential and no
+ * Authorization header.
  */
 export function isKeylessProvider(providerId?: string): boolean {
   if (!providerId) return false;
@@ -273,9 +290,15 @@ export function isLocalEndpointUrl(baseUrl?: string | null): boolean {
   }
 }
 
-/** True when a provider is inherently local/keyless or points to a local endpoint URL. */
+/** True when a provider targets a local/loopback endpoint URL (not remote keyless cloud APIs). */
 export function isLocalProvider(providerId?: string, baseUrl?: string | null): boolean {
-  return isKeylessProvider(providerId) || isLocalEndpointUrl(baseUrl);
+  const effectiveBaseUrl =
+    baseUrl !== undefined && baseUrl !== null && baseUrl.trim() !== ""
+      ? baseUrl
+      : providerId
+        ? PROVIDERS[providerId as ProviderId]?.baseUrl
+        : undefined;
+  return isLocalEndpointUrl(effectiveBaseUrl);
 }
 
 export function getProvider(

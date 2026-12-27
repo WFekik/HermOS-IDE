@@ -1259,8 +1259,16 @@ function useChatStreamActionsInternal(
   ) => {
     const convId = req.conversationId;
     if (!convId) return;
-    // Allow parallel streams for different conversations
-    if (activeStreamControllers.has(convId)) return;
+    // Allow parallel streams for different conversations. An autoWake that
+    // hits a stale controller is NOT swallowed: the wake grant was already
+    // issued server-side, so a silent return would strand the synthesis.
+    // Abort the stale controller and proceed — the new run replaces it.
+    if (activeStreamControllers.has(convId)) {
+      if (!opts?.autoWake) return;
+      const stale = activeStreamControllers.get(convId);
+      stale?.abort();
+      activeStreamControllers.delete(convId);
+    }
     cancelStopRefreshTimer(convId);
     reattachHandles.get(convId)?.stop();
     reattachHandles.delete(convId);

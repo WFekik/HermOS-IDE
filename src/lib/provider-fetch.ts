@@ -626,6 +626,98 @@ export async function probeLocalEndpoint(
   }
 }
 
+function hasTextOnlyOutputs(item: { architecture?: unknown; modalities?: unknown }): boolean {
+  const architecture =
+    item.architecture && typeof item.architecture === "object"
+      ? (item.architecture as { output_modalities?: unknown })
+      : undefined;
+  const modalities =
+    item.modalities && typeof item.modalities === "object"
+      ? (item.modalities as { output?: unknown })
+      : undefined;
+  for (const candidate of [architecture?.output_modalities, modalities?.output]) {
+    if (candidate === undefined || candidate === null) continue;
+    if (!Array.isArray(candidate) || candidate.length === 0) return false;
+    const outputs = candidate.map((value) => (typeof value === "string" ? value.trim().toLowerCase() : ""));
+    if (outputs.some((value) => value !== "text")) return false;
+  }
+  return true;
+}
+
+/**
+ * Dynamic filter to exclude dead, deprecated, inactive, or non-chat models (embeddings, audio, guardrails)
+ * returned by provider /models APIs WITHOUT hardcoding specific model names.
+ */
+export function isDynamicActiveChatModel(item: any): boolean {
+  if (!item || typeof item !== "object" || typeof item.id !== "string") return false;
+
+  const id = item.id.trim();
+  if (!id) return false;
+  if (!hasTextOnlyOutputs(item)) return false;
+
+  if (item.active === false || item.enabled === false || item.ready === false || item.archived === true) {
+    return false;
+  }
+  if (
+    item.policy &&
+    typeof item.policy === "object" &&
+    String((item.policy as { state?: unknown }).state || "").toLowerCase() === "disabled"
+  ) {
+    return false;
+  }
+  if (typeof item.status === "string") {
+    const status = item.status.toLowerCase();
+    if (status === "deprecated" || status === "inactive" || status === "deleted" || status === "offline" || status === "disabled") {
+      return false;
+    }
+  }
+
+  const capType =
+    item.capabilities && typeof item.capabilities === "object"
+      ? String((item.capabilities as { type?: unknown }).type || "")
+      : "";
+  const capTypeLower = capType.trim().toLowerCase();
+  const metaType = String(item.type || item.kind || item.object || item.task || capType || "").toLowerCase();
+  if (
+    metaType.includes("embed") ||
+    metaType.includes("rerank") ||
+    metaType.includes("guard") ||
+    metaType.includes("image") ||
+    metaType.includes("decision") ||
+    (capTypeLower !== "" && capTypeLower !== "chat")
+  ) {
+    return false;
+  }
+
+  if (Array.isArray(item.supported_endpoints) && item.supported_endpoints.length > 0) {
+    const hasInferenceEndpoint = item.supported_endpoints.some(
+      (ep: unknown) =>
+        typeof ep === "string" &&
+        /^(?:\/v\d+)?\/(?:chat\/completions|responses|messages)$/i.test(ep.trim()),
+    );
+    if (!hasInferenceEndpoint) return false;
+  }
+
+  const idLower = id.toLowerCase();
+  if (
+    idLower.includes("embed") ||
+    idLower.includes("bge-") ||
+    idLower.includes("e5-") ||
+    idLower.includes("whisper") ||
+    idLower.includes("tts-") ||
+    idLower.includes("dall-e") ||
+    idLower.includes("rerank") ||
+    idLower.includes("guardrail") ||
+    idLower.includes("clip-") ||
+    idLower.includes("sdxl") ||
+    idLower.includes("stable-diffusion")
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 /** Fetches and persists the available model list for a provider to the database. */
 export async function refreshProviderModels(
   userId: string,
@@ -690,7 +782,8 @@ export async function refreshProviderModels(
     if (!resp.ok) return null;
 
     const json = (await resp.json()) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
-    const list = json.data || json.models || [];
+    const rawList = json.data || json.models || [];
+    const list = rawList.filter(isDynamicActiveChatModel);
 
     const ids = list.map((m) => m?.id).filter((id): id is string => typeof id === "string");
     const deduped = [...new Set(ids)];
@@ -776,4 +869,59 @@ export async function refreshProviderModels(
   } catch {
     return null;
   }
+}
+
+const KEYLESS_PROBE_COOLDOWN_MS = 5 * 60 * 1000;
+const MAX_PROBE_ATTEMPT_ENTRIES = 500;
+const keylessProbeAttempts = new Map<string, number>();
+
+function pruneProbeAttempts(now: number): void {
+  for (const [k, ts] of keylessProbeAttempts.entries()) {
+    if (now - ts >= KEYLESS_PROBE_COOLDOWN_MS) keylessProbeAttempts.delete(k);
+  }
+  while (keylessProbeAttempts.size >= MAX_PROBE_ATTEMPT_ENTRIES) {
+    const oldest = keylessProbeAttempts.keys().next();
+    if (oldest.done) break;
+    keylessProbeAttempts.delete(oldest.value);
+  }
+}
+
+/**
+ * Discovers live models for keyless providers (e.g. Ollama, LM Studio) that
+ * have no saved models yet. Respects a per-user/provider cooldown so offline
+ * machines never repeatedly stall on loopback probes.
+ */
+export async function ensureKeylessProviderModels(userId: string): Promise<void> {
+  const keylessIds = (Object.values(PROVIDERS) as Array<{ id: ProviderId; requiresKey: boolean }>)
+    .filter((p) => !p.requiresKey)
+    .map((p) => p.id);
+  if (keylessIds.length === 0) return;
+
+  const existingRows = await db.providerKey.findMany({
+    where: { userId, provider: { in: keylessIds } },
+    select: { provider: true, models: true },
+  });
+  const hasModels = new Set(
+    existingRows
+      .filter((r) => parseModelsColumn(r.models).length > 0)
+      .map((r) => r.provider),
+  );
+
+  const now = Date.now();
+  pruneProbeAttempts(now);
+  const pending = keylessIds.filter((id) => {
+    if (hasModels.has(id)) return false;
+    const key = `${userId}:${id}`;
+    const last = keylessProbeAttempts.get(key) ?? 0;
+    if (now - last < KEYLESS_PROBE_COOLDOWN_MS) return false;
+    keylessProbeAttempts.set(key, now);
+    return true;
+  });
+
+  if (pending.length === 0) return;
+  await Promise.allSettled(pending.map((id) => refreshProviderModels(userId, id)));
+}
+
+export function resetKeylessProbeCooldownForTests(): void {
+  keylessProbeAttempts.clear();
 }

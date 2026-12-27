@@ -90,4 +90,47 @@ describe("TodoCollapsedBanner", () => {
     });
     expect(view.container.textContent).toContain("Verify hub");
   });
+
+  it("clears the reconnect warning when the hub reconnects", async () => {
+    vi.useFakeTimers();
+    try {
+      const view = render(<TodoCollapsedBanner conversationId="conv-reconnect" />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(MockEventSource.instances).toHaveLength(1);
+      const first = MockEventSource.instances[0];
+
+      await act(async () => {
+        first.emit("todos_snapshot", {
+          conversationId: "conv-reconnect",
+          todos: [{ id: "t-1", content: "Reconnect", status: "in_progress", priority: "high" }],
+        });
+        await Promise.resolve();
+      });
+      const toggle = view.container.querySelector("button");
+      if (toggle?.getAttribute("aria-expanded") !== "true") {
+        act(() => {
+          toggle?.click();
+        });
+      }
+      expect(view.container.textContent).toContain("Reconnect");
+
+      act(() => {
+        first.onerror?.();
+      });
+      expect(view.container.textContent).toContain("Live task updates unavailable");
+
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(MockEventSource.instances).toHaveLength(2);
+      act(() => {
+        MockEventSource.instances[1].onopen?.();
+      });
+      expect(view.container.textContent).not.toContain("Live task updates unavailable");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

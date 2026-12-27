@@ -65,7 +65,10 @@ describe("Provider Catalog", () => {
       expect(ids).toContain("mistral");
       expect(ids).toContain("together");
       expect(ids).toContain("gemini");
+      expect(ids).toContain("kilo");
       expect(ids).toContain("github-copilot");
+      expect(ids).not.toContain("ovhcloud");
+      expect(ids).not.toContain("llm7");
       expect(ids).toContain("custom");
     });
 
@@ -348,7 +351,24 @@ describe("Provider Catalog", () => {
         expect(PROVIDERS[id].requiresKey).toBe(false);
         expect(PROVIDERS[id].free).toBe(true);
         expect(isKeylessProvider(id)).toBe(true);
+        expect(isLocalProvider(id)).toBe(true);
       }
+    });
+
+    it("should mark Kilo and OpenRouter as free one-click-auth providers", () => {
+      expect(PROVIDERS.kilo.free).toBe(true);
+      expect(PROVIDERS.kilo.requiresKey).toBe(true);
+      expect(PROVIDERS.kilo.baseUrl).toBe("https://api.kilo.ai/api/gateway");
+      expect(PROVIDERS.openrouter.free).toBe(true);
+      expect(PROVIDERS.openrouter.requiresKey).toBe(true);
+      expect(isKeylessProvider("kilo")).toBe(false);
+      expect(isLocalProvider("kilo")).toBe(false);
+      expect(isLocalProvider("openrouter")).toBe(false);
+    });
+
+    it("should reject remote URLs even for local-default provider IDs", () => {
+      expect(isLocalProvider("ollama", "https://ollama.example.com/v1")).toBe(false);
+      expect(isLocalProvider("lmstudio", "https://lmstudio.example.com/v1")).toBe(false);
     });
 
     it("should keep key-requiring providers keyed", () => {

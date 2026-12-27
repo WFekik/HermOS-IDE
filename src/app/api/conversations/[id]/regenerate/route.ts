@@ -4,6 +4,7 @@ import { requireUser } from "@/lib/session";
 import { withRateLimit } from "@/lib/rate-limit";
 import { executeChat } from "@/lib/ai/executor";
 import { isLocalProvider } from "@/lib/ai/providers";
+import { resolveProviderAuth } from "@/lib/ai/provider-auth";
 import { registerAgentAbort, unregisterAgentAbort } from "@/lib/agent-abort";
 import { cancelPendingForConversation } from "@/lib/permissions-prompt";
 import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
@@ -183,7 +184,7 @@ export async function POST(
   // Local providers get no deadline: prompt prefill can be silent for a long
   // time while the server is still working, and the executor enforces
   // activity-based stream timeouts.
-  const inactivityTimeoutMs = isLocalProvider(conv.provider as ProviderId) ? 0 : 300_000;
+  const inactivityTimeoutMs = isLocalProvider(conv.provider as ProviderId, (await resolveProviderAuth(user.id, conv.provider as ProviderId).catch(() => null))?.baseUrl ?? null) ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;
   const resetInactivityTimer = () => {

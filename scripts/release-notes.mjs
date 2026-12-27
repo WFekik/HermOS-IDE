@@ -360,6 +360,23 @@ All installer binaries and signatures are signed with the HermOS Tauri release k
 #### 📦 Downloads & Verification
 All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
   }
+  if (tag === "v2.0.1" || tag === "2.0.1") {
+    return `### HermOS IDE v2.0.1 — Kilo & OpenRouter OAuth, Free Catalog, and Provider Sync Stability
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.
+
+#### 🚀 What's New in v2.0.1
+- **Kilo Device-Flow Sign-In**: Connect a free Kilo account via device flow (no credit card) for kilo-auto/free and :free models. The poll secret stays server-side in a per-user flow store keyed by an opaque CSPRNG flowId; the browser only receives flowId, userCode, verificationUrl, and interval. Transient poll failures retry with bounded exponential backoff (capped at 60s) until expiry; terminal states are explicit expired/denied/error.
+- **OpenRouter OAuth PKCE**: Sign in with OpenRouter via OAuth PKCE instead of pasting a key. Loopback network gate (bind/Host/remote-IP policy) enforces callback safety without requiring HERMOS_INSTANCE_TOKEN, since system-browser OAuth redirects cannot attach the instance-token header. PKCE failures after entering "exchanging" always transition to "error", clear the code verifier, and return a controlled error instead of hanging. Popup-blocker hint with a Reopen OpenRouter link when window.open() returns falsy.
+- **Free Model Catalog**: Public free model lists for OpenRouter and Kilo now require explicit isFree === false to exclude a model, require every present pricing field to be zero, and allow text-only output modalities only. Provider fetches reject non-text outputs.
+- **Provider Sync Race Fix**: Deferred app-store sync now refreshes provider keys after /api/providers?sync=1, discards stale responses after newer refresh/save/remove, and only auto-switches when the boot provider/model is untouched and no conversation is active. refreshProviders, saveProviderKey, and removeProviderKey all participate in generation invalidation.
+- **Provider Model Persistence**: Concurrent per-model edits are preserved during model-fetch re-read/update; provider response bodies are capped at 5 MB; transient fetch failures use bounded backoff.
+- **Local Provider Timeout Fix**: Chat and regenerate routes now pass the resolved baseUrl to isLocalProvider so user-configured local endpoints (custom Ollama, LM Studio) skip the 5-minute inactivity timeout instead of falling back to the static registry's non-local base URL.
+- **Accessibility & Security**: aria-controls added to token-fallback and enterprise-domain toggles; verification URIs reject embedded credentials (user:pass@host); all Kilo/OpenRouter panel strings localized across 9 languages (en, es, fr, de, zh, ja, ar, ru, pt).
+
+#### 📦 Downloads & Verification
+All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
+  }
   return `### HermOS IDE ${tag} — Local-First AI Agent Desktop IDE
 
 100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and browser preview.

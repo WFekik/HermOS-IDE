@@ -31,6 +31,7 @@ import {
   extractLmStudioContextWindows,
   extractOllamaContextLength,
   extractOllamaRunningContextWindows,
+  isDynamicActiveChatModel,
   probeLocalEndpoint,
   probeLocalModelContextWindow,
   refreshProviderModels,
@@ -65,6 +66,38 @@ describe("refreshProviderModels", () => {
         data: expect.objectContaining({ provider: "ollama", isActive: true }),
       }),
     );
+  });
+
+  it("filters out non-chat models (embeddings, audio) during refreshProviderModels", async () => {
+    mocks.findUnique.mockResolvedValue(null);
+    mocks.create.mockResolvedValue({});
+    mocks.fetchWithSsrf.mockResolvedValue(
+      modelsResponse(["nomic-embed-text", "whisper-large-v3", "llama3.2:latest"]),
+    );
+
+    const models = await refreshProviderModels("user-1", "ollama");
+    expect(models?.map((m) => m.id)).toEqual(["llama3.2:latest"]);
+  });
+
+  it("rejects non-text output modalities from architecture metadata", async () => {
+    mocks.findUnique.mockResolvedValue(null);
+    mocks.create.mockResolvedValue({});
+    mocks.fetchWithSsrf.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        data: [
+          { id: "qwen3", architecture: { output_modalities: ["text"] } },
+          { id: "flux-image", architecture: { output_modalities: ["image"] } },
+          { id: "omni-mixed", architecture: { output_modalities: ["image", "text"] } },
+          { id: "legacy-audio", modalities: { output: ["audio"] } },
+          { id: "legacy-text", modalities: { output: ["text"] } },
+        ],
+      }),
+    });
+
+    const models = await refreshProviderModels("user-1", "ollama");
+    expect(models?.map((m) => m.id)).toEqual(["qwen3", "legacy-text"]);
+    expect(isDynamicActiveChatModel({ id: "image-gen", architecture: { output_modalities: ["image"] } })).toBe(false);
   });
 
   it("keeps the fetched list when a concurrent connect won the row creation race", async () => {

@@ -2621,6 +2621,199 @@ describe("useAppStore Unit Test Suite", () => {
       });
     });
 
+    it("refreshes provider keys after sync before deciding the first-open auto-switch", async () => {
+      await withMockLocalStorage(async () => {
+        const calls: string[] = [];
+        const synced = [
+          { id: "puter" as const, name: "Puter", description: "", requiresKey: true, models: [] },
+          {
+            id: "ollama" as const,
+            name: "Ollama",
+            description: "",
+            requiresKey: false,
+            models: [{ id: "llama3.2", name: "llama3.2" }],
+          },
+        ];
+        mockApiGet.mockImplementation(async (path: string) => {
+          calls.push(path);
+          if (path === "/api/auth/me") {
+            return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          }
+          if (path === "/api/providers") return { providers: [] };
+          if (path === "/api/providers?sync=1") return { providers: synced };
+          if (path === "/api/providers/keys") {
+            return { keys: [{ provider: "puter", hasKey: true, isActive: true }] };
+          }
+          if (path === "/api/conversations") return { conversations: [] };
+          return {};
+        });
+        useAppStore.setState({
+          selectedProvider: "puter",
+          selectedModel: "auto",
+          activeConversationId: null,
+          providers: [],
+          providerKeys: [],
+        });
+
+        await useAppStore.getState().hydrate();
+        await vi.waitFor(() => {
+          expect(useAppStore.getState().providers).toEqual(synced);
+        });
+
+        const syncIndex = calls.indexOf("/api/providers?sync=1");
+        const keysIndex = calls.indexOf("/api/providers/keys");
+        expect(syncIndex).toBeGreaterThanOrEqual(0);
+        expect(keysIndex).toBeGreaterThan(syncIndex);
+        expect(useAppStore.getState().selectedProvider).toBe("puter");
+        expect(useAppStore.getState().selectedModel).toBe("auto");
+      });
+    });
+
+    it("ignores a stale deferred sync response after a newer provider refresh", async () => {
+      await withMockLocalStorage(async () => {
+        let resolveSync!: (value: { providers: unknown[] }) => void;
+        const syncRequest = new Promise<{ providers: unknown[] }>((resolve) => {
+          resolveSync = resolve;
+        });
+        let markSyncStarted!: () => void;
+        const syncStarted = new Promise<void>((resolve) => {
+          markSyncStarted = resolve;
+        });
+        const stale = [{ id: "puter", name: "Stale", description: "", requiresKey: true, models: [] }];
+        const fresh = [{ id: "ollama", name: "Fresh", description: "", requiresKey: false, models: [] }];
+        let providerListCalls = 0;
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/auth/me") {
+            return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          }
+          if (path === "/api/providers") {
+            providerListCalls += 1;
+            return { providers: providerListCalls === 1 ? [] : fresh };
+          }
+          if (path === "/api/providers?sync=1") {
+            markSyncStarted();
+            return syncRequest;
+          }
+          if (path === "/api/providers/keys") return { keys: [] };
+          if (path === "/api/conversations") return { conversations: [] };
+          return {};
+        });
+        useAppStore.setState({
+          selectedProvider: "puter",
+          selectedModel: "auto",
+          activeConversationId: null,
+          providers: [],
+          providerKeys: [],
+        });
+
+        await useAppStore.getState().hydrate();
+        await syncStarted;
+        await useAppStore.getState().refreshProviders();
+        expect(useAppStore.getState().providers).toEqual(fresh);
+
+        resolveSync({ providers: stale });
+        await vi.waitFor(() => {
+          expect(mockApiGet).toHaveBeenCalledWith("/api/providers/keys");
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(useAppStore.getState().providers).toEqual(fresh);
+      });
+    });
+
+    it("auto-switches to a ready keyless provider only when the boot selection is untouched", async () => {
+      await withMockLocalStorage(async () => {
+        const synced = [
+          { id: "puter" as const, name: "Puter", description: "", requiresKey: true, models: [] },
+          {
+            id: "ollama" as const,
+            name: "Ollama",
+            description: "",
+            requiresKey: false,
+            models: [{ id: "llama3.2", name: "llama3.2" }],
+          },
+        ];
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/auth/me") {
+            return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          }
+          if (path === "/api/providers") return { providers: [] };
+          if (path === "/api/providers?sync=1") return { providers: synced };
+          if (path === "/api/providers/keys") return { keys: [] };
+          if (path === "/api/conversations") return { conversations: [] };
+          return {};
+        });
+        useAppStore.setState({
+          selectedProvider: "puter",
+          selectedModel: "auto",
+          activeConversationId: null,
+          providers: [],
+          providerKeys: [],
+        });
+
+        await useAppStore.getState().hydrate();
+        await vi.waitFor(() => {
+          expect(useAppStore.getState().selectedProvider).toBe("ollama");
+        });
+        expect(useAppStore.getState().selectedModel).toBe("auto");
+        expect(useAppStore.getState().providers).toEqual(synced);
+      });
+    });
+
+    it("does not auto-switch after the user changes the boot provider or model while sync is in flight", async () => {
+      await withMockLocalStorage(async () => {
+        let resolveSync!: (value: { providers: unknown[] }) => void;
+        const syncRequest = new Promise<{ providers: unknown[] }>((resolve) => {
+          resolveSync = resolve;
+        });
+        let markSyncStarted!: () => void;
+        const syncStarted = new Promise<void>((resolve) => {
+          markSyncStarted = resolve;
+        });
+        const synced = [
+          { id: "puter", name: "Puter", description: "", requiresKey: true, models: [] },
+          {
+            id: "ollama",
+            name: "Ollama",
+            description: "",
+            requiresKey: false,
+            models: [{ id: "llama3.2", name: "llama3.2" }],
+          },
+        ];
+        mockApiGet.mockImplementation(async (path: string) => {
+          if (path === "/api/auth/me") {
+            return { user: { id: "desktop-user", email: "desktop@hermos.local", role: "admin", provider: "local" } };
+          }
+          if (path === "/api/providers") return { providers: [] };
+          if (path === "/api/providers?sync=1") {
+            markSyncStarted();
+            return syncRequest;
+          }
+          if (path === "/api/providers/keys") return { keys: [] };
+          if (path === "/api/conversations") return { conversations: [] };
+          return {};
+        });
+        useAppStore.setState({
+          selectedProvider: "puter",
+          selectedModel: "auto",
+          activeConversationId: null,
+          providers: [],
+          providerKeys: [],
+        });
+
+        await useAppStore.getState().hydrate();
+        await syncStarted;
+        useAppStore.getState().setSelectedProvider("openai");
+        useAppStore.getState().setSelectedModel("gpt-4o");
+
+        resolveSync({ providers: synced });
+        await vi.waitFor(() => {
+          expect(useAppStore.getState().providers).toEqual(synced);
+        });
+        expect(useAppStore.getState().selectedProvider).toBe("openai");
+        expect(useAppStore.getState().selectedModel).toBe("gpt-4o");
+      });
+    });
+
     it("prevents an older slow selectConversation workspace switch from clobbering a newer selection", async () => {
       let resolveSwitch!: (v: unknown) => void;
       const slowSwitch = new Promise((r) => { resolveSwitch = r; });

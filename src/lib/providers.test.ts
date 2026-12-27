@@ -33,6 +33,8 @@ describe("Dynamic Custom Provider Resolution", () => {
 
     expect(isLocalProvider("ollama")).toBe(true);
     expect(isLocalProvider("lmstudio")).toBe(true);
+    expect(isLocalProvider("kilo")).toBe(false);
+    expect(isLocalProvider("ollama", "https://remote-ollama.example.com/v1")).toBe(false);
     expect(isLocalProvider("custom:vLLM", "http://127.0.0.1:8000/v1")).toBe(true);
     expect(isLocalProvider("openai", "https://api.openai.com/v1")).toBe(false);
   });

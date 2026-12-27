@@ -8,10 +8,11 @@ import { executeChat } from "@/lib/ai/executor";
 import { cancelPendingForConversation } from "@/lib/permissions-prompt";
 import { cancelPendingQuestionsForConversation } from "@/lib/question-prompt";
 import { registerAgentAbort, unregisterAgentAbort } from "@/lib/agent-abort";
-import type { ChatRequest, ChatStreamEvent } from "@/lib/types";
+import type { ChatRequest, ChatStreamEvent, ProviderId } from "@/lib/types";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { consumeWakeGrant } from "@/lib/ai/subagent-delivery";
 import { isLocalProvider } from "@/lib/ai/providers";
+import { resolveProviderAuth } from "@/lib/ai/provider-auth";
 import { StreamCoalescer } from "@/lib/ai/stream-coalescer";
 import { withErrorHandler, parseJson, apiError } from "@/app/api/_lib/helpers";
 
@@ -120,7 +121,7 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   // context can be silent for a long time while the server is still working,
   // and the stream reader already enforces an activity-based timeout once
   // tokens start flowing.
-  const isLocal = isLocalProvider(chatReq.provider);
+  const isLocal = isLocalProvider(chatReq.provider, (await resolveProviderAuth(user.id, chatReq.provider as ProviderId).catch(() => null))?.baseUrl ?? null);
   const inactivityTimeoutMs = isLocal ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;

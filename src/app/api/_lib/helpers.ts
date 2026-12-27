@@ -237,8 +237,12 @@ function isLoopbackRemoteIp(ip: string): boolean {
   return mapped !== null && mapped.startsWith("127.");
 }
 
-/** Returns a 403 NextResponse when the request violates the Host/Origin policy, else null. */
-export function enforceLoopbackRequest(req: Request | null | undefined): NextResponse | null {
+/**
+ * Loopback bind, Host/Origin, and remote-IP policy gate without instance-token
+ * authentication. Used by browser-native OAuth redirect callbacks that cannot
+ * attach the desktop instance token header.
+ */
+export function enforceLoopbackNetworkGate(req: Request | null | undefined): NextResponse | null {
   if (!req) return null;
   // Runtime bind enforcement: HermOS IDE operates in local desktop single-user mode.
   // The server MUST be bound strictly to loopback (127.0.0.1). Binding to external
@@ -275,6 +279,14 @@ export function enforceLoopbackRequest(req: Request | null | undefined): NextRes
   if (remoteIp && !isLoopbackRemoteIp(remoteIp)) {
     return apiError(`Remote address is not loopback (${remoteIp}) — requests must originate from the local machine.`, 403);
   }
+  return null;
+}
+
+/** Returns a 403 NextResponse when the request violates the Host/Origin policy, else null. */
+export function enforceLoopbackRequest(req: Request | null | undefined): NextResponse | null {
+  if (!req) return null;
+  const blocked = enforceLoopbackNetworkGate(req);
+  if (blocked) return blocked;
   // Instance-token authentication: when the desktop shell generated a per-boot
   // token (HERMOS_INSTANCE_TOKEN), every request must echo it back. This closes
   // the cross-local-user gap — a different OS account can reach loopback but

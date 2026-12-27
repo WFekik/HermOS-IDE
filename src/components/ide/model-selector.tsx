@@ -122,7 +122,7 @@ export function ModelSelector(_props: ModelSelectorProps) {
         rawList = config.filter((m: any) => m.enabled !== false).map((m: any) => m.id);
       } else if (keyInfo?.models && keyInfo.models.length > 0) {
         rawList = keyInfo.models;
-      } else if (p.models && p.models.length > 0) {
+      } else if (p.models && p.models.length > 0 && !(p.id === "puter" && !keyInfo?.hasKey)) {
         rawList = p.models.map((m: any) => (typeof m === "string" ? m : m.id));
       }
 

@@ -8,6 +8,8 @@ import { parseModelsColumn, mergeReasoningCapability } from "@/lib/provider-mode
 import { customProvidersFromKeys } from "@/lib/custom-providers";
 import { peekModelInRegistry } from "@/lib/models-dev";
 import { lookupContextWindow } from "@/lib/model-context-windows";
+import { loadFreePublicCatalogs, peekFreePublicCatalog } from "@/lib/free-catalogs";
+import { ensureKeylessProviderModels } from "@/lib/provider-fetch";
 import type { ProviderId, ModelInfo } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -16,6 +18,17 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
   const user = await requireUser();
   const limited = await withRateLimit(req, `providers:${user.id}`, { capacity: 60, refillPerSec: 1 });
   if (limited) return limited;
+
+  const sync = req.nextUrl.searchParams.get("sync") === "1";
+  if (sync) {
+    // Non-blocking on initial paint (app-store calls ?sync=1 during idle).
+    // Populates local keyless servers + public free catalogs (openrouter, kilo).
+    await Promise.allSettled([
+      ensureKeylessProviderModels(user.id),
+      loadFreePublicCatalogs(),
+    ]);
+  }
+
   const keys = await db.providerKey.findMany({
     where: { userId: user.id, isActive: true },
   });
@@ -96,6 +109,14 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
           });
         }
       }
+      // Surface cached public free catalogs immediately when no stored models exist
+      // yet (so first-time users see free models before signing in).
+      if (mergedModels.length === 0 && p.free) {
+        const publicModels = peekFreePublicCatalog(p.id);
+        if (publicModels?.length) {
+          mergedModels.push(...publicModels);
+        }
+      }
       // Self-heal stale rows: models fetched before per-model reasoning
       // flags existed carry no reasoning caps. The models.dev registry fills
       // the gaps — `reasoning: false` → `{ scheme: "none" }` (selector
@@ -125,6 +146,9 @@ export const GET = withErrorHandler(async (req: NextRequest) => {
     }),
   );
   const res = ok({ providers });
-  res.headers.set("Cache-Control", "private, max-age=30, stale-while-revalidate=60");
+  res.headers.set(
+    "Cache-Control",
+    sync ? "no-store" : "private, max-age=30, stale-while-revalidate=60",
+  );
   return res;
 });

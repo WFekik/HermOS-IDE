@@ -197,4 +197,26 @@ describe("offline resilience (cooldown & stale cache fallback)", () => {
     expect(res.contextWindow).toBe(65536);
     expect(res.maxOutput).toBe(8192);
   });
+
+  it("uses the real kilo resource catalog scope instead of custom", async () => {
+    await fs.mkdir(path.dirname(CACHE_PATH), { recursive: true });
+    await fs.writeFile(
+      CACHE_PATH,
+      JSON.stringify({
+        ts: Date.now(),
+        entries: [
+          ["custom/kilo-auto/free", { contextWindow: 8192, maxOutput: 2048 }],
+          ["kilo/kilo-auto/free", { contextWindow: 200000, maxOutput: 4096 }],
+        ],
+      }),
+      "utf-8",
+    );
+
+    const res = await lookupModelInRegistry("kilo-auto/free", "kilo", {
+      core: true,
+      nonBlocking: true,
+    });
+    expect(res.contextWindow).toBe(200000);
+    expect(res.maxOutput).toBe(4096);
+  });
 });

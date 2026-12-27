@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
-import { useChatStream, useChatStreamActions } from "./use-chat-stream";
+import { useChatStream, useChatStreamActions, activeStreamControllers } from "./use-chat-stream";
 import { useAppStore } from "@/stores/app-store";
 import * as apiClient from "@/lib/api-client";
 import { toast } from "sonner";
@@ -813,6 +813,45 @@ describe("useChatStream — M3 Adversarial Tests", () => {
         expect(apiClient.apiGet).not.toHaveBeenCalledWith(`/api/conversations/${convId}`);
       } finally {
         vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("autoWake stale controller recovery", () => {
+    it("aborts a stale controller and proceeds for autoWake requests", async () => {
+      const hook = getHookInstance();
+      const stale = new AbortController();
+      activeStreamControllers.set(convId, stale);
+      vi.mocked(apiClient.apiStream).mockResolvedValueOnce(
+        createMockStreamResponse([
+          'data: {"type":"start","messageId":"msg-wake"}\n\n',
+          'data: {"type":"delta","content":"Wake synthesis"}\n\n',
+        ]),
+      );
+
+      await hook.stream({ conversationId: convId } as any, "", {
+        skipUserAppend: true,
+        autoWake: true,
+      });
+
+      expect(stale.signal.aborted).toBe(true);
+      expect(apiClient.apiStream).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(apiClient.apiStream).mock.calls[0][0]).toBe("/api/agents/chat");
+      expect(vi.mocked(apiClient.apiStream).mock.calls[0][1]).toMatchObject({ autoWake: true });
+      expect(activeStreamControllers.has(convId)).toBe(false);
+    });
+
+    it("still ignores a non-autoWake stream while a controller is active", async () => {
+      const hook = getHookInstance();
+      const stale = new AbortController();
+      activeStreamControllers.set(convId, stale);
+      try {
+        await hook.stream({ conversationId: convId } as any, "user prompt");
+        expect(stale.signal.aborted).toBe(false);
+        expect(apiClient.apiStream).not.toHaveBeenCalled();
+      } finally {
+        activeStreamControllers.delete(convId);
+        stale.abort();
       }
     });
   });

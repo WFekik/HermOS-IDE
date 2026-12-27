@@ -37,6 +37,7 @@ export interface TodoHubListener {
   onSnapshot?: (todos: TodoHubItem[]) => void;
   onUpdate?: (todos: TodoHubItem[]) => void;
   onError?: () => void;
+  onStatus?: (connected: boolean) => void;
 }
 
 const OPEN_WATCHDOG_MS = 8_000;
@@ -155,11 +156,12 @@ function notifyAllStatus(connected: boolean): void {
       try { sub.onStatus?.(connected); } catch {}
     }
   }
-  if (!connected) {
-    for (const set of state.todoListeners.values()) {
-      for (const sub of [...set]) {
+  for (const set of state.todoListeners.values()) {
+    for (const sub of [...set]) {
+      if (!connected) {
         try { sub.onError?.(); } catch {}
       }
+      try { sub.onStatus?.(connected); } catch {}
     }
   }
 }
@@ -482,6 +484,7 @@ export function subscribeHubTodos(
     state.todoListeners.set(conversationId, set);
   }
   set.add(listener);
+  if (isHubConnected()) listener.onStatus?.(true);
   scheduleReconcile();
 
   let unsubscribed = false;

@@ -17,7 +17,13 @@ import { db } from "@/lib/db";
 import { z } from "zod";
 import { providerIdSchema, thinkingLevelSchema } from "@/lib/validation";
 import { parseModelsColumn, mergeReasoningCapability, resolveModelContextWindow, resolveModelWindowFields, shouldPersistFetchedModels, type ModelRate, type ProviderModelConfig } from "@/lib/provider-models";
-import { extractCapabilities, extractPricing, extractReasoningCapabilities, resolveLocalContextWindows } from "@/lib/provider-fetch";
+import {
+  extractCapabilities,
+  extractPricing,
+  extractReasoningCapabilities,
+  isDynamicActiveChatModel,
+  resolveLocalContextWindows,
+} from "@/lib/provider-fetch";
 import { normalizeThinkingLevel } from "@/lib/reasoning";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import type { ModelReasoningCapabilities } from "@/lib/reasoning";
@@ -73,85 +79,6 @@ interface FetchedModel {
   maxOutput?: number;
   pricing?: ModelRate;
   reasoning?: ModelReasoningCapabilities;
-}
-
-/**
- * Dynamic filter to exclude dead, deprecated, inactive, or non-chat models (embeddings, audio, guardrails)
- * returned by provider /models APIs WITHOUT hardcoding specific model names.
- */
-function isDynamicActiveChatModel(item: any): boolean {
-  if (!item || typeof item !== "object" || typeof item.id !== "string") return false;
-
-  const id = item.id.trim();
-  if (!id) return false;
-
-  // 1. Explicit status / flag checks sent by provider metadata
-  if (item.active === false || item.enabled === false || item.ready === false || item.archived === true) {
-    return false;
-  }
-  if (
-    item.policy &&
-    typeof item.policy === "object" &&
-    String((item.policy as { state?: unknown }).state || "").toLowerCase() === "disabled"
-  ) {
-    return false;
-  }
-  if (typeof item.status === "string") {
-    const status = item.status.toLowerCase();
-    if (status === "deprecated" || status === "inactive" || status === "deleted" || status === "offline" || status === "disabled") {
-      return false;
-    }
-  }
-
-  // 2. Non-chat model type checks in metadata (type, kind, object, task, capabilities.type)
-  const capType =
-    item.capabilities && typeof item.capabilities === "object"
-      ? String((item.capabilities as { type?: unknown }).type || "")
-      : "";
-  const capTypeLower = capType.trim().toLowerCase();
-  const metaType = String(item.type || item.kind || item.object || item.task || capType || "").toLowerCase();
-  if (
-    metaType.includes("embed") ||
-    metaType.includes("rerank") ||
-    metaType.includes("guard") ||
-    metaType.includes("image") ||
-    metaType.includes("decision") ||
-    (capTypeLower !== "" && capTypeLower !== "chat")
-  ) {
-    return false;
-  }
-
-  // 2b. Explicit endpoint declarations (e.g. GitHub Copilot `supported_endpoints`):
-  // drop decisions/systemone-only entries that expose no chat/responses/messages endpoint.
-  if (Array.isArray(item.supported_endpoints) && item.supported_endpoints.length > 0) {
-    const hasInferenceEndpoint = item.supported_endpoints.some(
-      (ep: unknown) =>
-        typeof ep === "string" &&
-        /^(?:\/v\d+)?\/(?:chat\/completions|responses|messages)$/i.test(ep.trim()),
-    );
-    if (!hasInferenceEndpoint) return false;
-  }
-
-  const idLower = id.toLowerCase();
-
-  // 3. Dynamic generic category checks on model ID for non-chat utility endpoints
-  if (
-    idLower.includes("embed") ||
-    idLower.includes("bge-") ||
-    idLower.includes("e5-") ||
-    idLower.includes("whisper") ||
-    idLower.includes("tts-") ||
-    idLower.includes("dall-e") ||
-    idLower.includes("rerank") ||
-    idLower.includes("guardrail") ||
-    idLower.includes("clip-") ||
-    idLower.includes("sdxl") ||
-    idLower.includes("stable-diffusion")
-  ) {
-    return false;
-  }
-
-  return true;
 }
 
 async function fetchProviderModels(
