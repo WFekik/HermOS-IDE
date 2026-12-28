@@ -42,7 +42,9 @@ import {
   endBrowserControlScope,
   registerBrowserControl,
   isBrowserControlStopped,
+  isBrowserSessionControlledByAgent,
   stopBrowserControl,
+  toCliSessionName,
 } from "./browser";
 import path from "path";
 import os from "os";
@@ -1624,7 +1626,9 @@ describe("Agent browser control", () => {
         url: "http://localhost:5173/",
       }),
     ).toBe(runId);
+    expect(isBrowserSessionControlledByAgent(browserKey)).toBe(true);
     endBrowserControlScope(scope);
+    expect(isBrowserSessionControlledByAgent(browserKey)).toBe(false);
     browserEvents.off("activity", onActivity);
 
     expect(events.at(-1)).toMatchObject({
@@ -1686,9 +1690,195 @@ describe("Agent browser control", () => {
     const pending = runBrowserCli(["eval", "1+1"], browserKey);
     await new Promise((r) => setTimeout(r, 20));
     expect(stopBrowserControl(scope)).toBe(true);
+    expect(isBrowserSessionControlledByAgent(browserKey)).toBe(false);
     expect(child.kill).toHaveBeenCalledWith("SIGKILL");
 
     const res = await pending;
     expect(res.ok).toBe(false);
+  });
+
+  it("unroutes public private-host guards BEFORE opening a loopback URL and skips redundant same-tier guard installs", async () => {
+    const key = "user_guard_transition";
+    const calls: string[] = [];
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        calls.push(joined);
+        if (joined.includes("get url")) {
+          return { code: 0, stdout: calls.some((c) => c.includes("open http://localhost:5173")) ? "http://localhost:5173/" : "https://example.com/" };
+        }
+        if (joined.includes("get title")) return { code: 0, stdout: "Test Page" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- heading "Ok"' };
+        return { code: 0, stdout: "" };
+      }),
+    );
+
+    const pub1 = await browserOpen("https://example.com/", key);
+    expect(pub1.ok).toBe(true);
+    const firstBatchCount = calls.filter((c) => c.includes("batch network route")).length;
+    expect(firstBatchCount).toBe(1);
+
+    // Same-tier public -> public skips redundant batch network route reinstall
+    calls.length = 0;
+    const pub2 = await browserOpen("https://example.com/other", key);
+    expect(pub2.ok).toBe(true);
+    expect(calls.some((c) => c.includes("batch network route"))).toBe(false);
+
+    // Transition public -> loopback MUST unroute BEFORE opening localhost
+    calls.length = 0;
+    const local = await browserOpen("http://localhost:5173/", key);
+    expect(local.ok).toBe(true);
+    const unrouteIdx = calls.findIndex((c) => c.includes("network unroute"));
+    const openLocalIdx = calls.findIndex((c) => c.includes("open http://localhost:5173/"));
+    expect(unrouteIdx).toBeGreaterThanOrEqual(0);
+    expect(openLocalIdx).toBeGreaterThan(unrouteIdx);
+
+    await browserClose(key);
+  });
+
+  it("isolates colliding sanitized CLI session names while keeping clean keys unchanged", () => {
+    expect(toCliSessionName("user_A")).toBe("user_A");
+    expect(toCliSessionName("u:conv:1")).not.toBe(toCliSessionName("u_conv_1"));
+    expect(toCliSessionName("u:a.b")).not.toBe(toCliSessionName("u:a_b"));
+  });
+
+  it("shares CLI chains, native bind gates, and control maps via globalThis across route chunks", () => {
+    const g = globalThis as Record<string, unknown>;
+    expect(g.__hermosBrowserCliChains).toBeInstanceOf(Map);
+    expect(g.__hermosBrowserNativeBindGates).toBeInstanceOf(Map);
+    expect(g.__hermosBrowserControls).toBeInstanceOf(Map);
+    expect(g.__hermosBrowserActiveCliChildren).toBeInstanceOf(Map);
+    expect(g.__hermosBrowserStoppedKeys).toBeInstanceOf(Set);
+  });
+
+  it("strips ANSI codes, classifies DNS/timeout errors, and skips contenteditable fallback on missing element", async () => {
+    const key = "user_err_polish";
+    mockCliSuccess();
+    const okOpen = await browserOpen("https://example.com/", key);
+    expect(okOpen.ok).toBe(true);
+
+    // DNS failure returns immediately with clean message (no ANSI codes)
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        if (joined.includes("open https://bad.invalid")) {
+          return { code: 1, stderr: "\x1b[31mnet::ERR_NAME_NOT_RESOLVED\x1b[0m" };
+        }
+        return { code: 0, stdout: "https://example.com/" };
+      }),
+    );
+    const dnsFail = await browserOpen("https://bad.invalid/", key);
+    expect(dnsFail.ok).toBe(false);
+    if (!dnsFail.ok) {
+      expect(dnsFail.error).not.toContain("\x1b[");
+      expect(dnsFail.error).toContain("DNS resolution failed");
+    }
+
+    // Missing element in browserType fails fast without clicking/Control+a/Backspace/inserttext
+    const typeCalls: string[] = [];
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        typeCalls.push(joined);
+        if (joined.includes("fill")) return { code: 1, stderr: "Element not found: #missing" };
+        return { code: 0, stdout: "" };
+      }),
+    );
+    const missType = await browserType("#missing", "hello", key);
+    expect(missType.ok).toBe(false);
+    expect(typeCalls.some((c) => c.includes("keyboard inserttext"))).toBe(false);
+    expect(typeCalls.some((c) => c.includes("press Control+a"))).toBe(false);
+
+    await browserClose(key);
+  });
+
+  it("retries idempotent read-only snapshot once on transient daemon EOF error", async () => {
+    const key = "user_eof_read";
+    mockCliSuccess();
+    expect((await browserOpen("https://example.com/", key)).ok).toBe(true);
+
+    let snapAttempts = 0;
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const joined = (args ?? []).join(" ");
+        if (joined.includes("snapshot")) {
+          snapAttempts++;
+          if (snapAttempts === 1) {
+            return { code: 1, stderr: "Invalid response: EOF while parsing" };
+          }
+          return { code: 0, stdout: '- button "Retry OK"' };
+        }
+        return { code: 0, stdout: "https://example.com/" };
+      }),
+    );
+    const snap = await browserSnapshot(key);
+    expect(snap.ok).toBe(true);
+    expect(snapAttempts).toBe(2);
+    await browserClose(key);
+  });
+
+  it("recovers from Chrome exited early by closing stale daemon and switching to an ephemeral profile", async () => {
+    const key = "user_early_exit";
+    const calls: string[][] = [];
+    let failedOnce = false;
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const argv = [...(args ?? [])];
+        calls.push(argv);
+        const joined = argv.join(" ");
+        if (!failedOnce && joined.includes("open about:blank")) {
+          failedOnce = true;
+          return {
+            code: 1,
+            stderr: "Chrome exited early (exit code: 0) without writing DevToolsActivePort",
+          };
+        }
+        if (joined.includes("get url")) return { code: 0, stdout: "https://www.youtube.com/" };
+        if (joined.includes("get title")) return { code: 0, stdout: "YouTube" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- link "Home"' };
+        return { code: 0, stdout: "" };
+      }),
+    );
+
+    const res = await browserOpen("https://www.youtube.com/", key);
+    expect(res.ok).toBe(true);
+    expect(calls.some((a) => a.includes("close"))).toBe(true);
+    const retryOpen = calls.filter((a) => a.includes("open") && a.includes("https://www.youtube.com/"));
+    expect(retryOpen.length).toBeGreaterThanOrEqual(1);
+    expect(retryOpen[0]).not.toContain("--profile");
+    await browserClose(key);
+  });
+
+  it("recovers when an existing session hits Chrome exited early while opening a new URL", async () => {
+    const key = "user_early_exit_existing";
+    mockCliSuccess();
+    expect((await browserOpen("https://example.com/", key)).ok).toBe(true);
+
+    let crashedOnce = false;
+    const calls: string[][] = [];
+    spawnMock.mockImplementation((_cmd: string, args: string[]) =>
+      makeMockChild(() => {
+        const argv = [...(args ?? [])];
+        calls.push(argv);
+        const joined = argv.join(" ");
+        if (!crashedOnce && joined.includes("open https://www.youtube.com/")) {
+          crashedOnce = true;
+          return {
+            code: 1,
+            stderr: "Chrome exited early (exit code: 21) without writing DevToolsActivePort",
+          };
+        }
+        if (joined.includes("get url")) return { code: 0, stdout: "https://www.youtube.com/" };
+        if (joined.includes("get title")) return { code: 0, stdout: "YouTube" };
+        if (joined.includes("snapshot")) return { code: 0, stdout: '- link "YouTube"' };
+        return { code: 0, stdout: "" };
+      }),
+    );
+
+    const next = await browserOpen("https://www.youtube.com/", key);
+    expect(next.ok).toBe(true);
+    expect(crashedOnce).toBe(true);
+    expect(calls.some((a) => a.includes("close"))).toBe(true);
+    await browserClose(key);
   });
 });

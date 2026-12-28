@@ -28,19 +28,19 @@ static CDP_PORT: OnceLock<Option<u16>> = OnceLock::new();
 /// re-applying regions to a long-lived window is itself a black-surface
 /// risk, so the region is only touched when clips/geometry change.
 static WEBVIEWS: Mutex<
-  Option<HashMap<String, (tauri::Webview, bool, Option<usize>, Option<String>)>>,
+  Option<HashMap<String, (tauri::Webview, bool, Option<usize>, Option<String>, bool)>>,
 > = Mutex::new(None);
 
 fn registry_get(label: &str) -> Option<tauri::Webview> {
   let guard = WEBVIEWS.lock().unwrap_or_else(|e| e.into_inner());
-  guard.as_ref().and_then(|map| map.get(label)).map(|(wv, _, _, _)| wv.clone())
+  guard.as_ref().and_then(|map| map.get(label)).map(|(wv, _, _, _, _)| wv.clone())
 }
 
 fn registry_put(label: &str, webview: tauri::Webview) {
   let mut guard = WEBVIEWS.lock().unwrap_or_else(|e| e.into_inner());
   guard
     .get_or_insert_with(HashMap::new)
-    .insert(label.to_string(), (webview, false, None, None));
+    .insert(label.to_string(), (webview, false, None, None, true));
 }
 
 fn registry_remove(label: &str) -> Option<tauri::Webview> {
@@ -48,7 +48,7 @@ fn registry_remove(label: &str) -> Option<tauri::Webview> {
   guard
     .as_mut()
     .and_then(|map| map.remove(label))
-    .map(|(wv, _, _, _)| wv)
+    .map(|(wv, _, _, _, _)| wv)
 }
 
 fn registry_is_visible(label: &str) -> bool {
@@ -56,7 +56,7 @@ fn registry_is_visible(label: &str) -> bool {
   guard
     .as_ref()
     .and_then(|map| map.get(label))
-    .map_or(false, |(_, visible, _, _)| *visible)
+    .map_or(false, |(_, visible, _, _, _)| *visible)
 }
 
 fn registry_get_clip_sig(label: &str) -> Option<String> {
@@ -64,7 +64,7 @@ fn registry_get_clip_sig(label: &str) -> Option<String> {
   guard
     .as_ref()
     .and_then(|map| map.get(label))
-    .and_then(|(_, _, _, sig)| sig.clone())
+    .and_then(|(_, _, _, sig, _)| sig.clone())
 }
 
 fn registry_set_clip_sig(label: &str, sig: String) {
@@ -77,12 +77,31 @@ fn registry_set_clip_sig(label: &str, sig: String) {
 }
 
 #[cfg(windows)]
+fn registry_get_interactive(label: &str) -> bool {
+  let guard = WEBVIEWS.lock().unwrap_or_else(|e| e.into_inner());
+  guard
+    .as_ref()
+    .and_then(|map| map.get(label))
+    .map_or(true, |(_, _, _, _, interactive)| *interactive)
+}
+
+#[cfg(windows)]
+fn registry_set_interactive(label: &str, interactive: bool) {
+  let mut guard = WEBVIEWS.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some(map) = guard.as_mut() {
+    if let Some(entry) = map.get_mut(label) {
+      entry.4 = interactive;
+    }
+  }
+}
+
+#[cfg(windows)]
 fn registry_get_hwnd(label: &str) -> Option<usize> {
   let guard = WEBVIEWS.lock().unwrap_or_else(|e| e.into_inner());
   guard
     .as_ref()
     .and_then(|map| map.get(label))
-    .and_then(|(_, _, hwnd, _)| *hwnd)
+    .and_then(|(_, _, hwnd, _, _)| *hwnd)
 }
 
 #[cfg(windows)]
@@ -184,7 +203,7 @@ fn registry_other_visible(except_label: &str) -> Vec<tauri::Webview> {
   match guard.as_mut() {
     Some(map) => {
       let mut others = Vec::new();
-      for (label, (webview, visible, _, _)) in map.iter_mut() {
+      for (label, (webview, visible, _, _, _)) in map.iter_mut() {
         if label != except_label && *visible {
           *visible = false;
           others.push(webview.clone());
@@ -213,7 +232,7 @@ fn sweep_dead_webviews() {
     match guard.as_ref() {
       Some(map) => map
         .iter()
-        .map(|(label, (webview, _, _, _))| (label.clone(), webview.clone()))
+        .map(|(label, (webview, _, _, _, _))| (label.clone(), webview.clone()))
         .collect(),
       None => Vec::new(),
     }
@@ -568,6 +587,27 @@ fn apply_pane_clip(raw_hwnd: usize, origin_x: i32, origin_y: i32, w: i32, h: i32
   }
 }
 
+#[cfg(windows)]
+fn apply_pane_interactive(raw_hwnd: usize, interactive: bool) {
+  use windows::Win32::Foundation::HWND;
+  use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_DISABLED,
+  };
+  let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+  unsafe {
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    let disabled_bit = WS_DISABLED.0 as isize;
+    let next = if interactive {
+      style & !disabled_bit
+    } else {
+      style | disabled_bit
+    };
+    if next != style {
+      SetWindowLongPtrW(hwnd, GWL_STYLE, next);
+    }
+  }
+}
+
 /// Position/resize/show/hide a browser webview. Coordinates are physical
 /// pixels relative to the main window's content area (the panel converts
 /// from CSS pixels using the window scale factor). `clips` are physical
@@ -586,6 +626,7 @@ pub(crate) async fn browser_webview_set_bounds(
   h: u32,
   visible: bool,
   clips: Vec<BrowserClipRect>,
+  interactive: Option<bool>,
 ) -> Result<(), String> {
   ensure_shell_webview(&caller)?;
   let webview = browser_webview(&label)?;
@@ -625,7 +666,22 @@ pub(crate) async fn browser_webview_set_bounds(
       }
       registry_set_clip_sig(&label, sig);
     }
+    let want_interactive = interactive.unwrap_or(true);
+    if registry_get_interactive(&label) != want_interactive {
+      let raw = registry_get_hwnd(&label).or_else(|| {
+        resolve_webview_hwnd(&webview, cx, cy, cw as i32, ch as i32).map(|raw| {
+          registry_set_hwnd(&label, raw);
+          raw
+        })
+      });
+      if let Some(raw) = raw {
+        apply_pane_interactive(raw, want_interactive);
+        registry_set_interactive(&label, want_interactive);
+      }
+    }
   }
+  #[cfg(not(windows))]
+  let _ = interactive;
   // Single-visible invariant: showing this pane hides every other pane
   // first, so stale panes can never overlap the active one.
   for other in registry_other_visible(&label) {

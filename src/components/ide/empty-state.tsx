@@ -144,10 +144,10 @@ export function EmptyState({ onPick, className }: EmptyStateProps) {
                 key={s.key}
                 type="button"
                 onClick={() => handlePick(s.key, s.prompt)}
-                className="group rounded-xl border bg-card p-3.5 text-start hover:-translate-y-0.5 hover:border-brand/40 hover:shadow-sm transition-all"
+                className="group rounded-xl border border-border/80 bg-card/80 p-3.5 text-start hover:-translate-y-0.5 hover:border-brand/45 hover:bg-card hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-all duration-150"
               >
                 <div className="flex items-start gap-3">
-                  <span className="mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-brand transition-colors group-hover:bg-brand/10">
+                  <span className="mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-muted/70 text-brand transition-colors group-hover:border-brand/30 group-hover:bg-brand/10">
                     <Icon className="size-4" />
                   </span>
                   <div className="min-w-0">

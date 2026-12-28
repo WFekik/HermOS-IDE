@@ -44,6 +44,19 @@ export type Brand =
   | "orpheus"
   | "compound"
   | "github-copilot"
+  | "openrouter"
+  | "kilo"
+  | "ollama"
+  | "lmstudio"
+  | "amazon"
+  | "ibm"
+  | "ai21"
+  | "nous"
+  | "allenai"
+  | "liquid"
+  | "arcee"
+  | "inception"
+  | "flux"
   | "neutral";
 
 /** Deterministic provider-id → brand mapping for every known id/alias. */
@@ -105,23 +118,56 @@ export const BRAND_BY_PROVIDER_ID: Readonly<Record<string, Brand>> = {
   meta: "meta",
   "github-copilot": "github-copilot",
   copilot: "github-copilot",
+  openrouter: "openrouter",
+  "open-router": "openrouter",
+  kilo: "kilo",
+  kilocode: "kilo",
+  "kilo-gateway": "kilo",
+  ollama: "ollama",
+  lmstudio: "lmstudio",
+  "lm-studio": "lmstudio",
+  amazon: "amazon",
+  bedrock: "amazon",
+  aws: "amazon",
+  ibm: "ibm",
+  watsonx: "ibm",
+  ai21: "ai21",
+  nous: "nous",
+  nousresearch: "nous",
+  allenai: "allenai",
+  liquid: "liquid",
+  arcee: "arcee",
+  inception: "inception",
+  "black-forest-labs": "flux",
+  bfl: "flux",
 };
 
 /** Model-family → brand, ordered so the most specific match wins. */
 export const MODEL_FAMILY_RULES: ReadonlyArray<{ brand: Brand; tokens: readonly string[] }> = [
   { brand: "meta", tokens: ["llama", "meta", "prompt-guard", "prompt_guard"] },
-  { brand: "openai", tokens: ["gpt", "chatgpt", "openai"] },
+  { brand: "openai", tokens: ["gpt", "chatgpt", "openai", "o1", "o3", "o4", "dall-e", "whisper", "sora", "codex"] },
   { brand: "anthropic", tokens: ["claude", "anthropic"] },
-  { brand: "google", tokens: ["gemini", "gemma"] },
+  { brand: "google", tokens: ["gemini", "gemma", "imagen", "veo", "palm", "learnlm"] },
   { brand: "deepseek", tokens: ["deepseek"] },
-  { brand: "mistral", tokens: ["mistral", "codestral", "ministral", "minitron"] },
+  { brand: "mistral", tokens: ["mistral", "mixtral", "codestral", "devstral", "magistral", "pixtral", "ministral", "minitron"] },
   { brand: "zhipu", tokens: ["glm", "zhipu", "chatglm"] },
   { brand: "kimi", tokens: ["kimi", "moonshot"] },
   { brand: "qwen", tokens: ["qwen", "alibaba"] },
   { brand: "minimax", tokens: ["minimax"] },
   { brand: "grok", tokens: ["grok"] },
-  { brand: "nvidia", tokens: ["nemotron", "nemoretriever", "neva"] },
+  { brand: "nvidia", tokens: ["nemotron", "nemoretriever", "neva", "cosmos"] },
   { brand: "microsoft", tokens: ["phi", "kosmos"] },
+  { brand: "amazon", tokens: ["nova", "titan", "amazon"] },
+  { brand: "ibm", tokens: ["granite", "ibm"] },
+  { brand: "ai21", tokens: ["jamba", "ai21"] },
+  { brand: "nous", tokens: ["hermes", "nousresearch"] },
+  { brand: "allenai", tokens: ["olmo", "molmo", "tulu", "allenai"] },
+  { brand: "liquid", tokens: ["lfm", "liquid"] },
+  { brand: "arcee", tokens: ["arcee", "trinity"] },
+  { brand: "inception", tokens: ["mercury", "inception"] },
+  { brand: "flux", tokens: ["flux", "black-forest-labs"] },
+  { brand: "perplexity", tokens: ["sonar", "perplexity", "r1-1776"] },
+  { brand: "kilo", tokens: ["kilo-auto", "kilo"] },
   { brand: "allam", tokens: ["allam"] },
   { brand: "orpheus", tokens: ["orpheus"] },
   { brand: "compound", tokens: ["compound"] },
@@ -133,7 +179,7 @@ export const MODEL_FAMILY_RULES: ReadonlyArray<{ brand: Brand; tokens: readonly 
   { brand: "sarvam", tokens: ["sarvam"] },
   { brand: "upstage", tokens: ["solar", "upstage"] },
   { brand: "writer", tokens: ["palmyra", "writer"] },
-  { brand: "cohere", tokens: ["cohere", "command"] },
+  { brand: "cohere", tokens: ["cohere", "command", "rerank", "aya"] },
   { brand: "stepfun", tokens: ["stepfun"] },
 ];
 

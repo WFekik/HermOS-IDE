@@ -36,7 +36,7 @@ The dev server binds to **http://127.0.0.1:3000** only (loopback). The desktop a
 - `src/components` — UI
 - `prisma/` — schema and migrations
 - `src-tauri/` — Tauri desktop wrapper (Rust)
-- `hermos-website/` — marketing site (deployed to GitHub Pages)
+- `hermos-website/` — standalone marketing site (decoupled from app versioning & Azure Pipelines; deployed solely via GitHub Pages)
 - `public/installers/` — optional local installer binaries for `/api/download`
 
 ## Production Build
@@ -58,12 +58,14 @@ Requires Rust stable.
 # macOS & Linux bundle packaging
 npx tauri build   # → src-tauri/target/release/bundle/
 
-# Windows Microsoft Store (MSIX) packaging
-npx tauri build --no-bundle -- --locked
-node scripts/pack-msix.mjs  # → src-tauri/target/release/bundle/msix/
+# Windows direct installers (NSIS .exe + MSI .msi, unsigned — auto-update via GitHub Releases)
+npx tauri build --bundles nsis,msi -- --locked   # → src-tauri/target/release/bundle/{nsis,msi}/
+
+# Windows Microsoft Store (MSIX, signed by Microsoft — auto-updates via Store)
+node scripts/pack-msix.mjs                        # → src-tauri/target/release/bundle/msix/
 ```
 
-`npm run build:desktop` runs `provision-node-sidecar → prisma generate → nextjs-build` before Tauri bundles the standalone server into `resources`. Windows releases are distributed exclusively through the Microsoft Store as MSIX packages.
+`npm run build:desktop` runs `provision-node-sidecar → prisma generate → nextjs-build` before Tauri bundles the standalone server into `resources`. Windows editions are strictly isolated: MSIX (Microsoft Store) updates solely through `Windows.Services.Store.StoreContext`, while NSIS (`.exe`) and MSI (`.msi`) update solely through `tauri-plugin-updater` using isolated `windows-x86_64-nsis` and `windows-x86_64-msi` keys in `latest.json`. `.msix` packages are never uploaded to GitHub Releases.
 
 ### Updater Signing
 
@@ -79,7 +81,7 @@ Default workspace: `~/.hermos/workspaces/<userId>/default` (browser mode); deskt
 
 ## Versioning
 
-Single source is `package.json`. Bump only via `node scripts/version.mjs bump [major|minor|patch|x.y.z]`, then verify with `node scripts/version.mjs check` (also enforced in Azure `test` job). Tags `vX.Y.Z` trigger Azure releases.
+Single source is `package.json`. Bump only via `node scripts/version.mjs bump [major|minor|patch|x.y.z]`, then verify with `node scripts/version.mjs check` (also enforced in Azure `test` job). `hermos-website/` is excluded from app version sync and Azure Pipelines. Tags `vX.Y.Z` trigger Azure releases.
 
 ## Environment Variables
 

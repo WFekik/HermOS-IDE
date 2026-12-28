@@ -230,10 +230,14 @@ export function TopBar({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-6 gap-1.5 px-2 text-xs border-brand/40 bg-brand/5 hover:bg-brand/10 text-brand animate-pulse"
+                className="h-6 gap-1.5 px-2 text-xs border-brand/35 bg-brand/5 hover:bg-brand/10 hover:border-brand/55 text-brand transition-colors"
                 onClick={() => void selectConversation(bgRunningId)}
                 aria-label={`${t("go_to_session")}: ${bgRunningSession?.title ? displayConversationTitle(bgRunningSession.title, t) : t("conversation")}`}
               >
+                <span className="relative flex size-2 shrink-0" aria-hidden>
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand/70 opacity-75" />
+                  <span className="relative inline-flex size-2 rounded-full bg-brand" />
+                </span>
                 <Bot className="size-3 shrink-0" />
                 <span className="max-w-[120px] truncate font-medium">
                   {bgRunningSession?.title ? displayConversationTitle(bgRunningSession.title, t) : t("conversation")}
@@ -252,7 +256,7 @@ export function TopBar({
             <Button
               variant="outline"
               size="sm"
-              className="h-6 gap-1.5 px-2 text-[11px] text-muted-foreground hover:text-foreground bg-muted/40 border-border/60 rounded-md"
+              className="h-6 gap-1.5 px-2 text-[11px] text-muted-foreground hover:text-foreground hover:border-border bg-muted/40 hover:bg-muted/70 border-border/60 rounded-md transition-colors"
               onClick={() => setCommandOpen(true)}
               aria-label={t("open_command_palette")}
             >

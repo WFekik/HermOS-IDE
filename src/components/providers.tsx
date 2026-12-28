@@ -55,54 +55,51 @@ export function Providers({ children }: { children: React.ReactNode }) {
     let mounted = true;
 
     import("@/lib/updater")
-      .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, isStoreDistributed, openMicrosoftStorePage, isMsixPackage, startMicrosoftStoreUpdate }) => {
+      .then(({ checkForUpdates, consumeStaleUpdate, clearPendingUpdate, releaseTagUrl, getInstallChannel, openMicrosoftStorePage, startMicrosoftStoreUpdate }) => {
         if (!mounted) return;
         // Verify-on-launch: if a previous update was staged but we are still
         // on the old version, the installer did not apply — say so loudly
         // with retry + manual fallback instead of failing silently again.
-        // (Error notice stays a pinned toast; the *available* prompt lives
-        // in the persistent titlebar button instead.)
         try {
           const stale = consumeStaleUpdate();
           if (stale) {
-            import("@/lib/open-external").then(({ openExternalUrl }) => {
-              import("@/lib/i18n").then(({ t, SUPPORTED_LANGUAGE_CODES, LANGUAGE_STORAGE_KEY }) => {
-                let lang = "en";
-                try {
-                  const raw = window.localStorage.getItem(LANGUAGE_STORAGE_KEY as string);
-                  if (raw && (SUPPORTED_LANGUAGE_CODES as readonly string[]).includes(raw)) lang = raw;
-                } catch { /* fallback */ }
-                toast.warning((t as (k: string, l: string, p?: Record<string, string | number>) => string)("update_didnt_apply", lang, { version: stale.to }), {
-                  id: "app-update-stale",
-                  duration: Infinity,
-                  description: (t as (k: string, l: string) => string)("update_didnt_apply_desc", lang),
-                  action: {
-                    label: (t as (k: string, l: string) => string)("update_retry_update", lang),
-                    onClick: () => {
-                      clearPendingUpdate();
-                      // Store-distributed platforms have no in-app installer;
-                      // open the native Store app (with HTTPS fallback).
-                      if (isStoreDistributed()) {
-                        void openMicrosoftStorePage();
-                        return;
-                      }
-                      // Desktop auto-install toasts internally and can throw;
-                      // never leave an unhandled rejection from a click handler.
-                      checkForUpdates(true).catch(() => {});
+            void getInstallChannel().then((channel) => {
+              const isMsix = channel === "msix";
+              import("@/lib/open-external").then(({ openExternalUrl }) => {
+                import("@/lib/i18n").then(({ t, SUPPORTED_LANGUAGE_CODES, LANGUAGE_STORAGE_KEY }) => {
+                  let lang = "en";
+                  try {
+                    const raw = window.localStorage.getItem(LANGUAGE_STORAGE_KEY as string);
+                    if (raw && (SUPPORTED_LANGUAGE_CODES as readonly string[]).includes(raw)) lang = raw;
+                  } catch { /* fallback */ }
+                  toast.warning((t as (k: string, l: string, p?: Record<string, string | number>) => string)("update_didnt_apply", lang, { version: stale.to }), {
+                    id: "app-update-stale",
+                    duration: Infinity,
+                    description: (t as (k: string, l: string) => string)("update_didnt_apply_desc", lang),
+                    action: {
+                      label: (t as (k: string, l: string) => string)("update_retry_update", lang),
+                      onClick: () => {
+                        clearPendingUpdate();
+                        if (isMsix) {
+                          void openMicrosoftStorePage("updates");
+                          return;
+                        }
+                        checkForUpdates(true).catch(() => {});
+                      },
                     },
-                  },
-                  cancel: {
-                    label: (t as (k: string, l: string) => string)("update_install_manually", lang),
-                    onClick: () => {
-                      clearPendingUpdate();
-                      if (isStoreDistributed()) {
-                        void openMicrosoftStorePage();
-                        return;
-                      }
-                      void openExternalUrl(releaseTagUrl(stale.to));
+                    cancel: {
+                      label: (t as (k: string, l: string) => string)("update_install_manually", lang),
+                      onClick: () => {
+                        clearPendingUpdate();
+                        if (isMsix) {
+                          void openMicrosoftStorePage("updates");
+                          return;
+                        }
+                        void openExternalUrl(releaseTagUrl(stale.to));
+                      },
                     },
-                  },
-                });
+                  });
+                }).catch(() => {});
               }).catch(() => {});
             }).catch(() => {});
           }
@@ -111,8 +108,6 @@ export function Providers({ children }: { children: React.ReactNode }) {
         }
         // Deferred well past hydrate: the update check (dynamic import +
         // network) must never compete with first paint on a cold boot.
-        // An available update goes to the persistent titlebar button
-        // (update-store) — no auto-dismiss toast, the user decides.
         updaterTimeout = setTimeout(() => {
           const run = () =>
             checkForUpdates(false).then(async (result) => {
@@ -125,15 +120,12 @@ export function Providers({ children }: { children: React.ReactNode }) {
                   releaseUrl: result.releaseUrl,
                   source: result.source,
                 });
-                // Store builds download the update in the background right
-                // away, so the only remaining action is restarting.
-                if (isStoreDistributed()) {
-                  const packaged = await isMsixPackage().catch(() => null);
-                  if (packaged === true) {
-                    const started = await startMicrosoftStoreUpdate();
-                    if (started.status === "started") {
-                      useUpdateStore.getState().markInstalling();
-                    }
+                // MSIX Store builds download updates in the background right
+                // away; NSIS/MSI/macOS/Linux wait for explicit user click.
+                if (result.source === "msstore") {
+                  const started = await startMicrosoftStoreUpdate();
+                  if (started.status === "started") {
+                    useUpdateStore.getState().markInstalling();
                   }
                 }
               }

@@ -73,9 +73,27 @@ const RELEASE_REPO = "https://github.com/WFekik/HermOS-IDE";
  * NSIS/MSI installs. */
 export { MSSTORE_PDP_URI, MSSTORE_UPDATES_URI, MSSTORE_URL };
 
-/** True when running as a desktop app on a Store-distributed platform
- * (Windows). Such builds never use the Tauri updater: availability is
- * surfaced from the Microsoft Store catalog check and the action opens the Store. */
+export type InstallChannel = "msix" | "nsis" | "msi" | "macos" | "linux" | "unknown";
+
+const INSTALL_CHANNELS: ReadonlySet<string> = new Set([
+  "msix",
+  "nsis",
+  "msi",
+  "macos",
+  "linux",
+  "unknown",
+]);
+
+let cachedInstallChannel: InstallChannel | null = null;
+
+/** Test-only helper to clear the cached install channel between test cases. */
+export function __resetInstallChannelCacheForTests(): void {
+  cachedInstallChannel = null;
+}
+
+/** True when running as a Windows desktop app where MSIX *could* be installed.
+ * Prefer `getInstallChannel()` for routing updates so NSIS/MSI stay strictly on
+ * GitHub Releases and only MSIX routes to the Microsoft Store. */
 export function isStoreDistributed(): boolean {
   return (
     isTauriDesktop() &&
@@ -85,9 +103,8 @@ export function isStoreDistributed(): boolean {
 }
 
 /** True when the Windows desktop app is running with MSIX package identity
- * (Microsoft Store install), false for a legacy NSIS/MSI install, and null
- * when the probe failed (old backend, IPC hiccup). Callers must treat null as
- * unknown — never as legacy, or Store builds would be offered a migration. */
+ * (Microsoft Store install), false for unpackaged NSIS/MSI installs, and null
+ * when the probe failed (old backend, IPC hiccup). */
 export async function isMsixPackage(): Promise<boolean | null> {
   if (!isStoreDistributed()) return false;
   try {
@@ -96,6 +113,91 @@ export async function isMsixPackage(): Promise<boolean | null> {
     return typeof res === "boolean" ? res : null;
   } catch {
     return null;
+  }
+}
+
+/** Resolves the exact distribution channel of this desktop build:
+ * - `"msix"`: Microsoft Store package (updates strictly via Store)
+ * - `"nsis"` / `"msi"`: Windows direct installers (updates strictly via GitHub Releases)
+ * - `"macos"` / `"linux"`: direct desktop bundles (updates strictly via GitHub Releases)
+ * - `"unknown"`: web/dev or inconclusive IPC probe (fails safe). */
+export async function getInstallChannel(): Promise<InstallChannel> {
+  if (!isTauriDesktop()) return "unknown";
+  if (cachedInstallChannel && cachedInstallChannel !== "unknown") {
+    return cachedInstallChannel;
+  }
+  if (!isStoreDistributed()) {
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+    const inferred: InstallChannel = /mac/i.test(ua) ? "macos" : /linux/i.test(ua) ? "linux" : "unknown";
+    if (inferred !== "unknown") cachedInstallChannel = inferred;
+    return inferred;
+  }
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const raw = await invoke<unknown>("get_install_channel");
+    if (typeof raw === "string" && INSTALL_CHANNELS.has(raw)) {
+      const channel = raw as InstallChannel;
+      if (channel !== "unknown") cachedInstallChannel = channel;
+      return channel;
+    }
+  } catch {
+    /* Older backend without get_install_channel — fall back to is_msix_package */
+  }
+  const msix = await isMsixPackage();
+  if (msix === true) {
+    cachedInstallChannel = "msix";
+    return "msix";
+  }
+  return "unknown";
+}
+
+export type StoreCheckStatus = "available" | "up-to-date" | "not-packaged" | "unavailable";
+
+export interface StoreCheckResult {
+  status: StoreCheckStatus;
+  version?: string;
+  mandatory?: boolean;
+  message?: string;
+}
+
+const STORE_CHECK_STATUSES: ReadonlySet<string> = new Set([
+  "available",
+  "up-to-date",
+  "not-packaged",
+  "unavailable",
+]);
+
+function parseStoreCheckResult(value: unknown): StoreCheckResult | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as {
+    status?: unknown;
+    version?: unknown;
+    mandatory?: unknown;
+    message?: unknown;
+  };
+  if (typeof record.status !== "string" || !STORE_CHECK_STATUSES.has(record.status)) {
+    return null;
+  }
+  return {
+    status: record.status as StoreCheckStatus,
+    version: typeof record.version === "string" ? record.version : undefined,
+    mandatory: typeof record.mandatory === "boolean" ? record.mandatory : undefined,
+    message: typeof record.message === "string" ? record.message : undefined,
+  };
+}
+
+/** Query the official `Windows.Services.Store.StoreContext` API on MSIX builds. */
+export async function checkMicrosoftStoreUpdateNative(): Promise<StoreCheckResult> {
+  if (!isStoreDistributed()) return { status: "not-packaged" };
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const raw = await withTimeout(invoke<unknown>("check_msstore_update"), 18000);
+    return parseStoreCheckResult(raw) ?? { status: "unavailable", message: "Malformed Store check response" };
+  } catch (error) {
+    return {
+      status: "unavailable",
+      message: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -515,7 +617,9 @@ export async function checkForUpdates(
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
-        const res = await fetch(endpoint, {
+        // Must attach x-hermos-instance-token on desktop builds or
+        // enforceLoopbackRequest rejects /api/version with HTTP 401.
+        const res = await fetchWithInstanceToken(endpoint, {
           signal: versionCheckSignal(),
         });
         if (res.ok) return parseVersionPayload(await res.json());
@@ -534,24 +638,58 @@ export async function checkForUpdates(
   };
 
   if (isStoreDistributed()) {
-    // Windows: no Tauri updater artifacts exist anymore — query the Microsoft
-    // Store catalog (never GitHub) and point at the Store listing when newer.
-    const remote = await queryRemoteFallback("msstore");
-    if (remote?.status === "available") {
-      if (autoInstall) {
-        // Let the Store package update itself rather than only opening the
-        // product page (which cannot install an update). Any failure falls
-        // back to the Store pages the user can act on.
-        const started = await startMicrosoftStoreUpdate();
-        if (started.status !== "started") {
-          await openMicrosoftStorePage(
-            started.status === "not-packaged" ? "product" : "updates",
-          );
-        }
+    const channel = await getInstallChannel();
+    const isMsix = channel === "msix";
+    if (isMsix) {
+      // MSIX (Microsoft Store) builds update STRICTLY via Microsoft Store.
+      // Prefer the authoritative StoreContext API; fall back to the
+      // authenticated Store catalog proxy only when StoreContext is unavailable.
+      const native = await checkMicrosoftStoreUpdateNative();
+      let remote: UpdateCheckResult | null = null;
+      if (native.status === "up-to-date") {
+        return { status: "up-to-date", currentVersion };
       }
-      return { ...remote, releaseUrl: MSSTORE_URL, source: "msstore" };
+      if (native.status === "available") {
+        let latestVersion = native.version?.replace(/^v/i, "") || "";
+        let releaseName: string | undefined;
+        let releaseNotes: string | undefined;
+        if (!latestVersion) {
+          const catalog = await queryRemoteFallback("msstore");
+          if (catalog?.status === "available") {
+            latestVersion = catalog.latestVersion;
+            releaseName = catalog.releaseName;
+            releaseNotes = catalog.releaseNotes;
+          }
+        }
+        remote = {
+          status: "available",
+          currentVersion,
+          latestVersion: latestVersion || currentVersion,
+          releaseName,
+          releaseNotes,
+          releaseUrl: MSSTORE_URL,
+          source: "msstore",
+        };
+      } else if (native.status === "unavailable") {
+        remote = await queryRemoteFallback("msstore");
+      }
+
+      if (remote?.status === "available") {
+        if (autoInstall) {
+          const started = await startMicrosoftStoreUpdate();
+          if (started.status === "unavailable") {
+            await openMicrosoftStorePage("updates");
+          }
+        }
+        return { ...remote, releaseUrl: MSSTORE_URL, source: "msstore" };
+      }
+      if (native.status !== "not-packaged") {
+        return remote ?? { status: "up-to-date", currentVersion };
+      }
     }
-    return remote ?? { status: "up-to-date", currentVersion };
+    // Non-MSIX Windows installs (NSIS, MSI, unpackaged dev) fall through to
+    // the GitHub Releases updater pipeline below so every edition stays
+    // strictly isolated to its own update source.
   }
 
   if (isTauriDesktop()) {
@@ -599,6 +737,7 @@ export async function checkForUpdates(
         currentVersion,
         latestVersion: update.version,
         releaseNotes: update.body || "",
+        source: "github",
       };
     }
 

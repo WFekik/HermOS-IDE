@@ -120,6 +120,17 @@ export function resolvePrismaCli(): string | null {
   return null;
 }
 
+/**
+ * True when a resolved CLI path can be spawned directly: a Node script (`.js`)
+ * or a native executable (`.exe` on Windows). Batch shims (`.cmd`/`.bat`) are
+ * rejected so provisioning never routes through a shell.
+ */
+export function isDirectlySpawnableCli(cliPath: string | null | undefined): boolean {
+  if (!cliPath) return false;
+  const lower = cliPath.toLowerCase();
+  return lower.endsWith(".js") || (process.platform === "win32" && lower.endsWith(".exe"));
+}
+
 /** Resolve the prisma/migrations directory from cwd or the module location. */
 export function resolveMigrationsDir(): string | null {
   // NOTE: the cwd leg is dev-only; desktop production runs with CWD =
@@ -197,21 +208,19 @@ function runMigrateDeploy(
   timeoutMs: number,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const args = cliPath.toLowerCase().endsWith(".js")
-      ? [cliPath, "migrate", "deploy"]
-      : ["migrate", "deploy"];
     const useNode = cliPath.toLowerCase().endsWith(".js");
     const child = useNode
-      ? spawn(process.execPath, args, {
+      ? spawn(process.execPath, [cliPath, "migrate", "deploy"], {
           cwd,
           env: { ...process.env, DATABASE_URL: dbUrl },
           stdio: ["ignore", "pipe", "pipe"],
         })
-      : spawn(cliPath, args, {
+      : // Windows shims are .cmd batch files: exec them directly (no shell,
+        // no shell-metacharacter surface) rather than via a shell string.
+        spawn(cliPath, ["migrate", "deploy"], {
           cwd,
           env: { ...process.env, DATABASE_URL: dbUrl },
           stdio: ["ignore", "pipe", "pipe"],
-          shell: true,
         });
     let stdout = "";
     let stderr = "";
@@ -295,7 +304,10 @@ export async function provisionDatabaseIfNeeded(opts: ProvisionOptions): Promise
         "The standalone bundle is missing the bundled prisma/ directory — rebuild with scripts/nextjs-build.mjs.",
     );
   }
-  const cliPath = opts.cliPath !== undefined ? opts.cliPath : resolvePrismaCli();
+  const resolvedCli = opts.cliPath !== undefined ? opts.cliPath : resolvePrismaCli();
+  // Only spawn CLIs we can exec directly; batch shims (.cmd/.bat) would need
+  // a shell string, so fall back to applying migration SQL via the query engine.
+  const cliPath = isDirectlySpawnableCli(resolvedCli) ? resolvedCli : null;
   const prismaRoot = path.resolve(/* turbopackIgnore: true */ migrationsDir, ".."); // <root>/prisma
   const rootDir = path.resolve(/* turbopackIgnore: true */ prismaRoot, ".."); // <root> (cwd for the CLI)
 

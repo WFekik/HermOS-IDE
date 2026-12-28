@@ -31,7 +31,8 @@ Get the official release for your operating system:
 
 | Platform | Channel | Link | Notes |
 |:---|:---|:---|:---|
-| **Windows** | **Microsoft Store** | [**Get from Microsoft Store**](https://apps.microsoft.com/detail/9NJXKNSS00WQ) | Officially signed by Microsoft · Automatic silent updates · Zero SmartScreen warnings |
+| **Windows (Recommended)** | **Microsoft Store (MSIX)** | [**Get from Microsoft Store**](https://apps.microsoft.com/detail/9NJXKNSS00WQ) | Digitally signed by Microsoft · Automatic silent updates via Store · Zero SmartScreen warnings |
+| **Windows (Direct)** | **GitHub Release (NSIS `.exe` / MSI `.msi`)** | [**Download from GitHub Releases**](https://github.com/WFekik/HermOS-IDE/releases/latest) | **Unsigned** (SmartScreen warning expected) · Auto-updates via GitHub Releases · Exact same app as the Store edition |
 | **macOS** | **GitHub Release** | [**HermOS.IDE Universal .dmg**](https://github.com/WFekik/HermOS-IDE/releases/latest) | Apple Silicon (M1/M2/M3/M4) & Intel Universal binary |
 | **Linux** | **GitHub Release** | [**HermOS.IDE .deb package**](https://github.com/WFekik/HermOS-IDE/releases/latest) | Debian / Ubuntu 22.04+ compatible x64 package |
 

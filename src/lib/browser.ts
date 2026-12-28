@@ -31,6 +31,23 @@ const browserGlobal = globalThis as typeof globalThis & {
   __hermosBrowserDownloadBaseline?: Set<string>;
   __hermosBrowserDownloadTimers?: Map<string, ReturnType<typeof setTimeout>>;
   __hermosBrowserDownloadEmitted?: Map<string, number>;
+  __hermosBrowserCliChains?: Map<string, Promise<unknown>>;
+  __hermosBrowserNativeBindGates?: Map<string, Promise<void>>;
+  __hermosBrowserControls?: Map<string, BrowserControlState>;
+  __hermosBrowserActiveCliChildren?: Map<string, Set<ChildProcess>>;
+  __hermosBrowserStoppedKeys?: Set<string>;
+  __hermosBrowserGuardTiers?: Map<string, "public" | "local">;
+  __hermosBrowserInFlightNavs?: Map<string, number>;
+  __hermosBrowserNavGenerations?: Map<string, number>;
+  __hermosBrowserCliCmdCache?: { cmd: string; prefixArgs: string[] } | null;
+  __hermosBrowserRuntimeExecCache?: {
+    envExec: string;
+    value: { executablePath: string | null; source: BrowserRuntimeSource };
+    at: number;
+  } | null;
+  __hermosBrowserCreatedDirs?: Set<string>;
+  __hermosBrowserEphemeralProfiles?: Set<string>;
+  __hermosBrowserExecOverrides?: Map<string, string>;
 };
 
 // Shared across Next.js route chunks via globalThis so SSE/stream/input routes see one live state.
@@ -38,7 +55,7 @@ export const browserEvents: EventEmitter =
   browserGlobal.__hermosBrowserEvents ??
   (() => {
     const emitter = new EventEmitter();
-    emitter.setMaxListeners(50);
+    emitter.setMaxListeners(100);
     browserGlobal.__hermosBrowserEvents = emitter;
     return emitter;
   })();
@@ -166,7 +183,117 @@ const nativePinnedKeys: Set<string> =
   })();
 
 /** In-flight pane binds: an open must never decide it is sessionless first. */
-const nativeBindGates = new Map<string, Promise<void>>();
+const nativeBindGates: Map<string, Promise<void>> =
+  browserGlobal.__hermosBrowserNativeBindGates ??
+  (() => {
+    const map = new Map<string, Promise<void>>();
+    browserGlobal.__hermosBrowserNativeBindGates = map;
+    return map;
+  })();
+
+const guardTierBySession: Map<string, "public" | "local"> =
+  browserGlobal.__hermosBrowserGuardTiers ??
+  (() => {
+    const map = new Map<string, "public" | "local">();
+    browserGlobal.__hermosBrowserGuardTiers = map;
+    return map;
+  })();
+
+const inFlightNavBySession: Map<string, number> =
+  browserGlobal.__hermosBrowserInFlightNavs ??
+  (() => {
+    const map = new Map<string, number>();
+    browserGlobal.__hermosBrowserInFlightNavs = map;
+    return map;
+  })();
+
+const navGenerationBySession: Map<string, number> =
+  browserGlobal.__hermosBrowserNavGenerations ??
+  (() => {
+    const map = new Map<string, number>();
+    browserGlobal.__hermosBrowserNavGenerations = map;
+    return map;
+  })();
+
+function bumpNavGeneration(key: string): number {
+  const next = ((navGenerationBySession.get(key) ?? 0) + 1) % Number.MAX_SAFE_INTEGER;
+  navGenerationBySession.set(key, next);
+  return next;
+}
+
+function beginInFlightNav(key: string): void {
+  inFlightNavBySession.set(key, (inFlightNavBySession.get(key) ?? 0) + 1);
+}
+
+function endInFlightNav(key: string): void {
+  const next = (inFlightNavBySession.get(key) ?? 0) - 1;
+  if (next <= 0) inFlightNavBySession.delete(key);
+  else inFlightNavBySession.set(key, next);
+}
+
+const createdDirsCache: Set<string> =
+  browserGlobal.__hermosBrowserCreatedDirs ??
+  (() => {
+    const set = new Set<string>();
+    browserGlobal.__hermosBrowserCreatedDirs = set;
+    return set;
+  })();
+
+/** Sessions forced onto an ephemeral profile after a locked/crashed profile exit. */
+const ephemeralProfileSessions: Set<string> =
+  browserGlobal.__hermosBrowserEphemeralProfiles ??
+  (() => {
+    const set = new Set<string>();
+    browserGlobal.__hermosBrowserEphemeralProfiles = set;
+    return set;
+  })();
+
+/** Per-session executable override when the default Chromium binary exited early. */
+const executableOverrideBySession: Map<string, string> =
+  browserGlobal.__hermosBrowserExecOverrides ??
+  (() => {
+    const map = new Map<string, string>();
+    browserGlobal.__hermosBrowserExecOverrides = map;
+    return map;
+  })();
+
+const PROFILE_LOCK_FILES = [
+  "SingletonLock",
+  "SingletonCookie",
+  "SingletonSocket",
+  "lockfile",
+  "DevToolsActivePort",
+] as const;
+
+async function cleanupStaleProfileLocks(profileDir: string): Promise<void> {
+  for (const name of PROFILE_LOCK_FILES) {
+    try {
+      await unlink(path.join(profileDir, name));
+    } catch {
+      /* file absent or still held by a live orphan process */
+    }
+  }
+}
+
+function isBrowserLaunchCrashError(error: string | undefined): boolean {
+  return (
+    !!error &&
+    /Chrome exited early|exited before providing DevTools URL|without writing DevToolsActivePort|Failed to create temp profile|ProcessSingleton|profile appears to be in use|SingletonLock/i.test(
+      error,
+    )
+  );
+}
+
+async function ensureDirCached(dir: string): Promise<boolean> {
+  if (createdDirsCache.has(dir)) return true;
+  try {
+    await mkdir(dir, { recursive: true });
+    createdDirsCache.add(dir);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function waitForNativeBind(key: string): Promise<void> {
   for (;;) {
@@ -308,6 +435,7 @@ function buildNativeCursorGhostScript(payload: BrowserCursorEvent): string {
 
 function maybeEmitNativeCursorGhost(key: string, payload: BrowserCursorEvent): void {
   if (!nativeBindings.has(key)) return;
+  if (stoppedBrowserKeys.has(key) || inFlightNavBySession.has(key) || cliChains.has(key)) return;
   const now = Date.now();
   const prev = nativeCursorGhostState.get(key);
   const important = payload.action !== "move" && payload.action !== "hover";
@@ -320,7 +448,6 @@ function maybeEmitNativeCursorGhost(key: string, payload: BrowserCursorEvent): v
   ) {
     return;
   }
-  if (stoppedBrowserKeys.has(key)) return;
   nativeCursorGhostState.set(key, { at: now, x: payload.x, y: payload.y });
   // Direct (unqueued) eval with a short timeout: ghost updates must never
   // stall the serialized agent-action FIFO behind a hung page.
@@ -372,9 +499,29 @@ interface BrowserControlState {
   parentConversationId?: string;
 }
 
-const browserControls = new Map<string, BrowserControlState>();
-const activeCliChildren = new Map<string, Set<ChildProcess>>();
-const stoppedBrowserKeys = new Set<string>();
+const browserControls: Map<string, BrowserControlState> =
+  browserGlobal.__hermosBrowserControls ??
+  (() => {
+    const map = new Map<string, BrowserControlState>();
+    browserGlobal.__hermosBrowserControls = map;
+    return map;
+  })();
+
+const activeCliChildren: Map<string, Set<ChildProcess>> =
+  browserGlobal.__hermosBrowserActiveCliChildren ??
+  (() => {
+    const map = new Map<string, Set<ChildProcess>>();
+    browserGlobal.__hermosBrowserActiveCliChildren = map;
+    return map;
+  })();
+
+const stoppedBrowserKeys: Set<string> =
+  browserGlobal.__hermosBrowserStoppedKeys ??
+  (() => {
+    const set = new Set<string>();
+    browserGlobal.__hermosBrowserStoppedKeys = set;
+    return set;
+  })();
 
 function normalizeControlKey(activityKey: string): string {
   return getCleanSessionKey(activityKey);
@@ -407,8 +554,10 @@ export function beginBrowserControlScope(activityKey: string): string {
     state.engaged = false;
     state.runId = runId;
     stoppedBrowserKeys.delete(state.browserKey);
+    stoppedBrowserKeys.delete(key);
     return runId;
   }
+  stoppedBrowserKeys.delete(key);
   browserControls.set(key, {
     browserKey: key,
     runId,
@@ -450,6 +599,17 @@ export function registerBrowserControl(
 export function isBrowserControlStopped(activityKey: string): boolean {
   const state = browserControls.get(normalizeControlKey(activityKey));
   return Boolean(state?.stopped || (state && stoppedBrowserKeys.has(state.browserKey)));
+}
+
+/** True when an agent/subagent run is actively driving this browser session key. */
+export function isBrowserSessionControlledByAgent(sessionKey: string): boolean {
+  const key = getCleanSessionKey(sessionKey);
+  for (const state of browserControls.values()) {
+    if (state.engaged && !state.stopped && state.browserKey === key) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -688,6 +848,15 @@ function getNativeBinaryName(): string | null {
  * back to `[process.execPath, [cliJsPath, ...]]`.
  */
 export function findAgentBrowserCommand(): { cmd: string; prefixArgs: string[] } {
+  const cached = browserGlobal.__hermosBrowserCliCmdCache;
+  if (cached) {
+    try {
+      if (existsSync(/*turbopackIgnore: true*/ cached.cmd)) return cached;
+    } catch {
+      /* cache invalid */
+    }
+    browserGlobal.__hermosBrowserCliCmdCache = null;
+  }
   const cliPath = findAgentBrowserCli();
   const binName = getNativeBinaryName();
   if (binName) {
@@ -702,17 +871,23 @@ export function findAgentBrowserCommand(): { cmd: string; prefixArgs: string[] }
             try {
               chmodSync(nativePath, 0o755);
             } catch {
-              return { cmd: process.execPath, prefixArgs: [cliPath] };
+              const fallback = { cmd: process.execPath, prefixArgs: [cliPath] };
+              browserGlobal.__hermosBrowserCliCmdCache = fallback;
+              return fallback;
             }
           }
         }
-        return { cmd: nativePath, prefixArgs: [] };
+        const resolved = { cmd: nativePath, prefixArgs: [] };
+        browserGlobal.__hermosBrowserCliCmdCache = resolved;
+        return resolved;
       }
     } catch {
       /* fall through to JS wrapper */
     }
   }
-  return { cmd: process.execPath, prefixArgs: [cliPath] };
+  const fallback = { cmd: process.execPath, prefixArgs: [cliPath] };
+  browserGlobal.__hermosBrowserCliCmdCache = fallback;
+  return fallback;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -809,6 +984,22 @@ function clearSessionCursorState(key: string): void {
   }
 }
 
+function isSessionBusy(key: string): boolean {
+  if (cliChains.has(key) || inFlightNavBySession.has(key)) return true;
+  for (const state of browserControls.values()) {
+    if (state.engaged && state.browserKey === key) return true;
+  }
+  return false;
+}
+
+function clearSessionRuntimeCaches(key: string): void {
+  guardTierBySession.delete(key);
+  inFlightNavBySession.delete(key);
+  navGenerationBySession.delete(key);
+  ephemeralProfileSessions.delete(key);
+  executableOverrideBySession.delete(key);
+}
+
 function pruneStaleSessions(): void {
   const now = Date.now();
   if (sessions.size === 0) return;
@@ -817,6 +1008,7 @@ function pruneStaleSessions(): void {
     const binding = nativeBindings.get(key);
     sessions.delete(key);
     clearNativeBinding(key);
+    clearSessionRuntimeCaches(key);
     clearSessionCursorState(key);
     emitSessionChange(key, null);
     if (closes < MAX_CLOSES_PER_PRUNE) {
@@ -831,13 +1023,16 @@ function pruneStaleSessions(): void {
     }
   };
   if (sessions.size > MAX_SESSIONS) {
-    const sorted = Array.from(sessions.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt);
-    for (let i = 0; i < sorted.length - MAX_SESSIONS; i++) {
+    const sorted = Array.from(sessions.entries())
+      .filter(([key]) => !isSessionBusy(key))
+      .sort((a, b) => a[1].createdAt - b[1].createdAt);
+    const excess = sessions.size - MAX_SESSIONS;
+    for (let i = 0; i < Math.min(excess, sorted.length); i++) {
       evict(sorted[i][0]);
     }
   }
   for (const [key, s] of sessions) {
-    if (now - s.createdAt > SESSION_TTL_MS) evict(key);
+    if (now - s.createdAt > SESSION_TTL_MS && !isSessionBusy(key)) evict(key);
   }
   stopDownloadsWatcherIfIdle();
 }
@@ -848,7 +1043,7 @@ export function getCleanSessionKey(sessionKey = "default"): string {
 
 /** Map a scoped session key to the safe filename/CLI session token used by agent-browser. */
 export function toCliSessionName(sessionKey = "default"): string {
-  return getCleanSessionKey(sessionKey).replace(/[^a-zA-Z0-9_-]/g, "_");
+  return safeUserId(getCleanSessionKey(sessionKey));
 }
 
 /**
@@ -1084,9 +1279,46 @@ function findExecutableInTree(
  * 5. System Google Chrome
  * 6. Last-resort fallback: external Playwright/Puppeteer caches (`chrome-headless-shell` first)
  */
+const RUNTIME_EXEC_CACHE_TTL_MS = 30_000;
+
 export function resolveBrowserExecutablePath(
   deps?: ResolveBrowserRuntimeDeps,
 ): { executablePath: string | null; source: BrowserRuntimeSource } {
+  const useCache = !deps;
+  const envExec = process.env.AGENT_BROWSER_EXECUTABLE_PATH?.trim() ?? "";
+  if (useCache) {
+    const cached = browserGlobal.__hermosBrowserRuntimeExecCache;
+    if (
+      cached &&
+      cached.envExec === envExec &&
+      Date.now() - cached.at < RUNTIME_EXEC_CACHE_TTL_MS
+    ) {
+      return cached.value;
+    }
+  }
+  const candidates = collectBrowserExecutableCandidates(deps);
+  const resolved = candidates[0] ?? { executablePath: null, source: "none" as const };
+  if (useCache) {
+    browserGlobal.__hermosBrowserRuntimeExecCache = {
+      envExec,
+      value: resolved,
+      at: Date.now(),
+    };
+  }
+  return resolved;
+}
+
+function collectBrowserExecutableCandidates(
+  deps?: ResolveBrowserRuntimeDeps,
+): Array<{ executablePath: string; source: BrowserRuntimeSource }> {
+  const results: Array<{ executablePath: string; source: BrowserRuntimeSource }> = [];
+  const seen = new Set<string>();
+  const add = (executablePath: string, source: BrowserRuntimeSource) => {
+    const norm = executablePath.toLowerCase();
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    results.push({ executablePath, source });
+  };
   const env = deps?.env ?? process.env;
   const plat = deps?.platform ?? process.platform;
   const p = platformPath(plat);
@@ -1108,7 +1340,7 @@ export function resolveBrowserExecutablePath(
 
   const envExec = env.AGENT_BROWSER_EXECUTABLE_PATH?.trim();
   if (envExec && exists(envExec)) {
-    return { executablePath: envExec, source: "env" };
+    add(envExec, "env");
   }
 
   const headlessShellNames =
@@ -1132,7 +1364,7 @@ export function resolveBrowserExecutablePath(
       findExecutableInTree(root, headlessShellNames, 5, exists, readDir, joinPath) ??
       findExecutableInTree(root, managedBinaryNames, 5, exists, readDir, joinPath);
     if (found) {
-      return { executablePath: found, source: "managed" };
+      add(found, "managed");
     }
   }
 
@@ -1150,7 +1382,7 @@ export function resolveBrowserExecutablePath(
         ? ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
         : ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"];
   for (const candidate of edgeCandidates) {
-    if (exists(candidate)) return { executablePath: candidate, source: "system-edge" };
+    if (exists(candidate)) add(candidate, "system-edge");
   }
 
   const chromiumCandidates =
@@ -1174,7 +1406,7 @@ export function resolveBrowserExecutablePath(
             "/usr/bin/brave-browser",
           ];
   for (const candidate of chromiumCandidates) {
-    if (exists(candidate)) return { executablePath: candidate, source: "system-chromium" };
+    if (exists(candidate)) add(candidate, "system-chromium");
   }
 
   const chromeCandidates =
@@ -1188,7 +1420,7 @@ export function resolveBrowserExecutablePath(
         ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
         : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"];
   for (const candidate of chromeCandidates) {
-    if (exists(candidate)) return { executablePath: candidate, source: "system-chrome" };
+    if (exists(candidate)) add(candidate, "system-chrome");
   }
 
   const externalCacheRoots = [
@@ -1201,11 +1433,11 @@ export function resolveBrowserExecutablePath(
       findExecutableInTree(root, headlessShellNames, 5, exists, readDir, p.join) ??
       findExecutableInTree(root, managedBinaryNames, 5, exists, readDir, p.join);
     if (found) {
-      return { executablePath: found, source: "managed" };
+      add(found, "managed");
     }
   }
 
-  return { executablePath: null, source: "none" };
+  return results;
 }
 
 const runtimeGlobal = globalThis as typeof globalThis & {
@@ -1290,6 +1522,7 @@ export async function ensureBrowserRuntime(): Promise<{
         }
       });
     })().finally(() => {
+      browserGlobal.__hermosBrowserRuntimeExecCache = null;
       runtimeGlobal.__hermosBrowserInstallPromise = undefined;
     });
   }
@@ -1352,7 +1585,11 @@ export function buildBrowserLaunchArgs(opts: {
   return rawLaunchArgs;
 }
 
-function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.ProcessEnv {
+function getSafeBrowserEnv(
+  sessionKey: string,
+  launchDpr?: number,
+  executableOverride?: string,
+): NodeJS.ProcessEnv {
   const noProxyParts = (process.env.NO_PROXY || process.env.no_proxy || "")
     .split(",")
     .map((s) => s.trim())
@@ -1361,7 +1598,7 @@ function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.Proce
     if (!noProxyParts.includes(h)) noProxyParts.push(h);
   }
   const noProxy = noProxyParts.join(",");
-  const resolvedRuntime = resolveBrowserExecutablePath();
+  const resolvedExecutable = executableOverride ?? resolveBrowserExecutablePath().executablePath;
   const rawLaunchArgs = buildBrowserLaunchArgs({ sessionKey, launchDpr });
   return {
     ...process.env,
@@ -1388,8 +1625,8 @@ function getSafeBrowserEnv(sessionKey: string, launchDpr?: number): NodeJS.Proce
     AGENT_BROWSER_SESSION: sessionKey,
     AGENT_BROWSER_DOWNLOAD_PATH: getBrowserDownloadDir(sessionKey),
     AGENT_BROWSER_ARGS: rawLaunchArgs.join(","),
-    ...(resolvedRuntime.executablePath
-      ? { AGENT_BROWSER_EXECUTABLE_PATH: resolvedRuntime.executablePath }
+    ...(resolvedExecutable
+      ? { AGENT_BROWSER_EXECUTABLE_PATH: resolvedExecutable }
       : {}),
   };
 }
@@ -1442,7 +1679,7 @@ const PRIVATE_GUARD_PATTERNS = [
 async function installNetworkGuards(
   key: string,
   publicTarget: boolean,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const patterns = publicTarget
       ? [...METADATA_GUARD_PATTERNS, ...PRIVATE_GUARD_PATTERNS]
@@ -1454,9 +1691,13 @@ async function installNetworkGuards(
     const r = await runCli(batchArgs, key);
     if (!r.ok) {
       console.warn("[browser] network guards not installed:", r.error);
+      return false;
     }
+    guardTierBySession.set(key, publicTarget ? "public" : "local");
+    return true;
   } catch (e) {
     console.warn("[browser] network guard install threw:", e);
+    return false;
   }
 }
 
@@ -1472,6 +1713,26 @@ async function resetNetworkGuards(
   } catch (e) {
     console.warn("[browser] network unroute threw:", e);
   }
+  guardTierBySession.delete(key);
+  await installNetworkGuards(key, publicTarget);
+}
+
+/**
+ * Ensure network guards match `publicTarget` before navigating:
+ * - public -> local: unroute first so old private/localhost aborts never block the new URL.
+ * - same tier already installed: skip redundant batch network route calls.
+ */
+async function syncNetworkGuards(
+  key: string,
+  publicTarget: boolean,
+): Promise<void> {
+  const desired: "public" | "local" = publicTarget ? "public" : "local";
+  const current = guardTierBySession.get(key);
+  if (current === desired) return;
+  if (current === "public" && desired === "local") {
+    await resetNetworkGuards(key, false);
+    return;
+  }
   await installNetworkGuards(key, publicTarget);
 }
 
@@ -1484,7 +1745,13 @@ export async function runBrowserCli(args: string[], sessionKey = "default"): Pro
  * `snapshot`, and `get url` interleaving across callers makes the session
  * report another page's URL/title (or navigate away mid-action).
  */
-const cliChains = new Map<string, Promise<unknown>>();
+const cliChains: Map<string, Promise<unknown>> =
+  browserGlobal.__hermosBrowserCliChains ??
+  (() => {
+    const map = new Map<string, Promise<unknown>>();
+    browserGlobal.__hermosBrowserCliChains = map;
+    return map;
+  })();
 
 function enqueueCli<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
   const key = getCleanSessionKey(sessionKey);
@@ -1536,6 +1803,26 @@ async function runCli(
   });
 }
 
+async function runCliRead(
+  args: string[],
+  sessionKey = "default",
+  opts?: { timeoutMs?: number },
+): Promise<RunResult> {
+  const first = await runCli(args, sessionKey, opts);
+  if (first.ok || !isDaemonStartError(first.error)) return first;
+  await new Promise((r) => setTimeout(r, 150));
+  return runCli(args, sessionKey, opts);
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const MAX_CLI_ERROR_LEN = 1200;
+
+function cleanCliError(raw: string): string {
+  const cleaned = raw.replace(ANSI_ESCAPE_RE, "").trim();
+  if (cleaned.length <= MAX_CLI_ERROR_LEN) return cleaned;
+  return `${cleaned.slice(0, MAX_CLI_ERROR_LEN)}…`;
+}
+
 async function runCliOnce(
   args: string[],
   sessionKey = "default",
@@ -1548,19 +1835,11 @@ async function runCliOnce(
     opts?.cliSession ?? (binding ? nativeCliSessionName(cleanKey, binding) : toCliSessionName(cleanKey));
   const launchDpr = dprBySession.get(cleanKey) ?? 2;
   const { cmd, prefixArgs } = findAgentBrowserCommand();
-  let profileArgs: string[] = [];
-  try {
-    const profileDir = getBrowserProfileDir(sessionKey);
-    await mkdir(profileDir, { recursive: true });
-    profileArgs = ["--profile", profileDir];
-  } catch {
-    profileArgs = [];
-  }
-  try {
-    await mkdir(getBrowserDownloadDir(sessionKey), { recursive: true });
-  } catch {
-    /* best-effort download directory prep */
-  }
+  const useEphemeralProfile = ephemeralProfileSessions.has(cleanKey);
+  const profileDir = getBrowserProfileDir(sessionKey);
+  const profileArgs: string[] =
+    !useEphemeralProfile && (await ensureDirCached(profileDir)) ? ["--profile", profileDir] : [];
+  void ensureDirCached(getBrowserDownloadDir(sessionKey));
   // Native-attached sessions drive the WebView2 page the user sees: attach
   // to the shared CDP port instead of launching an owned Chromium (no
   // --profile; `--pin-tab` once the daemon is bound to the session target).
@@ -1579,6 +1858,7 @@ async function runCliOnce(
     ...(attached ? [] : profileArgs),
     ...args,
   ];
+  const execOverride = attached ? undefined : executableOverrideBySession.get(cleanKey);
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -1595,7 +1875,7 @@ async function runCliOnce(
         stdio: ["ignore", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
-        env: getSafeBrowserEnv(safeKey, launchDpr),
+        env: getSafeBrowserEnv(safeKey, launchDpr, execOverride),
       });
     } catch (e) {
       const msg =
@@ -1680,7 +1960,7 @@ async function runCliOnce(
         return;
       }
       if (exitCode !== null && exitCode !== 0) {
-        const detail = stderr.trim() || stdout.trim();
+        const detail = cleanCliError(stderr.trim() || stdout.trim());
         finish({
           ok: false,
           stdout,
@@ -1703,6 +1983,9 @@ async function runCliOnce(
 
     if (typeof child.on === "function") {
       child.on("error", (e: Error & { code?: string }) => {
+        if (e.code === "ENOENT") {
+          browserGlobal.__hermosBrowserCliCmdCache = null;
+        }
         const msg =
           e.code === "ENOENT"
             ? "agent-browser CLI not found on PATH."
@@ -1761,22 +2044,27 @@ function parseTargetSelector(raw: unknown): { ok: true; selector: string; isRef:
   return { ok: true, selector: trimmed, isRef: false };
 }
 
+const AUX_URL_TIMEOUT_MS = 5_000;
+const AUX_TITLE_TIMEOUT_MS = 4_000;
+const DOM_READY_WAIT_TIMEOUT_MS = 5_000;
+const RESTORE_PREV_TIMEOUT_MS = 4_000;
+
 async function snapshotCompact(sessionKey = "default"): Promise<RunResult> {
-  return runCli(["snapshot", "-i", "-c"], sessionKey);
+  return runCliRead(["snapshot", "-i", "-c"], sessionKey);
 }
 
 async function snapshotFull(sessionKey = "default"): Promise<RunResult> {
-  return runCli(["snapshot"], sessionKey);
+  return runCliRead(["snapshot"], sessionKey);
 }
 
 async function getTitle(sessionKey = "default"): Promise<string> {
-  const r = await runCli(["get", "title"], sessionKey);
+  const r = await runCliRead(["get", "title"], sessionKey, { timeoutMs: AUX_TITLE_TIMEOUT_MS });
   if (!r.ok) return "";
   return r.stdout.trim();
 }
 
 async function getUrl(sessionKey = "default"): Promise<string> {
-  const r = await runCli(["get", "url"], sessionKey);
+  const r = await runCliRead(["get", "url"], sessionKey, { timeoutMs: AUX_URL_TIMEOUT_MS });
   if (!r.ok) return "";
   return r.stdout.trim();
 }
@@ -1800,7 +2088,9 @@ async function restoreSessionTarget(
   const res = await runCli(["open", target], key);
   if (!res.ok) return null;
   if (owner && sessions.get(key) !== owner) return null;
-  await runCli(["wait", "--load", "domcontentloaded"], key);
+  await runCli(["wait", "--load", "domcontentloaded"], key, {
+    timeoutMs: DOM_READY_WAIT_TIMEOUT_MS,
+  }).catch(() => {});
   return target;
 }
 
@@ -2037,8 +2327,46 @@ async function verifyNativeTargetAlive(key: string): Promise<boolean> {
 function isDaemonStartError(error: string | undefined): boolean {
   return (
     !!error &&
-    /Invalid response: EOF|daemon may be busy or unresponsive/i.test(error)
+    /Invalid response: EOF|daemon may be busy or unresponsive|ECONNRESET|socket hang up|broken pipe|timed out waiting for daemon/i.test(
+      error,
+    )
   );
+}
+
+function isNonInputFillError(error: string | undefined): boolean {
+  if (!error) return false;
+  if (/not found|no element|no node|does not exist|detached|timed out|timeout|strict mode/i.test(error)) {
+    return false;
+  }
+  return true;
+}
+
+function formatBrowserOpenError(
+  baseError: string,
+  normalizedUrl: string,
+  isLoopbackUrl: boolean,
+): string {
+  const refused = /ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(baseError);
+  if (isLoopbackUrl && refused) {
+    return (
+      `${baseError} The dev server is not accepting connections at ${normalizedUrl}: ` +
+      `it may still be starting or listening on another port. Check the running command output ` +
+      `for the URL it printed (Vite prints "Local: http://localhost:<port>/") and open that exact URL.`
+    );
+  }
+  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND|getaddrinfo/i.test(baseError)) {
+    return `${baseError} DNS resolution failed for ${normalizedUrl}. Check the hostname or network connection.`;
+  }
+  if (/ERR_CERT_|SSL_PROTOCOL|certificate/i.test(baseError)) {
+    return `${baseError} TLS certificate verification failed for ${normalizedUrl}.`;
+  }
+  if (isBrowserLaunchCrashError(baseError)) {
+    return formatBrowserLaunchError(baseError);
+  }
+  if (/ERR_TIMED_OUT|timed out/i.test(baseError)) {
+    return `${baseError} Timed out loading ${normalizedUrl}. The target server may be slow or unreachable; you can open a different URL immediately.`;
+  }
+  return baseError;
 }
 
 /**
@@ -2151,6 +2479,19 @@ async function reserveNativeBinding(
   targetId: string,
   effectivePort: number,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  // Verify the CDP target exists BEFORE tearing down an existing working
+  // owned session, so a stale bind request never destroys an active session.
+  const targets = await listNativeCdpTargets(effectivePort);
+  if (!targets) {
+    return err("Native browser CDP endpoint is unreachable.");
+  }
+  const found = targets.find((t) => t.id === targetId);
+  if (!found) {
+    return err("Native browser target not found (stale binding).");
+  }
+  if (hasDuplicateNativeTarget(key, targetId)) {
+    return err("Native browser target is already bound to another session.");
+  }
   const previous = nativeBindings.get(key);
   if (previous) {
     // Release the previous pane's daemon under its own session name; the new
@@ -2162,34 +2503,25 @@ async function reserveNativeBinding(
   } else {
     await runCli(["close"], key).catch(() => {});
   }
+  // If another bind/unbind superseded us during close, do not clobber it.
+  if (nativeBindings.get(key) !== previous) {
+    return err("Native browser binding was superseded.");
+  }
   // Reserve synchronously (duplicate re-check + set with no await between)
   // so concurrent binds cannot both claim the same target or clobber
-  // whichever binding is current; identity checks below abort stale work.
+  // whichever binding is current.
   if (hasDuplicateNativeTarget(key, targetId)) {
     return err("Native browser target is already bound to another session.");
   }
   const reservation: NativeBinding = {
     targetId,
     port: effectivePort,
-    url: "",
+    url: found.url,
     verifiedAt: Date.now(),
   };
   nativeBindings.set(key, reservation);
   nativePinnedKeys.delete(key);
-  const targets = await listNativeCdpTargets(effectivePort);
-  if (nativeBindings.get(key) !== reservation) {
-    return err("Native browser binding was superseded.");
-  }
-  if (!targets) {
-    clearNativeBindingIf(key, reservation);
-    return err("Native browser CDP endpoint is unreachable.");
-  }
-  const found = targets.find((t) => t.id === targetId);
-  if (!found) {
-    clearNativeBindingIf(key, reservation);
-    return err("Native browser target not found (stale binding).");
-  }
-  reservation.url = found.url;
+  guardTierBySession.delete(key);
   return { ok: true };
 }
 
@@ -2201,6 +2533,7 @@ export async function unbindNativeSession(
   const binding = nativeBindings.get(key);
   if (!binding) return { ok: true };
   clearNativeBinding(key);
+  guardTierBySession.delete(key);
   await runCliOnce(["close"], key, { cliSession: nativeCliSessionName(key, binding) }).catch(
     () => {},
   );
@@ -2215,6 +2548,11 @@ export async function syncNativeSessionUrl(
   const key = getCleanSessionKey(sessionKey);
   const binding = nativeBindings.get(key);
   if (!binding) return err("No native browser binding for session.");
+  // Drop stale URL reports from an old page while an open() navigation is
+  // actively in flight, so trailing events cannot clobber the new URL.
+  if (inFlightNavBySession.has(key)) {
+    return { ok: true };
+  }
   const trimmed = url.trim();
   const session = sessions.get(key);
   if (!session) {
@@ -2248,6 +2586,59 @@ export async function syncNativeSessionUrl(
   return { ok: true };
 }
 
+function formatBrowserLaunchError(baseError: string): string {
+  if (isBrowserLaunchCrashError(baseError)) {
+    return (
+      `${baseError} Browser launch failed even after clearing stale profile locks, ` +
+      `switching to an ephemeral profile, and checking alternate Chromium binaries. ` +
+      `Close any stuck headless Edge/Chrome processes or run 'agent-browser doctor --fix'.`
+    );
+  }
+  return baseError;
+}
+
+/**
+ * Recover from Chrome/Edge exiting early before writing DevToolsActivePort:
+ * 1) Tear down any stale daemon state and remove stale lockfiles inside our profile dir.
+ * 2) Retry once with an ephemeral profile (bypasses locked orphan profile dirs).
+ * 3) If it still exits early, fall back to the next detected Chromium binary (e.g.
+ *    chrome-headless-shell in ms-playwright or Chrome/Brave).
+ */
+async function recoverOwnedBrowserLaunch(
+  key: string,
+  launchArgs: string[],
+  navGen: number,
+): Promise<RunResult> {
+  await cleanupStaleProfileLocks(getBrowserProfileDir(key));
+  await runCli(["close"], key, { timeoutMs: 3_000 }).catch(() => {});
+  if (navGenerationBySession.get(key) !== navGen) {
+    return { ok: false, stdout: "", stderr: "", error: "Navigation superseded by a newer open request." };
+  }
+  ephemeralProfileSessions.add(key);
+
+  let retry = await runCli(launchArgs, key);
+  if (retry.ok || !isBrowserLaunchCrashError(retry.error)) return retry;
+
+  const tried = new Set<string>();
+  const current = executableOverrideBySession.get(key) ?? resolveBrowserExecutablePath().executablePath;
+  if (current) tried.add(current.toLowerCase());
+
+  for (const candidate of collectBrowserExecutableCandidates()) {
+    if (navGenerationBySession.get(key) !== navGen) {
+      return { ok: false, stdout: "", stderr: "", error: "Navigation superseded by a newer open request." };
+    }
+    if (tried.has(candidate.executablePath.toLowerCase())) continue;
+    tried.add(candidate.executablePath.toLowerCase());
+    await runCli(["close"], key, { timeoutMs: 3_000 }).catch(() => {});
+    executableOverrideBySession.set(key, candidate.executablePath);
+    retry = await runCli(launchArgs, key);
+    if (retry.ok || !isBrowserLaunchCrashError(retry.error)) return retry;
+  }
+  // Do not leave the session pinned to a failed fallback binary.
+  executableOverrideBySession.delete(key);
+  return retry;
+}
+
 /** Opens a URL in the session, returning an interactive snapshot and page title. */
 export async function browserOpen(
   url: string,
@@ -2278,145 +2669,187 @@ export async function browserOpen(
     dprBySession.set(key, vp.dpr);
   }
 
-  // The panel creates the pane and binds it in parallel with the first open;
-  // deciding before that bind lands launches an owned Chromium that the user
-  // cannot see (and the pane stays blank).
-  await waitForNativeBind(key);
-  // Native-attached sessions navigate the visible WebView2 pane instead of
-  // launching Chromium; a dead target (pane closed) falls back to owned.
-  let nativeAttached = false;
-  const bindingAtOpen = nativeBindings.get(key);
-  if (bindingAtOpen) {
-    if (await verifyNativeTargetAlive(key)) {
-      nativeAttached = true;
-      const pinned = await ensureNativePinned(key);
-      if (!pinned.ok) {
+  const navGen = bumpNavGeneration(key);
+  beginInFlightNav(key);
+  try {
+    // The panel creates the pane and binds it in parallel with the first open;
+    // deciding before that bind lands launches an owned Chromium that the user
+    // cannot see (and the pane stays blank).
+    await waitForNativeBind(key);
+    // Native-attached sessions navigate the visible WebView2 pane instead of
+    // launching Chromium; a dead target (pane closed) falls back to owned.
+    let nativeAttached = false;
+    const bindingAtOpen = nativeBindings.get(key);
+    if (bindingAtOpen) {
+      if (await verifyNativeTargetAlive(key)) {
+        nativeAttached = true;
+        const pinned = await ensureNativePinned(key);
+        if (!pinned.ok) {
+          clearNativeBindingIf(key, bindingAtOpen);
+          guardTierBySession.delete(key);
+          nativeAttached = false;
+        }
+      } else {
         clearNativeBindingIf(key, bindingAtOpen);
-        nativeAttached = false;
+        guardTierBySession.delete(key);
       }
-    } else {
-      clearNativeBindingIf(key, bindingAtOpen);
     }
-  }
 
-  if (!sessions.has(key) && !nativeAttached) {
-    // Launch on a blank page: without an explicit URL the daemon opens its
-    // default homepage, which then competes with the requested tab for the
-    // screencast/CDP target.
-    const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), "about:blank"];
-    const launchRes = await runCli(launchArgs, key);
-    if (!launchRes.ok) {
-      dprBySession.delete(key);
-      viewportBySession.delete(key);
-      const rt = getBrowserRuntimeStatus();
-      if (!rt.ready) {
-        return err(
-          "No integrated Chromium runtime found. Click 'Provision Integrated Browser' in the Browser panel to install it.",
-        );
+    if (!sessions.has(key) && !nativeAttached) {
+      // Launch on a blank page: without an explicit URL the daemon opens its
+      // default homepage, which then competes with the requested tab for the
+      // screencast/CDP target.
+      const launchArgs = ["open", ...(opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : []), "about:blank"];
+      let launchRes = await runCli(launchArgs, key);
+      if (!launchRes.ok && isBrowserLaunchCrashError(launchRes.error)) {
+        launchRes = await recoverOwnedBrowserLaunch(key, launchArgs, navGen);
       }
-      return err(launchRes.error || `Failed to launch browser for ${normalizedUrl}.`);
+      if (!launchRes.ok) {
+        dprBySession.delete(key);
+        viewportBySession.delete(key);
+        const rt = getBrowserRuntimeStatus();
+        if (!rt.ready) {
+          return err(
+            "No integrated Chromium runtime found. Click 'Provision Integrated Browser' in the Browser panel to install it.",
+          );
+        }
+        return err(formatBrowserLaunchError(launchRes.error || `Failed to launch browser for ${normalizedUrl}.`));
+      }
+      guardTierBySession.delete(key);
     }
-  }
 
-  await installNetworkGuards(key, requestedTrust === "public");
-  if (
-    !nativeAttached &&
-    (!hadSession || opts?.viewport?.deviceScaleFactor !== undefined)
-  ) {
-    viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
-    try {
-      await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
-    } catch {
-      /* best-effort HiDPI viewport */
+    await syncNetworkGuards(key, requestedTrust === "public");
+    if (
+      !nativeAttached &&
+      (!hadSession || opts?.viewport?.deviceScaleFactor !== undefined)
+    ) {
+      viewportBySession.set(key, { width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr });
+      try {
+        await runCli(["set", "viewport", String(vp.width), String(vp.height), String(vp.dpr)], key);
+      } catch {
+        /* best-effort HiDPI viewport */
+      }
     }
-  }
 
-  const isLoopbackUrl = /^https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::\d+)?(?:\/|$)/i.test(
-    normalizedUrl,
-  );
-  const openFlags = opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : [];
-  let openRes = await runCli(["open", ...openFlags, normalizedUrl], key);
-  if (isLoopbackUrl) {
-    // Dev servers take a moment to accept connections, and `localhost` may
-    // resolve to an address family the server is not bound to. Alternate the
-    // host on retry so a 127.0.0.1-only (or IPv6-only) server still opens.
-    const alternateUrl = alternateLoopbackHost(normalizedUrl);
-    const candidates = alternateUrl ? [normalizedUrl, alternateUrl] : [normalizedUrl];
-    for (let attempt = 1; attempt < 5 && !openRes.ok; attempt++) {
-      const msg = openRes.error || "";
-      if (!/ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(msg)) break;
-      await new Promise((r) => setTimeout(r, Math.min(1500, 300 * attempt)));
-      // Give a starting dev server two tries on the requested host before
-      // switching address family.
-      const target = attempt <= 2 ? normalizedUrl : candidates[attempt % candidates.length];
-      openRes = await runCli(["open", ...openFlags, target], key);
+    const isLoopbackUrl = /^https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+      normalizedUrl,
+    );
+    const openFlags = opts?.ignoreHttpsErrors ? ["--ignore-https-errors"] : [];
+    let openRes = await runCli(["open", ...openFlags, normalizedUrl], key);
+    if (!openRes.ok && !nativeAttached && isBrowserLaunchCrashError(openRes.error)) {
+      const recovered = await recoverOwnedBrowserLaunch(
+        key,
+        ["open", ...openFlags, "about:blank"],
+        navGen,
+      );
+      if (recovered.ok) {
+        guardTierBySession.delete(key);
+        await syncNetworkGuards(key, requestedTrust === "public");
+        const savedVp = viewportBySession.get(key) ?? {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: vp.dpr,
+        };
+        await runCli(
+          ["set", "viewport", String(savedVp.width), String(savedVp.height), String(savedVp.deviceScaleFactor ?? vp.dpr)],
+          key,
+        ).catch(() => {});
+        openRes = await runCli(["open", ...openFlags, normalizedUrl], key);
+      } else {
+        openRes = recovered;
+      }
     }
-  }
-  if (!openRes.ok) {
-    if (!hadSession && !nativeAttached) {
-      dprBySession.delete(key);
-      viewportBySession.delete(key);
-      void runCli(["close"], key).catch(() => {});
-    } else {
-      // Leave the browser on the last good page instead of Chromium's error
-      // document, which the panel would otherwise render as a blank session.
-      const previousUrl = sessions.get(key)?.url;
-      const restoreUrl =
-        previousUrl && !isBrowserInternalPageUrl(previousUrl) ? previousUrl : "about:blank";
-      await runCli(["open", restoreUrl], key).catch(() => {});
+    if (isLoopbackUrl) {
+      // Dev servers take a moment to accept connections, and `localhost` may
+      // resolve to an address family the server is not bound to. Alternate the
+      // host quickly on retry so a 127.0.0.1-only (or IPv6-only) server opens
+      // without stalling through long sleeps.
+      const alternateUrl = alternateLoopbackHost(normalizedUrl);
+      const candidates = alternateUrl ? [normalizedUrl, alternateUrl] : [normalizedUrl];
+      for (let attempt = 1; attempt < 5 && !openRes.ok; attempt++) {
+        if (navGenerationBySession.get(key) !== navGen) {
+          return err("Navigation superseded by a newer open request.");
+        }
+        const msg = openRes.error || "";
+        if (!/ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(msg)) break;
+        await new Promise((r) => setTimeout(r, Math.min(800, 200 * attempt)));
+        if (navGenerationBySession.get(key) !== navGen) {
+          return err("Navigation superseded by a newer open request.");
+        }
+        const target = attempt === 1 ? normalizedUrl : candidates[attempt % candidates.length];
+        openRes = await runCli(["open", ...openFlags, target], key);
+      }
     }
-    const baseError = openRes.error || `Failed to open ${normalizedUrl}.`;
-    const refused = /ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(baseError);
-    const hint =
-      isLoopbackUrl && refused
-        ? ` The dev server is not accepting connections at ${normalizedUrl}: it may still be starting or listening on another port. Check the running command output for the URL it printed (Vite prints "Local: http://localhost:<port>/") and open that exact URL.`
-        : "";
-    return err(baseError + hint);
+    if (!openRes.ok) {
+      if (!hadSession && !nativeAttached) {
+        dprBySession.delete(key);
+        viewportBySession.delete(key);
+        guardTierBySession.delete(key);
+        void runCli(["close"], key).catch(() => {});
+      } else {
+        // Leave the browser on the last good page instead of Chromium's error
+        // document, using a short bounded timeout so a dead/slow old URL never
+        // holds back the error return or the agent's next browser_open.
+        const previousUrl = sessions.get(key)?.url;
+        const canRestore =
+          previousUrl &&
+          !isBrowserInternalPageUrl(previousUrl) &&
+          previousUrl !== normalizedUrl;
+        const restoreUrl = canRestore ? previousUrl : "about:blank";
+        await runCli(["open", restoreUrl], key, { timeoutMs: RESTORE_PREV_TIMEOUT_MS }).catch(() => {});
+      }
+      const baseError = openRes.error || `Failed to open ${normalizedUrl}.`;
+      return err(formatBrowserOpenError(baseError, normalizedUrl, isLoopbackUrl));
+    }
+    await runCli(["wait", "--load", "domcontentloaded"], key, {
+      timeoutMs: DOM_READY_WAIT_TIMEOUT_MS,
+    }).catch(() => {});
+
+    const postNav = await inspectCurrentUrlSsrf(key, normalizedUrl);
+    if (postNav.blocked) {
+      return err(postNav.blocked);
+    }
+
+    const finalUrl = postNav.url && postNav.url !== "about:blank" ? postNav.url : normalizedUrl;
+    const finalTrust = classifyBrowserTrust(finalUrl).tier;
+    if (finalTrust !== requestedTrust) {
+      await syncNetworkGuards(key, finalTrust === "public");
+    }
+
+    const [snapResult, title] = await Promise.all([
+      snapshotCompact(key),
+      getTitle(key),
+    ]);
+    // Keep the session id stable for the lifetime of the conversation; a fresh
+    // id on every open made callers believe each navigation was a new browser.
+    const session: BrowserSession = sessions.get(key) ?? {
+      id: randomUUID(),
+      url: finalUrl,
+      title: "",
+      createdAt: Date.now(),
+      trust: finalTrust,
+      seq: nextSeq(),
+    };
+    session.url = finalUrl;
+    session.title = title;
+    session.trust = finalTrust;
+    session.createdAt = Date.now();
+    session.seq = nextSeq();
+    sessions.set(key, session);
+
+    void startDownloadsWatcher();
+    emitSessionChange(key, session);
+
+    return {
+      ok: true,
+      session,
+      title,
+      snapshot: snapResult.ok ? snapResult.stdout : "",
+      trust: session.trust,
+    };
+  } finally {
+    endInFlightNav(key);
   }
-  await runCli(["wait", "--load", "domcontentloaded"], key);
-
-  const postNav = await inspectCurrentUrlSsrf(key, normalizedUrl);
-  if (postNav.blocked) {
-    return err(postNav.blocked);
-  }
-
-  const finalUrl = postNav.url && postNav.url !== "about:blank" ? postNav.url : normalizedUrl;
-  const finalTrust = classifyBrowserTrust(finalUrl).tier;
-  if (finalTrust !== requestedTrust) {
-    await resetNetworkGuards(key, finalTrust === "public");
-  }
-
-  const [snapResult, title] = await Promise.all([
-    snapshotCompact(key),
-    getTitle(key),
-  ]);
-  // Keep the session id stable for the lifetime of the conversation; a fresh
-  // id on every open made callers believe each navigation was a new browser.
-  const session: BrowserSession = sessions.get(key) ?? {
-    id: randomUUID(),
-    url: finalUrl,
-    title: "",
-    createdAt: Date.now(),
-    trust: finalTrust,
-    seq: nextSeq(),
-  };
-  session.url = finalUrl;
-  session.title = title;
-  session.trust = finalTrust;
-  session.createdAt = Date.now();
-  session.seq = nextSeq();
-  sessions.set(key, session);
-
-  void startDownloadsWatcher();
-  emitSessionChange(key, session);
-
-  return {
-    ok: true,
-    session,
-    title,
-    snapshot: snapResult.ok ? snapResult.stdout : "",
-    trust: session.trust,
-  };
 }
 
 /** Re-run the compact interactive snapshot. */
@@ -2557,7 +2990,9 @@ async function finalizeActionSnapshot(
   waitDomLoad = true,
 ): Promise<{ ok: true; snapshot: string } | { ok: false; error: string }> {
   if (waitDomLoad) {
-    await runCli(["wait", "--load", "domcontentloaded"], key);
+    await runCli(["wait", "--load", "domcontentloaded"], key, {
+      timeoutMs: DOM_READY_WAIT_TIMEOUT_MS,
+    }).catch(() => {});
   }
   const [snap, synced] = await Promise.all([snapshotCompact(key), syncSessionState(key, true)]);
   if (synced.blocked) return err(synced.blocked);
@@ -2615,6 +3050,7 @@ export async function browserType(
   | { ok: false; error: string; snapshot?: string }
 > {
   const key = getCleanSessionKey(sessionKey);
+  pruneStaleSessions();
   const target = parseTargetSelector(refOrSelector);
   if (!target.ok) return err(target.error);
   if (typeof text !== "string" || text.length > MAX_TEXT_LEN) {
@@ -2634,6 +3070,10 @@ export async function browserType(
       scheduleCursorIdle(key);
       const snapshot = await freshSnapshotAfterStaleRef(key);
       return { ok: false, error: unknownRefError(refOrSelector), ...(snapshot ? { snapshot } : {}) };
+    }
+    if (!isNonInputFillError(r.error)) {
+      scheduleCursorIdle(key);
+      return err(r.error || `Failed to type into ${refOrSelector}.`);
     }
     // Fallback for contenteditable / custom editors that reject standard fill().
     const focusRes = await runCli(["click", target.selector], key);
@@ -2667,6 +3107,7 @@ export async function browserPress(
   | { ok: false; error: string }
 > {
   const sKey = getCleanSessionKey(sessionKey);
+  pruneStaleSessions();
   if (typeof key !== "string") return err("Invalid key.");
   const k = key === " " ? "Space" : key.trim();
   const isPrintable = /^[a-zA-Z0-9]$/.test(k);
@@ -2970,7 +3411,9 @@ export async function browserReload(
   await ensureSessionTarget(key);
   const r = await runCli(["reload"], key);
   if (!r.ok) return err(r.error || "Failed to reload page.");
-  await runCli(["wait", "--load", "domcontentloaded"], key);
+  await runCli(["wait", "--load", "domcontentloaded"], key, {
+    timeoutMs: DOM_READY_WAIT_TIMEOUT_MS,
+  }).catch(() => {});
   const synced = await syncSessionState(key, true);
   if (synced.blocked) return err(synced.blocked);
   const snap = await snapshotCompact(key);
@@ -3852,6 +4295,7 @@ export async function browserClose(
 > {
   const key = getCleanSessionKey(sessionKey);
   pruneStaleSessions();
+  bumpNavGeneration(key);
   const owner = sessions.get(key) ?? null;
   const binding = nativeBindings.get(key);
   if (!owner) {
@@ -3859,6 +4303,7 @@ export async function browserClose(
     // detach it instead of leaking the pinned daemon forever.
     if (binding) {
       clearNativeBinding(key);
+      clearSessionRuntimeCaches(key);
       await runCliOnce(["close"], key, {
         cliSession: nativeCliSessionName(key, binding),
       }).catch(() => {});
@@ -3866,6 +4311,7 @@ export async function browserClose(
     return err("No active browser session.");
   }
   clearNativeBinding(key);
+  guardTierBySession.delete(key);
   if (binding) {
     await runCliOnce(["close"], key, {
       cliSession: nativeCliSessionName(key, binding),
@@ -3877,6 +4323,7 @@ export async function browserClose(
   // tear down the session this call set out to close.
   if (sessions.get(key) === owner) {
     sessions.delete(key);
+    clearSessionRuntimeCaches(key);
     stopDownloadsWatcherIfIdle();
     clearSessionCursorState(key);
     emitSessionChange(key, null);

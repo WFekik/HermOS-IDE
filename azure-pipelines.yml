@@ -103,8 +103,8 @@ jobs:
         displayName: "npm ci (with network retry)"
       - script: node scripts/provision-node-sidecar.mjs
         displayName: "Provision Node sidecar"
-      - script: npx tauri build --no-bundle -- --locked
-        displayName: "Build Tauri Binary (Windows)"
+      - script: npx tauri build --bundles nsis,msi -- --locked
+        displayName: "Build Tauri Installers (Windows NSIS + MSI)"
         env:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
@@ -112,14 +112,11 @@ jobs:
       - script: node scripts/pack-msix.mjs
         displayName: "Package MSIX for Microsoft Store"
       - script: node scripts/release-to-github.mjs
-        displayName: "Upload release assets"
+        displayName: "Upload release assets (Windows NSIS + MSI)"
         condition: succeeded()
         env:
           GITHUB_TOKEN: $(GITHUB_TOKEN)
           RELEASE_TAG: $(Build.SourceBranchName)
-          # Windows publishes no updater artifacts (Store-only) — latest.json
-          # is owned by the macOS/Linux jobs; updating it here would also race
-          # their .sig uploads and fail depending on job ordering.
           HERMOS_SKIP_UPDATER_MANIFEST: "1"
       - script: node scripts/publish-to-msstore.mjs
         displayName: "Publish to Microsoft Store"
@@ -194,6 +191,7 @@ jobs:
         env:
           GITHUB_TOKEN: $(GITHUB_TOKEN)
           RELEASE_TAG: $(Build.SourceBranchName)
+          HERMOS_SKIP_UPDATER_MANIFEST: "1"
 
   - job: linux
     dependsOn: test
@@ -236,8 +234,9 @@ jobs:
         env:
           GITHUB_TOKEN: $(GITHUB_TOKEN)
           RELEASE_TAG: $(Build.SourceBranchName)
+          HERMOS_SKIP_UPDATER_MANIFEST: "1"
 
-  - job: website
+  - job: publish_manifest
     dependsOn: [windows, macos, linux]
     pool:
       vmImage: "ubuntu-22.04"
@@ -246,31 +245,8 @@ jobs:
       - task: UseNode@1
         inputs:
           version: "$(NODE_VERSION)"
-      - script: |
-          set -euo pipefail
-          TAG="${BUILD_SOURCEBRANCHNAME#v}"
-
-          git config user.name "HermOS CI"
-          git config user.email "ci@hermos-ide@users.noreply.github.com"
-          git remote set-url origin "https://x-access-token:$(GITHUB_TOKEN)@github.com/WFekik/HermOS-IDE.git"
-
-          git fetch origin gh-pages
-          git checkout gh-pages
-
-          # Replace the gh-pages working tree with the current website content.
-          git rm -r . --ignore-unmatch
-          git clean -fd
-          cp -r hermos-website/* .
-
-          git add -A
-
-          if git diff --cached --quiet; then
-            echo "No website changes to deploy; skipping commit."
-            exit 0
-          fi
-
-          git commit -m "chore(website): deploy v$TAG site content [skip ci]"
-          git push origin gh-pages
-        displayName: "Deploy website to gh-pages"
+      - script: node scripts/release-to-github.mjs --manifest-only
+        displayName: "Publish consolidated latest.json updater manifest"
         env:
           GITHUB_TOKEN: $(GITHUB_TOKEN)
+          RELEASE_TAG: $(Build.SourceBranchName)

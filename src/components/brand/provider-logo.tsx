@@ -412,6 +412,143 @@ export function GitHubCopilotLogo({ size = 16, className }: { size?: number; cla
   );
 }
 
+/** OpenRouter — Official forked routing arrows emblem */
+export function OpenRouterLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" className={cn("shrink-0 text-slate-900 dark:text-slate-100", className)}>
+      <path d="M4 12h4.5c2 0 3.2-5 5.5-5h6" />
+      <path d="M17 4l3 3-3 3" />
+      <path d="M4 12h4.5c2 0 3.2 5 5.5 5h6" />
+      <path d="M17 14l3 3-3 3" />
+    </svg>
+  );
+}
+
+/** Kilo Gateway — Minimal yellow/amber K emblem */
+export function KiloLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" fill="#FACC15" />
+      <path d="M8.5 7v10M15.5 7l-6 5 6 5" stroke="#111827" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** Ollama — Minimal monochrome llama silhouette */
+export function OllamaLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={cn("shrink-0 text-slate-900 dark:text-slate-100", className)}>
+      <path d="M8 9.5C8 6.5 8.6 3.5 9.6 3.5c.9 0 1.4 2 1.4 4h2c0-2 .5-4 1.4-4 1 0 1.6 3 1.6 6" />
+      <rect x="6.5" y="9" width="11" height="11.5" rx="5.2" />
+      <circle cx="10" cy="13.5" r="0.8" fill="currentColor" />
+      <circle cx="14" cy="13.5" r="0.8" fill="currentColor" />
+      <path d="M10.5 16.5c.9.7 2.1.7 3 0" />
+    </svg>
+  );
+}
+
+/** LM Studio — Purple gradient terminal emblem */
+export function LMStudioLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <rect x="2.5" y="3" width="19" height="18" rx="4.5" fill="#4338CA" />
+      <path d="M6.5 9.5l3 2.5-3 2.5M12 14.5h5.5" stroke="#E0E7FF" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** Amazon / Bedrock / Nova — Official smile arrow emblem */
+export function AmazonLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <path d="M4 15.5c4.6 3.2 10.6 3.5 15.5 0.5" stroke="#FF9900" strokeWidth="2.3" strokeLinecap="round" />
+      <path d="M17.2 14.8l3.3.5-.9 3.2" stroke="#FF9900" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M8.5 11.2c0-2 1.6-3.4 3.6-3.4s3.4 1.1 3.4 3v2.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="text-slate-900 dark:text-slate-100" />
+    </svg>
+  );
+}
+
+/** IBM / Granite — Classic horizontal bar mark */
+export function IBMLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="#0F62FE" className={cn("shrink-0", className)}>
+      <rect x="3" y="4.5" width="18" height="2.2" rx="0.4" />
+      <rect x="3" y="8.8" width="18" height="2.2" rx="0.4" />
+      <rect x="3" y="13.1" width="18" height="2.2" rx="0.4" />
+      <rect x="3" y="17.4" width="18" height="2.2" rx="0.4" />
+    </svg>
+  );
+}
+
+/** AI21 Labs / Jamba */
+export function AI21Logo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <rect x="2.5" y="2.5" width="19" height="19" rx="5" fill="#EC4899" />
+      <path d="M7.5 16l3.2-8 3.2 8M8.7 13.5h4M16.5 8v8" stroke="#FFFFFF" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** Nous Research / Hermes */
+export function NousLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <circle cx="12" cy="12" r="9.5" fill="#0F172A" />
+      <path d="M8 16.5V7.5l8 9v-9" stroke="#38BDF8" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** AllenAI / OLMo / Molmo */
+export function AllenAILogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <circle cx="12" cy="12" r="9.5" fill="#F0529C" />
+      <path d="M12 6.5l4.8 10.5H7.2L12 6.5z" fill="#FFFFFF" />
+    </svg>
+  );
+}
+
+/** Liquid AI / LFM */
+export function LiquidLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <path d="M12 3c3.5 4.8 6.5 8.2 6.5 11.6a6.5 6.5 0 1 1-13 0C5.5 11.2 8.5 7.8 12 3z" fill="#14B8A6" />
+      <path d="M9.5 14.5a2.6 2.6 0 0 0 2.5 2.5" stroke="#FFFFFF" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** Arcee AI */
+export function ArceeLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <path d="M12 3L21 19H3L12 3z" stroke="#0EA5E9" strokeWidth="2.1" strokeLinejoin="round" fill="#0EA5E9" fillOpacity="0.18" />
+      <circle cx="12" cy="13.5" r="2.2" fill="#0EA5E9" />
+    </svg>
+  );
+}
+
+/** Inception Labs / Mercury */
+export function InceptionLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={cn("shrink-0", className)}>
+      <circle cx="12" cy="12" r="9.5" stroke="#6366F1" strokeWidth="2" />
+      <circle cx="12" cy="12" r="4" fill="#6366F1" />
+    </svg>
+  );
+}
+
+/** Black Forest Labs / FLUX */
+export function FluxLogo({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={cn("shrink-0 text-slate-900 dark:text-slate-100", className)}>
+      <path d="M12 3l9 16H3L12 3zm0 5.3L7.2 17h9.6L12 8.3z" />
+    </svg>
+  );
+}
+
 const BRAND_LOGO = {
   meta: MetaLogo,
   openai: OpenAILogo,
@@ -453,6 +590,19 @@ const BRAND_LOGO = {
   orpheus: OrpheusLogo,
   compound: CompoundLogo,
   "github-copilot": GitHubCopilotLogo,
+  openrouter: OpenRouterLogo,
+  kilo: KiloLogo,
+  ollama: OllamaLogo,
+  lmstudio: LMStudioLogo,
+  amazon: AmazonLogo,
+  ibm: IBMLogo,
+  ai21: AI21Logo,
+  nous: NousLogo,
+  allenai: AllenAILogo,
+  liquid: LiquidLogo,
+  arcee: ArceeLogo,
+  inception: InceptionLogo,
+  flux: FluxLogo,
 } as const satisfies Record<Exclude<Brand, "neutral">, ComponentType<ProviderLogoProps>>;
 
 /**

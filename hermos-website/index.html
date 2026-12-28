@@ -2501,12 +2501,23 @@
               </div>
               <div class="os-card-info">
                 <h3>Windows</h3>
-                <p>Windows 10 / 11 · Official Microsoft Store</p>
+                <p>Windows 10 / 11 · Signed Store build or direct installers</p>
               </div>
-              <div class="os-card-actions">
+              <div class="os-card-actions" style="display:flex;flex-direction:column;gap:0.5rem;">
                 <a class="btn btn-sm btn-primary" data-dl="win" href="https://apps.microsoft.com/detail/9NJXKNSS00WQ" target="_blank" rel="noopener noreferrer">
-                  Get from Microsoft Store
+                  Get from Microsoft Store (Signed)
                 </a>
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                  <a class="btn btn-sm btn-secondary" style="flex:1;justify-content:center;" data-dl="winNsis" href="https://github.com/WFekik/HermOS-IDE/releases/latest/download/HermOS.IDE_2.0.1_x64-setup.exe" target="_blank" rel="noopener noreferrer">
+                    Download .exe (NSIS)
+                  </a>
+                  <a class="btn btn-sm btn-secondary" style="flex:1;justify-content:center;" data-dl="winMsi" href="https://github.com/WFekik/HermOS-IDE/releases/latest/download/HermOS.IDE_2.0.1_x64_en-US.msi" target="_blank" rel="noopener noreferrer">
+                    Download .msi (MSI)
+                  </a>
+                </div>
+                <p style="font-size:0.72rem;line-height:1.45;color:var(--text-muted);margin:0.15rem 0 0;">
+                  <strong>Note:</strong> The direct <code>.exe</code> (NSIS) and <code>.msi</code> (MSI) installers are <strong>unsigned</strong> (Windows SmartScreen may show a warning) and auto-update via GitHub Releases. Only the Microsoft Store version is digitally signed — it is the exact same app.
+                </p>
               </div>
             </div>
 
@@ -2648,6 +2659,8 @@
 
       var DOWNLOAD_URLS = {
         win: CONFIG.msStore,
+        winNsis: CONFIG.repo + "/releases/latest/download/HermOS.IDE_" + CONFIG.version + "_x64-setup.exe",
+        winMsi: CONFIG.repo + "/releases/latest/download/HermOS.IDE_" + CONFIG.version + "_x64_en-US.msi",
         mac: CONFIG.repo + "/releases/latest/download/HermOS.IDE_" + CONFIG.version + "_universal.dmg",
         linux: CONFIG.repo + "/releases/latest/download/HermOS.IDE_" + CONFIG.version + "_amd64.deb"
       };
@@ -3068,6 +3081,10 @@
               DOWNLOAD_URLS.mac = url;
             } else if (name.endsWith(".deb")) {
               DOWNLOAD_URLS.linux = url;
+            } else if (name.endsWith("-setup.exe")) {
+              DOWNLOAD_URLS.winNsis = url;
+            } else if (name.endsWith(".msi")) {
+              DOWNLOAD_URLS.winMsi = url;
             }
           }
           updateDownloadLinks();

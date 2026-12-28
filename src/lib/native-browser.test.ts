@@ -139,6 +139,15 @@ describe("pickNativeBindCandidates", () => {
     expect(picked[0]?.id).toBe("BBBB2222");
   });
 
+  it("prioritizes URL-matching fresh target when multiple panes mount in parallel", () => {
+    const pageC = target("CCCC3333", "https://c.example/");
+    const picked = pickNativeBindCandidates([shell, pageA], [shell, pageA, pageB, pageC], {
+      preferredUrl: "https://c.example/",
+    });
+    expect(picked[0]?.id).toBe("CCCC3333");
+    expect(picked.map((t) => t.id)).toEqual(["CCCC3333", "BBBB2222"]);
+  });
+
   it("falls back to URL match only (never an arbitrary page)", () => {
     const byUrl = pickNativeBindCandidates([shell, pageA, pageB], [shell, pageA, pageB], {
       preferredUrl: "https://b.example/",

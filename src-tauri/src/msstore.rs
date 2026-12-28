@@ -41,6 +41,80 @@ impl StoreUpdateResponse {
   }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreCheckStatus {
+  Available,
+  UpToDate,
+  NotPackaged,
+  Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreCheckResponse {
+  pub status: StoreCheckStatus,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub version: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub mandatory: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub message: Option<String>,
+}
+
+impl StoreCheckResponse {
+  fn status(status: StoreCheckStatus) -> Self {
+    Self {
+      status,
+      version: None,
+      mandatory: None,
+      message: None,
+    }
+  }
+
+  fn available(version: Option<String>, mandatory: bool) -> Self {
+    Self {
+      status: StoreCheckStatus::Available,
+      version,
+      mandatory: Some(mandatory),
+      message: None,
+    }
+  }
+
+  fn unavailable(message: impl Into<String>) -> Self {
+    Self {
+      status: StoreCheckStatus::Unavailable,
+      version: None,
+      mandatory: None,
+      message: Some(message.into()),
+    }
+  }
+}
+
+/// Checks Microsoft Store for available package updates via the official
+/// `Windows.Services.Store.StoreContext` API (MSIX installs only).
+#[tauri::command]
+pub async fn check_msstore_update(app: tauri::AppHandle) -> StoreCheckResponse {
+  if !matches!(crate::commands::is_msix_package(), Some(true)) {
+    return StoreCheckResponse::status(StoreCheckStatus::NotPackaged);
+  }
+
+  #[cfg(target_os = "windows")]
+  {
+    match tokio::time::timeout(Duration::from_secs(15), check_windows_store_update(app)).await {
+      Ok(Ok(response)) => response,
+      Ok(Err(message)) => StoreCheckResponse::unavailable(message),
+      Err(_) => StoreCheckResponse::unavailable("Microsoft Store update check timed out"),
+    }
+  }
+
+  #[cfg(not(target_os = "windows"))]
+  {
+    let _ = app;
+    StoreCheckResponse::status(StoreCheckStatus::NotPackaged)
+  }
+}
+
 /// Starts the Store update for the running package.
 ///
 /// Returns as soon as the Store accepts the update; the Store owns the
@@ -49,7 +123,7 @@ impl StoreUpdateResponse {
 /// button forever — the frontend then opens the Store updates page instead.
 #[tauri::command]
 pub async fn start_msstore_update(app: tauri::AppHandle) -> StoreUpdateResponse {
-  if matches!(crate::commands::is_msix_package(), Some(false)) {
+  if !matches!(crate::commands::is_msix_package(), Some(true)) {
     return StoreUpdateResponse::status(StoreUpdateStatus::NotPackaged);
   }
 
@@ -113,6 +187,54 @@ fn create_initialized_store_context(
     initializer.Initialize(hwnd).map_err(winrt_error)?;
   }
   Ok(context)
+}
+
+#[cfg(target_os = "windows")]
+fn format_package_version(major: u16, minor: u16, build: u16, revision: u16) -> String {
+  if revision > 0 {
+    format!("{major}.{minor}.{build}.{revision}")
+  } else {
+    format!("{major}.{minor}.{build}")
+  }
+}
+
+#[cfg(target_os = "windows")]
+async fn check_windows_store_update(app: tauri::AppHandle) -> Result<StoreCheckResponse, String> {
+  let app_for_query = app.clone();
+  let updates_op = run_on_ui_thread(&app, move || {
+    let context = create_initialized_store_context(&app_for_query)?;
+    context
+      .GetAppAndOptionalStorePackageUpdatesAsync()
+      .map_err(winrt_error)
+  })
+  .await?;
+
+  let updates = updates_op.await.map_err(winrt_error)?;
+  let count = updates.Size().map_err(winrt_error)?;
+  if count == 0 {
+    return Ok(StoreCheckResponse::status(StoreCheckStatus::UpToDate));
+  }
+
+  let mut version: Option<String> = None;
+  let mut mandatory = false;
+  for i in 0..count {
+    if let Ok(update) = updates.GetAt(i) {
+      if update.Mandatory().unwrap_or(false) {
+        mandatory = true;
+      }
+      if version.is_none() {
+        if let Ok(pkg) = update.Package() {
+          if let Ok(id) = pkg.Id() {
+            if let Ok(v) = id.Version() {
+              version = Some(format_package_version(v.Major, v.Minor, v.Build, v.Revision));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Ok(StoreCheckResponse::available(version, mandatory))
 }
 
 #[cfg(target_os = "windows")]
@@ -234,6 +356,25 @@ mod tests {
       .expect("serialize unavailable");
     assert_eq!(unavailable["status"], "unavailable");
     assert_eq!(unavailable["message"], "boom");
+
+    let check_avail =
+      serde_json::to_value(StoreCheckResponse::available(Some("2.1.0".to_string()), true))
+        .expect("serialize check available");
+    assert_eq!(check_avail["status"], "available");
+    assert_eq!(check_avail["version"], "2.1.0");
+    assert_eq!(check_avail["mandatory"], true);
+
+    let check_up = serde_json::to_value(StoreCheckResponse::status(StoreCheckStatus::UpToDate))
+      .expect("serialize check up-to-date");
+    assert_eq!(check_up["status"], "up-to-date");
+    assert!(check_up.get("version").is_none());
+  }
+
+  #[cfg(target_os = "windows")]
+  #[test]
+  fn formats_msix_package_version_cleanly() {
+    assert_eq!(format_package_version(2, 1, 0, 0), "2.1.0");
+    assert_eq!(format_package_version(2, 1, 0, 4), "2.1.0.4");
   }
 
   #[cfg(target_os = "windows")]

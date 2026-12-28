@@ -1734,8 +1734,9 @@ function AboutTab() {
   } | null>(null);
 
   React.useEffect(() => {
-    void import("@/lib/updater").then(({ isStoreDistributed }) => {
-      setStoreDistributed(isStoreDistributed());
+    void import("@/lib/updater").then(async ({ getInstallChannel }) => {
+      const ch = await getInstallChannel();
+      setStoreDistributed(ch === "msix");
     }).catch(() => {});
   }, []);
 
@@ -1767,15 +1768,13 @@ function AboutTab() {
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     try {
-      const { checkForUpdates, isStoreDistributed, startMicrosoftStoreUpdate, openMicrosoftStorePage } = await import("@/lib/updater");
+      const { checkForUpdates, getInstallChannel, startMicrosoftStoreUpdate, openMicrosoftStorePage } = await import("@/lib/updater");
       const res = await checkForUpdates(false);
       if (res.status === "up-to-date") {
         toast.success(`${t("up_to_date")} (v${res.currentVersion}).`);
       } else if (res.status === "available") {
-        const isStoreUpdate = res.source === "msstore" || isStoreDistributed();
-        // Feed the persistent titlebar button (it stays until the user
-        // acts) AND keep a short manual-check toast, since this check was
-        // explicitly requested and the dialog may cover the titlebar.
+        const channel = await getInstallChannel();
+        const isStoreUpdate = res.source === "msstore" || channel === "msix";
         try {
           const { useUpdateStore } = await import("@/stores/update-store");
           useUpdateStore.getState().markAvailable({
@@ -1787,8 +1786,7 @@ function AboutTab() {
             source: res.source,
           });
         } catch {
-          // Store chunk failed to load (rare) — the toast below still
-          // informs the user; the button just won't persist it.
+          // Store chunk failed to load (rare) — the toast below still informs.
         }
         toast.info(t("update_to_version", { version: res.latestVersion }), {
           id: "app-update-available-manual",
@@ -1806,9 +1804,11 @@ function AboutTab() {
                       });
                       return;
                     }
-                    await openMicrosoftStorePage(
-                      started.status === "not-packaged" ? "product" : "updates",
-                    );
+                    if (started.status === "no-update") {
+                      toast.success(`${t("up_to_date")} (v${res.currentVersion}).`);
+                      return;
+                    }
+                    await openMicrosoftStorePage("updates");
                   })();
                 },
               }
@@ -1822,8 +1822,6 @@ function AboutTab() {
               : {
                   label: t("update_now"),
                   onClick: () => {
-                    // Desktop auto-install toasts internally and can throw;
-                    // never leave an unhandled rejection from a click handler.
                     checkForUpdates(true).catch(() => {});
                   },
                 },

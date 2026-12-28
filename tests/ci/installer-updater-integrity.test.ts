@@ -85,7 +85,7 @@ describe("installer and updater caching integrity", () => {
     });
   });
 
-  describe("Store-only Windows release publishing", () => {
+  describe("Isolated multi-channel release publishing", () => {
     const releaseScript = fs.readFileSync(
       path.join(rootDir, "scripts", "release-to-github.mjs"),
       "utf-8",
@@ -94,23 +94,25 @@ describe("installer and updater caching integrity", () => {
       path.join(rootDir, "azure-pipelines.yml"),
       "utf-8",
     );
+    const tauriConf = fs.readFileSync(
+      path.join(rootDir, "src-tauri", "tauri.conf.json"),
+      "utf-8",
+    );
 
-    it("windows job skips the updater manifest (no .sig artifacts, must not race macOS/Linux)", () => {
-      expect(releaseScript).toContain("HERMOS_SKIP_UPDATER_MANIFEST");
-      // The skip guard must be the only path to updateLatestJson.
-      expect(releaseScript).toMatch(
-        /HERMOS_SKIP_UPDATER_MANIFEST === "1"[\s\S]*?skipping latest\.json[\s\S]*?\} else \{\s*await updateLatestJson/,
-      );
+    it("maps NSIS and MSI to isolated updater keys and excludes MSIX from GitHub Releases", () => {
+      expect(releaseScript).toContain('["windows-x86_64-nsis", "windows-x86_64"]');
+      expect(releaseScript).toContain('["windows-x86_64-msi"]');
+      expect(releaseScript).toContain('endsWith(".msix")');
+      expect(releaseScript).toContain("--manifest-only");
+    });
 
-      const windowsJob = pipelineYml.slice(
-        pipelineYml.indexOf("- job: windows"),
-        pipelineYml.indexOf("- job: macos"),
-      );
-      expect(windowsJob).toContain("HERMOS_SKIP_UPDATER_MANIFEST: \"1\"");
-      // macOS and Linux own latest.json (their .sig uploads are guaranteed
-      // present before their manifest step) and must NOT inherit the skip.
-      const macosJob = pipelineYml.slice(pipelineYml.indexOf("- job: macos"));
-      expect(macosJob).not.toContain("HERMOS_SKIP_UPDATER_MANIFEST");
+    it("builds Windows NSIS and MSI bundles and publishes latest.json once via publish_manifest", () => {
+      expect(tauriConf).toContain('"nsis"');
+      expect(tauriConf).toContain('"msi"');
+      expect(pipelineYml).toContain("--bundles nsis,msi");
+      expect(pipelineYml).toContain("- job: publish_manifest");
+      expect(pipelineYml).toContain("node scripts/release-to-github.mjs --manifest-only");
+      expect(pipelineYml).not.toContain("- job: website");
     });
   });
 });

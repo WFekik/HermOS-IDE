@@ -54,6 +54,11 @@ export class OpenRouterAuthError extends Error {
   }
 }
 
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+}
+
 /** Validates callback origin: allows HTTPS or loopback HTTP without credentials/path/query. */
 export function normalizeCallbackOrigin(raw: string): string {
   const trimmed = raw.trim();
@@ -69,9 +74,7 @@ export function normalizeCallbackOrigin(raw: string): string {
   if (parsed.pathname && parsed.pathname !== "/") {
     throw new OpenRouterAuthError("Invalid callback origin.", 400, "INVALID_CALLBACK_ORIGIN");
   }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname))) {
     throw new OpenRouterAuthError(
       "OpenRouter callback origin must use HTTPS or localhost.",
       400,
@@ -79,6 +82,26 @@ export function normalizeCallbackOrigin(raw: string): string {
     );
   }
   return parsed.origin;
+}
+
+/**
+ * Accepts exact origin matches and loopback aliases (localhost / 127.0.0.1 / [::1])
+ * on the same HTTP protocol and port so standalone Next.js / Tauri WebView host
+ * normalization differences never block OAuth callbacks.
+ */
+export function isMatchingCallbackOrigin(requestedOrigin: string, serverOrigin: string): boolean {
+  if (requestedOrigin === serverOrigin) return true;
+  try {
+    const reqUrl = new URL(requestedOrigin);
+    const srvUrl = new URL(serverOrigin);
+    if (reqUrl.protocol !== "http:" || srvUrl.protocol !== "http:") return false;
+    if (!isLoopbackHostname(reqUrl.hostname) || !isLoopbackHostname(srvUrl.hostname)) return false;
+    const reqPort = reqUrl.port || "80";
+    const srvPort = srvUrl.port || "80";
+    return reqPort === srvPort;
+  } catch {
+    return false;
+  }
 }
 
 export function createOpenRouterAuthFlow(

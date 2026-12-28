@@ -404,4 +404,25 @@ describe("Wave 2 tools.ts behavior & security fixes", () => {
       detectedUrls: ["http://127.0.0.1:4321/"],
     });
   });
+
+  it("only appends running dev server URL hints for local or connection-refused browser_open errors", async () => {
+    const browserModule = await import("@/lib/browser");
+    vi.spyOn(workspaceMod, "getRunningCommand").mockReturnValue({
+      command: "npm run dev",
+      elapsed: Date.now(),
+      stdout: "Local: http://localhost:5173/\n",
+      stderr: "",
+    });
+    const openSpy = vi.spyOn(browserModule, "browserOpen");
+
+    openSpy.mockResolvedValueOnce({ ok: false, error: "DNS resolution failed" });
+    const pubErr = await runTool("browser_open", { url: "https://nonexistent.invalid/" }, ctx);
+    expect(pubErr.ok).toBe(false);
+    expect((pubErr.result as { error: string }).error).toBe("DNS resolution failed");
+
+    openSpy.mockResolvedValueOnce({ ok: false, error: "ERR_CONNECTION_REFUSED" });
+    const localErr = await runTool("browser_open", { url: "http://localhost:3001/" }, ctx);
+    expect(localErr.ok).toBe(false);
+    expect((localErr.result as { error: string }).error).toContain("http://localhost:5173/");
+  });
 });

@@ -45,8 +45,11 @@
   Push $2
   IfSilent HermosPreInstall_Clear
   StrCpy $2 0
+  System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", t "$INSTDIR")'
   HermosPreInstall_Check:
-    nsExec::ExecToStack 'cmd /c tasklist /FO CSV /NH | findstr /R /I /C:"\"app\.exe\"," /C:"\"HermOS IDE\.exe\","'
+    ; Scope live-process detection strictly to $INSTDIR so side-by-side MSIX or
+    ; MSI installs never block this NSIS installer.
+    nsExec::ExecToStack "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$hit = Get-CimInstance Win32_Process -Filter 'Name = ''app.exe'' OR Name = ''HermOS IDE.exe''' | Where-Object { ($$_.ExecutablePath -and ($$_.ExecutablePath -like ($$env:HERMOS_INSTDIR + '\*') -or $$_.ExecutablePath -like ('*\' + $$env:HERMOS_INSTDIR + '\*'))) -or ($$_.CommandLine -and $$_.CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')) } | Select-Object -First 1; if ($$hit) { exit 0 } else { exit 1 }$\""
     Pop $0
     Pop $1
     StrCmp $0 "0" 0 HermosPreInstall_Clear
@@ -58,6 +61,7 @@
     Goto HermosPreInstall_Check
   HermosPreInstall_Prompt:
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "HermOS IDE is still running.$\n$\nPlease close it (all windows) so the installer can replace its files. No uninstall is needed.$\n$\nChoose Retry after closing the app, or Cancel to stop the installer." IDRETRY HermosPreInstall_Reset
+    System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", p 0)'
     Pop $2
     Pop $1
     Pop $0
@@ -94,8 +98,9 @@
   Push $2
   IfSilent HermosPreUninstall_Clear
   StrCpy $2 0
+  System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", t "$INSTDIR")'
   HermosPreUninstall_Check:
-    nsExec::ExecToStack 'cmd /c tasklist /FO CSV /NH | findstr /R /I /C:"\"app\.exe\"," /C:"\"HermOS IDE\.exe\","'
+    nsExec::ExecToStack "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $\"$$hit = Get-CimInstance Win32_Process -Filter 'Name = ''app.exe'' OR Name = ''HermOS IDE.exe''' | Where-Object { ($$_.ExecutablePath -and ($$_.ExecutablePath -like ($$env:HERMOS_INSTDIR + '\*') -or $$_.ExecutablePath -like ('*\' + $$env:HERMOS_INSTDIR + '\*'))) -or ($$_.CommandLine -and $$_.CommandLine -like ('*' + $$env:HERMOS_INSTDIR + '*')) } | Select-Object -First 1; if ($$hit) { exit 0 } else { exit 1 }$\""
     Pop $0
     Pop $1
     StrCmp $0 "0" 0 HermosPreUninstall_Clear
@@ -106,6 +111,7 @@
     Goto HermosPreUninstall_Check
   HermosPreUninstall_Prompt:
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "HermOS IDE is still running.$\n$\nPlease close it (all windows) so the uninstaller can remove its files.$\n$\nChoose Retry after closing the app, or Cancel to stop the uninstaller." IDRETRY HermosPreUninstall_Reset
+    System::Call 'kernel32::SetEnvironmentVariable(t "HERMOS_INSTDIR", p 0)'
     Pop $2
     Pop $1
     Pop $0

@@ -414,6 +414,124 @@ fn is_msix_exe_path(path: &Path) -> bool {
   lower.contains("\\windowsapps\\")
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallChannel {
+  Msix,
+  Nsis,
+  Msi,
+  Macos,
+  Linux,
+  Unknown,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn has_nsis_uninstaller(exe_dir: &Path) -> bool {
+  let Ok(entries) = std::fs::read_dir(exe_dir) else {
+    return false;
+  };
+  entries.flatten().any(|entry| {
+    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+    name == "uninstall.exe" || (name.starts_with("uninstall ") && name.ends_with(".exe"))
+  })
+}
+
+#[cfg(target_os = "windows")]
+fn is_msi_install_dir(exe_dir: &Path) -> bool {
+  use std::os::windows::process::CommandExt;
+  let norm_dir = exe_dir
+    .to_string_lossy()
+    .to_ascii_lowercase()
+    .replace('/', "\\");
+  let norm_dir = norm_dir.trim_end_matches('\\');
+  let script = r#"
+    @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*') |
+      ForEach-Object { Get-ItemProperty $_ -ErrorAction SilentlyContinue } |
+      Where-Object { $_.DisplayName -eq 'HermOS IDE' -and $_.UninstallString -match 'msiexec' } |
+      ForEach-Object { $_.InstallLocation }
+  "#;
+  let mut cmd = Command::new("powershell");
+  cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+  cmd.creation_flags(CREATE_NO_WINDOW);
+  let Ok(out) = cmd.output() else {
+    return false;
+  };
+  let text = String::from_utf8_lossy(&out.stdout);
+  for line in text.lines() {
+    let loc = line
+      .trim()
+      .trim_matches('"')
+      .to_ascii_lowercase()
+      .replace('/', "\\");
+    let loc = loc.trim_end_matches('\\');
+    if !loc.is_empty() && loc == norm_dir {
+      return true;
+    }
+  }
+  false
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn install_channel_from_bundle_type(bundle: Option<tauri::utils::config::BundleType>) -> Option<InstallChannel> {
+  use tauri::utils::config::BundleType;
+  match bundle {
+    Some(BundleType::Nsis) => Some(InstallChannel::Nsis),
+    Some(BundleType::Msi) => Some(InstallChannel::Msi),
+    Some(BundleType::App) | Some(BundleType::Dmg) => Some(InstallChannel::Macos),
+    Some(BundleType::Deb) | Some(BundleType::Rpm) | Some(BundleType::AppImage) => Some(InstallChannel::Linux),
+    _ => None,
+  }
+}
+
+/// Detect the exact installation/distribution channel of this running binary so
+/// each package format (MSIX, NSIS, MSI, macOS, Linux) stays strictly isolated
+/// and pulls updates exclusively from its own authoritative source.
+#[tauri::command]
+pub fn get_install_channel() -> InstallChannel {
+  #[cfg(target_os = "windows")]
+  {
+    match is_msix_package() {
+      Some(true) => InstallChannel::Msix,
+      Some(false) => {
+        // Match tauri-plugin-updater's own patched binary marker first (fast,
+        // no registry dependency on WiX ARPINSTALLLOCATION).
+        if let Some(channel) = install_channel_from_bundle_type(tauri::utils::platform::bundle_type()) {
+          return channel;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+          if let Some(parent) = exe.parent() {
+            if has_nsis_uninstaller(parent) {
+              return InstallChannel::Nsis;
+            }
+            if is_msi_install_dir(parent) {
+              return InstallChannel::Msi;
+            }
+          }
+        }
+        // Unpackaged non-Store Windows install: never route to Microsoft Store.
+        InstallChannel::Unknown
+      }
+      None => InstallChannel::Unknown,
+    }
+  }
+
+  #[cfg(target_os = "macos")]
+  {
+    InstallChannel::Macos
+  }
+
+  #[cfg(all(unix, not(target_os = "macos")))]
+  {
+    InstallChannel::Linux
+  }
+
+  #[cfg(not(any(target_os = "windows", unix)))]
+  {
+    InstallChannel::Unknown
+  }
+}
+
 /// Tauri command: Some(true) when running inside a Windows MSIX package
 /// (Store install), Some(false) for unpackaged NSIS/MSI/dev or non-Windows
 /// builds, and None when the probe was inconclusive (never report legacy).
@@ -575,7 +693,14 @@ fn create_store_desktop_shortcut() -> Result<std::path::PathBuf, String> {
   let aumid = current_aumid().ok_or_else(|| "no package identity".to_string())?;
   let target = wide_null(&apps_folder_target(&aumid));
   let desktop = desktop_dir()?;
-  let shortcut = desktop.join(DESKTOP_SHORTCUT_FILE);
+  let default_shortcut = desktop.join(DESKTOP_SHORTCUT_FILE);
+  // Keep side-by-side NSIS/MSI installs isolated: never overwrite an existing
+  // Desktop shortcut that belongs to another edition.
+  let shortcut = if default_shortcut.exists() {
+    desktop.join("HermOS IDE (Store).lnk")
+  } else {
+    default_shortcut
+  };
   let shortcut_wide = wide_null(&shortcut.to_string_lossy());
   let exe = std::env::current_exe().map_err(|e| e.to_string())?;
   let exe_wide = wide_null(&exe.to_string_lossy());
@@ -781,5 +906,47 @@ mod tests {
       apps_folder_target("walidfekik.HermOSIDE_8j3q!HermOSIDE"),
       "shell:AppsFolder\\walidfekik.HermOSIDE_8j3q!HermOSIDE"
     );
+  }
+
+  #[test]
+  fn has_nsis_uninstaller_detects_only_nsis_uninstall_binaries() {
+    let dir = std::env::temp_dir().join("hermos-nsis-detect-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    assert!(!has_nsis_uninstaller(&dir));
+
+    std::fs::write(dir.join("app.exe"), b"x").expect("write app");
+    assert!(!has_nsis_uninstaller(&dir));
+
+    std::fs::write(dir.join("uninstall.exe"), b"x").expect("write uninstall");
+    assert!(has_nsis_uninstaller(&dir));
+
+    std::fs::remove_file(dir.join("uninstall.exe")).expect("rm uninstall");
+    std::fs::write(dir.join("Uninstall HermOS IDE.exe"), b"x").expect("write named uninstall");
+    assert!(has_nsis_uninstaller(&dir));
+
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+  }
+
+  #[test]
+  fn install_channel_serializes_lowercase_strings() {
+    assert_eq!(serde_json::to_value(InstallChannel::Msix).unwrap(), "msix");
+    assert_eq!(serde_json::to_value(InstallChannel::Nsis).unwrap(), "nsis");
+    assert_eq!(serde_json::to_value(InstallChannel::Msi).unwrap(), "msi");
+    assert_eq!(serde_json::to_value(InstallChannel::Macos).unwrap(), "macos");
+    assert_eq!(serde_json::to_value(InstallChannel::Linux).unwrap(), "linux");
+    assert_eq!(serde_json::to_value(InstallChannel::Unknown).unwrap(), "unknown");
+  }
+
+  #[test]
+  fn install_channel_from_bundle_type_maps_all_direct_bundles() {
+    use tauri::utils::config::BundleType;
+    assert_eq!(install_channel_from_bundle_type(Some(BundleType::Nsis)), Some(InstallChannel::Nsis));
+    assert_eq!(install_channel_from_bundle_type(Some(BundleType::Msi)), Some(InstallChannel::Msi));
+    assert_eq!(install_channel_from_bundle_type(Some(BundleType::App)), Some(InstallChannel::Macos));
+    assert_eq!(install_channel_from_bundle_type(Some(BundleType::Dmg)), Some(InstallChannel::Macos));
+    assert_eq!(install_channel_from_bundle_type(Some(BundleType::Deb)), Some(InstallChannel::Linux));
+    assert_eq!(install_channel_from_bundle_type(Some(BundleType::AppImage)), Some(InstallChannel::Linux));
+    assert_eq!(install_channel_from_bundle_type(None), None);
   }
 }

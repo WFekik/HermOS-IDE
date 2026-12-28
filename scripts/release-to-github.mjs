@@ -70,18 +70,20 @@ function collectBundleFiles(dir, out = []) {
   return out;
 }
 
+const MANIFEST_ONLY = process.argv.includes("--manifest-only");
 const bundleDirs = [
   path.resolve("src-tauri/target/release/bundle"),
   path.resolve("src-tauri/target/universal-apple-darwin/release/bundle"),
 ];
-const files = bundleDirs.flatMap((d) => collectBundleFiles(d));
-if (files.length === 0) {
+const files = MANIFEST_ONLY ? [] : bundleDirs.flatMap((d) => collectBundleFiles(d));
+if (!MANIFEST_ONLY && files.length === 0) {
   console.error(`No build artifacts found in ${bundleDirs.join(" or ")}`);
   process.exit(1);
 }
 
 const release = await getOrCreateRelease();
 
+const uploadedFiles = [];
 for (const file of files) {
   const name = path.basename(file);
   if (name.startsWith(".")) {
@@ -91,6 +93,11 @@ for (const file of files) {
   // Only upload final installers + updater artifacts, skip intermediate resources
   if (name === "HermOS.IDE.desktop" || name.endsWith(".desktop")) {
     console.log(`Skipping desktop file ${name}`);
+    continue;
+  }
+  // Unsigned MSIX packages belong strictly to the Microsoft Store submission pipeline.
+  if (name.toLowerCase().endsWith(".msix")) {
+    console.log(`Skipping MSIX ${name} (published exclusively via Microsoft Store)`);
     continue;
   }
   const isRelevant =
@@ -103,6 +110,7 @@ for (const file of files) {
   }
   const data = fs.readFileSync(file);
   await github.uploadAsset(fullRepo, release.id, name, data, "application/octet-stream");
+  uploadedFiles.push(file);
   console.log(`Uploaded ${name} (${(data.length / 1024 / 1024).toFixed(2)} MB)`);
 }
 
@@ -118,12 +126,12 @@ async function uploadTextAsset(releaseId, name, content, contentType) {
   console.log(`Uploaded ${name}`);
 }
 
-{
+if (!MANIFEST_ONLY) {
   // Streamed hashing: bundle installers can exceed available RAM, so hash
   // chunk-by-chunk instead of readFileSync.
   const lines = [];
   const currentNames = new Set();
-  for (const file of files) {
+  for (const file of uploadedFiles) {
     const name = path.basename(file);
     if (name.startsWith(".")) continue;
     currentNames.add(name);
@@ -164,7 +172,7 @@ async function uploadTextAsset(releaseId, name, content, contentType) {
   await uploadTextAsset(release.id, "SHA256SUMS", lines.join("\n") + "\n", "text/plain");
 }
 
-{
+if (!MANIFEST_ONLY) {
   const sbom = { version: TAG, generatedAt: new Date().toISOString(), npm: {}, cargo: {} };
   try {
     const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8"));
@@ -193,8 +201,15 @@ async function uploadTextAsset(releaseId, name, content, contentType) {
  */
 function mapAssetToPlatforms(baseName) {
   const lower = baseName.toLowerCase();
-  // Windows ships exclusively through the Microsoft Store — no updater
-  // artifacts are published for it, so latest.json carries no windows-* keys.
+  // Windows direct installers (MSIX is Store-only and never appears here).
+  // Keep NSIS and MSI strictly isolated under their own platform keys;
+  // `windows-x86_64` falls back to NSIS for older clients without a suffix.
+  if (lower.endsWith("-setup.exe") || lower.endsWith(".nsis.zip")) {
+    return ["windows-x86_64-nsis", "windows-x86_64"];
+  }
+  if (lower.endsWith(".msi") || lower.endsWith(".msi.zip")) {
+    return ["windows-x86_64-msi"];
+  }
   // macOS — detect arch explicitly
   const isDarwin =
     lower.includes("darwin") ||
@@ -334,13 +349,12 @@ async function updateLatestJson(releaseId) {
   console.log("[updater] Published auto-updater manifest latest.json to release!");
 }
 
-// Windows ships exclusively through the Microsoft Store (no .sig artifacts
-// anymore), so it must not touch latest.json — and must not race the
-// macOS/Linux jobs either: with zero signed assets present, the manifest
-// guard below would fail the whole upload step depending on job ordering.
-if (process.env.HERMOS_SKIP_UPDATER_MANIFEST === "1") {
+// Platform jobs pass HERMOS_SKIP_UPDATER_MANIFEST=1 so a single final
+// `--manifest-only` job builds latest.json once all .sig assets are uploaded,
+// eliminating cross-job merge races.
+if (!MANIFEST_ONLY && process.env.HERMOS_SKIP_UPDATER_MANIFEST === "1") {
   console.log(
-    "[updater] HERMOS_SKIP_UPDATER_MANIFEST=1 — skipping latest.json (this job publishes no updater artifacts).",
+    "[updater] HERMOS_SKIP_UPDATER_MANIFEST=1 — skipping latest.json (published by publish_manifest job).",
   );
 } else {
   await updateLatestJson(release.id);

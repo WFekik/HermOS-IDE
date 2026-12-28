@@ -15,6 +15,9 @@ import {
   installWithRetries,
   InstallBlockedError,
   isMsixPackage,
+  getInstallChannel,
+  checkMicrosoftStoreUpdateNative,
+  __resetInstallChannelCacheForTests,
   startMicrosoftStoreUpdate,
   openMicrosoftStorePage,
   MSSTORE_URL,
@@ -397,6 +400,7 @@ describe('updater', () => {
     });
 
     afterEach(() => {
+      __resetInstallChannelCacheForTests();
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
       if (originalUserAgent) {
         Object.defineProperty(navigator, 'userAgent', originalUserAgent);
@@ -404,11 +408,38 @@ describe('updater', () => {
       vi.unstubAllGlobals();
     });
 
-    it('Windows desktop queries /api/version?checkRemote=true&source=msstore and skips Tauri updater', async () => {
+    it('MSIX Windows desktop uses native StoreContext check and skips Tauri updater', async () => {
       Object.defineProperty(navigator, 'userAgent', {
         value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         configurable: true,
       });
+      mockInvoke
+        .mockResolvedValueOnce('msix')
+        .mockResolvedValueOnce({ status: 'available', version: '1.2.0', mandatory: false });
+      const mockFetch = vi.fn();
+      vi.stubGlobal('fetch', mockFetch);
+
+      const res = await checkForUpdates(false);
+      expect(mockCheck).not.toHaveBeenCalled();
+      expect(mockInvoke).toHaveBeenCalledWith('get_install_channel');
+      expect(mockInvoke).toHaveBeenCalledWith('check_msstore_update');
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(res).toMatchObject({
+        status: 'available',
+        latestVersion: '1.2.0',
+        releaseUrl: MSSTORE_URL,
+        source: 'msstore',
+      });
+    });
+
+    it('MSIX Windows desktop falls back to authenticated /api/version?source=msstore when StoreContext is unavailable', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      mockInvoke
+        .mockResolvedValueOnce('msix')
+        .mockResolvedValueOnce({ status: 'unavailable', message: 'Store busy' });
       const mockFetch = vi.fn().mockResolvedValue({
         ok: true,
         json: async () => ({
@@ -437,11 +468,42 @@ describe('updater', () => {
       });
     });
 
+    it('NSIS and MSI Windows desktop builds route strictly to GitHub Releases (Tauri updater)', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      for (const ch of ['nsis', 'msi'] as const) {
+        __resetInstallChannelCacheForTests();
+        mockInvoke.mockReset();
+        mockCheck.mockReset();
+        mockInvoke.mockResolvedValueOnce(ch);
+        mockCheck.mockResolvedValueOnce({
+          version: '2.1.0',
+          body: 'GitHub release notes',
+          download: vi.fn(),
+          install: vi.fn(),
+        } as unknown as Awaited<ReturnType<typeof check>>);
+
+        const res = await checkForUpdates(false);
+        expect(mockCheck).toHaveBeenCalledTimes(1);
+        expect(mockInvoke).not.toHaveBeenCalledWith('check_msstore_update');
+        expect(res).toMatchObject({
+          status: 'available',
+          latestVersion: '2.1.0',
+          source: 'github',
+        });
+      }
+    });
+
     it('Windows Store catalog outage reports an error instead of a false up-to-date', async () => {
       Object.defineProperty(navigator, 'userAgent', {
         value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         configurable: true,
       });
+      mockInvoke
+        .mockResolvedValueOnce('msix')
+        .mockResolvedValueOnce({ status: 'unavailable', message: 'offline' });
       const mockFetch = vi.fn().mockResolvedValue({
         ok: false,
         status: 503,
@@ -477,6 +539,22 @@ describe('updater', () => {
       expect(mockCheck).toHaveBeenCalledTimes(1);
       expect(mockFetch).toHaveBeenCalledWith('/api/version?checkRemote=true', expect.any(Object));
       expect(res.status).toBe('up-to-date');
+    });
+
+    it('getInstallChannel and checkMicrosoftStoreUpdateNative parse Rust responses safely', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        configurable: true,
+      });
+      mockInvoke.mockResolvedValueOnce('nsis');
+      await expect(getInstallChannel()).resolves.toBe('nsis');
+
+      __resetInstallChannelCacheForTests();
+      mockInvoke.mockResolvedValueOnce('msix');
+      await expect(getInstallChannel()).resolves.toBe('msix');
+
+      mockInvoke.mockResolvedValueOnce({ status: 'up-to-date' });
+      await expect(checkMicrosoftStoreUpdateNative()).resolves.toEqual({ status: 'up-to-date' });
     });
 
     it('isMsixPackage reports package identity and leaves probe failures unknown', async () => {
@@ -554,23 +632,11 @@ describe('updater', () => {
         value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         configurable: true,
       });
-      mockInvoke.mockResolvedValueOnce({ status: 'started' });
+      mockInvoke
+        .mockResolvedValueOnce('msix')
+        .mockResolvedValueOnce({ status: 'available', version: '1.2.0', mandatory: false })
+        .mockResolvedValueOnce({ status: 'started' });
       const openSpy = vi.spyOn(openExternal, 'openExternalUrl');
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: async () => ({
-            version: '1.1.5',
-            update: {
-              hasUpdate: true,
-              latestVersion: '1.2.0',
-              releaseUrl: MSSTORE_URL,
-              source: 'msstore',
-            },
-          }),
-        }),
-      );
 
       const res = await checkForUpdates(true);
       expect(mockInvoke).toHaveBeenCalledWith('start_msstore_update');
@@ -578,31 +644,19 @@ describe('updater', () => {
       expect(res).toMatchObject({ status: 'available', latestVersion: '1.2.0', source: 'msstore' });
     });
 
-    it('checkForUpdates(true) falls back to the Store product page for legacy installs', async () => {
+    it('checkForUpdates(true) on MSIX opens Store updates page when StoreContext start is unavailable', async () => {
       Object.defineProperty(navigator, 'userAgent', {
         value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         configurable: true,
       });
-      mockInvoke.mockResolvedValueOnce({ status: 'not-packaged' });
+      mockInvoke
+        .mockResolvedValueOnce('msix')
+        .mockResolvedValueOnce({ status: 'available', version: '1.2.0', mandatory: false })
+        .mockResolvedValueOnce({ status: 'unavailable', message: 'Store busy' });
       const openSpy = vi.spyOn(openExternal, 'openExternalUrl').mockResolvedValue(true);
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: async () => ({
-            version: '1.1.5',
-            update: {
-              hasUpdate: true,
-              latestVersion: '1.2.0',
-              releaseUrl: MSSTORE_URL,
-              source: 'msstore',
-            },
-          }),
-        }),
-      );
 
       await checkForUpdates(true);
-      expect(openSpy).toHaveBeenCalledWith(MSSTORE_PDP_URI);
+      expect(openSpy).toHaveBeenCalledWith(MSSTORE_UPDATES_URI);
     });
   });
 });

@@ -14,22 +14,38 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useUpdateStore, shouldShowUpdateButton } from "@/stores/update-store";
 import {
   checkForUpdates,
+  getInstallChannel,
   isTauriDesktop,
-  isStoreDistributed,
-  isMsixPackage,
   releaseTagUrl,
   startMicrosoftStoreUpdate,
   MSSTORE_UPDATE_FAILED_EVENT,
   MSSTORE_UPDATE_READY_EVENT,
   MSSTORE_URL,
-  MSSTORE_PDP_URI,
   MSSTORE_UPDATES_URI,
   InstallBlockedError,
+  type InstallChannel,
 } from "@/lib/updater";
 import { useTranslation } from "@/hooks/use-translation";
 
 function formatMb(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+function channelBadgeLabel(channel: InstallChannel): string | null {
+  switch (channel) {
+    case "msix":
+      return "Microsoft Store";
+    case "nsis":
+      return "GitHub · NSIS";
+    case "msi":
+      return "GitHub · MSI";
+    case "macos":
+      return "GitHub · macOS";
+    case "linux":
+      return "GitHub · Linux";
+    default:
+      return null;
+  }
 }
 
 /**
@@ -49,6 +65,7 @@ export function UpdateButton() {
   const releaseName = useUpdateStore((s) => s.releaseName);
   const releaseNotes = useUpdateStore((s) => s.releaseNotes);
   const releaseUrl = useUpdateStore((s) => s.releaseUrl);
+  const source = useUpdateStore((s) => s.source);
   const downloadedBytes = useUpdateStore((s) => s.downloadedBytes);
   const totalBytes = useUpdateStore((s) => s.totalBytes);
   const error = useUpdateStore((s) => s.error);
@@ -65,47 +82,37 @@ export function UpdateButton() {
   const [tooltipOpen, setTooltipOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [launchError, setLaunchError] = React.useState<string | null>(null);
-  const [msixInstalled, setMsixInstalled] = React.useState<boolean | null>(null);
-  // True only when the last failure was lock-blocked (InstallBlockedError):
-  // quitting helps there (quit fully, then retry/manual-install), but not
-  // for signature/download failures — so the Quit button must not ride on
-  // the generic `failed` status. Reset on every new attempt.
+  const [channel, setChannel] = React.useState<InstallChannel>("unknown");
+  // True only when the last failure was lock-blocked (InstallBlockedError).
   const [quitOffer, setQuitOffer] = React.useState(false);
-  // Single desktop detector (same one the installer flow branches on) —
-  // styling and flow must never disagree about the environment.
   const tauriDesktop = isTauriDesktop();
-  const storeDistributed = isStoreDistributed();
+  const isMsix = source === "msstore" || channel === "msix";
 
-  const refreshMsixDetection = React.useCallback(() => {
-    if (!storeDistributed) return () => {};
+  const refreshChannel = React.useCallback(() => {
+    if (!tauriDesktop) return () => {};
     let cancelled = false;
-    isMsixPackage()
+    getInstallChannel()
       .then((res) => {
-        if (!cancelled) setMsixInstalled(res);
+        if (!cancelled) setChannel(res);
       })
       .catch(() => {
-        // Unknown, not legacy: a failed probe (old backend, IPC hiccup) must
-        // never make a Store build advertise a migration it doesn't need.
-        if (!cancelled) setMsixInstalled(null);
+        if (!cancelled) setChannel("unknown");
       });
     return () => {
       cancelled = true;
     };
-  }, [storeDistributed]);
+  }, [tauriDesktop]);
 
-  React.useEffect(() => refreshMsixDetection(), [refreshMsixDetection]);
+  React.useEffect(() => refreshChannel(), [refreshChannel]);
   React.useEffect(() => {
     if (!menuOpen) return;
-    return refreshMsixDetection();
-  }, [menuOpen, refreshMsixDetection]);
+    return refreshChannel();
+  }, [menuOpen, refreshChannel]);
   React.useEffect(() => {
-    if (!storeDistributed) return;
+    if (!isMsix) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenReady: (() => void) | undefined;
-    // The Store operation outlives its start command; surface later failures
-    // so the titlebar offers a retry instead of spinning until relaunch, and
-    // flip to the restart action once the package is staged.
     import("@tauri-apps/api/event")
       .then(async ({ listen }) => {
         const cleanupFailed = await listen<string>(MSSTORE_UPDATE_FAILED_EVENT, (event) => {
@@ -130,7 +137,7 @@ export function UpdateButton() {
       unlisten?.();
       unlistenReady?.();
     };
-  }, [storeDistributed, markFailed, markReadyRestart, t]);
+  }, [isMsix, markFailed, markReadyRestart, t]);
 
   const handleOpenChange = React.useCallback((nextOpen: boolean) => {
     setMenuOpen(nextOpen);
@@ -154,7 +161,7 @@ export function UpdateButton() {
           })
         : t("update_downloading", { version: latestVersion })
       : status === "installing"
-        ? storeDistributed
+        ? isMsix
           ? t("update_msstore_started")
           : t("update_installing")
         : status === "ready-restart"
@@ -204,8 +211,6 @@ export function UpdateButton() {
             : t("update_open_release_failed");
         toast.error(errMsg, { id: "app-update-open" });
         if (kind === "store") {
-          // Keep the Store popup in "available" state with inline guidance so
-          // the browser fallback link stays directly clickable.
           setLaunchError(errMsg);
         } else {
           markFailed(errMsg);
@@ -216,20 +221,14 @@ export function UpdateButton() {
   );
 
   const manualUrl = React.useMemo(
-    () => releaseUrl ?? (storeDistributed ? MSSTORE_URL : releaseTagUrl(latestVersion)),
-    [releaseUrl, storeDistributed, latestVersion],
+    () => releaseUrl ?? (isMsix ? MSSTORE_URL : releaseTagUrl(latestVersion)),
+    [releaseUrl, isMsix, latestVersion],
   );
 
-  // Ref-based in-flight lock: `busy` state only flips after re-render, so
-  // two clicks in the same tick would both pass a state guard and start two
-  // concurrent update.install() flows racing for file locks.
   const inflightRef = React.useRef(false);
   const handleUpdateNow = React.useCallback(async () => {
     if (inflightRef.current || status === "downloading" || status === "installing") return;
-    // Store-distributed Windows builds hand the update to Microsoft Store.
-    // StoreContext updates the installed package; opening the product page
-    // alone only shows "Installed" and cannot apply an update.
-    if (storeDistributed) {
+    if (isMsix) {
       inflightRef.current = true;
       setBusy(true);
       setQuitOffer(false);
@@ -243,10 +242,12 @@ export function UpdateButton() {
             id: "app-update-open",
             duration: 12000,
           });
+        } else if (started.status === "no-update") {
+          setMenuOpen(false);
+          toast.success(`${t("up_to_date")} (v${currentVersion}).`);
+          reset();
         } else {
-          const target =
-            started.status === "not-packaged" ? MSSTORE_PDP_URI : MSSTORE_UPDATES_URI;
-          await openExternalWithFeedback(target, MSSTORE_URL, "store");
+          await openExternalWithFeedback(MSSTORE_UPDATES_URI, MSSTORE_URL, "store");
         }
       } finally {
         inflightRef.current = false;
@@ -254,7 +255,6 @@ export function UpdateButton() {
       }
       return;
     }
-    // Web/dev builds have no in-app installer — open the release page.
     if (!isTauriDesktop()) {
       await openExternalWithFeedback(manualUrl, undefined, "release");
       return;
@@ -272,11 +272,8 @@ export function UpdateButton() {
         },
       });
       if (result.status === "downloaded") {
-        // macOS/Linux lands here and either relaunched already or needs restart prompt.
         markReadyRestart();
       } else if (result.status === "available") {
-        // Native check blipped but the remote confirms an update exists —
-        // keep the button on the CONFIRMED version, never vanish silently.
         markAvailable({
           currentVersion: result.currentVersion,
           latestVersion: result.latestVersion,
@@ -288,7 +285,6 @@ export function UpdateButton() {
       } else if (result.status === "error") {
         markFailed(result.message);
       } else {
-        // Genuinely up-to-date race — nothing to show.
         reset();
       }
     } catch (e) {
@@ -301,7 +297,8 @@ export function UpdateButton() {
   }, [
     t,
     status,
-    storeDistributed,
+    currentVersion,
+    isMsix,
     manualUrl,
     openExternalWithFeedback,
     markAvailable,
@@ -317,9 +314,9 @@ export function UpdateButton() {
     import("@tauri-apps/plugin-process")
       .then(({ relaunch }) => relaunch())
       .catch(() => {
-        void openExternalWithFeedback(manualUrl, undefined, storeDistributed ? "store" : "release");
+        void openExternalWithFeedback(manualUrl, undefined, isMsix ? "store" : "release");
       });
-  }, [manualUrl, openExternalWithFeedback, storeDistributed]);
+  }, [manualUrl, openExternalWithFeedback, isMsix]);
 
   const handleQuitNow = React.useCallback(() => {
     setMenuOpen(false);
@@ -332,8 +329,6 @@ export function UpdateButton() {
 
   if (!visible) return null;
 
-  // Defensive: a version-less state must never render "Update to v" or a
-  // ".../tag/v" garbage link — degrade to the error text and hide version actions.
   const hasVersion = latestVersion !== "";
   const inFlight = status === "downloading" || status === "installing" || busy;
   const Icon = inFlight
@@ -341,11 +336,7 @@ export function UpdateButton() {
     : status === "failed" || status === "ready-restart"
       ? RotateCcw
       : Download;
-
-  const storePrimaryLabel =
-    msixInstalled === false
-      ? t("update_migrate_msstore")
-      : t("update_in_msstore");
+  const badgeLabel = channelBadgeLabel(channel);
 
   return (
     <div
@@ -366,10 +357,12 @@ export function UpdateButton() {
                 aria-expanded={menuOpen}
               >
                 <Icon className={`size-3.5 ${inFlight ? "animate-spin" : ""}`} strokeWidth={1.8} />
-                {status === "available" && (
+                {(status === "available" || status === "ready-restart") && (
                   <span
                     aria-hidden
-                    className="absolute top-1 right-1 size-1.5 rounded-full bg-emerald-500"
+                    className={`absolute top-1.5 right-1.5 size-1.5 rounded-full ${
+                      status === "ready-restart" ? "bg-brand" : "bg-emerald-500"
+                    }`}
                   />
                 )}
               </Button>
@@ -378,34 +371,39 @@ export function UpdateButton() {
           <TooltipContent>{tooltipText}</TooltipContent>
         </Tooltip>
 
-        <PopoverContent align="end" className="w-80 p-0" sideOffset={8}>
-          <div className="px-3 pt-3 pb-2">
-            <p className="text-sm font-semibold">
-              {hasVersion
-                ? t("update_to_version", { version: latestVersion })
-                : (error ?? t("update_failed"))}
-            </p>
+        <PopoverContent align="end" className="w-80 p-0 shadow-lg" sideOffset={8}>
+          <div className="px-3.5 pt-3.5 pb-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <p className="text-sm font-semibold leading-tight">
+                {hasVersion
+                  ? t("update_to_version", { version: latestVersion })
+                  : (error ?? t("update_failed"))}
+              </p>
+              {badgeLabel && (
+                <span className="shrink-0 rounded-full border border-border/70 bg-muted/60 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {badgeLabel}
+                </span>
+              )}
+            </div>
             {hasVersion && (
-              <p className="text-xs text-muted-foreground mt-0.5">
-                {releaseName || `v${currentVersion} → v${latestVersion}`}
+              <p className="text-xs text-muted-foreground mt-1 font-mono tabular-nums">
+                {currentVersion ? `v${currentVersion} → v${latestVersion}` : releaseName}
               </p>
             )}
-            {storeDistributed && hasVersion && (
+            {isMsix && hasVersion && (
               <p className="text-xs text-muted-foreground mt-1.5">
-                {msixInstalled === false
-                  ? t("update_migrate_msstore_desc")
-                  : t("update_msstore_desc")}
+                {t("update_msstore_desc")}
               </p>
             )}
             {releaseNotes && (
-              <p className="text-xs text-muted-foreground mt-2 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
+              <p className="text-xs text-muted-foreground mt-2 max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 border border-border/50">
                 {releaseNotes.slice(0, 600)}
               </p>
             )}
           </div>
 
           {status === "downloading" && (
-            <div className="px-3 pb-2">
+            <div className="px-3.5 pb-2.5">
               <div
                 className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
                 role="progressbar"
@@ -434,24 +432,24 @@ export function UpdateButton() {
           )}
 
           {status === "installing" && (
-            <div className="px-3 pb-2 flex items-start gap-2">
+            <div className="px-3.5 pb-2.5 flex items-start gap-2">
               <Loader2 className="size-3.5 mt-0.5 shrink-0 animate-spin text-muted-foreground" />
               <p className="text-xs text-muted-foreground">
-                {storeDistributed ? t("update_msstore_started") : t("update_installing")}
+                {isMsix ? t("update_msstore_started") : t("update_installing")}
               </p>
             </div>
           )}
 
           {(status === "failed" || launchError) && (
-            <div className="px-3 pb-2">
-              <p className="text-xs text-destructive break-words">
+            <div className="px-3.5 pb-2.5">
+              <p className="text-xs text-destructive break-words rounded-md bg-destructive/10 px-2 py-1.5 border border-destructive/20">
                 {launchError ?? error ?? t("update_failed")}
               </p>
             </div>
           )}
 
           {status === "ready-restart" && (
-            <div className="px-3 pb-2">
+            <div className="px-3.5 pb-2.5">
               <p className="text-xs text-muted-foreground">{t("update_ready_restart_desc")}</p>
             </div>
           )}
@@ -467,16 +465,16 @@ export function UpdateButton() {
                 disabled={inFlight}
                 onClick={() => void handleUpdateNow()}
               >
-                {storeDistributed ? <Store className="size-3.5" /> : <Download className="size-3.5" />}
+                {isMsix ? <Store className="size-3.5" /> : <Download className="size-3.5" />}
                 {status === "failed"
                   ? t("update_retry_update")
-                  : storeDistributed
-                    ? storePrimaryLabel
+                  : isMsix
+                    ? t("update_in_msstore")
                     : t("update_now")}
               </Button>
             )}
             {((status === "failed" && quitOffer) ||
-              (status === "installing" && storeDistributed)) &&
+              (status === "installing" && isMsix)) &&
               tauriDesktop && (
                 <Button
                   type="button"
@@ -503,14 +501,14 @@ export function UpdateButton() {
                 className="w-full justify-start gap-2"
                 onClick={() =>
                   void openExternalWithFeedback(
-                    storeDistributed ? MSSTORE_URL : manualUrl,
+                    isMsix ? MSSTORE_URL : manualUrl,
                     undefined,
-                    storeDistributed ? "store" : "release",
+                    isMsix ? "store" : "release",
                   )
                 }
               >
                 <ExternalLink className="size-3.5" />
-                {storeDistributed
+                {isMsix
                   ? t("update_view_in_browser")
                   : releaseUrl
                     ? t("update_view_release")

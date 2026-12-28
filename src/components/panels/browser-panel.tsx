@@ -218,6 +218,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     (normalizedSessionKey ? Boolean(browserAgentScopes[normalizedSessionKey]) : false) ||
     (browserActivity.active && activityMatchesThisTab) ||
     (!normalizedSessionKey && browserAgentActive);
+  const activeAgentBusyRef = React.useRef(activeAgentBusy);
+  React.useEffect(() => {
+    activeAgentBusyRef.current = activeAgentBusy;
+  }, [activeAgentBusy]);
 
   // Core session & address bar state
   const [session, setSession] = React.useState<BrowserSession | null>(null);
@@ -532,7 +536,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
   const overlayOpen = downloadsOpen || activityOpen || shotOpen;
   React.useEffect(() => {
     nativeBoundsSyncRef.current?.();
-  }, [overlayOpen]);
+  }, [overlayOpen, activeAgentBusy]);
 
   // Floating layers reach the pane through window-region holes cut at their
   // exact rect. Radix entry motion (zoom-in-95/fade-in-0) would paint them
@@ -646,7 +650,11 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         if (!url || url === "about:blank") return;
         currentUrl = url;
         lastNavigatedRef.current = url;
-        if (!urlInputFocusedRef.current) setUrlInput(url);
+        if (!urlInputFocusedRef.current && !activeAgentBusyRef.current) setUrlInput(url);
+        // While the agent is actively driving this tab, let the authoritative
+        // server session events own session.url so stale WebView2 redirects or
+        // old-page commits cannot bounce the agent back to an old URL.
+        if (activeAgentBusyRef.current) return;
         setSession((cur) => (cur && cur.url !== url ? { ...cur, url } : cur));
         void syncNativeUrl(scopeKey, url);
       });
@@ -808,9 +816,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
         .map((r) => computeNativeClipBounds(r, scaleFactor))
         .filter((c) => c.w > 0 && c.h > 0);
       const visible = Boolean(sessionIdRef.current);
+      const interactive = !activeAgentBusyRef.current;
       // Physical conversion uses the true page DPR (1.375), not the
       // normalized snap DPR (1.38) — fitting is CSS-space, bounds are physical.
-      const bounds = { ...computeNativeBounds(fittedRect, scaleFactor, visible), clips };
+      const bounds = { ...computeNativeBounds(fittedRect, scaleFactor, visible), clips, interactive };
       // Legacy debounced viewport sync: keep the agent daemon's emulation
       // matched to the fitted size (a legacy session otherwise replays its
       // owned-launch 1280x800@2 emulation onto the native pane).
@@ -826,7 +835,7 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
           });
         }, 60);
       }
-      const sig = `${bounds.x},${bounds.y},${bounds.w},${bounds.h},${bounds.visible}:${JSON.stringify(bounds.clips)}`;
+      const sig = `${bounds.x},${bounds.y},${bounds.w},${bounds.h},${bounds.visible},${bounds.interactive}:${JSON.stringify(bounds.clips)}`;
       if (sig === lastSig) return;
       lastSig = sig;
       // (Clips are stable for the overlay's lifetime; nothing to follow.)
@@ -1317,7 +1326,12 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
             <RotateCw className={cn("size-3.5", reloadMut.isPending && "animate-spin")} />
           </ToolbarIconButton>
 
-          <div className="relative flex min-w-[80px] flex-1 items-center rounded-full border border-border/70 bg-muted/40 transition-colors focus-within:border-foreground/30 focus-within:bg-background">
+          <div
+            className={cn(
+              "relative flex min-w-[80px] flex-1 items-center rounded-full border border-border/70 bg-muted/40 transition-colors focus-within:border-foreground/30 focus-within:bg-background",
+              activeAgentBusy && "cursor-not-allowed border-brand/35 bg-brand/5 opacity-80",
+            )}
+          >
             {session && (
               <div className="pointer-events-none flex items-center ps-2.5 shrink-0">
                 <TrustBadge trust={session.trust} compact />
@@ -1433,94 +1447,123 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   size="sm"
                   variant="ghost"
                   className={cn(
-                    "h-7 gap-1 rounded-full px-2 font-mono text-[10.5px]",
-                    browserActivity.active ? "text-brand" : "text-muted-foreground",
+                    "h-7 gap-1.5 rounded-full px-2 font-mono text-[10.5px] transition-colors",
+                    activeAgentBusy
+                      ? "bg-brand/10 text-brand hover:bg-brand/15"
+                      : "text-muted-foreground hover:text-foreground",
                   )}
                   aria-label={t("browser_activity")}
                   title={t("browser_activity")}
                 >
-                  {browserActivity.active ? (
-                    <Loader2 className="size-3.5 animate-spin" />
+                  {activeAgentBusy ? (
+                    <span className="relative flex size-2.5 items-center justify-center">
+                      <span className="absolute inline-flex size-full animate-ping rounded-full bg-brand/60" />
+                      <span className="relative inline-flex size-1.5 rounded-full bg-brand" />
+                    </span>
                   ) : (
                     <Globe className="size-3.5" />
                   )}
-                  <span>{activitySteps.length}</span>
+                  <span className="tabular-nums">{activitySteps.length}</span>
                 </Button>
               </PopoverTrigger>
               <PopoverContent
                 align="end"
                 collisionPadding={8}
-                className="flex max-h-[min(60vh,24rem)] w-[22rem] flex-col overflow-hidden p-0"
+                className="flex max-h-[min(62vh,26rem)] w-[23rem] flex-col overflow-hidden p-0 shadow-lg"
               >
-                <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-3 py-2">
-                  {browserActivity.active ? (
+                <div className="flex shrink-0 items-center gap-2 border-b border-border/60 bg-muted/25 px-3 py-2">
+                  {activeAgentBusy ? (
                     <Loader2 className="size-3.5 shrink-0 animate-spin text-brand" />
                   ) : (
-                    <Globe className="size-3.5 shrink-0 text-muted-foreground" />
+                    <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500/80" />
                   )}
-                  <span className="text-[11px] font-medium">{t("browser_activity")}</span>
-                  <span className="ms-auto rounded-full bg-muted px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+                  <span className="text-[11.5px] font-semibold tracking-tight">{t("browser_activity")}</span>
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 py-px font-mono text-[9.5px] tabular-nums",
+                      activeAgentBusy
+                        ? "bg-brand/15 text-brand"
+                        : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {activeAgentBusy ? "LIVE" : "DONE"}
+                  </span>
+                  <span className="ms-auto rounded-full bg-background/80 px-1.5 py-px font-mono text-[10px] tabular-nums text-muted-foreground border border-border/50">
                     {t("browser_steps_count", { count: activitySteps.length })}
                   </span>
                 </div>
-                <ol className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1.5">
-                    {activitySteps.map((step, i) => {
-                      const isLast = i === activitySteps.length - 1;
-                      const running = isLast && browserActivity.active && !step.done;
-                      return (
-                        <li key={step.id} className="relative flex gap-2.5 rounded px-1.5 py-1">
-                          <span className="relative flex w-3 shrink-0 justify-center">
-                            {!isLast && (
-                              <span
-                                aria-hidden="true"
-                                className="absolute bottom-[-6px] top-3.5 w-px bg-border/70"
-                              />
-                            )}
-                            {running ? (
-                              <Loader2 className="mt-0.5 size-3 animate-spin text-brand" />
-                            ) : step.done ? (
-                              <CheckCircle2 className="mt-0.5 size-3 text-brand/70" />
-                            ) : (
-                              <span className="mt-1 size-2 rounded-full border border-muted-foreground/40" />
-                            )}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-baseline gap-1.5">
-                              <span
-                                className={cn(
-                                  "text-[11px] font-medium",
-                                  running ? "text-brand" : "text-foreground/80",
-                                )}
-                              >
-                                {tOr(
-                                  `tool_${step.tool}`,
-                                  step.tool.replace(/^browser_/, "").replace(/_/g, " "),
-                                )}
-                              </span>
-                              <span className="ms-auto shrink-0 font-mono text-[9.5px] tabular-nums text-muted-foreground/50">
-                                {new Date(step.at).toLocaleTimeString([], {
-                                  hour: "2-digit",
-                                  minute: "2-digit",
-                                  second: "2-digit",
-                                })}
-                              </span>
-                            </div>
-                            {step.url && (
-                              <span className="block truncate font-mono text-[10.5px] text-muted-foreground">
-                                {step.url}
-                              </span>
-                            )}
+                <ol className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5">
+                  {activitySteps.map((step, i) => {
+                    const isLast = i === activitySteps.length - 1;
+                    const running = isLast && activeAgentBusy && !step.done;
+                    return (
+                      <li
+                        key={step.id}
+                        className={cn(
+                          "relative flex gap-2.5 rounded-md border px-2 py-1.5 transition-colors",
+                          running
+                            ? "border-brand/25 bg-brand/5"
+                            : "border-transparent hover:bg-muted/40",
+                        )}
+                      >
+                        <span className="relative flex w-3.5 shrink-0 justify-center">
+                          {!isLast && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute bottom-[-10px] top-4 w-px bg-border/70"
+                            />
+                          )}
+                          {running ? (
+                            <Loader2 className="mt-0.5 size-3 animate-spin text-brand" />
+                          ) : step.done ? (
+                            <CheckCircle2 className="mt-0.5 size-3 text-brand/75" />
+                          ) : (
+                            <span className="mt-1 size-2 rounded-full border border-muted-foreground/40" />
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[9.5px] tabular-nums text-muted-foreground/50">
+                              {String(i + 1).padStart(2, "0")}
+                            </span>
+                            <span
+                              className={cn(
+                                "text-[11px] font-medium leading-tight",
+                                running ? "text-brand" : "text-foreground/85",
+                              )}
+                            >
+                              {tOr(
+                                `tool_${step.tool}`,
+                                step.tool.replace(/^browser_/, "").replace(/_/g, " "),
+                              )}
+                            </span>
+                            <span className="ms-auto shrink-0 font-mono text-[9.5px] tabular-nums text-muted-foreground/55">
+                              {new Date(step.at).toLocaleTimeString([], {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                second: "2-digit",
+                              })}
+                            </span>
                           </div>
-                        </li>
-                      );
-                    })}
+                          {step.url && (
+                            <span
+                              className="mt-0.5 block truncate font-mono text-[10px] text-muted-foreground/85"
+                              title={step.url}
+                            >
+                              {step.url}
+                            </span>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ol>
-                {browserActivity.active && (
-                  <div className="shrink-0 border-t border-border/60 p-1.5">
+                {activeAgentBusy && (
+                  <div className="shrink-0 border-t border-border/60 bg-muted/20 p-1.5">
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="h-7 w-full justify-center gap-1.5 text-[11px] text-rose-500 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                      className="h-7 w-full justify-center gap-1.5 text-[11px] font-medium text-rose-500 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
                       onClick={handleStopAgentBrowser}
                       disabled={stopAgentMut.isPending}
                     >

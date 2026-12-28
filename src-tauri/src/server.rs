@@ -29,9 +29,37 @@ pub(crate) fn find_available_port(base_port: u16) -> Option<u16> {
   None
 }
 
+/// Short deterministic scope id derived from this binary's install directory
+/// so side-by-side editions (MSIX, NSIS, MSI) never share PID or port files.
+pub(crate) fn install_scope_id_for_path(exe_dir: &Path) -> String {
+  let normalized = std::fs::canonicalize(exe_dir)
+    .unwrap_or_else(|_| exe_dir.to_path_buf())
+    .to_string_lossy()
+    .to_ascii_lowercase()
+    .replace('/', "\\");
+  // FNV-1a 64-bit: stable across runs and compilers with zero new dependencies.
+  let mut hash: u64 = 0xcbf29ce484222325;
+  for byte in normalized.as_bytes() {
+    hash ^= *byte as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+  }
+  format!("{hash:016x}")
+}
+
+pub(crate) fn install_scope_id() -> String {
+  std::env::current_exe()
+    .ok()
+    .and_then(|exe| exe.parent().map(install_scope_id_for_path))
+    .unwrap_or_else(|| "default".to_string())
+}
+
+fn port_cache_filename() -> String {
+  format!("hermos-{}.port", install_scope_id())
+}
+
 /// Read the cached loopback port from disk if it lies inside the allowed range.
 pub(crate) fn load_cached_port(app_data_dir: &Path) -> Option<u16> {
-  let raw = std::fs::read_to_string(app_data_dir.join("hermos.port")).ok()?;
+  let raw = std::fs::read_to_string(app_data_dir.join(port_cache_filename())).ok()?;
   let p: u16 = raw.trim().parse().ok()?;
   if (PORT_RANGE_START..=PORT_RANGE_END).contains(&p) {
     Some(p)
@@ -42,7 +70,7 @@ pub(crate) fn load_cached_port(app_data_dir: &Path) -> Option<u16> {
 
 /// Persist the active loopback port as an advisory hint for the next boot.
 pub(crate) fn save_cached_port(app_data_dir: &Path, port: u16) {
-  let _ = std::fs::write(app_data_dir.join("hermos.port"), port.to_string());
+  let _ = std::fs::write(app_data_dir.join(port_cache_filename()), port.to_string());
 }
 
 /// Choose the initial loopback port and whether it came from `HERMOS_DESKTOP_PORT`.
@@ -352,6 +380,11 @@ mod tests {
 
     save_cached_port(&dir, PORT_RANGE_END + 1);
     assert_eq!(load_cached_port(&dir), None);
+
+    let scope_a = install_scope_id_for_path(Path::new(r"C:\Program Files\HermOS IDE"));
+    let scope_b = install_scope_id_for_path(Path::new(r"C:\Users\alice\AppData\Local\HermOS IDE"));
+    assert_ne!(scope_a, scope_b);
+    assert_eq!(scope_a.len(), 16);
 
     let _ = std::fs::remove_dir_all(&dir);
   }

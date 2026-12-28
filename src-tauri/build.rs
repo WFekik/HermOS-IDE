@@ -21,6 +21,8 @@ fn main() {
         "reveal_in_file_manager",
         "open_external_url",
         "is_msix_package",
+        "get_install_channel",
+        "check_msstore_update",
         "start_msstore_update",
         "get_backend_url",
         "get_instance_token",

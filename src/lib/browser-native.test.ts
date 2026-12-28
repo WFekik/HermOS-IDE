@@ -385,4 +385,60 @@ describe("native browser attach", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(joinedCalls().some((c) => c.includes("__hermos_agent_cursor__"))).toBe(false);
   });
+
+  it("verifies CDP target exists before closing an active owned session on stale bind", async () => {
+    process.env.HERMOS_WEBVIEW_CDP_PORT = PORT;
+    expect((await browserOpen("https://example.com", KEY)).ok).toBe(true);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [{ id: "OTHER_TARGET", type: "page", url: "https://other.example/" }],
+      }),
+    );
+    spawnMock.mockClear();
+    const stale = await bindNativeSession(KEY, TARGET_ID);
+    expect(stale.ok).toBe(false);
+    expect(joinedCalls().some((c) => c.includes(" close"))).toBe(false);
+    expect(getBrowserSession(KEY)?.url).toBe("https://example.com/final");
+  });
+
+  it("drops stale native URL syncs while a browserOpen navigation is actively in flight", async () => {
+    process.env.HERMOS_WEBVIEW_CDP_PORT = PORT;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => [{ id: TARGET_ID, type: "page", url: "https://old.example/" }],
+      }),
+    );
+    expect((await bindNativeSession(KEY, TARGET_ID)).ok).toBe(true);
+
+    // First open establishes session on old URL
+    mockCliSuccess();
+    expect((await browserOpen("https://old.example/", KEY)).ok).toBe(true);
+    expect(getBrowserSession(KEY)?.url).toBe("https://example.com/final");
+
+    // Slow second open to new URL; fire stale syncNativeSessionUrl mid-flight
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const joined = (args ?? []).join(" ");
+      return makeMockChild(
+        () => {
+          if (joined.includes("get url")) return { code: 0, stdout: "https://new.example/" };
+          if (joined.includes("get title")) return { code: 0, stdout: "New Page" };
+          if (joined.includes("snapshot")) return { code: 0, stdout: '- heading "New"' };
+          return { code: 0, stdout: "" };
+        },
+        joined.includes("open https://new.example/") ? 80 : 0,
+      );
+    });
+    const pendingOpen = browserOpen("https://new.example/", KEY);
+    await new Promise((r) => setTimeout(r, 15));
+    await syncNativeSessionUrl(KEY, "https://old.example/stale");
+    expect(getBrowserSession(KEY)?.url).not.toBe("https://old.example/stale");
+    const res = await pendingOpen;
+    expect(res.ok).toBe(true);
+    expect(getBrowserSession(KEY)?.url).toBe("https://new.example/");
+  });
 });

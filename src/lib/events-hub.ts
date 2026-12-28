@@ -44,14 +44,17 @@ const OPEN_WATCHDOG_MS = 8_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 const MAX_CONVERSATION_IDS = 5;
+const SWITCH_RECONCILE_DELAY_MS = 50;
 
 interface HubState {
   source: EventSource | null;
   currentUrl: string | null;
   reconcileQueued: boolean;
+  reconcileTimer: ReturnType<typeof setTimeout> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   watchdogTimer: ReturnType<typeof setTimeout> | null;
   backoffMs: number;
+  lifecycleBound: boolean;
   /** Monotonic generation so a token await that resolves after a close/switch is dropped. */
   connectSeq: number;
   browserListeners: Map<HubEventPayloadHandler, number>;
@@ -67,9 +70,11 @@ const state: HubState = {
   source: null,
   currentUrl: null,
   reconcileQueued: false,
+  reconcileTimer: null,
   reconnectTimer: null,
   watchdogTimer: null,
   backoffMs: RECONNECT_BASE_MS,
+  lifecycleBound: false,
   connectSeq: 0,
   browserListeners: new Map(),
   browserStatusListeners: new Map(),
@@ -81,6 +86,10 @@ const state: HubState = {
 };
 
 function clearTimers(): void {
+  if (state.reconcileTimer) {
+    clearTimeout(state.reconcileTimer);
+    state.reconcileTimer = null;
+  }
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
@@ -88,6 +97,28 @@ function clearTimers(): void {
   if (state.watchdogTimer) {
     clearTimeout(state.watchdogTimer);
     state.watchdogTimer = null;
+  }
+}
+
+function ensureLifecycleListeners(): void {
+  if (state.lifecycleBound || typeof window === "undefined") return;
+  state.lifecycleBound = true;
+  const wakeReconnect = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    if (isHubConnected() || !computeDesiredUrl()) return;
+    if (state.source && state.source.readyState === EventSource.CONNECTING) return;
+    state.backoffMs = RECONNECT_BASE_MS;
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    reconcileNow();
+  };
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("online", wakeReconnect);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", wakeReconnect);
   }
 }
 
@@ -190,6 +221,7 @@ function connect(url: string): void {
   if (typeof window === "undefined" || typeof EventSource === "undefined") {
     return;
   }
+  ensureLifecycleListeners();
   closeSource();
   clearTimers();
 
@@ -369,7 +401,22 @@ function scheduleReconcile(): void {
   state.reconcileQueued = true;
   queueMicrotask(() => {
     state.reconcileQueued = false;
-    reconcileNow();
+    const desired = computeDesiredUrl();
+    if (!desired || !state.source || state.currentUrl === desired) {
+      if (state.reconcileTimer) {
+        clearTimeout(state.reconcileTimer);
+        state.reconcileTimer = null;
+      }
+      reconcileNow();
+      return;
+    }
+    // Coalesce rapid channel/conversation switches while already connected so
+    // we avoid tearing down and reopening the SSE stream multiple times.
+    if (state.reconcileTimer) clearTimeout(state.reconcileTimer);
+    state.reconcileTimer = setTimeout(() => {
+      state.reconcileTimer = null;
+      reconcileNow();
+    }, SWITCH_RECONCILE_DELAY_MS);
   });
 }
 

@@ -2734,10 +2734,13 @@ async function runToolImpl(
         return withBrowserActivity(ctx, "browser_open", targetUrl, async (browserKey) => {
           const r = await browserOpen(targetUrl, browserKey);
           if (!r.ok) {
-            // The agent often guesses a default dev port; point it at the URL
-            // the running command actually printed.
+            // Only suggest running dev server URLs when the target was local or
+            // refused — never pollute unrelated public-URL failures.
+            const isLocalOrRefused =
+              /^https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])/i.test(targetUrl) ||
+              /ERR_CONNECTION_REFUSED|ECONNREFUSED|connection refused/i.test(r.error);
             const running =
-              ctx?.userId && ctx?.conversationId
+              isLocalOrRefused && ctx?.userId && ctx?.conversationId
                 ? getRunningCommand(ctx.userId, ctx.conversationId)
                 : undefined;
             const detected = running

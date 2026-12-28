@@ -12,12 +12,13 @@ const appVersion: string = JSON.parse(
 describe('Website Quality, Google SEO Branding & Agentic Research Integrity', () => {
   const html = fs.readFileSync(indexPath, 'utf8');
 
-  it('passes node scripts/version.mjs check in lockstep', () => {
+  it('passes node scripts/version.mjs check independently of the website', () => {
     const output = execSync('node scripts/version.mjs check', {
       cwd: path.resolve(__dirname, '../..'),
       encoding: 'utf8',
     });
     expect(output).toContain(`lockstep at version v${appVersion}`);
+    expect(output).not.toContain('hermos-website');
   });
 
   it('includes all Google Search Favicon & Logo tags in <head>', () => {
@@ -44,7 +45,7 @@ describe('Website Quality, Google SEO Branding & Agentic Research Integrity', ()
     expect(app, 'SoftwareApplication schema must exist').toBeDefined();
     expect(app.image).toBe('https://hermos.is-a.dev/logo.png');
     expect(app.logo).toBe('https://hermos.is-a.dev/logo.png');
-    expect(app.softwareVersion).toBe(appVersion);
+    expect(app.softwareVersion).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/);
 
     const website = parsed['@graph'].find((item: any) => item['@type'] === 'WebSite');
     expect(website, 'WebSite schema must exist').toBeDefined();
@@ -74,11 +75,13 @@ describe('Website Quality, Google SEO Branding & Agentic Research Integrity', ()
     expect(html).toContain('terminal-copy-btn');
   });
 
-  it('routes Windows exclusively to Microsoft Store and removes NSIS/MSI downloads', () => {
+  it('offers signed Microsoft Store alongside unsigned NSIS/MSI installers with a clear disclaimer', () => {
     expect(html).toContain('https://apps.microsoft.com/detail/9NJXKNSS00WQ');
-    expect(html).toContain('Get from Microsoft Store');
-    expect(html).not.toMatch(/Download \.exe/i);
-    expect(html).not.toMatch(/Download \.msi/i);
+    expect(html).toContain('Get from Microsoft Store (Signed)');
+    expect(html).toContain('Download .exe (NSIS)');
+    expect(html).toContain('Download .msi (MSI)');
+    expect(html).toMatch(/unsigned/i);
+    expect(html).toMatch(/exact same app/i);
   });
 
   it('decouples repetitive text into clean data structures', () => {

@@ -59,6 +59,44 @@ describe("OpenRouter PKCE API routes", () => {
     expect(mocks.createOpenRouterAuthFlow).not.toHaveBeenCalled();
   });
 
+  it("POST /start rejects loopback callbackOrigin on a different port", async () => {
+    const req = new NextRequest("http://localhost:3001/api/providers/openrouter/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callbackOrigin: "http://127.0.0.1:9999" }),
+    });
+    const res = await startPost(req);
+    expect(res.status).toBe(400);
+    expect(mocks.createOpenRouterAuthFlow).not.toHaveBeenCalled();
+  });
+
+  it("POST /start accepts loopback alias on the same port (127.0.0.1 vs localhost)", async () => {
+    mocks.createOpenRouterAuthFlow.mockReturnValue({
+      state: "state_token_1234567890",
+      authUrl: "https://openrouter.ai/auth?callback_url=http%3A%2F%2F127.0.0.1%3A3001",
+      expiresIn: 600,
+    });
+    const req = new NextRequest("http://localhost:3001/api/providers/openrouter/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", host: "127.0.0.1:3001" },
+      body: JSON.stringify({ callbackOrigin: "http://127.0.0.1:3001" }),
+    });
+    const res = await startPost(req);
+    expect(res.status).toBe(200);
+    expect(mocks.createOpenRouterAuthFlow).toHaveBeenCalledWith("user-1", "http://127.0.0.1:3001");
+  });
+
+  it("POST /start rejects non-loopback origin even if Host header matches loopback", async () => {
+    const req = new NextRequest("http://127.0.0.1:3001/api/providers/openrouter/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", host: "127.0.0.1:3001" },
+      body: JSON.stringify({ callbackOrigin: "https://evil.example" }),
+    });
+    const res = await startPost(req);
+    expect(res.status).toBe(400);
+    expect(mocks.createOpenRouterAuthFlow).not.toHaveBeenCalled();
+  });
+
   it("POST /start initiates PKCE flow using server origin when origin matches", async () => {
     mocks.createOpenRouterAuthFlow.mockReturnValue({
       state: "state_token_1234567890",

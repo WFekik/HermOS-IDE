@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-install-channel"
+description = "Enables the get_install_channel command without any pre-configured scope."
+commands.allow = ["get_install_channel"]
+
+[[permission]]
+identifier = "deny-get-install-channel"
+description = "Denies the get_install_channel command without any pre-configured scope."
+commands.deny = ["get_install_channel"]

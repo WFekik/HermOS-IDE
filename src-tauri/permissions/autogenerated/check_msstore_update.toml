@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-check-msstore-update"
+description = "Enables the check_msstore_update command without any pre-configured scope."
+commands.allow = ["check_msstore_update"]
+
+[[permission]]
+identifier = "deny-check-msstore-update"
+description = "Denies the check_msstore_update command without any pre-configured scope."
+commands.deny = ["check_msstore_update"]

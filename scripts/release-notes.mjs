@@ -360,6 +360,24 @@ All installer binaries and signatures are signed with the HermOS Tauri release k
 #### 📦 Downloads & Verification
 All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
   }
+  if (tag === "v2.0.2" || tag === "2.0.2") {
+    return `### HermOS IDE v2.0.2 — Isolated Multi-Channel Updates, Store Fix & Agentic Browser Polish
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, and native browser control.
+
+#### Highlights
+- **Microsoft Store Update Fix**: Fixed the 401 instance-token bug on \`/api/version?source=msstore\` and added native \`Windows.Services.Store.StoreContext\` checking (\`check_msstore_update\`) so Store builds detect and apply updates reliably.
+- **Strict MSIX / NSIS / MSI Isolation**: Added \`get_install_channel\` (checking MSIX identity and Tauri's patched \`bundle_type()\` first), per-install scoped sidecar PID/port files, \`$INSTDIR\`-scoped NSIS hooks, and removed automatic cross-edition uninstall sweeps.
+- **Windows Direct Release Pipeline**: Re-enabled NSIS (\`.exe\`) and MSI (\`.msi\`) bundles in CI with isolated \`windows-x86_64-nsis\` and \`windows-x86_64-msi\` updater keys, atomic single-pass \`latest.json\` publishing (\`publish_manifest\`), and \`.msix\` excluded from GitHub Releases.
+- **Website Decoupling**: Removed \`hermos-website/\` from Azure Pipelines and app version lockstep; website deploys independently via GitHub Pages.
+- **OpenRouter OAuth PKCE Fix**: Accepted loopback host aliases (\`localhost\` / \`127.0.0.1\` / \`[::1]\`) on the same HTTP port while still rejecting mismatched hosts, schemes, and ports.
+- **Agentic Browser & Stability**: Added native pane interaction locking (\`WS_DISABLED\`) and server-side 409 guards while an agent drives a tab, safer dev-server hints on \`browser_open\`, shell-free Prisma CLI spawning fallback, guarded \`events-hub\` lifecycle listeners, and refined update/titlebar/empty-state UI polish.
+
+#### Downloads & Verification
+- **Windows (Signed · Recommended)**: [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store.
+- **Windows (Direct · Unsigned)**: NSIS \`.exe\` and MSI \`.msi\` installers below auto-update via GitHub Releases (SmartScreen warning expected; same app as the Store edition).
+- **macOS & Linux**: Universal \`.dmg\` and \`.deb\` installers below with minisign auto-update signatures and \`SHA256SUMS\`.`;
+  }
   if (tag === "v2.0.1" || tag === "2.0.1") {
     return `### HermOS IDE v2.0.1 — Kilo & OpenRouter OAuth, Free Catalog, and Provider Sync Stability
 

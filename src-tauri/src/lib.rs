@@ -73,6 +73,10 @@ fn find_node_in_dir(dir: &Path) -> Option<PathBuf> {
   candidates.into_iter().next()
 }
 
+fn node_pid_filename() -> String {
+  format!("node-{}.pid", server::install_scope_id())
+}
+
 /// Tauri command: stop the managed Node sidecar (if running) so files under
 /// the install dir are not locked — e.g. right before an updater install
 /// replaces them. Best-effort: always Ok, failures are only logged.
@@ -91,7 +95,7 @@ fn stop_node_sidecar(app: tauri::AppHandle) -> Result<bool, String> {
     log::info!("Stopping Node server (pid {}) for update", child.id());
     kill_node_child(&mut child);
     if let Ok(dir) = app.path().app_data_dir() {
-      let _ = std::fs::remove_file(dir.join("node.pid"));
+      let _ = std::fs::remove_file(dir.join(node_pid_filename()));
     }
     stopped_any = true;
   } else if let Ok(dir) = app.path().app_data_dir() {
@@ -100,7 +104,7 @@ fn stop_node_sidecar(app: tauri::AppHandle) -> Result<bool, String> {
     // this command exists precisely to release those locks before an update.
     // Fall back to the verified pidfile kill so the updater never proceeds
     // with a locked `_up_` staging dir.
-    let before = std::fs::read_to_string(dir.join("node.pid")).unwrap_or_default();
+    let before = std::fs::read_to_string(dir.join(node_pid_filename())).unwrap_or_default();
     kill_stale_pidfile(&dir);
     if !before.trim().is_empty() {
       stopped_any = true;
@@ -140,7 +144,7 @@ fn kill_managed_child(app: &tauri::AppHandle) {
     kill_node_child(&mut child);
   }
   if let Ok(dir) = app.path().app_data_dir() {
-    let _ = std::fs::remove_file(dir.join("node.pid"));
+    let _ = std::fs::remove_file(dir.join(node_pid_filename()));
   }
 }
 
@@ -357,7 +361,7 @@ fn pid_is_node(_pid: u32) -> bool {
 }
 
 fn kill_stale_pidfile(app_data_dir: &Path) {
-  let pidfile = app_data_dir.join("node.pid");
+  let pidfile = app_data_dir.join(node_pid_filename());
   let raw = match std::fs::read_to_string(&pidfile) {
     Ok(s) => s,
     Err(_) => return,
@@ -403,24 +407,13 @@ fn kill_stale_pidfile(app_data_dir: &Path) {
 }
 
 fn write_pidfile(app_data_dir: &Path, pid: u32) {
-  let _ = std::fs::write(app_data_dir.join("node.pid"), pid.to_string());
+  let _ = std::fs::write(app_data_dir.join(node_pid_filename()), pid.to_string());
 }
 
-/// Install-dir roots the running app lives under (bundled resources + exe
-/// dir), normalized for comparison on a case-insensitive filesystem with
-/// 8.3 short-vs-long aliases (see canonical_lower): a literal compare could
-/// miss our own tree (false negative → skipped orphan) or, worse, miss our
-/// own exe in the lock-probe exclusion (false positive → every update
-/// aborted). The trailing separator keeps `...\HermOS IDE` from prefix-
-/// matching a sibling like `...\HermOS IDE-old`.
-///
-/// PLUS every other registered HermOS install location (see
-/// registered_install_dirs): two installs (e.g. %LocalAppData% default + a
-/// manual C:\Apps one) share one pidfile but have separate trees, so an
-/// orphan from install B is invisible to a sweep scoped to install A — while
-/// NSIS upgrades B's registry-recorded location and hits B's locks. Without
-/// the union, the probe passes on A, NSIS fails on B, and "quit and retry"
-/// guidance can never clear.
+/// Install-dir roots THIS running binary lives under (bundled resources + exe
+/// dir), normalized for comparison on a case-insensitive filesystem with 8.3
+/// short-vs-long aliases. Scoped strictly to this edition so side-by-side
+/// MSIX / NSIS / MSI installs never interfere with each other's sidecars.
 #[cfg(target_os = "windows")]
 fn install_dir_prefixes(app: &tauri::AppHandle) -> Vec<String> {
   fn prefix(p: &Path) -> String {
@@ -436,87 +429,13 @@ fn install_dir_prefixes(app: &tauri::AppHandle) -> Vec<String> {
   }
   if let Ok(exe) = std::env::current_exe() {
     if let Some(parent) = exe.parent() {
-      roots.push(prefix(parent));
-    }
-  }
-  for dir in registered_install_dirs() {
-    let p = prefix(&dir);
-    if !roots.contains(&p) {
-      roots.push(p);
+      let p = prefix(parent);
+      if !roots.contains(&p) {
+        roots.push(p);
+      }
     }
   }
   roots
-}
-
-/// InstallLocation of every registered "HermOS IDE" install (per-user +
-/// machine uninstall hives). Parses `reg query` output with no new deps:
-/// blocks are `KEY_PATH` lines followed by `Name  Type  Value` rows; a block
-/// is kept when DisplayName matches (case-insensitive) with a non-empty
-/// InstallLocation (surrounding quotes stripped — reg records them, e.g.
-/// `"C:\Apps\HermOS IDE"`).
-///
-/// Best-effort: any failure yields an empty vec and the caller's own roots
-/// still apply. Output is lossy-decoded (reg prints in the system codepage,
-/// not UTF-8): non-ASCII install paths may miss and simply degrade to
-/// own-roots coverage — never a wrong kill, since matching stays
-/// prefix-scoped either way.
-#[cfg(target_os = "windows")]
-fn registered_install_dirs() -> Vec<PathBuf> {
-  fn query_hive(hive: &str) -> Vec<PathBuf> {
-    let mut cmd = Command::new("reg");
-    cmd.args(["query", hive, "/s"]);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = match cmd.output() {
-      Ok(o) if o.status.success() => o,
-      _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut dirs = Vec::new();
-    let mut display: Option<String> = None;
-    let mut location: Option<String> = None;
-    // Flush the completed key block: keep its location only for our app.
-    let mut flush = |display: &mut Option<String>, location: &mut Option<String>| {
-      if display
-        .take()
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("hermos ide"))
-      {
-        if let Some(loc) = location.take() {
-          let loc = loc.trim().trim_matches('"').trim();
-          if !loc.is_empty() {
-            dirs.push(PathBuf::from(loc));
-          }
-        }
-      } else {
-        location.take();
-      }
-    };
-    for line in text.lines() {
-      if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
-        // `Name    Type    Value` row: correlate the two values we need
-        // within the current registry-key block.
-        let cells: Vec<&str> = line.split_whitespace().collect();
-        if cells.len() >= 3 {
-          if cells[0].eq_ignore_ascii_case("displayname") {
-            display = Some(cells[2..].join(" "));
-          } else if cells[0].eq_ignore_ascii_case("installlocation") {
-            location = Some(cells[2..].join(" "));
-          }
-        }
-        continue;
-      }
-      // New `HIVE\...\key` block: flush the previous one first.
-      flush(&mut display, &mut location);
-    }
-    flush(&mut display, &mut location);
-    dirs
-  }
-  let mut dirs = query_hive(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall");
-  for dir in query_hive(r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall") {
-    if !dirs.contains(&dir) {
-      dirs.push(dir);
-    }
-  }
-  dirs
 }
 
 /// Lowercased canonical form of a path for identity/prefix comparison.
@@ -778,15 +697,10 @@ fn check_install_locks(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     }
     if let Ok(exe) = std::env::current_exe() {
       if let Some(parent) = exe.parent() {
-        roots.push(parent.to_path_buf());
-      }
-    }
-    // All registered locations, not just ours: NSIS upgrades the
-    // registry-recorded location, which may be a different install than the
-    // one running this updater (see install_dir_prefixes).
-    for dir in registered_install_dirs() {
-      if !roots.contains(&dir) {
-        roots.push(dir);
+        let p = parent.to_path_buf();
+        if !roots.contains(&p) {
+          roots.push(p);
+        }
       }
     }
     let own_exe = std::env::current_exe().ok();
@@ -846,298 +760,6 @@ fn check_install_locks(app: tauri::AppHandle) -> Result<Vec<String>, String> {
     Ok(locked)
   }
 }
-
-/// Bounded wait for a legacy install dir to disappear. NSIS uninstalls run
-/// detached — the spawned uninstaller exits immediately and the real removal
-/// continues from a %TEMP% copy — so callers must poll instead of waiting on
-/// the child process.
-#[cfg(target_os = "windows")]
-const LEGACY_UNINSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
-
-/// Directories where legacy NSIS / MSI builds of HermOS IDE were installed.
-#[cfg(target_os = "windows")]
-fn legacy_install_dirs() -> Vec<PathBuf> {
-  let mut dirs = Vec::new();
-  if let Ok(local) = std::env::var("LOCALAPPDATA") {
-    dirs.push(PathBuf::from(&local).join("Programs").join("HermOS IDE"));
-    dirs.push(PathBuf::from(&local).join("Programs").join("hermos-ide"));
-  }
-  if let Ok(prog_files) = std::env::var("ProgramFiles") {
-    dirs.push(PathBuf::from(&prog_files).join("HermOS IDE"));
-  }
-  dirs
-}
-
-/// True when `child` is inside `parent`. Both sides go through canonical_lower
-/// so 8.3 aliases and casing agree; the trailing separator prevents
-/// `HermOS IDE2` from matching under `HermOS IDE`.
-#[cfg(target_os = "windows")]
-fn path_is_under_legacy(child: &Path, parent: &Path) -> bool {
-  let mut prefix = canonical_lower(parent);
-  if !prefix.ends_with('\\') {
-    prefix.push('\\');
-  }
-  canonical_lower(child).starts_with(&prefix)
-}
-
-/// Extract the MSI product GUID from an UninstallString like
-/// `MsiExec.exe /I{GUID}` / `MsiExec.exe /X{GUID}`.
-#[cfg(target_os = "windows")]
-fn extract_msi_guid(uninstall_string: &str) -> Option<String> {
-  let start = uninstall_string.find('{')?;
-  let end = start + uninstall_string[start..].find('}')?;
-  let guid = &uninstall_string[start + 1..end];
-  let valid = guid.len() == 36 && guid.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-  if valid {
-    Some(guid.to_ascii_lowercase())
-  } else {
-    None
-  }
-}
-
-/// Executable paths of all running processes (CIM enumeration, ~0.5-1s —
-/// this sweep runs on a background thread, never on the boot path).
-#[cfg(target_os = "windows")]
-fn running_process_paths() -> Vec<String> {
-  let mut cmd = Command::new("powershell");
-  cmd.args([
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-    "Get-CimInstance Win32_Process | ForEach-Object { $_.ExecutablePath }",
-  ]);
-  cmd.creation_flags(CREATE_NO_WINDOW);
-  let out = match cmd.output() {
-    Ok(o) => o,
-    Err(_) => return Vec::new(),
-  };
-  String::from_utf8_lossy(&out.stdout)
-    .lines()
-    .map(|l| l.trim().to_string())
-    .filter(|l| !l.is_empty())
-    .collect()
-}
-
-/// True while ANY process runs from a legacy install dir — uninstalling under
-/// it would hit in-use files and leave debris. Scoped by canonical path
-/// prefix (under_ours discipline), never by image name alone.
-#[cfg(target_os = "windows")]
-fn legacy_app_running(legacy_dirs: &[PathBuf]) -> bool {
-  running_process_paths().iter().any(|p| {
-    let path = PathBuf::from(p);
-    legacy_dirs.iter().any(|dir| path_is_under_legacy(&path, dir))
-  })
-}
-
-/// Poll until `dir` disappears. Bounded — a stuck uninstaller must not hang
-/// the sweep thread.
-#[cfg(target_os = "windows")]
-fn wait_for_dir_removal(dir: &Path, timeout: std::time::Duration) -> bool {
-  let deadline = std::time::Instant::now() + timeout;
-  loop {
-    if !dir.exists() {
-      return true;
-    }
-    if std::time::Instant::now() >= deadline {
-      return !dir.exists();
-    }
-    std::thread::sleep(std::time::Duration::from_millis(500));
-  }
-}
-
-#[cfg(target_os = "windows")]
-fn run_silent_uninstaller(path: &Path) {
-  log::info!("Running silent legacy uninstall: {:?}", path);
-  let mut cmd = Command::new(path);
-  cmd.arg("/S");
-  cmd.creation_flags(CREATE_NO_WINDOW);
-  let _ = cmd.status();
-}
-
-#[cfg(target_os = "windows")]
-fn run_silent_msi_uninstall(guid: &str) {
-  log::info!("Running silent MSI uninstall for product {{{}}}", guid);
-  let mut cmd = Command::new("msiexec.exe");
-  cmd.args(["/x", &format!("{{{}}}", guid), "/qn", "/norestart"]);
-  cmd.creation_flags(CREATE_NO_WINDOW);
-  let _ = cmd.status();
-}
-
-/// Uninstall strings registered under HKCU for HermOS products. Per-machine
-/// (HKLM) entries are deliberately NOT touched: silently removing them needs
-/// elevation, and a hidden UAC prompt on first Store boot is worse than a
-/// leftover that gets reported and skipped.
-#[cfg(target_os = "windows")]
-fn registered_hkcu_uninstall_strings() -> Vec<String> {
-  let script = r#"
-    Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-      Where-Object { ($_.DisplayName -like '*HermOS IDE*' -or $_.PSChildName -like '*hermos.ide*') -and $_.UninstallString } |
-      ForEach-Object { $_.UninstallString }
-  "#;
-  let mut cmd = Command::new("powershell");
-  cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-  cmd.creation_flags(CREATE_NO_WINDOW);
-  let out = match cmd.output() {
-    Ok(o) => o,
-    Err(_) => return Vec::new(),
-  };
-  String::from_utf8_lossy(&out.stdout)
-    .lines()
-    .map(|l| l.trim().to_string())
-    .filter(|l| !l.is_empty())
-    .collect()
-}
-
-/// Sweep and silently uninstall legacy NSIS / MSI installations of HermOS IDE
-/// when running as a modern Microsoft Store / packaged app.
-///
-/// Ensures old standalone binaries are cleanly uninstalled and obsolete shortcuts
-/// removed, leaving only the Microsoft Store app. User data in %APPDATA%/com.hermos.ide
-/// (SQLite DB, workspaces, chat history) is strictly preserved.
-#[cfg(target_os = "windows")]
-fn sweep_legacy_installations(app: &tauri::AppHandle) {
-  let app_data_dir = match app.path().app_data_dir() {
-    Ok(d) => d,
-    Err(_) => return,
-  };
-  let marker = app_data_dir.join(".legacy_uninstalled");
-  if marker.exists() {
-    return;
-  }
-
-  let legacy_dirs = legacy_install_dirs();
-
-  // Safety check: NEVER run a legacy uninstall while executing from a legacy
-  // installation directory (defense in depth — only Store builds ship the
-  // sweep today, but the guard must not depend on that).
-  if let Ok(current_exe) = std::env::current_exe() {
-    if legacy_dirs
-      .iter()
-      .any(|dir| path_is_under_legacy(&current_exe, dir))
-    {
-      log::info!("Running from a legacy install directory; skipping legacy sweep.");
-      return;
-    }
-  }
-
-  // A running legacy instance holds its install dir locked; uninstalling
-  // under it would fail mid-file and leave debris. Skip (no marker) so the
-  // next boot retries once the old instance is closed.
-  if legacy_app_running(&legacy_dirs) {
-    log::info!("A legacy HermOS IDE instance is still running; skipping legacy sweep this boot.");
-    return;
-  }
-
-  // 1. NSIS uninstallers living inside the known install dirs. Each is
-  //    followed by a bounded wait for the directory to vanish — the registry
-  //    sweep below must not race an in-flight uninstall (double uninstall,
-  //    purge-vs-uninstaller file races).
-  for dir in &legacy_dirs {
-    let entries = match std::fs::read_dir(dir) {
-      Ok(entries) => entries,
-      Err(_) => continue,
-    };
-    let uninstallers: Vec<PathBuf> = entries
-      .flatten()
-      .map(|e| e.path())
-      .filter(|p| {
-        let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
-        match name {
-          Some(n) => n.starts_with("uninstall ") && n.ends_with(".exe"),
-          None => false,
-        }
-      })
-      .collect();
-    for uninstaller in uninstallers {
-      run_silent_uninstaller(&uninstaller);
-      wait_for_dir_removal(dir, LEGACY_UNINSTALL_WAIT);
-    }
-  }
-
-  // 2. Registry-registered per-user uninstallers (MSI or NSIS at custom
-  //    paths). Uninstallers are executed from Rust — never inside the
-  //    PowerShell script — so quoting and wait semantics stay in one place.
-  for uninstall_string in registered_hkcu_uninstall_strings() {
-    if let Some(guid) = extract_msi_guid(&uninstall_string) {
-      run_silent_msi_uninstall(&guid);
-    } else {
-      let cleaned = uninstall_string.trim_matches('"').trim();
-      let path = PathBuf::from(cleaned);
-      // HKCU is user-writable: never execute a registry-supplied path
-      // blindly. Only run uninstallers that sit inside a known legacy
-      // install directory and carry the NSIS uninstaller name — anything
-      // else (a planted key pointing at an arbitrary exe, a custom path)
-      // is logged and skipped.
-      let name_ok = path
-        .file_name()
-        .map(|n| {
-          let lower = n.to_string_lossy().to_ascii_lowercase();
-          lower.starts_with("uninstall ") && lower.ends_with(".exe")
-        })
-        .unwrap_or(false);
-      if path.is_file()
-        && name_ok
-        && legacy_dirs.iter().any(|dir| path_is_under_legacy(&path, dir))
-      {
-        run_silent_uninstaller(&path);
-      } else if path.is_file() {
-        log::info!(
-          "Skipping registry uninstaller outside known legacy dirs: {:?}",
-          path
-        );
-      }
-    }
-  }
-  for dir in &legacy_dirs {
-    if dir.exists() {
-      wait_for_dir_removal(dir, LEGACY_UNINSTALL_WAIT);
-    }
-  }
-
-  // 3. Fallback purge for directories the uninstallers left behind.
-  for dir in &legacy_dirs {
-    if dir.exists() {
-      log::info!("Purging leftover legacy install dir: {:?}", dir);
-      let _ = std::fs::remove_dir_all(dir);
-    }
-  }
-
-  // 4. Stale legacy shortcuts from Desktop and Start Menu.
-  if let Ok(profile) = std::env::var("USERPROFILE") {
-    let desktop_lnk = PathBuf::from(&profile).join("Desktop").join("HermOS IDE.lnk");
-    if desktop_lnk.exists() {
-      let _ = std::fs::remove_file(&desktop_lnk);
-    }
-  }
-  if let Ok(app_data) = std::env::var("APPDATA") {
-    let sm_lnk = PathBuf::from(&app_data)
-      .join("Microsoft")
-      .join("Windows")
-      .join("Start Menu")
-      .join("Programs")
-      .join("HermOS IDE.lnk");
-    if sm_lnk.exists() {
-      let _ = std::fs::remove_file(&sm_lnk);
-    }
-  }
-
-  // The marker is the "never retry" record — only write it when the cleanup
-  // actually finished, so a failed uninstall (locked files, missing
-  // elevation) is retried on the next boot instead of being lost forever.
-  let remaining: Vec<&PathBuf> = legacy_dirs.iter().filter(|d| d.exists()).collect();
-  if remaining.is_empty() {
-    let _ = std::fs::write(&marker, "cleaned");
-    log::info!("Legacy installation cleanup finished.");
-  } else {
-    log::warn!(
-      "Legacy cleanup incomplete; leftovers {:?} — retrying on next boot.",
-      remaining
-    );
-  }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn sweep_legacy_installations(_app: &tauri::AppHandle) {}
 
 struct NodeProcess(Mutex<Option<Child>>);
 pub(crate) struct SplashBackendUrl(Mutex<Option<String>>);
@@ -1660,6 +1282,8 @@ pub fn run() {
       commands::reveal_in_file_manager,
       commands::open_external_url,
       commands::is_msix_package,
+      commands::get_install_channel,
+      msstore::check_msstore_update,
       msstore::start_msstore_update,
       get_backend_url,
       get_instance_token,
@@ -1697,13 +1321,9 @@ pub fn run() {
         boot_backend_and_navigate(boot_handle);
       });
 
-      let sweep_handle = app_handle.clone();
-      std::thread::spawn(move || {
-        sweep_legacy_installations(&sweep_handle);
-      });
-
       // Store installs have no installer hooks, so the first launch creates
-      // the Desktop shortcut itself (marker-guarded, MSIX only).
+      // the Desktop shortcut itself (marker-guarded, MSIX only, never clobbers
+      // an existing NSIS/MSI shortcut).
       let shortcut_handle = app_handle.clone();
       std::thread::spawn(move || {
         commands::ensure_store_desktop_shortcut(&shortcut_handle);
@@ -1796,75 +1416,9 @@ mod startup_path_tests {
 
   #[test]
   #[cfg(target_os = "windows")]
-  fn registered_install_dirs_never_panics_or_empties() {
-    // Machine-dependent content (this box has a C:\Apps entry), so only
-    // the structural contract is pinned: no panic, no empty entries.
-    // A failure here would break multi-install sweep/probe coverage.
-    for dir in registered_install_dirs() {
-      assert!(!dir.as_os_str().is_empty());
-    }
-  }
-
-  #[test]
-  #[cfg(target_os = "windows")]
-  fn legacy_dir_prefix_match_is_exact_and_case_insensitive() {
-    let dir = std::env::temp_dir().join("hermos-sweep-test").join("HermOS IDE");
-    std::fs::create_dir_all(&dir).expect("create legacy dir");
-    let sibling = std::env::temp_dir().join("hermos-sweep-test").join("HermOS IDE2");
-    std::fs::create_dir_all(&sibling).expect("create sibling dir");
-
-    // Children must exist: canonical_lower resolves aliases only for existing
-    // paths (nonexistent paths fall back to the literal — the documented
-    // safe-side contract). Every production caller checks live exe paths.
-    let inside = dir.join("app.exe");
-    std::fs::write(&inside, b"exe").expect("create exe");
-    let sibling_exe = sibling.join("app.exe");
-    std::fs::write(&sibling_exe, b"exe").expect("create exe");
-
-    assert!(path_is_under_legacy(&inside, &dir));
-    // Sibling whose name extends the legacy dir name must NOT match — the
-    // trailing-separator contract the uninstall guard depends on.
-    assert!(!path_is_under_legacy(&sibling_exe, &dir));
-    // Case-insensitive match through canonical_lower.
-    let upper = std::env::temp_dir().join("hermos-sweep-test").join("HERMOS IDE").join("app.exe");
-    assert!(path_is_under_legacy(&upper, &dir));
-
-    std::fs::remove_dir_all(dir.parent().expect("parent")).expect("cleanup");
-  }
-
-  #[test]
-  #[cfg(target_os = "windows")]
-  fn extract_msi_guid_parses_only_valid_guids() {
-    let guid = "12345678-1234-1234-1234-123456789ABC";
-    assert_eq!(
-      extract_msi_guid(&format!(r#"MsiExec.exe /I{{{guid}}}"#)),
-      Some(guid.to_ascii_lowercase())
-    );
-    assert_eq!(
-      extract_msi_guid(&format!(r#"MsiExec.exe /X{{{guid}}}"#)),
-      Some(guid.to_ascii_lowercase())
-    );
-    // Wrong shape: too short, wrong charset, missing braces.
-    assert_eq!(extract_msi_guid("MsiExec.exe /I{123}"), None);
-    assert_eq!(extract_msi_guid(r#""C:\Apps\Uninstall.exe""#), None);
-    assert_eq!(extract_msi_guid(""), None);
-  }
-
-  #[test]
-  #[cfg(target_os = "windows")]
-  fn wait_for_dir_removal_is_bounded_and_immediate_for_missing_dirs() {
-    let dir = std::env::temp_dir().join("hermos-sweep-gone");
-    std::fs::create_dir_all(&dir).expect("create dir");
-
-    // Existing dir + tiny budget -> false, and the call returns (bounded).
-    let started = std::time::Instant::now();
-    assert!(!wait_for_dir_removal(&dir, std::time::Duration::from_millis(50)));
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
-
-    std::fs::remove_dir_all(&dir).expect("remove dir");
-    // Missing dir -> immediate true, no sleeping.
-    let started = std::time::Instant::now();
-    assert!(wait_for_dir_removal(&dir, std::time::Duration::from_secs(10)));
-    assert!(started.elapsed() < std::time::Duration::from_millis(500));
+  fn node_pid_filename_is_scoped() {
+    let name = node_pid_filename();
+    assert!(name.starts_with("node-"));
+    assert!(name.ends_with(".pid"));
   }
 }

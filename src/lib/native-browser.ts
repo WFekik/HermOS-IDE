@@ -30,6 +30,8 @@ export interface NativeBounds {
   visible: boolean;
   /** Physical overlay rects the pane must stay clear of (window-region holes). */
   clips?: NativeClipRect[];
+  /** When false, disables direct user input on the child HWND while keeping live paint & CDP active. */
+  interactive?: boolean;
 }
 
 export interface NativeClipRect {
@@ -282,6 +284,7 @@ export async function setNativeWebviewBounds(
         h: bounds.h,
         visible: bounds.visible,
         clips: bounds.clips ?? [],
+        interactive: bounds.interactive ?? true,
       },
       10000,
     );
@@ -458,8 +461,16 @@ export function pickNativeBindCandidates(
       if (t.id === opts.preferredTargetId && !isMainWindowTarget(t)) push(t);
     }
   }
-  for (const t of after) {
-    if (!beforeIds.has(t.id) && !isMainWindowTarget(t)) push(t);
+  const fresh = after.filter((t) => !beforeIds.has(t.id) && !isMainWindowTarget(t));
+  // When multiple panes mount in parallel, match the newly created target
+  // whose URL corresponds to this pane before falling back to any new target.
+  if (opts?.preferredUrl) {
+    for (const t of fresh) {
+      if (urlsEquivalent(t.url, opts.preferredUrl)) push(t);
+    }
+  }
+  for (const t of fresh) {
+    push(t);
   }
   if (ordered.length === 0 && opts?.preferredUrl) {
     for (const t of after) {

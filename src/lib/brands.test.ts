@@ -18,6 +18,19 @@ describe("resolveBrand", () => {
     expect(resolveBrand("modal")).toBe("modal");
     expect(resolveBrand("github-copilot")).toBe("github-copilot");
     expect(resolveBrand("copilot")).toBe("github-copilot");
+    expect(resolveBrand("openrouter")).toBe("openrouter");
+    expect(resolveBrand("kilo")).toBe("kilo");
+    expect(resolveBrand("ollama")).toBe("ollama");
+    expect(resolveBrand("lmstudio")).toBe("lmstudio");
+    expect(resolveBrand("amazon")).toBe("amazon");
+    expect(resolveBrand("ibm")).toBe("ibm");
+    expect(resolveBrand("ai21")).toBe("ai21");
+    expect(resolveBrand("nous")).toBe("nous");
+    expect(resolveBrand("allenai")).toBe("allenai");
+    expect(resolveBrand("liquid")).toBe("liquid");
+    expect(resolveBrand("arcee")).toBe("arcee");
+    expect(resolveBrand("inception")).toBe("inception");
+    expect(resolveBrand("black-forest-labs")).toBe("flux");
   });
 
   it("is case/whitespace insensitive", () => {
@@ -43,6 +56,18 @@ describe("resolveBrand", () => {
     expect(resolveBrand(undefined, "command-r-plus")).toBe("cohere");
     expect(resolveBrand(undefined, "grok-3")).toBe("grok");
     expect(resolveBrand(undefined, "yi-34b")).toBe("yi");
+    expect(resolveBrand(undefined, "o3-mini")).toBe("openai");
+    expect(resolveBrand(undefined, "mixtral-8x7b")).toBe("mistral");
+    expect(resolveBrand(undefined, "sonar-pro")).toBe("perplexity");
+    expect(resolveBrand(undefined, "nova-pro")).toBe("amazon");
+    expect(resolveBrand(undefined, "granite-3-8b")).toBe("ibm");
+    expect(resolveBrand(undefined, "jamba-1.5-large")).toBe("ai21");
+    expect(resolveBrand(undefined, "hermes-3-llama")).toBe("meta");
+    expect(resolveBrand(undefined, "hermes-3")).toBe("nous");
+    expect(resolveBrand(undefined, "olmo-2-32b")).toBe("allenai");
+    expect(resolveBrand(undefined, "lfm-40b")).toBe("liquid");
+    expect(resolveBrand(undefined, "flux-1-pro")).toBe("flux");
+    expect(resolveBrand(undefined, "mercury-coder")).toBe("inception");
   });
 
   it("recognizes compact hyphen-less ids (no boundary before the digit)", () => {
@@ -55,7 +80,6 @@ describe("resolveBrand", () => {
   it("never false-positives on ambiguous substrings", () => {
     expect(resolveBrand("spark", "")).toBe("neutral");
     expect(resolveBrand("dark-ai", "")).toBe("neutral");
-    expect(resolveBrand("openrouter", "")).toBe("neutral");
     expect(resolveBrand("custom", "cross-encoder/ms-marco-minilm")).toBe("neutral");
     expect(resolveBrand("custom", "multilingual-e5-large")).toBe("neutral");
     expect(resolveBrand("custom", "custom")).toBe("neutral");

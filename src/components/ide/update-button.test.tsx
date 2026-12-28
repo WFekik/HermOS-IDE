@@ -58,8 +58,7 @@ describe("UpdateButton", () => {
 
   it("starts the Microsoft Store package update for MSIX installs", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(true);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("msix");
     const startSpy = vi
       .spyOn(updater, "startMicrosoftStoreUpdate")
       .mockResolvedValue({ status: "started" });
@@ -77,6 +76,7 @@ describe("UpdateButton", () => {
 
     const storeCta = await screen.findByRole("button", { name: /Update in Microsoft Store/i });
     expect(screen.queryByRole("button", { name: /Migrate to Microsoft Store/i })).toBeNull();
+    expect(screen.getByText("Microsoft Store")).toBeTruthy();
     fireEvent.click(storeCta);
 
     await waitFor(() => {
@@ -92,8 +92,7 @@ describe("UpdateButton", () => {
 
   it("offers a retry when the background Microsoft Store operation fails", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(true);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("msix");
     const startSpy = vi
       .spyOn(updater, "startMicrosoftStoreUpdate")
       .mockResolvedValue({ status: "started" });
@@ -141,8 +140,7 @@ describe("UpdateButton", () => {
 
   it("flips to the restart action when the Store finishes staging the update", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(true);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("msix");
     type ReadyHandler = () => void;
     let readyHandler: ReadyHandler | undefined;
     tauriEventMocks.listen.mockImplementation(async (name: string, handler: ReadyHandler) => {
@@ -169,67 +167,40 @@ describe("UpdateButton", () => {
     expect(await screen.findByRole("button", { name: en.update_restart_now })).toBeTruthy();
   });
 
-  it("never offers migration while package identity is unknown", async () => {
+  it("keeps NSIS and MSI Windows installs strictly on GitHub Releases with no Store migration prompt", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(null);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("nsis");
+    const checkSpy = vi
+      .spyOn(updater, "checkForUpdates")
+      .mockResolvedValue({ status: "downloaded", version: "2.1.0" });
 
     useUpdateStore.getState().markAvailable({
-      currentVersion: "1.1.5",
-      latestVersion: "1.2.0",
-      releaseUrl: updater.MSSTORE_URL,
+      currentVersion: "2.0.1",
+      latestVersion: "2.1.0",
+      source: "github",
     });
 
     render(<UpdateButton />);
     await waitFor(() => {
-      expect(updater.isMsixPackage).toHaveBeenCalled();
+      expect(updater.getInstallChannel).toHaveBeenCalled();
     });
     openTriggerPopover();
 
-    await screen.findByRole("button", { name: /Update in Microsoft Store/i });
+    expect(screen.getByText("GitHub · NSIS")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Migrate to Microsoft Store/i })).toBeNull();
-  });
+    expect(screen.queryByRole("button", { name: /Update in Microsoft Store/i })).toBeNull();
 
-  it("shows Migrate to Microsoft Store (MSIX) guidance for legacy NSIS/MSI Windows installs and falls back to HTTPS URL", async () => {
-    vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(false);
-    vi.spyOn(updater, "startMicrosoftStoreUpdate").mockResolvedValue({
-      status: "not-packaged",
-    });
-    const openSpy = vi
-      .spyOn(openExternal, "openExternalUrl")
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-
-    useUpdateStore.getState().markAvailable({
-      currentVersion: "1.1.4",
-      latestVersion: "1.2.0",
-      releaseUrl: updater.MSSTORE_URL,
-    });
-
-    render(<UpdateButton />);
+    const updateBtn = await screen.findByRole("button", { name: en.update_now });
+    fireEvent.click(updateBtn);
     await waitFor(() => {
-      expect(updater.isMsixPackage).toHaveBeenCalled();
-    });
-
-    openTriggerPopover();
-    const migrateCta = await screen.findByRole("button", {
-      name: /Migrate to Microsoft Store \(MSIX\)/i,
-    });
-    fireEvent.click(migrateCta);
-
-    await waitFor(() => {
-      expect(openSpy).toHaveBeenNthCalledWith(1, updater.MSSTORE_PDP_URI);
-      expect(openSpy).toHaveBeenNthCalledWith(2, updater.MSSTORE_URL);
-      expect(toast.info).toHaveBeenCalled();
+      expect(checkSpy).toHaveBeenCalledWith(true, expect.objectContaining({ quiet: true }));
+      expect(useUpdateStore.getState().status).toBe("ready-restart");
     });
   });
 
   it("surfaces inline error & toast if both Store URIs fail while keeping status available for retry", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(true);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("msix");
     vi.spyOn(updater, "startMicrosoftStoreUpdate").mockResolvedValue({
       status: "unavailable",
     });
@@ -240,6 +211,7 @@ describe("UpdateButton", () => {
       currentVersion: "1.1.5",
       latestVersion: "1.2.0",
       releaseUrl: updater.MSSTORE_URL,
+      source: "msstore",
     });
 
     render(<UpdateButton />);
@@ -262,7 +234,7 @@ describe("UpdateButton", () => {
 
   it("runs native checkForUpdates(true) on non-Store desktop (macOS/Linux)", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(false);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("macos");
     const checkSpy = vi
       .spyOn(updater, "checkForUpdates")
       .mockResolvedValue({ status: "downloaded", version: "1.2.0" });
@@ -270,6 +242,7 @@ describe("UpdateButton", () => {
     useUpdateStore.getState().markAvailable({
       currentVersion: "1.1.5",
       latestVersion: "1.2.0",
+      source: "github",
     });
 
     render(<UpdateButton />);
@@ -286,12 +259,12 @@ describe("UpdateButton", () => {
 
   it("closes popover and hides button on Not now dismiss", async () => {
     vi.spyOn(updater, "isTauriDesktop").mockReturnValue(true);
-    vi.spyOn(updater, "isStoreDistributed").mockReturnValue(true);
-    vi.spyOn(updater, "isMsixPackage").mockResolvedValue(true);
+    vi.spyOn(updater, "getInstallChannel").mockResolvedValue("msix");
 
     useUpdateStore.getState().markAvailable({
       currentVersion: "1.1.5",
       latestVersion: "1.2.0",
+      source: "msstore",
     });
 
     render(<UpdateButton />);

@@ -4,7 +4,7 @@
  * conversion.
  */
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
-import { assertUrlAllowed, checkUrlHost, getSsrfDispatcher } from "@/lib/ssrf";
+import { checkUrlHost, getSsrfDispatcher } from "@/lib/ssrf";
 
 export const MAX_HTTP_BYTES = 2_000_000;
 export const MAX_HTTP_TEXT = 8000;

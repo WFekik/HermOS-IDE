@@ -28,7 +28,6 @@ const PKG_LOCK_PATH = path.join(ROOT_DIR, "package-lock.json");
 const TAURI_CONF_PATH = path.join(ROOT_DIR, "src-tauri", "tauri.conf.json");
 const CARGO_TOML_PATH = path.join(ROOT_DIR, "src-tauri", "Cargo.toml");
 const CARGO_LOCK_PATH = path.join(ROOT_DIR, "src-tauri", "Cargo.lock");
-const WEBSITE_PATH = path.join(ROOT_DIR, "hermos-website", "index.html");
 
 function parseSemver(v) {
   const clean = String(v).trim().replace(/^v/i, "");
@@ -107,12 +106,6 @@ function readVersions() {
     } catch { /* ignore parse errors */ }
   }
 
-  if (fs.existsSync(WEBSITE_PATH)) {
-    const html = fs.readFileSync(WEBSITE_PATH, "utf-8");
-    const vm = html.match(/"softwareVersion":\s*"([^"]+)"/);
-    if (vm) versions.website = vm[1];
-  }
-
   return versions;
 }
 
@@ -176,23 +169,6 @@ function updateCargoLock(newVersion) {
   fs.writeFileSync(CARGO_LOCK_PATH, content, "utf-8");
 }
 
-function updateHermosWebsite(newVersion) {
-  if (!fs.existsSync(WEBSITE_PATH)) return;
-  let content = fs.readFileSync(WEBSITE_PATH, "utf-8");
-  content = content.replace(/"softwareVersion":\s*"[^"]+"/g, `"softwareVersion": "${newVersion}"`);
-  // SITE CONFIG block (`var CONFIG = { ... version: "x.y.z" ... }`) — the nav
-  // badge and download URLs render from this at runtime. Scoped to
-  // semver-valued `version:` keys so unrelated keys are never touched.
-  content = content.replace(/\bversion:\s*"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"/g, `version: "${newVersion}"`);
-  // Versioned installer filenames baked into static download hrefs
-  // (e.g. HermOS.IDE_1.0.6_x64-setup.exe, dot-form). Space-form hrefs
-  // (HermOS%20IDE_... / HermOS IDE_...) are resolved at runtime via the
-  // GitHub API in /api/download and index.html CONFIG, so only dot-form
-  // statics need rewriting here.
-  content = content.replace(/HermOS\.IDE_\d+\.\d+\.\d+_/g, `HermOS.IDE_${newVersion}_`);
-  fs.writeFileSync(WEBSITE_PATH, content, "utf-8");
-}
-
 function applyVersion(newVersion) {
   const parsed = parseSemver(newVersion);
   if (!parsed) throw new Error(`Cannot apply invalid version: ${newVersion}`);
@@ -202,7 +178,6 @@ function applyVersion(newVersion) {
   updateTauriConf(parsed.raw);
   updateCargoToml(parsed.raw);
   updateCargoLock(parsed.raw);
-  updateHermosWebsite(parsed.raw);
 
   console.log(`✓ Synchronized HermOS version to v${parsed.raw}`);
 }
@@ -253,7 +228,6 @@ try {
     console.log(`- package-lock.json:     ${vers.packageLock || "N/A"}`);
     console.log(`- src-tauri/tauri.conf:  ${vers.tauriConf || "N/A"}`);
     console.log(`- src-tauri/Cargo.toml:  ${vers.cargoToml || "N/A"}`);
-    console.log(`- hermos-website:        ${vers.website || "N/A"}`);
   } else if (action === "check") {
     const vers = readVersions();
     // Compare semver-normalized (strip leading v / build metadata) so

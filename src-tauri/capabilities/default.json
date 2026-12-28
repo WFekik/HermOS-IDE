@@ -25,6 +25,8 @@
     "allow-reveal-in-file-manager",
     "allow-open-external-url",
     "allow-is-msix-package",
+    "allow-get-install-channel",
+    "allow-check-msstore-update",
     "allow-start-msstore-update",
     "allow-get-backend-url",
     "allow-get-instance-token",

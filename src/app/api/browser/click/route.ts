@@ -9,7 +9,7 @@ import {
   unauthorized,
 } from "@/app/api/_lib/helpers";
 import { browserClick } from "@/lib/browser";
-import { resolveRequestBrowserKey, BROWSER_RATE } from "@/app/api/browser/_lib";
+import { resolveRequestBrowserKey, rejectIfAgentControlsBrowser, BROWSER_RATE } from "@/app/api/browser/_lib";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -43,6 +43,8 @@ export const POST = withErrorHandler(async (req: NextRequest) => {
 
   const target = parsed.data.ref ?? parsed.data.selector ?? "";
   const sessionKey = resolveRequestBrowserKey(req, user.id, body);
+  const locked = rejectIfAgentControlsBrowser(sessionKey);
+  if (locked) return locked;
   const r = await browserClick(target, sessionKey);
   if (!r.ok) {
     return apiError(
