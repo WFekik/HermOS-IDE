@@ -369,11 +369,22 @@
       position: sticky;
       top: 0;
       z-index: 50;
-      background: rgba(0, 0, 0, 0.85);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
-      border-bottom: 1px solid var(--border-subtle);
-      transition: border-color 0.2s ease;
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(20px) saturate(140%);
+      -webkit-backdrop-filter: blur(20px) saturate(140%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      transition: background 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+    }
+
+    header.site-header.scrolled {
+      background: rgba(0, 0, 0, 0.9);
+      border-bottom-color: var(--border-default);
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--brand-primary);
+      outline-offset: 2px;
     }
 
     .nav {
@@ -573,8 +584,10 @@
        ========================================================================== */
     .sticky-download-pill {
       position: fixed;
-      bottom: 1.75rem;
+      bottom: 1.5rem;
       left: 50%;
+      width: max-content;
+      max-width: calc(100vw - 1.5rem);
       transform: translateX(-50%) translateY(120%);
       opacity: 0;
       visibility: hidden;
@@ -657,11 +670,18 @@
       font-family: var(--font-mono);
       color: var(--text-secondary);
       padding: 0 0.45rem;
+      white-space: nowrap;
       transition: color 0.15s ease;
     }
 
     .sticky-pill-other:hover {
       color: var(--brand-bright);
+    }
+
+    @media (max-width: 480px) {
+      .sticky-pill-title {
+        display: none;
+      }
     }
 
     /* ==========================================================================
@@ -1354,6 +1374,14 @@
       color: var(--text-primary);
     }
 
+    .comparison-table tbody tr {
+      transition: background 0.16s ease;
+    }
+
+    .comparison-table tbody tr:hover {
+      background: rgba(255, 255, 255, 0.02);
+    }
+
     .comparison-table tr:last-child td {
       border-bottom: none;
     }
@@ -1684,8 +1712,8 @@
     .os-card-actions {
       margin-top: auto;
       display: flex;
-      align-items: center;
-      gap: 0.5rem;
+      flex-direction: column;
+      gap: 0.55rem;
       width: 100%;
     }
 
@@ -1695,15 +1723,39 @@
       width: 100%;
     }
 
-    .os-card-actions .btn.btn-has-secondary {
-      flex: 1 1 auto;
-      width: auto;
+    .signing-notice {
+      max-width: 58rem;
+      margin: -1.5rem auto 2rem;
+      padding: 0.95rem 1.2rem;
+      border-radius: var(--radius-md);
+      background: rgba(51, 227, 240, 0.04);
+      border: 1px solid rgba(51, 227, 240, 0.18);
+      display: flex;
+      align-items: flex-start;
+      gap: 0.75rem;
+      text-align: left;
+      font-size: 0.8rem;
+      line-height: 1.55;
+      color: var(--text-secondary);
     }
 
-    .os-card-actions .btn-secondary-dl {
-      flex: 0 0 auto;
-      width: auto;
-      padding: 0 0.85rem;
+    .signing-notice svg {
+      color: var(--brand-bright);
+      flex-shrink: 0;
+      margin-top: 0.15rem;
+    }
+
+    .signing-notice strong {
+      color: var(--text-primary);
+    }
+
+    .signing-notice code {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--brand-bright);
+      background: rgba(255, 255, 255, 0.05);
+      padding: 0.08rem 0.35rem;
+      border-radius: 4px;
     }
 
     .terminal-box {
@@ -1938,7 +1990,14 @@
     .footer-brand-meta {
       display: flex;
       flex-direction: column;
+      align-items: center;
       gap: 0.4rem;
+    }
+
+    @media (min-width: 768px) {
+      .footer-brand-meta {
+        align-items: flex-start;
+      }
     }
 
     .footer-brand-title {
@@ -2011,7 +2070,7 @@
       <div class="sticky-pill-brand">
         <img src="logo.svg" alt="" width="20" height="20" aria-hidden="true" />
         <span class="sticky-pill-title">HermOS</span>
-        <span class="sticky-pill-version" id="sticky-pill-version">v1.1.4</span>
+        <span class="sticky-pill-version" id="sticky-pill-version">v2.0.1</span>
       </div>
       <div class="sticky-pill-actions">
         <a class="btn btn-sm btn-primary sticky-pill-btn" id="sticky-download-btn" href="https://apps.microsoft.com/detail/9NJXKNSS00WQ" target="_blank" rel="noopener noreferrer">
@@ -2034,7 +2093,7 @@
             <img src="logo.svg" alt="HermOS Logo" width="22" height="22" />
           </div>
           <span>HermOS</span>
-          <span class="brand-version" id="brand-version">v1.1.4</span>
+          <span class="brand-version" id="brand-version">v2.0.1</span>
         </a>
 
         <nav class="nav-links" id="primary-nav" aria-label="Primary Navigation">
@@ -2503,21 +2562,16 @@
                 <h3>Windows</h3>
                 <p>Windows 10 / 11 · Signed Store build or direct installers</p>
               </div>
-              <div class="os-card-actions" style="display:flex;flex-direction:column;gap:0.5rem;">
+              <div class="os-card-actions">
                 <a class="btn btn-sm btn-primary" data-dl="win" href="https://apps.microsoft.com/detail/9NJXKNSS00WQ" target="_blank" rel="noopener noreferrer">
                   Get from Microsoft Store (Signed)
                 </a>
-                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
-                  <a class="btn btn-sm btn-secondary" style="flex:1;justify-content:center;" data-dl="winNsis" href="https://github.com/WFekik/HermOS-IDE/releases/latest/download/HermOS.IDE_2.0.1_x64-setup.exe" target="_blank" rel="noopener noreferrer">
-                    Download .exe (NSIS)
-                  </a>
-                  <a class="btn btn-sm btn-secondary" style="flex:1;justify-content:center;" data-dl="winMsi" href="https://github.com/WFekik/HermOS-IDE/releases/latest/download/HermOS.IDE_2.0.1_x64_en-US.msi" target="_blank" rel="noopener noreferrer">
-                    Download .msi (MSI)
-                  </a>
-                </div>
-                <p style="font-size:0.72rem;line-height:1.45;color:var(--text-muted);margin:0.15rem 0 0;">
-                  <strong>Note:</strong> The direct <code>.exe</code> (NSIS) and <code>.msi</code> (MSI) installers are <strong>unsigned</strong> (Windows SmartScreen may show a warning) and auto-update via GitHub Releases. Only the Microsoft Store version is digitally signed — it is the exact same app.
-                </p>
+                <a class="btn btn-sm btn-secondary" data-dl="winNsis" href="https://github.com/WFekik/HermOS-IDE/releases/latest/download/HermOS.IDE_2.0.1_x64-setup.exe" target="_blank" rel="noopener noreferrer">
+                  Download .exe (NSIS)
+                </a>
+                <a class="btn btn-sm btn-secondary" data-dl="winMsi" href="https://github.com/WFekik/HermOS-IDE/releases/latest/download/HermOS.IDE_2.0.1_x64_en-US.msi" target="_blank" rel="noopener noreferrer">
+                  Download .msi (MSI)
+                </a>
               </div>
             </div>
 
@@ -2557,6 +2611,13 @@
                   Download .deb
                 </a>
               </div>
+            </div>
+          </div>
+
+          <div class="signing-notice" role="note">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+            <div>
+              <strong>Windows installer signing:</strong> The direct <code>.exe</code> (NSIS) and <code>.msi</code> (MSI) installers are <strong>unsigned</strong> (Windows SmartScreen may display a warning) and auto-update via GitHub Releases. Only the <strong>Microsoft Store</strong> build is digitally signed — it is the <strong>exact same app</strong>, with silent automatic Store updates.
             </div>
           </div>
 
@@ -3036,14 +3097,21 @@
       }
 
       function updateBrandVersion() {
+        if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(CONFIG.version)) return;
         var badge = document.getElementById("brand-version");
         var stickyVersion = document.getElementById("sticky-pill-version");
-        if (badge && /^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(CONFIG.version)) {
-          badge.textContent = "v" + CONFIG.version;
-        }
-        if (stickyVersion && /^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(CONFIG.version)) {
-          stickyVersion.textContent = "v" + CONFIG.version;
-        }
+        if (badge) badge.textContent = "v" + CONFIG.version;
+        if (stickyVersion) stickyVersion.textContent = "v" + CONFIG.version;
+      }
+
+      // Elevate sticky header glass surface once scrolled
+      var siteHeader = document.querySelector("header.site-header");
+      if (siteHeader) {
+        var onHeaderScroll = function () {
+          siteHeader.classList.toggle("scrolled", window.scrollY > 12);
+        };
+        window.addEventListener("scroll", onHeaderScroll, { passive: true });
+        onHeaderScroll();
       }
 
       // Safe GitHub Release sync
