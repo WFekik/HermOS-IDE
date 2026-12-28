@@ -54,7 +54,7 @@
     "@radix-ui/react-tooltip": "^1.5.1",
     "@tanstack/react-query": "^5.108.9",
     "@tanstack/react-virtual": "^3.15.4",
-    "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/api": "~2.13.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "@univerjs/preset-sheets-core": "^1.7.0",
@@ -68,7 +68,7 @@
     "docx": "^9.18.0",
     "framer-motion": "^12.43.0",
     "js-tiktoken": "^1.0.21",
-    "jszip": "^3.10.1",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.577.0",
     "next": "^16.5.3",
     "pptxgenjs": "^4.0.1",
@@ -92,7 +92,7 @@
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.3",
     "zod": "^4.6.7",
-    "zustand": "^5.1.0"
+    "zustand": "^5.1.1"
   },
   "overrides": {
     "image-size": "^2.0.4",
@@ -106,7 +106,7 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
-    "@tauri-apps/cli": "~2.12.6",
+    "@tauri-apps/cli": "~2.13.1",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^22.20.8",
@@ -114,7 +114,7 @@
     "@types/react-dom": "^19",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.5.3",
-    "fast-check": "^4.11.0",
+    "fast-check": "^4.11.1",
     "jsdom": "^29.1.1",
     "prisma": "^6.19.3",
     "sharp": "^0.35.6",
