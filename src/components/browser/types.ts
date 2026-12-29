@@ -1,6 +1,7 @@
 "use client";
 
 import { apiGet, apiPost, ApiRequestError } from "@/lib/api-client";
+import type { BrowserPickerPollResult } from "@/lib/browser-picker";
 
 /* ------------------------------------------------------------------ *
  * Browser panel — shared types, query keys, and typed API helpers.
@@ -433,6 +434,42 @@ export async function closeBrowser(sessionKey?: string | null): Promise<BrowserC
   return assertBrowserOk(
     await apiPost<BrowserCloseResponse>("/api/browser/close", withSessionBody({}, sessionKey)),
     "Failed to close browser session.",
+  );
+}
+
+export async function startBrowserPicker(
+  sessionKey?: string | null,
+): Promise<{ ok: boolean; active: boolean; error?: string }> {
+  return assertBrowserOk(
+    await apiPost<{ ok: boolean; active: boolean; error?: string }>(
+      "/api/browser/picker",
+      withSessionBody({ action: "start" }, sessionKey),
+    ),
+    "Failed to start element selector.",
+  );
+}
+
+export async function pollBrowserPicker(
+  sessionKey?: string | null,
+): Promise<{ ok: boolean; error?: string } & BrowserPickerPollResult> {
+  return assertBrowserOk(
+    await apiPost<{ ok: boolean; error?: string } & BrowserPickerPollResult>(
+      "/api/browser/picker",
+      withSessionBody({ action: "poll" }, sessionKey),
+    ),
+    "Failed to poll element selector.",
+  );
+}
+
+export async function stopBrowserPicker(
+  sessionKey?: string | null,
+): Promise<BrowserCloseResponse> {
+  return assertBrowserOk(
+    await apiPost<BrowserCloseResponse>(
+      "/api/browser/picker",
+      withSessionBody({ action: "stop" }, sessionKey),
+    ),
+    "Failed to stop element selector.",
   );
 }
 

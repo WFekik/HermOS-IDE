@@ -120,7 +120,11 @@ export function isTransientStreamError(err: unknown): boolean {
   if ((err as { permanent?: unknown })?.permanent === true) return false;
   if (
     err instanceof Error &&
-    (err.message === "Aborted" || err.message === "__NO_KEY__" || err.message === "__NO_MODEL__")
+    (err.message === "Aborted" ||
+      err.message === "__NO_KEY__" ||
+      err.message === "__NO_MODEL__" ||
+      err.message.startsWith("Provider headers timeout:") ||
+      err.message.startsWith("Stream idle timeout:"))
   ) {
     return false;
   }

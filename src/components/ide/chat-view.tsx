@@ -11,6 +11,11 @@ import { Composer } from "@/components/ide/composer";
 import { EmptyState } from "@/components/ide/empty-state";
 import { useAppStore, isPendingConversationId, hasRealAssistantResponseAfter } from "@/stores/app-store";
 import { useChatStreamActions } from "@/hooks/use-chat-stream";
+import { isTauri } from "@/lib/tauri";
+import {
+  formatElementCommentForAgent,
+  type BrowserElementComment,
+} from "@/lib/browser-picker";
 import { probeServerRun } from "@/lib/run-reattach";
 import { subscribeSubagentStream } from "@/lib/subagent-stream-client";
 import { apiPost, apiDelete, ApiRequestError } from "@/lib/api-client";
@@ -180,27 +185,25 @@ export const ChatView = React.memo(function ChatView() {
     const el = scrollRef.current;
     const listEl = listRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
       if (typeof document !== "undefined" && document.body.hasAttribute("data-resizing")) {
         return;
       }
-      if (rafId !== null) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        measureRailScrollable();
-        if (stickRef.current && visibleCountRef.current > 0) {
-          virtualizer.scrollToIndex(visibleCountRef.current - 1, { align: "end" });
-        }
-      });
+      if (stickRef.current) {
+        scheduleScrollToBottom();
+      } else if (scrollRafId.current === null) {
+        scrollRafId.current = requestAnimationFrame(() => {
+          scrollRafId.current = null;
+          measureRailScrollable();
+        });
+      }
     });
     ro.observe(el);
     if (listEl) ro.observe(listEl);
     return () => {
       ro.disconnect();
-      if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [measureRailScrollable, virtualizer, visibleMessages.length]);
+  }, [measureRailScrollable, scheduleScrollToBottom, visibleMessages.length]);
 
   React.useEffect(() => {
     const handlePointerUp = () => {
@@ -598,6 +601,65 @@ export const ChatView = React.memo(function ChatView() {
     if (activeId) stopConversation(activeId);
     else stop();
   }, [stopConversation, stop]);
+
+  // Accept prompts steered from the floating HermOS logo mini bar (web or Tauri).
+  React.useEffect(() => {
+    const dispatchMiniPrompt = (text: string) => {
+      const state = useAppStore.getState();
+      const convId = state.activeConversationId;
+      const streaming = convId
+        ? Boolean(state.streamingStateByConversation[convId]?.isStreaming)
+        : state.isStreaming;
+      if (streaming) {
+        void handleQueue(text);
+      } else {
+        void handleSend(text);
+      }
+    };
+    const onWebPrompt = (evt: Event) => {
+      const text = (evt as CustomEvent<{ text?: string }>).detail?.text?.trim();
+      if (text) dispatchMiniPrompt(text);
+    };
+    window.addEventListener("hermos:computer-mini-prompt", onWebPrompt);
+
+    const onBrowserElementComment = (evt: Event) => {
+      const entry = (evt as CustomEvent<BrowserElementComment>).detail;
+      if (!entry?.element?.selector || !entry?.comment) return;
+      const formatted = formatElementCommentForAgent(entry);
+      if (entry.mode === "draft") {
+        const cur = useAppStore.getState().composerDraft;
+        const next = cur.trim() ? `${cur.trimEnd()}\n\n${formatted}` : formatted;
+        useAppStore.getState().setComposerDraft(next);
+        return;
+      }
+      dispatchMiniPrompt(formatted);
+    };
+    window.addEventListener("hermos:browser-element-comment", onBrowserElementComment);
+
+    let unlistenTauri: (() => void) | undefined;
+    let cancelled = false;
+    if (isTauri()) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<{ text?: string }>("hermos:computer-prompt", (e) => {
+            const text = e.payload?.text?.trim();
+            if (text) dispatchMiniPrompt(text);
+          }),
+        )
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenTauri = fn;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("hermos:computer-mini-prompt", onWebPrompt);
+      window.removeEventListener("hermos:browser-element-comment", onBrowserElementComment);
+      unlistenTauri?.();
+    };
+  }, [handleSend, handleQueue]);
 
   // Trigger the fallback for EVERY conversation that stops streaming.
   // Delay slightly so the done event's queuedAnsweredIds propagate first.

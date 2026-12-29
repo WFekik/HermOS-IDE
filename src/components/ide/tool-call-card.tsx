@@ -25,6 +25,7 @@ import {
   FileSpreadsheet,
   Square,
   AlertTriangle,
+  MousePointerClick,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
@@ -33,6 +34,8 @@ import { cn } from "@/lib/utils";
 import { FILE_OP_TOOLS, computeDiffStats, fileTypeIconMeta, formatBytes } from "@/lib/tool-ui-shared";
 import { DiffViewer } from "@/components/ide/diff-viewer";
 import { CodeBlock } from "@/components/ide/code-block";
+import { IntegrationLogo } from "@/components/brand/integration-logo";
+import { IntegrationContentRenderer } from "@/components/brand/integration-content";
 import { useAppStore, type LiveToolCall } from "@/stores/app-store";
 import { useShallow } from "zustand/react/shallow";
 import { baseFileName } from "@/lib/dock-tabs";
@@ -212,6 +215,11 @@ export const ToolCallCard = React.memo(function ToolCallCard({ tc, defaultOpen }
     [tc.name, args]
   );
 
+  const isIntegrationOp = tc.name === "mcp_call" || tc.name === "plugin_call";
+  const integrationTargetName = isIntegrationOp
+    ? extractIntegrationName(tc.name, args, tc.result)
+    : null;
+
   return (
     <div
       data-testid="tool-call-card"
@@ -242,6 +250,7 @@ export const ToolCallCard = React.memo(function ToolCallCard({ tc, defaultOpen }
             isBackgroundRunning={effectiveBackgroundRunning}
             isShellOp={isShellOp}
             reconciledState={reconciledState}
+            integrationName={integrationTargetName}
           />
           <span className="text-xs font-medium text-foreground/85 shrink-0">
             {formatToolDisplayName(tc.name, t, effectiveStatus, effectiveBackgroundRunning, reconciledState)}
@@ -1198,6 +1207,9 @@ export function ToolResultBody({
   if (tc.status === "running") {
     // For running file-op tools with partial args, show a live preview.
     const args = tc.parsedArgs ?? safeParse(tc.args);
+    if (tc.name === "mcp_call" || tc.name === "plugin_call") {
+      return <IntegrationToolView tc={tc} args={args} />;
+    }
     if (
       (tc.name === "write_file" || tc.name === "write_to_file" || tc.name === "create_artifact") &&
       args &&
@@ -1297,6 +1309,11 @@ export function ToolResultBody({
   }
 
   const args = tc.parsedArgs ?? safeParse(tc.args);
+
+  // Rich MCP & Plugin tool call view with real brand logos and content rendering
+  if (tc.name === "mcp_call" || tc.name === "plugin_call") {
+    return <IntegrationToolView tc={tc} args={args} />;
+  }
 
   // run_command / shell tools: split stdout/stderr if present.
   if (SHELL_OP_TOOLS.has(tc.name) && typeof tc.result === "object" && tc.result !== null) {
@@ -1426,18 +1443,30 @@ export function ToolResultBody({
     }
   }
 
-  // browser_screenshot or tool results with dataUrl
+  // browser_screenshot, computer_observe (frame.imageDataUrl), or tool results with dataUrl
   if (
     tc.name === "browser_screenshot" ||
     tc.name === "take_screenshot" ||
+    tc.name === "computer_observe" ||
     (typeof tc.result === "object" && tc.result !== null && "dataUrl" in (tc.result as Record<string, unknown>))
   ) {
-    const r = tc.result as { dataUrl?: unknown; path?: unknown };
-    const safeDataUrl = typeof r?.dataUrl === "string" && isSafeImageDataUrl(r.dataUrl) ? r.dataUrl.trim() : "";
+    const r = tc.result as { dataUrl?: unknown; path?: unknown; frame?: { imageDataUrl?: unknown } };
+    const rawCandidate =
+      typeof r?.dataUrl === "string"
+        ? r.dataUrl
+        : typeof r?.frame?.imageDataUrl === "string"
+          ? r.frame.imageDataUrl
+          : "";
+    const safeDataUrl = rawCandidate && isSafeImageDataUrl(rawCandidate) ? rawCandidate.trim() : "";
     const safePath = typeof r?.path === "string" && r.path.trim().length > 0 ? r.path.trim() : "";
     const src = safeDataUrl || (safePath ? withInstanceTokenQuery(`/api/workspace/file?raw=true&path=${encodeURIComponent(safePath)}`, instanceToken) : "");
     if (src) {
-      const title = safePath ? baseFileName(safePath) : t("browser_screenshot");
+      const title =
+        safePath
+          ? baseFileName(safePath)
+          : tc.name === "computer_observe"
+            ? "Desktop screenshot"
+            : t("browser_screenshot");
       const openPreview = () => {
         useAppStore.getState().openMediaDockTab({
           key: safePath ? `file:${safePath}` : `tc:${tc.id}`,
@@ -1927,18 +1956,125 @@ export function parseHttpFetchResult(result: unknown, args?: Record<string, unkn
 
 /* ------------------------------ helpers ------------------------------ */
 
+function extractIntegrationName(
+  toolName: string,
+  args?: Record<string, unknown>,
+  result?: unknown,
+): string | null {
+  const key = toolName === "mcp_call" ? "server" : "plugin";
+  if (args && typeof args[key] === "string" && args[key].trim()) {
+    return args[key].trim();
+  }
+  if (result && typeof result === "object" && result !== null) {
+    const rec = result as Record<string, unknown>;
+    if (typeof rec[key] === "string" && rec[key].trim()) {
+      return rec[key].trim();
+    }
+  }
+  return null;
+}
+
+function IntegrationToolView({
+  tc,
+  args,
+}: {
+  tc: LiveToolCall;
+  args?: Record<string, unknown>;
+}) {
+  const isMcp = tc.name === "mcp_call";
+  const kind = isMcp ? "mcp" : "plugin";
+  const targetPanel = isMcp ? "mcp" : "plugins";
+  const resObj =
+    tc.result && typeof tc.result === "object" && tc.result !== null
+      ? (tc.result as Record<string, unknown>)
+      : null;
+
+  const targetName = extractIntegrationName(tc.name, args, tc.result) ?? (isMcp ? "MCP Server" : "Plugin");
+  const invokedTool =
+    (args && typeof args.tool === "string" && args.tool.trim()) ||
+    (resObj && typeof resObj.tool === "string" && resObj.tool.trim()) ||
+    "tool";
+  const durationMs =
+    resObj && typeof resObj.durationMs === "number" && Number.isFinite(resObj.durationMs)
+      ? resObj.durationMs
+      : undefined;
+  const errorMsg =
+    tc.ok === false || tc.status === "error"
+      ? (resObj && typeof resObj.error === "string"
+          ? resObj.error
+          : typeof tc.result === "string"
+            ? tc.result
+            : "Tool execution failed.")
+      : undefined;
+  const outputValue = isMcp
+    ? (resObj && "result" in resObj ? resObj.result : tc.result)
+    : (resObj && "output" in resObj ? resObj.output : tc.result);
+
+  const openPanel = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const store = useAppStore.getState();
+    store.setRightPanelTab(targetPanel);
+    store.setRightPanelOpen(true);
+  };
+
+  return (
+    <div className="space-y-2 rounded-lg border border-border/50 bg-background/70 p-2.5">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex size-6 items-center justify-center rounded-md border bg-muted/30 shrink-0">
+            <IntegrationLogo name={targetName} kind={kind} size={14} />
+          </div>
+          <span className="text-xs font-medium truncate">
+            <bdi>{targetName}</bdi>
+          </span>
+          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-foreground truncate max-w-[200px]">
+            {invokedTool}
+          </code>
+          {durationMs !== undefined && (
+            <span className="text-[10px] font-mono text-muted-foreground tabular-nums">
+              {durationMs < 1000 ? `${Math.round(durationMs)}ms` : `${(durationMs / 1000).toFixed(2)}s`}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={openPanel}
+          className="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-2 py-0.5 text-[10.5px] font-medium text-foreground/80 hover:bg-accent hover:text-foreground transition-colors shrink-0"
+        >
+          <span>Open in {isMcp ? "MCP" : "Plugins"}</span>
+          <ExternalLink className="size-2.5" />
+        </button>
+      </div>
+      {tc.status === "running" ? (
+        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground py-1">
+          <Loader2 className="size-3 animate-spin text-brand" />
+          <span>Invoking {isMcp ? "MCP server" : "plugin"} tool…</span>
+        </div>
+      ) : (
+        <IntegrationContentRenderer
+          value={errorMsg ? undefined : outputValue}
+          error={errorMsg}
+          maxHeightClass="max-h-72"
+        />
+      )}
+    </div>
+  );
+}
+
 function ToolPillIcon({
   name,
   status,
   isBackgroundRunning,
   isShellOp,
   reconciledState,
+  integrationName,
 }: {
   name: string;
   status: LiveToolCall["status"];
   isBackgroundRunning?: boolean;
   isShellOp?: boolean;
   reconciledState?: ReconciledCommandState;
+  integrationName?: string | null;
 }) {
   if (status === "running" || isBackgroundRunning) {
     return <Loader2 className="size-3.5 animate-spin text-muted-foreground shrink-0" />;
@@ -1948,6 +2084,15 @@ function ToolPillIcon({
   }
   if (status === "error") {
     return <XCircle className="size-3.5 text-muted-foreground/80 shrink-0" />;
+  }
+  if (name === "mcp_call" || name === "plugin_call") {
+    return (
+      <IntegrationLogo
+        name={integrationName}
+        kind={name === "mcp_call" ? "mcp" : "plugin"}
+        size={14}
+      />
+    );
   }
   return <ToolIcon name={name} className="size-3.5 text-muted-foreground shrink-0" />;
 }
@@ -1995,6 +2140,7 @@ function pickToolIcon(name: string): React.ElementType {
     return Search;
   }
   if (name === "mcp_call") return Plug;
+  if (name === "computer_observe" || name === "computer_action") return MousePointerClick;
   return Wrench;
 }
 
@@ -2085,6 +2231,8 @@ function formatToolDisplayName(
   }
   if (name === "load_skill") return t ? t("tool_loaded_skill") : "Loaded skill";
   if (name === "plugin_call") return t ? t("tool_plugin_tool") : "Plugin tool";
+  if (name === "computer_observe") return "Computer observe";
+  if (name === "computer_action") return "Computer action";
   return name;
 }
 
@@ -2124,6 +2272,18 @@ function makeArgsSummary(
   if (name === "http_fetch") {
     const u = typeof args.url === "string" ? args.url : typeof args.Url === "string" ? args.Url : "";
     if (u) return u.length > 60 ? `${u.slice(0, 57)}…` : u;
+  }
+  if (name === "mcp_call") {
+    const server = typeof args.server === "string" ? args.server.trim() : "";
+    const tool = typeof args.tool === "string" ? args.tool.trim() : "";
+    if (server && tool) return `${server} · ${tool}`;
+    return server || tool;
+  }
+  if (name === "plugin_call") {
+    const plugin = typeof args.plugin === "string" ? args.plugin.trim() : "";
+    const tool = typeof args.tool === "string" ? args.tool.trim() : "";
+    if (plugin && tool) return `${plugin} · ${tool}`;
+    return plugin || tool;
   }
   const firstVal = pickFirstArg(args);
   if (!firstVal) return "";

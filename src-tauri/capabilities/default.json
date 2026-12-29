@@ -19,6 +19,7 @@
     "core:window:allow-is-maximized",
     "core:window:allow-is-fullscreen",
     "core:window:allow-set-fullscreen",
+    "core:window:allow-start-dragging",
     "core:window:allow-start-resize-dragging",
     "updater:default",
     "allow-pick-folder",
@@ -37,12 +38,23 @@
     "allow-browser-webview-set-bounds",
     "allow-browser-webview-navigate",
     "allow-browser-webview-focus",
-    "allow-browser-webview-close"
+    "allow-browser-webview-close",
+    "allow-computer-get-capabilities",
+    "allow-computer-get-session",
+    "allow-computer-start-session",
+    "allow-computer-pause-session",
+    "allow-computer-stop-session",
+    "allow-computer-list-windows",
+    "allow-computer-capture-frame",
+    "allow-computer-execute-action",
+    "allow-computer-open-floating-bar",
+    "allow-computer-restore-main",
+    "allow-computer-send-mini-prompt"
   ],
   "remote": {
     "urls": [
-      "http://127.0.0.1:3*",
-      "http://localhost:3*"
+      "http://127.0.0.1:(3\\d{3})",
+      "http://localhost:(3\\d{3})"
     ]
   }
 }

@@ -27,6 +27,7 @@ import {
   Download,
   Terminal,
   Code2,
+  Crosshair,
   MessageSquare,
   Cpu,
   Square,
@@ -78,17 +79,22 @@ import {
   fetchBrowserRuntime,
   provisionBrowserRuntime,
   closeBrowser,
+  startBrowserPicker,
+  pollBrowserPicker,
+  stopBrowserPicker,
   stopAgentBrowser,
   normalizeBrowserUrl,
   toErrorMessage,
   PRESSABLE_KEYS,
   type ScrollDirection,
+  type SnapshotLine,
   type BrowserDownloadItem,
   type BrowserDownloadsResponse,
   type BrowserSession,
   type BrowserRuntimeStatus,
   type BrowserViewportConfig,
 } from "@/components/browser/types";
+import type { BrowserElementComment } from "@/lib/browser-picker";
 import { subscribeBrowserEvents } from "@/lib/browser-client";
 import { isTauri } from "@/lib/tauri";
 import {
@@ -262,6 +268,148 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     toast.error(msg);
   }, []);
 
+  const [pickerActive, setPickerActive] = React.useState(false);
+  const [pickerBusy, setPickerBusy] = React.useState(false);
+  const [commentTarget, setCommentTarget] = React.useState<SnapshotLine | null>(null);
+  const [commentText, setCommentText] = React.useState("");
+  const pickerSessionKeyRef = React.useRef<string | undefined>(normalizedSessionKey);
+  React.useEffect(() => {
+    pickerSessionKeyRef.current = normalizedSessionKey;
+  }, [normalizedSessionKey]);
+  const pickerUrlRef = React.useRef<string | null>(null);
+
+  const dispatchElementComment = React.useCallback(
+    (entry: BrowserElementComment) => {
+      window.dispatchEvent(
+        new CustomEvent<BrowserElementComment>("hermos:browser-element-comment", {
+          detail: entry,
+        }),
+      );
+      if (chatLayoutMode === "collapsed") {
+        setChatPeekOpen(true);
+      }
+      toast.success(
+        entry.mode === "send"
+          ? "Sent browser element comment to agent."
+          : "Added browser element comment to chat.",
+      );
+    },
+    [chatLayoutMode, setChatPeekOpen],
+  );
+
+  const toggleElementPicker = React.useCallback(async () => {
+    if (pickerBusy || !session || activeAgentBusy) return;
+    setPickerBusy(true);
+    setActionError(null);
+    try {
+      if (pickerActive) {
+        setPickerActive(false);
+        pickerUrlRef.current = null;
+        await stopBrowserPicker(normalizedSessionKey).catch(() => {});
+        return;
+      }
+      await startBrowserPicker(normalizedSessionKey);
+      pickerUrlRef.current = session.url;
+      setPickerActive(true);
+      toast.success("Click any element in the page to comment (Esc to cancel).");
+    } catch (e) {
+      setPickerActive(false);
+      pickerUrlRef.current = null;
+      reportError(e);
+    } finally {
+      setPickerBusy(false);
+    }
+  }, [pickerBusy, pickerActive, session, activeAgentBusy, normalizedSessionKey, reportError]);
+
+  const submitSnapshotComment = React.useCallback(
+    (mode: "send" | "draft") => {
+      const trimmed = commentText.trim();
+      if (!commentTarget?.ref || !trimmed) return;
+      const entry: BrowserElementComment = {
+        id: `snap_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        mode,
+        element: {
+          selector: commentTarget.ref,
+          tag: commentTarget.role || "element",
+          role: commentTarget.role,
+          textSnippet: commentTarget.label || commentTarget.body,
+          rect: { x: 0, y: 0, width: 0, height: 0 },
+          url: safeHttpHref(session?.url) ?? "",
+          title: session?.title ?? "",
+        },
+        comment: trimmed,
+        createdAt: Date.now(),
+      };
+      setCommentTarget(null);
+      setCommentText("");
+      dispatchElementComment(entry);
+    },
+    [commentText, commentTarget, session?.url, session?.title, dispatchElementComment],
+  );
+
+  React.useEffect(() => {
+    if (!pickerActive || !session || activeAgentBusy) return;
+    let cancelled = false;
+    let inFlight = false;
+    let consecutiveFailures = 0;
+    const poll = async () => {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        const res = await pollBrowserPicker(normalizedSessionKey);
+        if (cancelled) return;
+        consecutiveFailures = 0;
+        if (res.submitted) {
+          setPickerActive(false);
+          pickerUrlRef.current = null;
+          dispatchElementComment(res.submitted);
+        } else if (res.cancelled || !res.active) {
+          setPickerActive(false);
+          pickerUrlRef.current = null;
+        }
+      } catch {
+        consecutiveFailures += 1;
+        if (!cancelled && consecutiveFailures >= 3) {
+          setPickerActive(false);
+          pickerUrlRef.current = null;
+          void stopBrowserPicker(normalizedSessionKey).catch(() => {});
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 450);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pickerActive, session, activeAgentBusy, normalizedSessionKey, dispatchElementComment]);
+
+  React.useEffect(() => {
+    if (!pickerActive) return;
+    const navigatedAway = pickerUrlRef.current !== null && session?.url !== pickerUrlRef.current;
+    if (!session || activeAgentBusy || navigatedAway) {
+      setPickerActive(false);
+      pickerUrlRef.current = null;
+      if (session && !navigatedAway) {
+        void stopBrowserPicker(normalizedSessionKey).catch(() => {});
+      }
+    }
+  }, [pickerActive, session, activeAgentBusy, normalizedSessionKey]);
+
+  const pickerActiveRef = React.useRef(false);
+  React.useEffect(() => {
+    pickerActiveRef.current = pickerActive;
+  }, [pickerActive]);
+
+  React.useEffect(() => {
+    return () => {
+      if (pickerActiveRef.current) {
+        void stopBrowserPicker(pickerSessionKeyRef.current).catch(() => {});
+      }
+    };
+  }, []);
+
   // Inspector drawer (optional dev view — Elements & Console)
   const [inspectorOpen, setInspectorOpen] = React.useState(false);
   const [inspectorTab, setInspectorTab] = React.useState<InspectorTab>("elements");
@@ -344,6 +492,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
     setViewportFocused(false);
     setDownloadsOpen(false);
     setActivityOpen(false);
+    setPickerActive(false);
+    pickerUrlRef.current = null;
+    setCommentTarget(null);
+    setCommentText("");
     setShotOpen(false);
     lastConsoleEntryRef.current = null;
   }, [normalizedSessionKey, initialUrl]);
@@ -1160,6 +1312,10 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
       setTextDraft("");
       setRefDraft("");
       setConsoleFeed([]);
+      setPickerActive(false);
+      pickerUrlRef.current = null;
+      setCommentTarget(null);
+      setCommentText("");
       setActionError(null);
       queryClient.setQueryData(sessionKeySet.snapshot, { snapshot: "" });
       toast.success(t("browser_session_closed"));
@@ -1419,6 +1575,20 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
               <MessageSquare className="size-3.5" />
             </ToolbarIconButton>
           )}
+
+          <ToolbarIconButton
+            label={pickerActive ? "Cancel element selection" : "Select element & comment for agent"}
+            onClick={() => void toggleElementPicker()}
+            disabled={!session || activeAgentBusy || pickerBusy}
+            active={pickerActive}
+            className={cn(pickerActive && "bg-brand/15 text-brand hover:bg-brand/20")}
+          >
+            {pickerBusy ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Crosshair className="size-3.5" />
+            )}
+          </ToolbarIconButton>
 
           <ToolbarIconButton
             label={inspectorOpen ? "Hide Inspector" : "Show Elements & Console"}
@@ -1824,9 +1994,66 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                       setRefDraft(ref);
                       setTextDraft("");
                     }}
+                    onCommentRef={(line) => {
+                      if (activeAgentBusy) return;
+                      setCommentTarget(line);
+                      setCommentText("");
+                    }}
                     busyRef={busyRef}
                   />
                 </ScrollArea>
+                {commentTarget?.ref && (
+                  <div className="flex shrink-0 items-center gap-1.5 border-t border-brand/30 bg-brand/5 px-2 py-1.5">
+                    <span className="shrink-0 rounded bg-brand/15 px-1.5 py-0.5 font-mono text-[10px] text-brand">
+                      {commentTarget.ref}
+                    </span>
+                    <Input
+                      autoFocus
+                      value={commentText}
+                      onChange={(e) => setCommentText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          setCommentTarget(null);
+                          setCommentText("");
+                        } else if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          submitSnapshotComment("send");
+                        }
+                      }}
+                      placeholder="Comment on this element for the agent…"
+                      className="h-6 flex-1 text-[11px]"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[10px]"
+                      disabled={!commentText.trim()}
+                      onClick={() => submitSnapshotComment("draft")}
+                    >
+                      Add
+                    </Button>
+                    <Button
+                      size="sm"
+                      className="h-6 px-2 text-[10px]"
+                      disabled={!commentText.trim()}
+                      onClick={() => submitSnapshotComment("send")}
+                    >
+                      Send
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="size-6 p-0"
+                      aria-label="Cancel element comment"
+                      onClick={() => {
+                        setCommentTarget(null);
+                        setCommentText("");
+                      }}
+                    >
+                      <X className="size-3" />
+                    </Button>
+                  </div>
+                )}
                 <div className="flex h-9 shrink-0 items-center gap-1 border-t px-2">
                   <Input
                     value={refDraft}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-start-session"
+description = "Enables the computer_start_session command without any pre-configured scope."
+commands.allow = ["computer_start_session"]
+
+[[permission]]
+identifier = "deny-computer-start-session"
+description = "Denies the computer_start_session command without any pre-configured scope."
+commands.deny = ["computer_start_session"]

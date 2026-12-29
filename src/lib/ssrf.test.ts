@@ -138,6 +138,10 @@ describe("checkUrlHost — default mode (fail-closed, local-AI allowlist)", () =
     // Unspecified addresses are never valid targets.
     expect(await m.checkUrlHost("http://0.0.0.0/")).toMatch(/unspecified/);
     expect(await m.checkUrlHost("http://[::]/")).toMatch(/unspecified/);
+    // The self-port refusal applies to public hostnames too: a name that
+    // resolves to loopback only at connect time cannot reach our own API.
+    expect(await m.checkUrlHost("http://example.com:3000/")).toMatch(/own port/);
+    expect(await m.checkUrlHost("https://example.com:3000/x")).toMatch(/own port/);
   });
 
   it("allows all loopback ports except HermOS own PORT outside desktop mode", async () => {
@@ -441,5 +445,59 @@ describe("filterSsrfResolvedAddresses (getSsrfDispatcher lookup filter)", () => 
       { address: "93.184.216.34", family: 4 },
     ]);
     expect(filtered).toEqual([{ address: "93.184.216.34", family: 4 }]);
+  });
+});
+
+describe("ssrfConnectLookup (dns.lookup contract)", () => {
+  type LookupResult = {
+    err: NodeJS.ErrnoException | null;
+    address?: string | Array<{ address: string; family: number }>;
+    family?: number;
+  };
+
+  function callLookup(
+    m: typeof import("./ssrf"),
+    hostname: string,
+    options?: { all?: boolean; family?: number },
+  ): Promise<LookupResult> {
+    return new Promise((resolve) => {
+      const done = (err: NodeJS.ErrnoException | null, address?: unknown, family?: number) =>
+        resolve({ err, address: address as LookupResult["address"], family });
+      if (options) m.ssrfConnectLookup(hostname, options, done);
+      else m.ssrfConnectLookup(hostname, done);
+    });
+  }
+
+  it("returns the addresses array when all:true", async () => {
+    const m = await loadSsrf("strict");
+    const res = await callLookup(m, "mixed.local", { all: true });
+    expect(res.err).toBeNull();
+    expect(res.address).toEqual([{ address: "93.184.216.34", family: 4 }]);
+  });
+
+  it("returns a single address/family pair by default", async () => {
+    const m = await loadSsrf("strict");
+    const res = await callLookup(m, "example.com");
+    expect(res.err).toBeNull();
+    expect(res.address).toBe("93.184.216.34");
+    expect(res.family).toBe(4);
+  });
+
+  it("errors when every resolved address is filtered out", async () => {
+    const m = await loadSsrf("strict");
+    const res = await callLookup(m, "internal.local", { all: true });
+    expect(res.err?.message).toContain("SSRF policy blocked all resolved addresses");
+  });
+
+  it("propagates DNS failures", async () => {
+    const m = await loadSsrf("strict");
+    const res = await callLookup(m, "nonexistent.local");
+    expect(res.err?.code).toBe("ENOTFOUND");
+  });
+
+  it("honors options.family when requested", async () => {
+    const m = await loadSsrf("strict");
+    const v6 = await callLookup(m, "example.com", { family: 6 });
+    expect(v6.err?.message).toContain("SSRF policy blocked all resolved addresses");
   });
 });

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-send-mini-prompt"
+description = "Enables the computer_send_mini_prompt command without any pre-configured scope."
+commands.allow = ["computer_send_mini_prompt"]
+
+[[permission]]
+identifier = "deny-computer-send-mini-prompt"
+description = "Denies the computer_send_mini_prompt command without any pre-configured scope."
+commands.deny = ["computer_send_mini_prompt"]

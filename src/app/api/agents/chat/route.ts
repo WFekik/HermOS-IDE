@@ -12,7 +12,7 @@ import type { ChatRequest, ChatStreamEvent, ProviderId } from "@/lib/types";
 import { withRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { consumeWakeGrant } from "@/lib/ai/subagent-delivery";
 import { isLocalProvider } from "@/lib/ai/providers";
-import { resolveProviderAuth } from "@/lib/ai/provider-auth";
+import { db } from "@/lib/db";
 import { StreamCoalescer } from "@/lib/ai/stream-coalescer";
 import { withErrorHandler, parseJson, apiError } from "@/app/api/_lib/helpers";
 
@@ -34,7 +34,7 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   const user = await requireUser();
 
   // Parse and rate limit before branching so invalid payloads count against quotas.
-  const body = await parseJson<any>(req);
+  const body = await parseJson<Record<string, unknown>>(req);
 
   // Server-authorized autoWake sentinel: one-time rate-limit exemption via server wake grant.
   const grantedWake =
@@ -94,8 +94,9 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
       }
       const res = await executePluginTool(target, args ?? {});
       return new Response(JSON.stringify({ ok: true, result: res }));
-    } catch (e: any) {
-      return new Response(JSON.stringify({ ok: false, error: e?.message || String(e) }), { status: 500 });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      return new Response(JSON.stringify({ ok: false, error: message }), { status: 500 });
     }
   }
 
@@ -121,7 +122,19 @@ export const POST = withErrorHandler(async (req: NextRequest): Promise<Response>
   // context can be silent for a long time while the server is still working,
   // and the stream reader already enforces an activity-based timeout once
   // tokens start flowing.
-  const isLocal = isLocalProvider(chatReq.provider, (await resolveProviderAuth(user.id, chatReq.provider as ProviderId).catch(() => null))?.baseUrl ?? null);
+  // Read only baseUrl from DB to avoid decrypt/OAuth network refresh before opening SSE.
+  const providerBaseUrl =
+    isLocalProvider(chatReq.provider)
+      ? null
+      : (
+          await db.providerKey
+            .findUnique({
+              where: { userId_provider: { userId: user.id, provider: chatReq.provider as ProviderId } },
+              select: { baseUrl: true },
+            })
+            .catch(() => null)
+        )?.baseUrl ?? null;
+  const isLocal = isLocalProvider(chatReq.provider, providerBaseUrl);
   const inactivityTimeoutMs = isLocal ? 0 : 300_000;
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let inactivityAborted = false;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-restore-main"
+description = "Enables the computer_restore_main command without any pre-configured scope."
+commands.allow = ["computer_restore_main"]
+
+[[permission]]
+identifier = "deny-computer-restore-main"
+description = "Denies the computer_restore_main command without any pre-configured scope."
+commands.deny = ["computer_restore_main"]

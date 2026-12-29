@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-stop-session"
+description = "Enables the computer_stop_session command without any pre-configured scope."
+commands.allow = ["computer_stop_session"]
+
+[[permission]]
+identifier = "deny-computer-stop-session"
+description = "Denies the computer_stop_session command without any pre-configured scope."
+commands.deny = ["computer_stop_session"]

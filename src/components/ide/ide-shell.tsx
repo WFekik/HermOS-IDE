@@ -63,6 +63,10 @@ const FindInFilesPanel = dynamic(
   () => import("@/components/panels/find-in-files-panel").then((m) => ({ default: m.FindInFilesPanel })),
   { ssr: false, loading: () => null },
 );
+const ComputerMiniBar = dynamic(
+  () => import("@/components/ide/computer-mini-bar").then((m) => ({ default: m.ComputerMiniBar })),
+  { ssr: false, loading: () => null },
+);
 import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { ErrorBoundary } from "@/components/ide/error-boundary";
 import { dispatchExportConversation } from "@/components/ide/chat-export-button";
@@ -113,6 +117,16 @@ function resolveEffectiveActiveDockTab(
 
 export function IdeShell() {
   const { t } = useTranslation();
+  const [miniBarOpen, setMiniBarOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    const onToggle = (evt: Event) => {
+      const open = Boolean((evt as CustomEvent<{ open?: boolean }>).detail?.open);
+      setMiniBarOpen(open);
+    };
+    window.addEventListener("hermos:computer-floating-bar", onToggle);
+    return () => window.removeEventListener("hermos:computer-floating-bar", onToggle);
+  }, []);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const chatLayoutMode = useAppStore((s) => s.chatLayoutMode);
@@ -888,6 +902,11 @@ export function IdeShell() {
         {findInFilesLoaded && (
           <ErrorBoundary fallbackTitle="Find in files encountered an error">
             <FindInFilesPanel />
+          </ErrorBoundary>
+        )}
+        {miniBarOpen && (
+          <ErrorBoundary fallbackTitle="Computer bar encountered an error">
+            <ComputerMiniBar onClose={() => setMiniBarOpen(false)} />
           </ErrorBoundary>
         )}
       </div>

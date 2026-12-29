@@ -175,7 +175,7 @@ import { peekModelInRegistry } from "@/lib/models-dev";
 const SUBAGENT_REPORT_WINDOW_SHARE = 0.1;
 
 /** Idle timeout between SSE stream chunks before aborting a hung provider connection. */
-const SUBAGENT_READ_TIMEOUT_MS = 300_000;
+const SUBAGENT_READ_TIMEOUT_MS = 120_000;
 
 /** Retain at most the last 2 screenshots per session for vision inspection without bloating session DTOs. */
 const MAX_SUBAGENT_SCREENSHOTS = 2;
@@ -1539,6 +1539,42 @@ async function runSubagentWorker(sessionId: string, opts?: { resume?: boolean })
               } else {
                 content = formatResult(result.result);
               }
+            } else if (
+              tc.name === "computer_observe" &&
+              result.ok &&
+              result.result &&
+              typeof result.result === "object" &&
+              "frame" in result.result &&
+              (result.result as { frame?: unknown }).frame &&
+              typeof (result.result as { frame?: Record<string, unknown> }).frame?.imageDataUrl === "string"
+            ) {
+              const rawObj = result.result as Record<string, unknown>;
+              const frame = rawObj.frame as Record<string, unknown>;
+              const imageDataUrl = frame.imageDataUrl as string;
+              const parsed = parseImageDataUrl(imageDataUrl);
+              if (parsed) {
+                const { imageDataUrl: _omit, ...frameMeta } = frame;
+                void _omit;
+                const skipForNvidia = session.provider === "nvidia";
+                const withinCap = !skipForNvidia && parsed.base64.length * 0.75 <= SUBAGENT_IMAGE_BYTE_CAP;
+                if (withinCap) {
+                  recordSubagentImages(sessionId, tc.id, [imageDataUrl]);
+                }
+                content = formatResult({
+                  ...rawObj,
+                  frame: {
+                    ...frameMeta,
+                    imageAttached: withinCap,
+                    note: skipForNvidia
+                      ? "Desktop screenshot omitted from inline model payload on NVIDIA NIM (metadata returned)."
+                      : withinCap
+                        ? "Desktop screenshot attached for visual inspection."
+                        : "Desktop screenshot exceeded subagent image byte cap and was not attached.",
+                  },
+                });
+              } else {
+                content = formatResult(result.result);
+              }
             } else {
               content = formatResult(result.result);
             }
@@ -2713,7 +2749,11 @@ export async function readChunkWithIdleTimeout(
   let onAbort: (() => void) | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
-      reject(new Error("Stream idle timeout: No chunk received for 5 minutes."));
+      reject(
+        new Error(
+          `Stream idle timeout: no chunk received for ${Math.round(timeoutMs / 1000)}s.`,
+        ),
+      );
       void reader.cancel().catch(() => {});
     }, timeoutMs);
   });

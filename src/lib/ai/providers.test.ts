@@ -993,5 +993,14 @@ describe("Provider Catalog", () => {
       expect(msgs[1]).toMatchObject({ role: "tool", content: "ok", tool_name: "capture" });
     });
   });
+
+  describe("NVIDIA NIM error diagnostics", () => {
+    it("explains 403 entitlement, 404 routing, and 503/504 overload errors clearly", () => {
+      expect(describeProviderError(403, "{}", "nvidia").message).toMatch(/Public API Endpoints/i);
+      expect(describeProviderError(404, "{}", "nvidia").message).toMatch(/retired|route/i);
+      expect(describeProviderError(503, "{}", "nvidia").message).toMatch(/overloaded/i);
+      expect(describeProviderError(504, "{}", "nvidia").message).toMatch(/timed out/i);
+    });
+  });
 });
 

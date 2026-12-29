@@ -1,4 +1,5 @@
 import { lookup as dnsLookup } from "dns/promises";
+import type { LookupFunction } from "net";
 import { isIP } from "net";
 import { Agent } from "undici";
 
@@ -206,10 +207,14 @@ function desktopPortRange(): { start: number; end: number } | null {
 
 /** Combined policy: allowlist first, then class-based policy. */
 function policyErrorFor(host: string, cls: HostClass, port?: number): string | null {
+  // HermOS's own listening port is never a valid fetch target — for ANY
+  // hostname, not just local-AI ones. The port comes from the URL itself, so
+  // checking it here (before DNS-class policy) cannot be bypassed by a name
+  // that resolves to loopback only at connect time.
+  if (port !== undefined && port === getSelfListeningPort()) {
+    return `Requests to HermOS IDE's own port (${port}) are blocked.`;
+  }
   if (isLocalAiHost(host)) {
-    if (port !== undefined && port === getSelfListeningPort()) {
-      return `Requests to HermOS IDE's own port (${port}) are blocked.`;
-    }
     // Desktop-range block applies to the default/strict policies only;
     // lenient mode keeps its documented "private/loopback allowed" contract.
     const range = isStrictPolicy() ? desktopPortRange() : null;
@@ -343,6 +348,50 @@ export function filterSsrfResolvedAddresses(
   });
 }
 
+type SsrfLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address?: string | Array<{ address: string; family: number }>,
+  family?: number,
+) => void;
+
+/**
+ * `dns.lookup`-compatible callback for the SSRF dispatcher: resolves via
+ * dns/promises, filters every answer through the SSRF policy, and honors the
+ * lookup contract — `all: true` callers (net/tls connect with
+ * autoSelectFamily) get the addresses array, everyone else gets the first
+ * filtered (address, family) pair.
+ */
+export function ssrfConnectLookup(
+  hostname: string,
+  options: { all?: boolean; family?: number } | SsrfLookupCallback,
+  callback?: SsrfLookupCallback,
+): void {
+  const cb = (typeof options === "function" ? options : callback) as SsrfLookupCallback;
+  const wantsAll = typeof options === "object" && options !== null && options.all === true;
+  const wantedFamily =
+    typeof options === "object" && options !== null && (options.family === 4 || options.family === 6)
+      ? options.family
+      : 0;
+  dnsLookup(hostname, { all: true, verbatim: true })
+    .then((addrs) => {
+      const safeAddrs = filterSsrfResolvedAddresses(hostname, addrs);
+      const matchingAddrs =
+        wantedFamily === 0 ? safeAddrs : safeAddrs.filter((a) => a.family === wantedFamily);
+      if (matchingAddrs.length === 0) {
+        cb(new Error(`SSRF policy blocked all resolved addresses for host: ${hostname}`));
+        return;
+      }
+      if (wantsAll) {
+        cb(null, matchingAddrs);
+      } else {
+        cb(null, matchingAddrs[0].address, matchingAddrs[0].family);
+      }
+    })
+    .catch((err) => {
+      cb(err as NodeJS.ErrnoException);
+    });
+}
+
 /**
  * Returns an undici Agent configured with a custom DNS lookup callback.
  * When undici connects to any hostname, it validates all resolved IP addresses
@@ -354,25 +403,14 @@ export function filterSsrfResolvedAddresses(
 export function getSsrfDispatcher(): Agent {
   if (!_ssrfDispatcher) {
     _ssrfDispatcher = new Agent({
+      connections: 64,
+      keepAliveTimeout: 30_000,
+      keepAliveMaxTimeout: 60_000,
       connect: {
-        lookup: (hostname, opts, cb) => {
-          const callback = (typeof opts === "function" ? opts : cb) as (
-            err: Error | null,
-            addresses?: Array<{ address: string; family: number }>,
-            family?: number,
-          ) => void;
-          dnsLookup(hostname, { all: true, verbatim: true })
-            .then((addrs) => {
-              const safeAddrs = filterSsrfResolvedAddresses(hostname, addrs);
-              if (safeAddrs.length === 0) {
-                return callback(new Error(`SSRF policy blocked all resolved addresses for host: ${hostname}`), []);
-              }
-              callback(null, safeAddrs);
-            })
-            .catch((err) => {
-              callback(err as Error, []);
-            });
-        },
+        // Signature matches dns.lookup's callback contract (all → array,
+        // otherwise single address/family); cast because our options union
+        // is wider than net's LookupFunction overloads.
+        lookup: ssrfConnectLookup as LookupFunction,
       },
     });
   }

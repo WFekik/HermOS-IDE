@@ -335,6 +335,21 @@ export type ChatStreamEvent =
       runId?: string;
     }
   | {
+      type: "integration_activity";
+      kind: "mcp" | "plugin";
+      phase: "start" | "done" | "error";
+      toolCallId: string;
+      name: string;
+      tool: string;
+      args?: Record<string, unknown>;
+      result?: unknown;
+      error?: string;
+      durationMs?: number;
+      conversationId?: string;
+      source?: "agent" | "subagent" | "manual";
+      timestamp: number;
+    }
+  | {
       type: "background_command_update";
       conversationId: string;
       commandId: string;
@@ -344,6 +359,22 @@ export type ChatStreamEvent =
       stdout?: string;
       stderr?: string;
     };
+
+export interface IntegrationActivityEntry {
+  id: string;
+  kind: "mcp" | "plugin";
+  name: string;
+  tool: string;
+  status: "running" | "done" | "error";
+  args?: Record<string, unknown>;
+  result?: unknown;
+  error?: string;
+  durationMs?: number;
+  conversationId?: string;
+  source: "agent" | "subagent" | "manual";
+  startedAt: number;
+  finishedAt?: number;
+}
 
 export interface BackgroundCommandStatusItem {
   commandId: string;

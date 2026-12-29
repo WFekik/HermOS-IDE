@@ -349,5 +349,18 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
       // 429 rate-limit still retains rate-limit attempts
       expect(retryAttemptLimit(true, true, false, true)).toBe(15);
     });
+
+    test("fails fast on explicit provider headers and stream idle timeouts instead of looping 10x", () => {
+      expect(
+        isTransientStreamError(
+          new Error("Provider headers timeout: no response for NVIDIA NIM (kimi) after 120s."),
+        ),
+      ).toBe(false);
+      expect(
+        isTransientStreamError(
+          new Error("Stream idle timeout: no chunk received for 90s."),
+        ),
+      ).toBe(false);
+    });
   });
 });

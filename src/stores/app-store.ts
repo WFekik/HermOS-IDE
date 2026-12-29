@@ -16,6 +16,7 @@ import type {
   AttachmentDTO,
   BackgroundCommandStatusItem,
   ConversationDTO,
+  IntegrationActivityEntry,
   McpServerDTO,
   MessageDTO,
   PluginDTO,
@@ -366,6 +367,13 @@ export interface AppState {
   plugins: PluginDTO[];
   skills: PluginDTO[];
   agentPresets: AgentPresetDTO[];
+
+  /* Live MCP & Plugin activity runs */
+  integrationActivity: IntegrationActivityEntry[];
+  recordIntegrationActivity: (entry: IntegrationActivityEntry) => void;
+  clearIntegrationActivity: (kind?: "mcp" | "plugin") => void;
+  setPanelDockTabBusy: (panel: "mcp" | "plugins", busy: boolean) => void;
+  settleRunningIntegrationActivity: (conversationId: string) => void;
 
   /* Browser & chat layout */
   browserAgentActive: boolean;
@@ -961,6 +969,75 @@ export const useAppStore = create<AppState>((set, get) => ({
   plugins: [],
   skills: [],
   agentPresets: [],
+
+  integrationActivity: [],
+  recordIntegrationActivity: (entry) =>
+    set((s) => {
+      const idx = s.integrationActivity.findIndex((item) => item.id === entry.id);
+      let next: IntegrationActivityEntry[];
+      if (idx >= 0) {
+        const existing = s.integrationActivity[idx];
+        next = s.integrationActivity.slice();
+        next[idx] = {
+          ...existing,
+          ...entry,
+          startedAt: existing.startedAt || entry.startedAt,
+          args: entry.args !== undefined ? entry.args : existing.args,
+        };
+      } else {
+        next = [entry, ...s.integrationActivity];
+      }
+      if (next.length > 100) {
+        next = next.slice(0, 100);
+      }
+      return { integrationActivity: next };
+    }),
+  clearIntegrationActivity: (kind) =>
+    set((s) => ({
+      integrationActivity: kind
+        ? s.integrationActivity.filter((item) => item.kind !== kind)
+        : [],
+    })),
+  setPanelDockTabBusy: (panel, busy) =>
+    set((s) => {
+      const targetId = panelDockTabId(panel);
+      const idx = s.openDockTabs.findIndex((t) => t.id === targetId);
+      if (idx < 0 || s.openDockTabs[idx].busy === busy) return {};
+      const next = s.openDockTabs.slice();
+      next[idx] = { ...next[idx], busy };
+      return { openDockTabs: next };
+    }),
+  settleRunningIntegrationActivity: (conversationId) =>
+    set((s) => {
+      let changed = false;
+      const now = Date.now();
+      const next = s.integrationActivity.map((item) => {
+        if (
+          item.status === "running" &&
+          item.source !== "manual" &&
+          (!item.conversationId || item.conversationId === conversationId)
+        ) {
+          changed = true;
+          return {
+            ...item,
+            status: "error" as const,
+            error: item.error ?? "Run interrupted before completion.",
+            finishedAt: now,
+            durationMs: item.durationMs ?? Math.max(0, now - item.startedAt),
+          };
+        }
+        return item;
+      });
+      if (!changed) return {};
+      const mcpBusy = next.some((i) => i.kind === "mcp" && i.status === "running");
+      const pluginBusy = next.some((i) => i.kind === "plugin" && i.status === "running");
+      const nextTabs = s.openDockTabs.map((t) => {
+        if (t.id === panelDockTabId("mcp") && t.busy !== mcpBusy) return { ...t, busy: mcpBusy };
+        if (t.id === panelDockTabId("plugins") && t.busy !== pluginBusy) return { ...t, busy: pluginBusy };
+        return t;
+      });
+      return { integrationActivity: next, openDockTabs: nextTabs };
+    }),
 
   browserAgentActive: false,
   browserActivity: {

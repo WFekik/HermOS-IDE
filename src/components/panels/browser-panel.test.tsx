@@ -750,4 +750,89 @@ describe("browser 1:1 HiDPI sharpness & interaction polish", () => {
     expect(urlInput.value).toBe("http://localhost:5173");
   });
 
+  it("starts the element picker and dispatches submitted comments to the agent event bus", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.mocked(apiGet).mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/browser/session")) {
+        return {
+          session: {
+            id: "s-pick",
+            url: "http://localhost:3000",
+            title: "App",
+            createdAt: Date.now(),
+            trust: "trusted-loopback",
+            seq: 1,
+          },
+        } as any;
+      }
+      if (url.startsWith("/api/browser/downloads")) return { downloads: [] } as any;
+      if (url === "/api/browser/runtime") {
+        return { status: { ready: true, source: "system-edge", executablePath: "msedge.exe", managedDir: "", installing: false } } as any;
+      }
+      return {} as any;
+    });
+
+    vi.mocked(apiPost).mockImplementation(async (_url: string, body: unknown) => {
+      const action = (body as { action?: string })?.action;
+      if (action === "start") return { ok: true, active: true } as any;
+      if (action === "poll") {
+        return {
+          ok: true,
+          active: false,
+          hasSelection: false,
+          cancelled: false,
+          submitted: {
+            id: "el_pick_1",
+            mode: "send",
+            element: {
+              selector: "#cta",
+              tag: "button",
+              textSnippet: "Buy now",
+              rect: { x: 10, y: 20, width: 100, height: 40 },
+              url: "http://localhost:3000",
+              title: "App",
+            },
+            comment: "Make this button rounded",
+            createdAt: Date.now(),
+          },
+        } as any;
+      }
+      return { ok: true } as any;
+    });
+
+    const received: unknown[] = [];
+    const onComment = (ev: Event) => {
+      received.push((ev as CustomEvent).detail);
+    };
+    window.addEventListener("hermos:browser-element-comment", onComment);
+
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <BrowserPanel />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+
+    const pickBtn = await screen.findByRole("button", { name: "Select element & comment for agent" });
+    await waitFor(() => expect((pickBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(pickBtn);
+
+    await waitFor(() => {
+      expect(vi.mocked(apiPost)).toHaveBeenCalledWith(
+        "/api/browser/picker",
+        { action: "start" },
+      );
+    });
+
+    await waitFor(
+      () => {
+        expect(received).toHaveLength(1);
+      },
+      { timeout: 2500 },
+    );
+    expect((received[0] as { comment: string }).comment).toBe("Make this button rounded");
+    window.removeEventListener("hermos:browser-element-comment", onComment);
+  });
+
 });

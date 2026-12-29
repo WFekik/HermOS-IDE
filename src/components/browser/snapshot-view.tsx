@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { MousePointerClick, Keyboard } from "lucide-react";
+import { MousePointerClick, Keyboard, MessageSquarePlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -20,6 +20,7 @@ export function SnapshotView({
   onSelectRef,
   onQuickClick,
   onQuickType,
+  onCommentRef,
   busyRef,
 }: {
   snapshot: string;
@@ -27,6 +28,7 @@ export function SnapshotView({
   onSelectRef: (ref: string | null) => void;
   onQuickClick: (ref: string) => void;
   onQuickType: (ref: string) => void;
+  onCommentRef?: (line: SnapshotLine) => void;
   busyRef: string | null;
 }) {
   const { t } = useTranslation();
@@ -54,6 +56,7 @@ export function SnapshotView({
           onSelect={() => onSelectRef(line.ref ?? null)}
           onQuickClick={() => line.ref && onQuickClick(line.ref)}
           onQuickType={() => line.ref && onQuickType(line.ref)}
+          onComment={onCommentRef && line.ref ? () => onCommentRef(line) : undefined}
         />
       ))}
     </div>
@@ -67,6 +70,7 @@ function SnapshotRow({
   onSelect,
   onQuickClick,
   onQuickType,
+  onComment,
 }: {
   line: SnapshotLine;
   selected: boolean;
@@ -74,6 +78,7 @@ function SnapshotRow({
   onSelect: () => void;
   onQuickClick: () => void;
   onQuickType: () => void;
+  onComment?: () => void;
 }) {
   const { t } = useTranslation();
   const isRef = !!line.ref;
@@ -160,6 +165,21 @@ function SnapshotRow({
             >
               <Keyboard className="size-3" /> {t("type")}…
             </Button>
+            {onComment && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-[11px] border-brand/40 text-brand hover:bg-brand/10"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onComment();
+                }}
+                disabled={busy}
+                aria-label="Comment for agent"
+              >
+                <MessageSquarePlus className="size-3" /> Comment
+              </Button>
+            )}
           </div>
         )}
       </div>

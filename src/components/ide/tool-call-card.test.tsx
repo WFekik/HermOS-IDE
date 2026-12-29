@@ -423,4 +423,60 @@ describe("ToolCallCard — command labels & background states", () => {
     const tabs = useAppStore.getState().openDockTabs;
     expect(tabs.some((tab) => tab.kind === "media" && tab.mediaSrc === validPng)).toBe(true);
   });
+
+  it("renders rich MCP and plugin tool cards with formatted content and Open panel jump button", () => {
+    useAppStore.setState({ rightPanelTab: "files", rightPanelOpen: false });
+    render(
+      <>
+        <ToolCallCard
+          defaultOpen
+          tc={{
+            id: "mcp-rich-1",
+            name: "mcp_call",
+            args: JSON.stringify({ server: "github", tool: "list_issues" }),
+            parsedArgs: { server: "github", tool: "list_issues" },
+            status: "done",
+            ok: true,
+            result: {
+              server: "github",
+              tool: "list_issues",
+              durationMs: 120,
+              result: [{ type: "text", text: '{"issues":4}' }],
+            },
+          }}
+        />
+        <ToolCallCard
+          defaultOpen
+          tc={{
+            id: "plug-rich-1",
+            name: "plugin_call",
+            args: JSON.stringify({ plugin: "slack-webhook", tool: "slack_send_message" }),
+            parsedArgs: { plugin: "slack-webhook", tool: "slack_send_message" },
+            status: "done",
+            ok: true,
+            result: {
+              plugin: "slack-webhook",
+              tool: "slack_send_message",
+              durationMs: 85,
+              output: { ok: true, sent: true },
+            },
+          }}
+        />
+      </>,
+    );
+
+    expect(screen.getByText("github · list_issues")).toBeTruthy();
+    expect(screen.getByText("slack-webhook · slack_send_message")).toBeTruthy();
+    expect(screen.getByText(/"issues": 4/)).toBeTruthy();
+    expect(screen.getByText(/"sent": true/)).toBeTruthy();
+    expect(screen.getByText("120ms")).toBeTruthy();
+    expect(screen.getByText("85ms")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Open in MCP/i }));
+    expect(useAppStore.getState().rightPanelTab).toBe("mcp");
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /Open in Plugins/i }));
+    expect(useAppStore.getState().rightPanelTab).toBe("plugins");
+  });
 });

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-resize-floating-bar"
+description = "Enables the computer_resize_floating_bar command without any pre-configured scope."
+commands.allow = ["computer_resize_floating_bar"]
+
+[[permission]]
+identifier = "deny-computer-resize-floating-bar"
+description = "Denies the computer_resize_floating_bar command without any pre-configured scope."
+commands.deny = ["computer_resize_floating_bar"]

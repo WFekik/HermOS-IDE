@@ -230,9 +230,11 @@ export function actionForTool(toolName: string): PermissionAction | null {
       return "file.write";
     case "install_mcp_server":
     case "plugin_call":
-      // Both spawn processes and/or execute arbitrary code — gate them
+    case "computer_observe":
+    case "computer_action":
+      // Both spawn processes and/or execute arbitrary OS actions — gate them
       // under `command.run` so a user's deny rule on commands also covers
-      // MCP server installs and plugin tool execution.
+      // MCP server installs, plugin tool execution, and desktop control.
       return "command.run";
     case "ask_question":
       // Interactive clarifying question — pauses execution until answered.

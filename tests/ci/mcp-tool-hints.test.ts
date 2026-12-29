@@ -2,11 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { BUILTIN_TOOLS } from '../../src/lib/ai/tools';
 
 describe('MCP & OpenAI Directory Tool Declarations Integrity (M8ven Compliance)', () => {
-  it('declares all 54 built-in tools', () => {
-    expect(BUILTIN_TOOLS.length).toBe(54);
+  it('declares all 56 built-in tools', () => {
+    expect(BUILTIN_TOOLS.length).toBe(56);
   });
 
-  it('guarantees all 54 tools have explicit boolean hints required by OpenAI and M8ven', () => {
+  it('guarantees all 56 tools have explicit boolean hints required by OpenAI and M8ven', () => {
     for (const tool of BUILTIN_TOOLS) {
       expect(
         typeof tool.readOnlyHint,

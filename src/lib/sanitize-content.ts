@@ -24,6 +24,9 @@ export const KNOWN_TOOL_NAMES = new Set<string>([
   "browser_type",
   "browser_screenshot",
   "browser_extract",
+  // Computer Use
+  "computer_observe",
+  "computer_action",
   // Misc
   "mcp_call",
   // Office / docs

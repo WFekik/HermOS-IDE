@@ -34,6 +34,18 @@ fn main() {
         "browser_webview_navigate",
         "browser_webview_focus",
         "browser_webview_close",
+        "computer_get_capabilities",
+        "computer_get_session",
+        "computer_start_session",
+        "computer_pause_session",
+        "computer_stop_session",
+        "computer_list_windows",
+        "computer_capture_frame",
+        "computer_execute_action",
+        "computer_open_floating_bar",
+        "computer_resize_floating_bar",
+        "computer_restore_main",
+        "computer_send_mini_prompt",
     ]);
 
     // Retry on transient file-lock errors (Windows Defender).

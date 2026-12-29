@@ -15,7 +15,9 @@ import { parsePermissionPromptEvent } from "@/lib/permission-prompt-events";
 import {
   LAUNCHER_TAB_ID,
   browserDockTabId,
+  createDockTabForPanel,
   isComposerInputFocused,
+  panelDockTabId,
   shouldAutoFocusBrowserTab,
 } from "@/lib/dock-tabs";
 import { probeServerRun, pollBackgroundRun, type RunReattachHandle } from "@/lib/run-reattach";
@@ -466,6 +468,7 @@ function stopChatStream(conversationId?: string): void {
   store.setRateLimitRetry(null);
   if (conversationId) {
     clearBrowserActivityForConversation(conversationId);
+    store.settleRunningIntegrationActivity(conversationId);
     const controller = activeStreamControllers.get(conversationId);
     if (controller) {
       controller.abort();
@@ -526,6 +529,7 @@ function stopChatStream(conversationId?: string): void {
   }
   store.setBrowserActivity({ ...EMPTY_BROWSER_ACTIVITY });
   for (const [cid, ctrl] of activeStreamControllers) {
+    store.settleRunningIntegrationActivity(cid);
     ctrl.abort();
     const st = store.streamingStateByConversation[cid];
     if (st?.streamingMessageId) {
@@ -1023,6 +1027,7 @@ function useChatStreamActionsInternal(
         // clear live state while the run is still answering queued turns.
         if (evt.final) {
           clearBrowserActivityForConversation(convId);
+          store.settleRunningIntegrationActivity(convId);
           store.setPreTurnCheckpoint(evt.preTurnCheckpointId ?? null);
           const finishedId = evt.messageId || messageIdFallback.id;
           if (!streamErrorConversations.has(convId)) {
@@ -1183,6 +1188,57 @@ function useChatStreamActionsInternal(
         }
         break;
       }
+      case "integration_activity": {
+        const targetConvId = evt.conversationId ?? convId;
+        const status =
+          evt.phase === "start" ? "running" : evt.phase === "error" ? "error" : "done";
+        store.recordIntegrationActivity({
+          id: evt.toolCallId,
+          kind: evt.kind,
+          name: evt.name,
+          tool: evt.tool,
+          status,
+          args: evt.args,
+          result: evt.result,
+          error: evt.error,
+          durationMs: evt.durationMs,
+          conversationId: targetConvId,
+          source: evt.source ?? "agent",
+          startedAt: evt.timestamp,
+          finishedAt: status === "running" ? undefined : evt.timestamp,
+        });
+        const panelTarget = evt.kind === "mcp" ? "mcp" : "plugins";
+        const latest = useAppStore.getState();
+        const stillRunning = latest.integrationActivity.some(
+          (item) => item.kind === evt.kind && item.status === "running",
+        );
+        if (evt.phase === "start") {
+          const activeTab =
+            latest.activeDockTabId === LAUNCHER_TAB_ID
+              ? ({ id: LAUNCHER_TAB_ID, kind: "launcher", scope: "project", title: "New Tab" } as const)
+              : latest.openDockTabs.find((tab) => tab.id === latest.activeDockTabId);
+          const autoFocus = shouldAutoFocusBrowserTab({
+            rightPanelOpen: latest.rightPanelOpen,
+            activeTab,
+            activePanelTab: latest.rightPanelTab,
+            source: evt.source === "subagent" ? "subagent" : "agent",
+            targetTabId: panelDockTabId(panelTarget),
+            rightPanelDismissed: latest.browserAutoFocusDismissed,
+            userPinnedLayout: latest.userPinnedChatLayout,
+            composerFocused: isComposerInputFocused(),
+          });
+          latest.openDockTab(
+            {
+              ...createDockTabForPanel(panelTarget),
+              busy: true,
+            },
+            { focus: autoFocus, openPanel: autoFocus },
+          );
+        } else {
+          latest.setPanelDockTabBusy(panelTarget, stillRunning);
+        }
+        break;
+      }
       case "background_command_update": {
         const lastColon = evt.commandId.lastIndexOf(":");
         const cleanExecId = lastColon >= 0 ? evt.commandId.slice(lastColon + 1) : evt.commandId;
@@ -1220,6 +1276,7 @@ function useChatStreamActionsInternal(
         store.clearCompaction(convId);
         store.setRateLimitRetry(null);
         clearBrowserActivityForConversation(convId);
+        store.settleRunningIntegrationActivity(convId);
         // Fatal error paths cancel pending questions server-side — drop the card.
         const qState = useAppStore.getState();
         if (qState.questionPromptsByConversation[convId] || qState.questionPrompt?.conversationId === convId) {
@@ -1411,6 +1468,9 @@ function useChatStreamActionsInternal(
       }
       clearBrowserActivityForConversation(convId);
       const st = useAppStore.getState();
+      if (!reattached) {
+        st.settleRunningIntegrationActivity(convId);
+      }
       if (isCurrentController) st.clearCompaction(convId);
       if (!streamCompleted) {
         const id = fallback.id;

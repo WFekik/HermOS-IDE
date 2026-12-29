@@ -360,6 +360,24 @@ All installer binaries and signatures are signed with the HermOS Tauri release k
 #### 📦 Downloads & Verification
 All installer binaries and signatures are signed with the HermOS Tauri release key. Download the installer for your platform below.`;
   }
+  if (tag === "v2.0.3" || tag === "2.0.3") {
+    return `### HermOS IDE v2.0.3 — Desktop Computer Use, UI Automation Grounding & Live Integration Inspector
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, native desktop control, and integrated browser tooling.
+
+#### Highlights
+- **Native Computer Use & UI Automation Grounding**: Added \`computer_observe\` and \`computer_action\` with Windows UI Automation element maps (\`elementId\`, role, name, bounds, focus, editable/scrollable flags — no \`ValuePattern\` reads so secrets never leak), \`focus_window\`, multi-monitor \`coordSpace: "frame"\` mapping, and persistent PowerShell Win32 bridge hardening (\`String.raw\` escaping, stderr drain, Esc-state drain, phase-safe pause/stop guards).
+- **Floating Computer Bar & Off-Screen Approvals**: Top-right draggable always-on-top mini bar auto-opens when Computer Use is active and HermOS is minimized (auto-closes on restore), expands downward to render pending permission approvals (suppressing Always Allow on non-durable \`command.outside_workspace\`) and agent questions while minimized, and fixes voice-input duplication/stale-event races with Windows \`Win+H\` fallback guidance.
+- **Unified Computer Use Control & NVIDIA NIM Stability**: Shared \`/api/computer\` session state between the Tauri UI and agent tool calls (implicit agent calls never override user Pause/Stop/Observe-only), extracted \`computer_observe\` screenshots cleanly without truncating metadata, and skipped inline desktop PNG payloads on NVIDIA NIM to avoid throttling/stalls.
+- **Live MCP & Plugin Execution Inspector**: Added real-time Live activity tabs, manual MCP tool test endpoint (\`POST /api/mcp/servers/[id]/call\`) with proper MCP \`isError\` propagation, deterministic offline brand logos, rich content rendering (JSON, safe raster images, resources), circular-safe secret redaction in activity args, and dock-tab busy indicators.
+- **Integrated Browser Element Picker**: Added an in-page CSP-safe element selector and comment overlay (\`POST /api/browser/picker\`) plus Snapshot View commenting that sends or drafts structured element context directly into chat (stripping \`<input value>\` and widening markdown fences safely).
+- **AI Runtime, Security & Reliability**: Bounded provider header timeouts and fail-fast timeout handling across OpenAI-compatible/Anthropic paths, NVIDIA NIM diagnostics, canonical \`.secret_key\` validation before legacy \`.enc_key\` cleanup, SSRF \`options.family\` and self-port hardening, buffered live usage estimation, and tightened Tauri capability URL patterns.
+
+#### Downloads & Verification
+- **Windows (Signed · Recommended)**: [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store.
+- **Windows (Direct · Unsigned)**: NSIS \`.exe\` and MSI \`.msi\` installers below auto-update via GitHub Releases (SmartScreen warning expected; same app as the Store edition).
+- **macOS & Linux**: Universal \`.dmg\` and \`.deb\` installers below with minisign auto-update signatures and \`SHA256SUMS\`.`;
+  }
   if (tag === "v2.0.2" || tag === "2.0.2") {
     return `### HermOS IDE v2.0.2 — Isolated Multi-Channel Updates, Store Fix & Agentic Browser Polish
 

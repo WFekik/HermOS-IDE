@@ -8,6 +8,14 @@ import { SCREENSHOT_DIR, APP_DATA_DIR, safeUserId } from "@/lib/paths";
 import { checkUrlHost } from "@/lib/ssrf";
 import { classifyBrowserTrust, type BrowserTrustTier } from "@/lib/browser-trust";
 import { isBrowserInternalPageUrl } from "@/lib/browser-targets";
+import {
+  buildAckPickerScript,
+  buildPollPickerScript,
+  buildStartPickerScript,
+  buildStopPickerScript,
+  sanitizePickerPollPayload,
+  type BrowserPickerPollResult,
+} from "@/lib/browser-picker";
 import { EventEmitter } from "events";
 
 const browserGlobal = globalThis as typeof globalThis & {
@@ -4358,4 +4366,71 @@ function snapshotToPlainText(snapshot: string): string {
     if (trimmed) out.push(trimmed);
   }
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function parseEvalJson(stdout: string): unknown {
+  const raw = stdout.trim();
+  if (!raw) return null;
+  const first = JSON.parse(raw);
+  if (typeof first === "string") {
+    try {
+      return JSON.parse(first);
+    } catch {
+      return first;
+    }
+  }
+  return first;
+}
+
+/** Inject the interactive in-page element selector & comment overlay. */
+export async function browserStartPicker(
+  sessionKey = "default",
+): Promise<{ ok: true; active: true } | { ok: false; error: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  pruneStaleSessions();
+  if (!sessions.has(key)) return err("No active browser session.");
+  touchSession(key);
+  const blocked = await enforceCurrentUrlSsrf(key);
+  if (blocked) return err(blocked);
+  const r = await runCli(["eval", buildStartPickerScript()], key, { timeoutMs: 8000 });
+  if (!r.ok) return err(r.error || "Failed to start element selector.");
+  return { ok: true, active: true };
+}
+
+/** Poll the in-page element selector for selection, cancellation, or submitted comments. */
+export async function browserPollPicker(
+  sessionKey = "default",
+): Promise<({ ok: true } & BrowserPickerPollResult) | { ok: false; error: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  pruneStaleSessions();
+  if (!sessions.has(key)) {
+    return { ok: true, active: false, hasSelection: false, cancelled: false, submitted: null };
+  }
+  touchSession(key);
+  const r = await runCli(["eval", buildPollPickerScript()], key, { timeoutMs: 4000 });
+  if (!r.ok) return err(r.error || "Failed to poll element selector.");
+  let parsed: unknown = null;
+  try {
+    parsed = parseEvalJson(r.stdout);
+  } catch {
+    return { ok: true, active: false, hasSelection: false, cancelled: false, submitted: null };
+  }
+  const state = sanitizePickerPollPayload(parsed);
+  if (state.submitted) {
+    await runCli(["eval", buildAckPickerScript(state.submitted.id)], key, { timeoutMs: 3000 }).catch(() => {});
+  }
+  return { ok: true, ...state };
+}
+
+/** Remove the in-page element selector overlay cleanly. */
+export async function browserStopPicker(
+  sessionKey = "default",
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const key = getCleanSessionKey(sessionKey);
+  pruneStaleSessions();
+  if (!sessions.has(key)) return { ok: true };
+  touchSession(key);
+  const r = await runCli(["eval", buildStopPickerScript()], key, { timeoutMs: 4000 });
+  if (!r.ok) return err(r.error || "Failed to stop element selector.");
+  return { ok: true };
 }

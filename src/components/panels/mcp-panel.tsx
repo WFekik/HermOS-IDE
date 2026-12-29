@@ -8,7 +8,6 @@ import {
   Trash2,
   ChevronDown,
   Loader2,
-  Server,
   Store,
   Search,
   RefreshCw,
@@ -16,7 +15,13 @@ import {
   ShieldCheck,
   KeyRound,
   ExternalLink,
+  Activity,
+  Play,
 } from "lucide-react";
+import { Textarea } from "@/components/ui/textarea";
+import { IntegrationLogo } from "@/components/brand/integration-logo";
+import { IntegrationContentRenderer } from "@/components/brand/integration-content";
+import { IntegrationActivityFeed } from "@/components/panels/integration-activity-feed";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -54,11 +59,22 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { useAppStore } from "@/stores/app-store";
-import { apiGet, ApiRequestError } from "@/lib/api-client";
+import { apiGet, apiPost, ApiRequestError } from "@/lib/api-client";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "@/hooks/use-translation";
-import type { McpServerDTO, McpTransport, CreateMcpServerRequest } from "@/lib/types";
+import type {
+  McpServerDTO,
+  McpTransport,
+  CreateMcpServerRequest,
+  IntegrationActivityEntry,
+} from "@/lib/types";
+
+function extractMcpPackageHint(args?: string[]): string | undefined {
+  return args?.find(
+    (a) => a.startsWith("@") || /server-[a-z0-9-]+/i.test(a) || a.endsWith("-mcp"),
+  );
+}
 
 interface McpRegistryEnvVar {
   name: string;
@@ -114,13 +130,37 @@ export function McpPanel() {
   const connect = useAppStore((s) => s.connectMcpServer);
   const disconnect = useAppStore((s) => s.disconnectMcpServer);
   const remove = useAppStore((s) => s.deleteMcpServer);
+  const integrationActivity = useAppStore((s) => s.integrationActivity);
+  const recordIntegrationActivity = useAppStore((s) => s.recordIntegrationActivity);
 
-  const [tab, setTab] = React.useState<"installed" | "discover">("installed");
+  const mcpRuns = React.useMemo(
+    () => integrationActivity.filter((item) => item.kind === "mcp"),
+    [integrationActivity],
+  );
+  const runningMcpCount = React.useMemo(
+    () => mcpRuns.filter((item) => item.status === "running").length,
+    [mcpRuns],
+  );
+  const latestRunningMcpId =
+    runningMcpCount > 0
+      ? mcpRuns.find((i) => i.status === "running" && i.source !== "manual")?.id
+      : undefined;
+
+  const [tab, setTab] = React.useState<"installed" | "discover" | "activity">("installed");
   const [addOpen, setAddOpen] = React.useState(false);
   const [editTarget, setEditTarget] = React.useState<McpServerDTO | null>(null);
+  const [testTarget, setTestTarget] = React.useState<McpServerDTO | null>(null);
   const [configureEntry, setConfigureEntry] = React.useState<McpRegistryServerEntry | null>(null);
   const [deleteId, setDeleteId] = React.useState<string | null>(null);
   const [busyIds, setBusyIds] = React.useState<Record<string, boolean>>({});
+  const lastSeenRunIdRef = React.useRef<string | undefined>(undefined);
+
+  React.useEffect(() => {
+    if (latestRunningMcpId && latestRunningMcpId !== lastSeenRunIdRef.current) {
+      lastSeenRunIdRef.current = latestRunningMcpId;
+      setTab("activity");
+    }
+  }, [latestRunningMcpId]);
 
   // Discover store state
   const [storeQuery, setStoreQuery] = React.useState("");
@@ -209,7 +249,7 @@ export function McpPanel() {
 
       <Tabs
         value={tab}
-        onValueChange={(v) => setTab(v as "installed" | "discover")}
+        onValueChange={(v) => setTab(v as "installed" | "discover" | "activity")}
         className="flex-1 flex flex-col min-h-0"
       >
         <div className="px-3 pt-2">
@@ -217,11 +257,25 @@ export function McpPanel() {
             <TabsTrigger value="installed" className="flex-1 text-xs">
               {t("installed")} ({servers.length})
             </TabsTrigger>
+            <TabsTrigger value="activity" className="flex-1 text-xs gap-1">
+              <Activity className={cn("size-3", runningMcpCount > 0 && "text-brand animate-pulse")} />
+              Live
+              {mcpRuns.length > 0 && (
+                <span className="font-mono text-[10px] opacity-80">({mcpRuns.length})</span>
+              )}
+              {runningMcpCount > 0 && (
+                <span className="size-1.5 rounded-full bg-brand animate-pulse shrink-0" aria-hidden />
+              )}
+            </TabsTrigger>
             <TabsTrigger value="discover" className="flex-1 text-xs gap-1">
               <Store className="size-3" /> Discover Store
             </TabsTrigger>
           </TabsList>
         </div>
+
+        <TabsContent value="activity" className="flex-1 min-h-0 mt-0">
+          <IntegrationActivityFeed kind="mcp" />
+        </TabsContent>
 
         <TabsContent value="installed" className="flex-1 min-h-0 mt-0">
           <ScrollArea className="h-full">
@@ -240,6 +294,7 @@ export function McpPanel() {
                       busy={Boolean(busyIds[s.id])}
                       onConnect={() => handleConnect(s)}
                       onDisconnect={() => disconnect(s.id)}
+                      onTest={() => setTestTarget(s)}
                       onEdit={() => setEditTarget(s)}
                       onDelete={() => setDeleteId(s.id)}
                     />
@@ -322,6 +377,18 @@ export function McpPanel() {
                         className="rounded-lg border bg-background p-2.5 space-y-1.5"
                       >
                         <div className="flex items-start justify-between gap-2">
+                          <div className="flex size-8 items-center justify-center rounded-lg border bg-muted/30 shrink-0 mt-0.5">
+                            <IntegrationLogo
+                              id={entry.id}
+                              name={entry.name}
+                              title={entry.title}
+                              packageName={entry.packageName}
+                              url={entry.url}
+                              repositoryUrl={entry.repositoryUrl}
+                              kind="mcp"
+                              size={18}
+                            />
+                          </div>
                           <div className="min-w-0 flex-1 text-start">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="text-xs font-medium truncate">
@@ -444,6 +511,12 @@ export function McpPanel() {
         }}
       />
 
+      <McpTestDialog
+        server={testTarget}
+        onClose={() => setTestTarget(null)}
+        onRecord={recordIntegrationActivity}
+      />
+
       <ConfigureRegistryDialog
         entry={configureEntry}
         onClose={() => setConfigureEntry(null)}
@@ -524,6 +597,7 @@ function ServerRow({
   busy,
   onConnect,
   onDisconnect,
+  onTest,
   onEdit,
   onDelete,
 }: {
@@ -531,6 +605,7 @@ function ServerRow({
   busy: boolean;
   onConnect: () => void;
   onDisconnect: () => void;
+  onTest: () => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
@@ -538,7 +613,7 @@ function ServerRow({
   const status = server.status;
   const statusColor =
     status === "connected"
-      ? "bg-brand"
+      ? "bg-emerald-500"
       : status === "error"
         ? "bg-destructive"
         : "bg-muted-foreground/40";
@@ -554,8 +629,21 @@ function ServerRow({
     >
       <Collapsible>
         <div className="flex items-center gap-2 px-2.5 py-2">
-          <span className={cn("size-2 rounded-full shrink-0", statusColor)} />
-          <Server className="size-3.5 text-muted-foreground shrink-0" />
+          <div className="relative flex size-7 items-center justify-center rounded-md border bg-muted/30 shrink-0">
+            <IntegrationLogo
+              name={server.name}
+              url={server.url}
+              packageName={extractMcpPackageHint(server.args)}
+              kind="mcp"
+              size={16}
+            />
+            <span
+              className={cn(
+                "absolute -bottom-0.5 -end-0.5 size-2 rounded-full ring-2 ring-background",
+                statusColor,
+              )}
+            />
+          </div>
           <div className="flex-1 min-w-0 text-start">
             <div className="text-xs font-medium truncate">
               <bdi>{server.name}</bdi>
@@ -566,6 +654,17 @@ function ServerRow({
               <bdi>{t("count_tools", { count: server.tools?.length ?? 0 })}</bdi>
             </div>
           </div>
+          {status === "connected" && (server.tools?.length ?? 0) > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-[11px] gap-1 px-1.5"
+              onClick={onTest}
+              title="Test MCP tool"
+            >
+              <Play className="size-3" /> Test
+            </Button>
+          )}
           {status === "connected" ? (
             <Button
               size="sm"
@@ -731,7 +830,19 @@ function ConfigureRegistryDialog({
     <Dialog open={entry !== null} onOpenChange={(o) => !submitting && !o && onClose()}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle className="text-sm">{entry.title}</DialogTitle>
+          <DialogTitle className="text-sm flex items-center gap-2">
+            <IntegrationLogo
+              id={entry.id}
+              name={entry.name}
+              title={entry.title}
+              packageName={entry.packageName}
+              url={entry.url}
+              repositoryUrl={entry.repositoryUrl}
+              kind="mcp"
+              size={18}
+            />
+            <span>{entry.title}</span>
+          </DialogTitle>
           <DialogDescription className="text-xs">
             Configure environment variables / credentials before connecting via{" "}
             <code className="font-mono">{entry.transport}</code>.
@@ -812,6 +923,209 @@ function ConfigureRegistryDialog({
               </>
             ) : (
               "Install & Connect"
+            )}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function McpTestDialog({
+  server,
+  onClose,
+  onRecord,
+}: {
+  server: McpServerDTO | null;
+  onClose: () => void;
+  onRecord: (entry: IntegrationActivityEntry) => void;
+}) {
+  const tools = React.useMemo(() => server?.tools ?? [], [server]);
+  const [selectedTool, setSelectedTool] = React.useState("");
+  const [argsJson, setArgsJson] = React.useState("{}");
+  const [running, setRunning] = React.useState(false);
+  const [result, setResult] = React.useState<unknown>(undefined);
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (server) {
+      setSelectedTool(tools[0]?.name ?? "");
+      setArgsJson("{}");
+      setResult(undefined);
+      setErrorMsg(null);
+    }
+  }, [server, tools]);
+
+  if (!server) return null;
+
+  const activeTool = tools.find((tool) => tool.name === selectedTool) ?? tools[0];
+
+  const run = async () => {
+    if (!activeTool) return;
+    let parsedArgs: Record<string, unknown>;
+    try {
+      const raw = argsJson.trim() ? JSON.parse(argsJson) : {};
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        setErrorMsg("Arguments must be a JSON object.");
+        return;
+      }
+      parsedArgs = raw as Record<string, unknown>;
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Invalid JSON arguments.");
+      return;
+    }
+
+    setRunning(true);
+    setResult(undefined);
+    setErrorMsg(null);
+    const callId = `manual:mcp:${server.id}:${activeTool.name}:${Date.now()}`;
+    const startedAt = Date.now();
+    onRecord({
+      id: callId,
+      kind: "mcp",
+      name: server.name,
+      tool: activeTool.name,
+      status: "running",
+      args: parsedArgs,
+      source: "manual",
+      startedAt,
+    });
+    try {
+      const res = await apiPost<{
+        ok: boolean;
+        isError?: boolean;
+        error?: string;
+        result: unknown;
+        durationMs?: number;
+      }>(`/api/mcp/servers/${encodeURIComponent(server.id)}/call`, {
+        toolName: activeTool.name,
+        args: parsedArgs,
+      });
+      const finishedAt = Date.now();
+      const failed = res.ok === false || res.isError === true;
+      setResult(res.result);
+      if (failed) {
+        setErrorMsg(res.error || "MCP tool returned an error.");
+      }
+      onRecord({
+        id: callId,
+        kind: "mcp",
+        name: server.name,
+        tool: activeTool.name,
+        status: failed ? "error" : "done",
+        args: parsedArgs,
+        result: res.result,
+        error: failed ? (res.error || "MCP tool returned an error.") : undefined,
+        durationMs: res.durationMs ?? finishedAt - startedAt,
+        source: "manual",
+        startedAt,
+        finishedAt,
+      });
+    } catch (e) {
+      const finishedAt = Date.now();
+      const msg = e instanceof Error ? e.message : String(e);
+      setErrorMsg(msg);
+      onRecord({
+        id: callId,
+        kind: "mcp",
+        name: server.name,
+        tool: activeTool.name,
+        status: "error",
+        args: parsedArgs,
+        error: msg,
+        durationMs: finishedAt - startedAt,
+        source: "manual",
+        startedAt,
+        finishedAt,
+      });
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <Dialog open={server !== null} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-lg max-h-[85vh] flex flex-col gap-0 p-0 overflow-hidden">
+        <DialogHeader className="shrink-0 border-b px-6 pt-5 pb-3 pe-10">
+          <DialogTitle className="text-sm flex items-center gap-2">
+            <IntegrationLogo
+              name={server.name}
+              url={server.url}
+              packageName={extractMcpPackageHint(server.args)}
+              kind="mcp"
+              size={18}
+            />
+            <span>Test MCP Server: {server.name}</span>
+          </DialogTitle>
+          <DialogDescription className="text-xs">
+            Invoke any tool directly over {server.transport}. Calls are also logged in Live.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4 space-y-3">
+          {tools.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {tools.map((tool) => (
+                <Button
+                  key={tool.name}
+                  size="sm"
+                  variant={selectedTool === tool.name ? "default" : "outline"}
+                  className="h-7 text-[11px] font-mono"
+                  onClick={() => {
+                    setSelectedTool(tool.name);
+                    setErrorMsg(null);
+                  }}
+                >
+                  {tool.name}
+                </Button>
+              ))}
+            </div>
+          )}
+          {activeTool && (activeTool.description || activeTool.inputSchema) && (
+            <div className="rounded-md border bg-muted/20 p-2 space-y-1.5 text-[11px]">
+              {activeTool.description && (
+                <p className="text-muted-foreground">{activeTool.description}</p>
+              )}
+              {activeTool.inputSchema && (
+                <pre className="max-h-28 overflow-y-auto font-mono text-[10px] text-foreground/80 whitespace-pre-wrap">
+                  {JSON.stringify(activeTool.inputSchema, null, 2)}
+                </pre>
+              )}
+            </div>
+          )}
+          <div className="grid gap-1">
+            <Label className="text-xs">Arguments (JSON)</Label>
+            <Textarea
+              dir="ltr"
+              spellCheck={false}
+              autoCorrect="off"
+              autoCapitalize="off"
+              autoComplete="off"
+              value={argsJson}
+              onChange={(e) => setArgsJson(e.target.value)}
+              className="field-sizing-fixed min-h-[88px] max-h-48 resize-y overflow-y-auto text-xs font-mono"
+            />
+          </div>
+          {(result !== undefined || errorMsg) && (
+            <IntegrationContentRenderer
+              value={result}
+              error={errorMsg ?? undefined}
+              maxHeightClass="max-h-56"
+            />
+          )}
+        </div>
+        <DialogFooter className="shrink-0 border-t px-6 py-4">
+          <Button variant="outline" size="sm" onClick={onClose}>
+            Close
+          </Button>
+          <Button size="sm" onClick={run} disabled={running || !activeTool}>
+            {running ? (
+              <>
+                <Loader2 className="size-3.5 animate-spin" /> Running...
+              </>
+            ) : (
+              <>
+                <Play className="size-3.5" /> Execute
+              </>
             )}
           </Button>
         </DialogFooter>

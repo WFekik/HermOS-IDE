@@ -9,6 +9,7 @@ use tauri::{Manager, RunEvent};
 
 mod browser_webview;
 mod commands;
+mod computer_use;
 mod msstore;
 mod server;
 mod window;
@@ -1242,7 +1243,7 @@ fn boot_backend_and_navigate(app_handle: tauri::AppHandle) {
   if app_handle.get_webview_window("main").is_none() {
     return;
   }
-  server::warmup_server(&final_server_url);
+  server::warmup_server(&final_server_url, &instance_token);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1277,6 +1278,7 @@ pub fn run() {
     .manage(SplashBackendUrl(Mutex::new(None)))
     .manage(window::SplashNavState::new())
     .manage(InstanceToken(Mutex::new(None)))
+    .manage(computer_use::ComputerUseState::default())
     .invoke_handler(tauri::generate_handler![
       commands::pick_folder,
       commands::reveal_in_file_manager,
@@ -1294,10 +1296,42 @@ pub fn run() {
       browser_webview::browser_webview_set_bounds,
       browser_webview::browser_webview_navigate,
       browser_webview::browser_webview_focus,
-      browser_webview::browser_webview_close
+      browser_webview::browser_webview_close,
+      computer_use::computer_get_capabilities,
+      computer_use::computer_get_session,
+      computer_use::computer_start_session,
+      computer_use::computer_pause_session,
+      computer_use::computer_stop_session,
+      computer_use::computer_list_windows,
+      computer_use::computer_capture_frame,
+      computer_use::computer_execute_action,
+      computer_use::computer_open_floating_bar,
+      computer_use::computer_resize_floating_bar,
+      computer_use::computer_restore_main,
+      computer_use::computer_send_mini_prompt
     ]);
 
   let app = builder
+    .on_window_event(|window, event| {
+      if window.label() != "main" {
+        return;
+      }
+      if matches!(event, tauri::WindowEvent::Resized(_)) {
+        let app = window.app_handle().clone();
+        let minimized = window.is_minimized().unwrap_or(false);
+        if minimized && computer_use::is_session_active(&app) {
+          let handle = app.clone();
+          let _ = app.run_on_main_thread(move || {
+            let _ = computer_use::show_floating_bar(&handle, false);
+          });
+        } else if !minimized && app.get_webview_window("computer-bar").is_some() {
+          let handle = app.clone();
+          let _ = app.run_on_main_thread(move || {
+            computer_use::close_floating_bar(&handle);
+          });
+        }
+      }
+    })
     .setup(move |app| {
       log::info!("HermOS IDE starting...");
       let app_handle = app.handle().clone();

@@ -734,6 +734,31 @@ export function describeProviderError(
     return { type, message: "The provider retired this model. Pick another model from the list." };
   }
 
+  if (
+    providerId === "nvidia" &&
+    (status === 403 || status === 404 || status === 503 || status === 504)
+  ) {
+    if (status === 403) {
+      return {
+        type,
+        message:
+          "NVIDIA NIM denied access to this model. On build.nvidia.com, verify Public API Endpoints is enabled for your organization and your API key has entitlement for this model.",
+      };
+    }
+    if (status === 503 || status === 504) {
+      return {
+        type,
+        message:
+          "This NVIDIA NIM model is currently overloaded or timed out upstream (common on high-demand partner models). Retry later or switch to a faster model.",
+      };
+    }
+    return {
+      type,
+      message:
+        "NVIDIA NIM could not find or route this model. It may be retired, renamed, or unavailable on your account tier — refresh models or pick another model.",
+    };
+  }
+
   if (status === 401 || (status === 403 && providerId === "github-copilot")) {
     if (providerId === "github-copilot") {
       return {

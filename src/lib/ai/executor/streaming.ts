@@ -488,26 +488,28 @@ export class StreamingDeltaSanitizer {
 
   private emitCleanedSegment(segment: string): string {
     if (!segment) return "";
-    let out = "";
-    for (let i = 0; i < segment.length; i++) {
-      const ch = segment[i];
-      this.lineBuf += ch;
-      if (ch === "\n") {
-        const lineContent = this.lineBuf.slice(0, -1);
-        const trimmed = lineContent.trim();
-        if (!(trimmed && trimmed === this.prevTrimmedLine)) {
-          out += this.lineBuf;
-        }
-        this.prevTrimmedLine = trimmed || null;
-        this.lineBuf = "";
-      }
-    }
-    // Emit partial non-newline text immediately unless it might match a duplicate line?
-    // Actually emit partial line right away so streaming is strictly real-time!
-    if (this.lineBuf) {
-      out += this.lineBuf;
-      // Keep prevTrimmedLine updated only on completed lines; don't re-emit lineBuf
+    let nl = segment.indexOf("\n");
+    if (nl === -1) {
+      this.lineBuf += segment;
+      const out = this.lineBuf;
       this.lineBuf = "";
+      return out;
+    }
+    let out = "";
+    let start = 0;
+    while (nl !== -1) {
+      const lineContent = this.lineBuf + segment.slice(start, nl);
+      const trimmed = lineContent.trim();
+      if (!(trimmed && trimmed === this.prevTrimmedLine)) {
+        out += lineContent + "\n";
+      }
+      this.prevTrimmedLine = trimmed || null;
+      this.lineBuf = "";
+      start = nl + 1;
+      nl = segment.indexOf("\n", start);
+    }
+    if (start < segment.length) {
+      out += segment.slice(start);
     }
     return out;
   }
@@ -603,9 +605,21 @@ export class StreamingDeltaSanitizer {
           this.activeBlock = "tool_result_xml";
           continue;
         }
-        // Incomplete tag prefix at EOF? Wait for ">" up to 32 chars
-        if (head.length < 32 && !head.includes(">") && /^<\/?(?:think|thinking|thought|reasoning|cot|details|tool_result)/i.test(head)) {
-          break;
+        // Incomplete tag prefix at EOF (including partial names like "<thi")? Wait for ">" up to 32 chars.
+        if (head.length < 32 && !head.includes(">")) {
+          const partialTag = /^<\/?([a-z_]*)/i.exec(head);
+          if (partialTag) {
+            const nameLower = partialTag[1].toLowerCase();
+            const isExactOrFull =
+              THINK_OPEN_NAMES.some((n) => n.startsWith(nameLower) || nameLower.startsWith(n)) ||
+              "tool_result".startsWith(nameLower) ||
+              nameLower.startsWith("tool_result");
+            const isFullKnownTag =
+              THINK_OPEN_NAMES.some((n) => n === nameLower) || nameLower.startsWith("tool_result");
+            if (isExactOrFull && (partialTag[0].length === head.length || isFullKnownTag)) {
+              break;
+            }
+          }
         }
         // Normal HTML/JSX/code "<" — emit "<" and continue
         out += this.emitCleanedSegment("<");

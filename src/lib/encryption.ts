@@ -111,7 +111,15 @@ export function decrypt(serialized: string): string {
   }
 }
 
-/** Safely decrypts a stored JSON string or parses legacy plaintext JSON. */
+let warnedPlaintextFallback = false;
+
+/**
+ * Safely decrypts a stored JSON string or parses legacy plaintext JSON.
+ * The plaintext path exists only for pre-encryption installs; it is NOT a
+ * downgrade guard — anything able to write the DB can plant plaintext that
+ * will be used as a secret. Warn once per process so the fallback is
+ * observable instead of silent.
+ */
 export function tryDecryptJson<T = Record<string, string>>(serialized?: string | null): T | undefined {
   if (!serialized || typeof serialized !== "string") return undefined;
   const trimmed = serialized.trim();
@@ -121,7 +129,14 @@ export function tryDecryptJson<T = Record<string, string>>(serialized?: string |
     return JSON.parse(decrypted) as T;
   } catch {
     try {
-      return JSON.parse(trimmed) as T;
+      const parsed = JSON.parse(trimmed) as T;
+      if (!warnedPlaintextFallback) {
+        warnedPlaintextFallback = true;
+        console.warn(
+          "[encryption] Serving a legacy plaintext secret — re-save it to migrate to encrypted storage.",
+        );
+      }
+      return parsed;
     } catch {
       return undefined;
     }

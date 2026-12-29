@@ -1130,12 +1130,21 @@ export async function* streamOpenAICompatible(
   // reusing the same headers object would duplicate request ids across retries.
   const freshHeaders = () => refreshRequestId({ ...defaultHeaders });
 
-  let resp = await safeProviderFetch(url, {
+  const isLocal = isLocalProvider(providerId, baseUrl);
+  const fetchWithDeadline = (targetUrl: string, init: RequestInit): Promise<Response> =>
+    fetchWithHeaderTimeout(
+      targetUrl,
+      init,
+      isLocal ? null : EXECUTOR_HEADERS_TIMEOUT_MS,
+      signal,
+      providerId === "nvidia" ? `NVIDIA NIM (${model})` : model,
+    );
+
+  let resp = await fetchWithDeadline(url, {
     method: "POST",
     headers: freshHeaders(),
     cache: "no-store",
     body: JSON.stringify(body),
-    signal,
   });
 
   // OpenCode Zen hybrid failover (both directions): endpoint mismatches surface
@@ -1162,12 +1171,11 @@ export async function* streamOpenAICompatible(
       });
       body = fallbackBody;
       url = responsesUrl;
-      resp = await safeProviderFetch(url, {
+      resp = await fetchWithDeadline(url, {
         method: "POST",
         headers: freshHeaders(),
         cache: "no-store",
         body: JSON.stringify(body),
-        signal,
       });
     } else {
       console.warn(`[executor] ${model} returned ${resp.status} on ${url}, falling back to /chat/completions`);
@@ -1177,12 +1185,11 @@ export async function* streamOpenAICompatible(
       configureRequestBody({ providerId, model, body: chatBody, reasoningParams, extraBody, maxTokens, tools });
       body = chatBody;
       url = completionsUrl;
-      resp = await safeProviderFetch(url, {
+      resp = await fetchWithDeadline(url, {
         method: "POST",
         headers: freshHeaders(),
         cache: "no-store",
         body: JSON.stringify(body),
-        signal,
       });
     }
   }
@@ -1192,14 +1199,16 @@ export async function* streamOpenAICompatible(
   // behavioral schemes only (see learn.ts) — a confirmed 400/422 on a documented
   // provider surface (e.g. `reasoning_effort: "none"` on a pre-gpt-5.1
   // model) must not mark the model as rejecting for the process lifetime.
-  if ((resp.status === 400 || resp.status === 405 || resp.status === 422) && (body.reasoning_effort || body.reasoning || body.thinkingConfig)) {
+  if (
+    (resp.status === 400 || resp.status === 405 || resp.status === 422) &&
+    (body.reasoning_effort || body.reasoning || body.thinkingConfig || body.thinking_config)
+  ) {
     sanitizeRejectedReasoningParams(body);
-    resp = await safeProviderFetch(url, {
+    resp = await fetchWithDeadline(url, {
       method: "POST",
       headers: freshHeaders(),
       cache: "no-store",
       body: JSON.stringify(body),
-      signal,
     });
     if (resp.ok && isBehavioralScheme(plan?.scheme)) {
       rememberReasoningRejected(baseUrl);
@@ -1219,12 +1228,11 @@ export async function* streamOpenAICompatible(
   ) {
     delete body.stream_options;
     markStreamOptionsRejected(baseUrl);
-    resp = await safeProviderFetch(url, {
+    resp = await fetchWithDeadline(url, {
       method: "POST",
       headers: freshHeaders(),
       cache: "no-store",
       body: JSON.stringify(body),
-      signal,
     });
   }
 
@@ -1245,11 +1253,10 @@ export async function* streamOpenAICompatible(
             `[executor] OpenRouter 402: max_tokens exceeds account limit ${limit}, retrying with ${capped}`
           );
           setBodyMaxTokens(body, capped);
-          resp = await safeProviderFetch(url, {
+          resp = await fetchWithDeadline(url, {
             method: "POST",
             headers: freshHeaders(),
             body: JSON.stringify(body),
-            signal,
           });
           if (resp.ok && resp.body) {
             // success on retry, continue below
@@ -1267,11 +1274,10 @@ export async function* streamOpenAICompatible(
             `[executor] OpenRouter 402: prompt tokens ${promptTokens} exceeds account limit ${limit}, capping max_tokens to ${capped}`
           );
           setBodyMaxTokens(body, capped);
-          resp = await safeProviderFetch(url, {
+          resp = await fetchWithDeadline(url, {
             method: "POST",
             headers: freshHeaders(),
             body: JSON.stringify(body),
-            signal,
           });
           if (resp.ok && resp.body) {
             // success on retry
@@ -1292,11 +1298,10 @@ export async function* streamOpenAICompatible(
             `[executor] OpenRouter 400: prompt + output exceeds context window, capping max_tokens to ${capped}`
           );
           setBodyMaxTokens(body, capped);
-          resp = await safeProviderFetch(url, {
+          resp = await fetchWithDeadline(url, {
             method: "POST",
             headers: freshHeaders(),
             body: JSON.stringify(body),
-            signal,
           });
           if (resp.ok && resp.body) {
             // success on retry
@@ -1314,11 +1319,10 @@ export async function* streamOpenAICompatible(
         // actionable message rather than send a maimed prompt.
         const tpm = recoverGroqTpmRateLimit(body as Record<string, unknown>, text, resp.status, "[executor]");
         if (tpm.isTpmError) {
-          resp = await safeProviderFetch(url, {
+          resp = await fetchWithDeadline(url, {
             method: "POST",
             headers: freshHeaders(),
             body: JSON.stringify(body),
-            signal,
           });
           if (!resp.ok || !resp.body) {
             const retryText = await resp.text().catch(() => "");
@@ -1337,11 +1341,10 @@ export async function* streamOpenAICompatible(
             `[executor] Groq 400/413: prompt tokens ${promptTokens} exceeds context limit ${limit}, capping max_tokens to ${capped}`
           );
           setBodyMaxTokens(body, capped);
-          resp = await safeProviderFetch(url, {
+          resp = await fetchWithDeadline(url, {
             method: "POST",
             headers: freshHeaders(),
             body: JSON.stringify(body),
-            signal,
           });
           if (resp.ok && resp.body) {
             // success on retry
@@ -1365,11 +1368,10 @@ export async function* streamOpenAICompatible(
         `[executor] Provider 400: prompt + output exceeds context window (${limit}), capping max_tokens to ${capped}`,
       );
       setBodyMaxTokens(body, capped);
-      resp = await safeProviderFetch(url, {
+      resp = await fetchWithDeadline(url, {
         method: "POST",
         headers: freshHeaders(),
         body: JSON.stringify(body),
-        signal,
       });
       if (!resp.ok) text = await resp.text().catch(() => "");
     }
@@ -1385,11 +1387,10 @@ export async function* streamOpenAICompatible(
   ) {
     delete body.tools;
     delete body.tool_choice;
-    resp = await safeProviderFetch(url, {
+    resp = await fetchWithDeadline(url, {
       method: "POST",
       headers: freshHeaders(),
       body: JSON.stringify(body),
-      signal,
     });
     if (resp.ok && resp.body) {
       yield { type: "tools_rejected" };
@@ -1457,9 +1458,8 @@ export async function* streamOpenAICompatible(
   // activity to observe, so local servers get no prefill deadline (the user
   // can always Stop); once tokens flow, a bounded idle window detects a real
   // mid-generation stall.
-  const isLocal = isLocalProvider(providerId, baseUrl);
   const prefillTimeoutMs: number | null = isLocal ? null : EXECUTOR_READ_TIMEOUT_MS;
-  const generationTimeoutMs = isLocal ? EXECUTOR_LOCAL_GENERATION_IDLE_MS : EXECUTOR_READ_TIMEOUT_MS;
+  const generationTimeoutMs = isLocal ? EXECUTOR_LOCAL_GENERATION_IDLE_MS : EXECUTOR_GENERATION_IDLE_MS;
   let sawChunk = false;
   // Native tool-call accumulator (same scheme as the free-tier path).
   const toolCallAccumulator = new Map<
@@ -2010,10 +2010,58 @@ export async function* streamOllamaNative(
   if (usage) yield { type: "usage", usage };
 }
 
-const EXECUTOR_READ_TIMEOUT_MS = 300_000;
+const EXECUTOR_HEADERS_TIMEOUT_MS = 120_000;
+const EXECUTOR_READ_TIMEOUT_MS = 120_000;
+const EXECUTOR_GENERATION_IDLE_MS = 90_000;
+const PROVIDER_TEST_TIMEOUT_MS = 15_000;
 // After the first token, a local model that stops producing chunks for this
 // long is stalled; before the first token there is no deadline at all.
 const EXECUTOR_LOCAL_GENERATION_IDLE_MS = 600_000;
+
+export async function fetchWithHeaderTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number | null,
+  outerSignal?: AbortSignal,
+  label?: string,
+): Promise<Response> {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return safeProviderFetch(url, { ...init, signal: outerSignal });
+  }
+  const ac = new AbortController();
+  let timedOut = false;
+  let onOuterAbort: (() => void) | undefined;
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      throw new Error("Aborted");
+    }
+    onOuterAbort = () => ac.abort();
+    outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ac.abort();
+  }, timeoutMs);
+  try {
+    return await safeProviderFetch(url, { ...init, signal: ac.signal });
+  } catch (err) {
+    if (timedOut) {
+      const target = label ? ` for ${label}` : "";
+      throw new Error(
+        `Provider headers timeout: no response${target} after ${Math.round(timeoutMs / 1000)}s. The upstream model may be overloaded or unavailable.`,
+      );
+    }
+    if (outerSignal?.aborted) {
+      throw new Error("Aborted");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (outerSignal && onOuterAbort) {
+      outerSignal.removeEventListener("abort", onOuterAbort);
+    }
+  }
+}
 
 async function readChunkWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -2493,17 +2541,22 @@ export async function* streamAnthropic(  baseUrl: string,
       ? `prompt-caching-2024-07-25,${ANTHROPIC_COMPACTION_BETA}`
       : "prompt-caching-2024-07-25";
   const callAnthropic = () =>
-    safeProviderFetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": betaHeaderFor(compactionRequested),
+    fetchWithHeaderTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+          "anthropic-beta": betaHeaderFor(compactionRequested),
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
+      isLocalProvider("anthropic", baseUrl) ? null : EXECUTOR_HEADERS_TIMEOUT_MS,
       signal,
-    });
+      model,
+    );
   let resp = await callAnthropic();
   // Retry once without the optional fields a gateway may reject: native
   // compaction (older API/beta) and tools (some models refuse definitions).
@@ -5284,6 +5337,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           iterMeasured = undefined;
           lastFinishReason = undefined;
           let liveGeneratedEst = 0;
+          let liveGeneratedPending = "";
           let lastLiveUsageAt = 0;
           const expectToolBlocks =
             openaiTools.length > 0 || anthropicTools.length > 0 || (mode !== "chat" && !toolsRejected);
@@ -5293,10 +5347,16 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           // Live context-meter updates during a long single generation:
           // providers only report measured usage at iteration end, so emit a
           // throttled estimate (prompt + generated-so-far) to keep the ring moving.
+          // Buffer deltas and tokenize at most once per 250ms so per-token BPE
+          // encoding doesn't stall streaming or thrash the shared token LRU cache.
           const maybeEmitLiveUsage = (): void => {
             const now = Date.now();
             if (now - lastLiveUsageAt < 250) return;
             lastLiveUsageAt = now;
+            if (liveGeneratedPending) {
+              liveGeneratedEst += estimateTokens(liveGeneratedPending);
+              liveGeneratedPending = "";
+            }
             const wt = windowTokens();
             emit({
               type: "usage",
@@ -5315,7 +5375,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
           const pushCleanDelta = (cleaned: string): void => {
             if (!cleaned) return;
-            liveGeneratedEst += estimateTokens(cleaned);
+            liveGeneratedPending += cleaned;
             maybeEmitLiveUsage();
             emit({ type: "delta", content: cleaned });
             const lastSeg = segments[segments.length - 1];
@@ -5348,7 +5408,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               }
               if (chunk.type === "thinking") {
                 iterThinking += chunk.text;
-                liveGeneratedEst += estimateTokens(chunk.text);
+                liveGeneratedPending += chunk.text;
                 maybeEmitLiveUsage();
                 emit({ type: "thinking", content: chunk.text });
                 const lastSeg = segments[segments.length - 1];
@@ -7216,14 +7276,18 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
               toolCallId,
             });
 
-            // Persist tool execution record asynchronously without blocking agent loop
+            const visionExtracted =
+              result.ok ? extractToolVisionAttachments(toolName, result.result) : null;
+
+            // Persist tool execution record asynchronously without blocking agent loop.
+            // Strip large inline base64 blobs from audit rows when vision extraction applies.
             db.toolExecution
               .create({
                 data: {
                   conversationId: conversation.id,
                   toolName,
                   input: JSON.stringify(args).slice(0, 8000),
-                  output: JSON.stringify(result.result).slice(0, 8000),
+                  output: JSON.stringify(visionExtracted ? visionExtracted.sanitizedResult : result.result).slice(0, 8000),
                   status: result.ok ? "success" : "error",
                   durationMs,
                 },
@@ -7298,9 +7362,13 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
             } else if (toolName === "get_subagent") {
               resultContent = JSON.stringify(result.result);
             } else {
-              const visionExtracted = extractToolVisionAttachments(toolName, result.result);
               if (visionExtracted) {
-                if (visionExtracted.images.length > 0) {
+                // NVIDIA NIM endpoints can stall or 429 on large desktop PNG payloads
+                // even on vision-capable models; keep clean frame metadata text-only.
+                const skipForNvidia = req.provider === "nvidia" && toolName === "computer_observe";
+                const attachInline =
+                  isVisionModel && !screenshotImagesDisabled && !skipForNvidia && visionExtracted.images.length > 0;
+                if (attachInline) {
                   if (screenshotImages.size >= 2) {
                     const oldestKey = screenshotImages.keys().next().value;
                     if (oldestKey) screenshotImages.delete(oldestKey);
@@ -7308,7 +7376,13 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
                   screenshotImages.set(toolCallId, visionExtracted.images);
                 }
                 if (toolName === "browser_screenshot") {
-                  resultContent = `${visionExtracted.summaryNote}${isVisionModel && visionExtracted.images.length > 0 ? " Attached inline as image for visual inspection." : ""}`;
+                  resultContent = `${visionExtracted.summaryNote}${attachInline ? " Attached inline as image for visual inspection." : ""}`;
+                } else if (toolName === "computer_observe" && !attachInline && visionExtracted.sanitizedResult && typeof visionExtracted.sanitizedResult === "object") {
+                  const san = visionExtracted.sanitizedResult as Record<string, unknown>;
+                  const frame = san.frame && typeof san.frame === "object" ? (san.frame as Record<string, unknown>) : null;
+                  resultContent = JSON.stringify(
+                    frame ? { ...san, frame: { ...frame, imageAttached: false } } : san,
+                  );
                 } else {
                   resultContent = JSON.stringify(visionExtracted.sanitizedResult);
                 }
@@ -7889,19 +7963,25 @@ export async function testProvider(
       if (!testModel || testModel === "auto") {
         return { ok: false, error: "No model available for provider ping. Fetch models first, then retry Test." };
       }
-      const resp = await safeProviderFetch(baseUrl + "/messages", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": apiKey ?? "",
-          "anthropic-version": "2023-06-01",
+      const resp = await fetchWithHeaderTimeout(
+        baseUrl + "/messages",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": apiKey ?? "",
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model: testModel,
+            max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS,
+            messages: [{ role: "user", content: "ping" }],
+          }),
         },
-        body: JSON.stringify({
-          model: testModel,
-          max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS,
-          messages: [{ role: "user", content: "ping" }],
-        }),
-      });
+        PROVIDER_TEST_TIMEOUT_MS,
+        undefined,
+        `${provider} (${testModel})`,
+      );
       if (!resp.ok) {
         const text = await resp.text().catch(() => "");
         return {
@@ -7923,10 +8003,13 @@ export async function testProvider(
         apiKey: resolvedKey,
         acceptStream: false,
       });
-      const modelsResp = await safeProviderFetch(resolveProviderModelsUrl(provider, baseUrl), {
-        method: "GET",
-        headers,
-      });
+      const modelsResp = await fetchWithHeaderTimeout(
+        resolveProviderModelsUrl(provider, baseUrl),
+        { method: "GET", headers },
+        PROVIDER_TEST_TIMEOUT_MS,
+        undefined,
+        provider,
+      );
       if (modelsResp.ok) {
         return { ok: true, latencyMs: Date.now() - t0 };
       }
@@ -7980,11 +8063,13 @@ export async function testProvider(
             messages: [{ role: "user", content: "ping" }],
             max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS,
           };
-      let resp = await safeProviderFetch(testUrl, {
-        method: "POST",
-        headers: freshTestHeaders(),
-        body: JSON.stringify(testBody),
-      });
+      let resp = await fetchWithHeaderTimeout(
+        testUrl,
+        { method: "POST", headers: freshTestHeaders(), body: JSON.stringify(testBody) },
+        PROVIDER_TEST_TIMEOUT_MS,
+        undefined,
+        `${provider} (${testM})`,
+      );
       if (await probeShouldFailoverProtocol(resp, provider, baseUrl)) {
         if (!useResponses) {
           markResponsesRequired(baseUrl, testM);
@@ -7996,19 +8081,27 @@ export async function testProvider(
             stream: false,
             providerId: provider,
           });
-          resp = await safeProviderFetch(fallbackUrl, {
-            method: "POST",
-            headers: freshTestHeaders(),
-            body: JSON.stringify(fallbackBody),
-          });
+          resp = await fetchWithHeaderTimeout(
+            fallbackUrl,
+            { method: "POST", headers: freshTestHeaders(), body: JSON.stringify(fallbackBody) },
+            PROVIDER_TEST_TIMEOUT_MS,
+            undefined,
+            `${provider} (${testM})`,
+          );
         } else {
           clearResponsesRequired(baseUrl, testM);
           const fallbackUrl = resolveProviderUrls(baseUrl).completionsUrl;
-          resp = await safeProviderFetch(fallbackUrl, {
-            method: "POST",
-            headers: freshTestHeaders(),
-            body: JSON.stringify({ model: testM, messages: [{ role: "user", content: "ping" }], max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS }),
-          });
+          resp = await fetchWithHeaderTimeout(
+            fallbackUrl,
+            {
+              method: "POST",
+              headers: freshTestHeaders(),
+              body: JSON.stringify({ model: testM, messages: [{ role: "user", content: "ping" }], max_tokens: PROVIDER_PING_MAX_OUTPUT_TOKENS }),
+            },
+            PROVIDER_TEST_TIMEOUT_MS,
+            undefined,
+            `${provider} (${testM})`,
+          );
         }
       }
       if (resp.ok) {

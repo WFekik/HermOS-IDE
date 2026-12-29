@@ -738,6 +738,77 @@ export const BUILTIN_TOOLS: BuiltinTool[] = [
     },
   },
   {
+    name: "computer_observe",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+    description:
+      "Inspect the user's real OS desktop: returns capabilities, visible open windows (with bounds and focus state), interactive UI Automation elements of the active/target window (id, role, name, bounds, center, focused, editable, scrollable — works even without screenshots!), and optionally a scaled PNG screenshot frame with coordinateScale.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        includeElements: {
+          type: "boolean",
+          description: "Enumerate interactive UI elements in the active or target window via Windows UI Automation (default true). Use returned element id in computer_action for exact clicking/typing/scrolling.",
+        },
+        windowId: {
+          type: "number",
+          description: "Optional window id (from windows[]) to inspect UI elements for.",
+        },
+        includeScreenshot: { type: "boolean", description: "Capture a desktop screenshot PNG (default false)." },
+        maxWidth: { type: "number", description: "Max screenshot width in pixels (320-2560, default 960)." },
+      },
+    },
+  },
+  {
+    name: "computer_action",
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+    description:
+      "Perform a real native desktop action. Prefer targeting elements by `elementId` from `computer_observe` (exact click/scroll center, no math). If passing `x`/`y`, default `coordSpace` is `'screen'` (absolute OS virtual-screen pixels matching `displayBounds`, not scaled screenshot pixels); pass `coordSpace: 'frame'` when reading coordinates from the scaled screenshot. Call `focus_window` before `type_text` or `key` if the target app is not focused.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        type: {
+          type: "string",
+          enum: [
+            "focus_window",
+            "minimize_all",
+            "minimize_window",
+            "move",
+            "click",
+            "scroll",
+            "type_text",
+            "key",
+          ],
+        },
+        elementId: {
+          type: "number",
+          description: "Target UI element id from the most recent computer_observe uiElements list (recommended for move, click, scroll).",
+        },
+        coordSpace: {
+          type: "string",
+          enum: ["screen", "frame"],
+          description: "Coordinate space for x/y: 'screen' (default, OS virtual-screen pixels in displayBounds) or 'frame' (scaled screenshot pixel coordinates from computer_observe).",
+        },
+        x: { type: "number" },
+        y: { type: "number" },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        double: { type: "boolean" },
+        delta_y: { type: "number" },
+        text: { type: "string" },
+        key: { type: "string" },
+        windowId: { type: "number" },
+        titleContains: { type: "string" },
+        excludeTitleContains: { type: "string" },
+      },
+      required: ["type"],
+    },
+  },
+  {
     name: "install_mcp_server",
     readOnlyHint: false,
     destructiveHint: false,
@@ -1637,8 +1708,10 @@ async function realMcpCall(
   } = await import("@/lib/mcp/manager");
   try {
     const result = await callMcpClientTool(mcpServer.id, tool, args || {});
+    const isError = Boolean(result?.isError);
     return {
-      ok: true,
+      ok: !isError,
+      isError,
       server: mcpServer.name,
       tool,
       args,
@@ -1672,8 +1745,10 @@ async function realMcpCall(
         });
 
         const retryResult = await callMcpClientTool(mcpServer.id, tool, args || {});
+        const isError = Boolean(retryResult?.isError);
         return {
-          ok: true,
+          ok: !isError,
+          isError,
           server: mcpServer.name,
           tool,
           args,
@@ -1694,6 +1769,135 @@ export function resolveToolBrowserKey(
 ): string {
   const baseUser = ctx?.userId || "default";
   return ctx?.browserSessionKey ? resolveScopedBrowserKey(baseUser, ctx.browserSessionKey) : baseUser;
+}
+
+const INTEGRATION_SECRET_KEY_RE = /(?:token|secret|password|authorization|api[_-]?key|cookie|bearer|credential)/i;
+const MAX_INTEGRATION_SSE_BYTES = 32 * 1024;
+
+function extractMcpErrorText(content: unknown): string | undefined {
+  if (typeof content === "string") {
+    const trimmed = content.trim();
+    return trimmed || undefined;
+  }
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((item) =>
+        item &&
+        typeof item === "object" &&
+        "text" in item &&
+        typeof (item as { text?: unknown }).text === "string"
+          ? (item as { text: string }).text
+          : null,
+      )
+      .filter((s): s is string => Boolean(s))
+      .join("\n")
+      .trim();
+    return joined || undefined;
+  }
+  return undefined;
+}
+
+function redactIntegrationValue(value: unknown, seen: WeakSet<object>, depth: number): unknown {
+  if (typeof value === "string") {
+    return value.length > 2000 ? `${value.slice(0, 2000)}… [truncated]` : value;
+  }
+  if (!value || typeof value !== "object") return value;
+  if (depth > 6 || seen.has(value)) return "[Truncated]";
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((item) => redactIntegrationValue(item, seen, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (INTEGRATION_SECRET_KEY_RE.test(k)) {
+      out[k] = "[REDACTED]";
+    } else {
+      out[k] = redactIntegrationValue(v, seen, depth + 1);
+    }
+  }
+  return out;
+}
+
+function redactIntegrationArgs(raw: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return redactIntegrationValue(raw, new WeakSet<object>(), 0) as Record<string, unknown>;
+}
+
+function capIntegrationEventResult(result: unknown): unknown {
+  if (result === undefined || result === null) return result;
+  try {
+    const serialized = JSON.stringify(result);
+    if (serialized.length <= MAX_INTEGRATION_SSE_BYTES) return result;
+    return `${serialized.slice(0, MAX_INTEGRATION_SSE_BYTES)}… [truncated ${serialized.length - MAX_INTEGRATION_SSE_BYTES} chars]`;
+  } catch {
+    return String(result).slice(0, MAX_INTEGRATION_SSE_BYTES);
+  }
+}
+
+async function emitIntegrationRun<T>(
+  ctx: ToolCtx | undefined,
+  kind: "mcp" | "plugin",
+  name: string,
+  tool: string,
+  rawArgs: Record<string, unknown> | undefined,
+  fn: () => Promise<{ ok: boolean; result: T; displayName?: string; eventResult?: unknown; error?: string }>,
+): Promise<{ ok: boolean; result: T; durationMs: number }> {
+  const startedAt = Date.now();
+  const callId = ctx?.toolCallId ?? `${kind}:${name}:${tool}:${startedAt}`;
+  const actorSource = ctx?.parentConversationId ? "subagent" : "agent";
+  const safeArgs = redactIntegrationArgs(rawArgs);
+  ctx?.emit?.({
+    type: "integration_activity",
+    kind,
+    phase: "start",
+    toolCallId: callId,
+    name,
+    tool,
+    args: safeArgs,
+    conversationId: ctx?.conversationId,
+    source: actorSource,
+    timestamp: startedAt,
+  });
+  try {
+    const outcome = await fn();
+    const finishedAt = Date.now();
+    const durationMs = finishedAt - startedAt;
+    ctx?.emit?.({
+      type: "integration_activity",
+      kind,
+      phase: outcome.ok ? "done" : "error",
+      toolCallId: callId,
+      name: outcome.displayName || name,
+      tool,
+      args: safeArgs,
+      result: outcome.ok ? capIntegrationEventResult(outcome.eventResult ?? outcome.result) : undefined,
+      error: outcome.ok ? undefined : outcome.error,
+      durationMs,
+      conversationId: ctx?.conversationId,
+      source: actorSource,
+      timestamp: finishedAt,
+    });
+    return { ok: outcome.ok, result: outcome.result, durationMs };
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const finishedAt = Date.now();
+    const durationMs = finishedAt - startedAt;
+    ctx?.emit?.({
+      type: "integration_activity",
+      kind,
+      phase: "error",
+      toolCallId: callId,
+      name,
+      tool,
+      args: safeArgs,
+      error: errMsg,
+      durationMs,
+      conversationId: ctx?.conversationId,
+      source: actorSource,
+      timestamp: finishedAt,
+    });
+    throw err;
+  }
 }
 
 async function withBrowserActivity<T extends ToolResult>(
@@ -2114,6 +2318,7 @@ export function toolLockKey(
     // Unknown side effects — strictly serial per user.
     case "mcp_call":
     case "plugin_call":
+    case "computer_action":
       return `global:${uid}`;
     case "lsp_diagnostics":
     case "lsp_definition":
@@ -2945,6 +3150,119 @@ async function runToolImpl(
         });
       }
 
+      case "computer_observe": {
+        const parsed = z
+          .object({
+            includeElements: z.boolean().optional(),
+            windowId: z.number().int().optional(),
+            includeScreenshot: z.boolean().optional(),
+            maxWidth: z.number().int().min(320).max(2560).optional(),
+          })
+          .safeParse(args ?? {});
+        if (!parsed.success) return { ok: false, result: { error: formatZodError(parsed.error) } };
+        const {
+          getHostComputerCapabilities,
+          getHostComputerSnapshot,
+          listHostComputerWindows,
+          listHostComputerUiElements,
+          captureHostComputerFrame,
+        } = await import("@/lib/computer-use-host");
+        const capabilities = getHostComputerCapabilities();
+        if (!capabilities.supported) {
+          return {
+            ok: false,
+            result: { error: capabilities.backend, capabilities },
+          };
+        }
+        try {
+          const windows = await listHostComputerWindows();
+          const wantElements = parsed.data.includeElements ?? true;
+          const uiElements = wantElements
+            ? await listHostComputerUiElements(parsed.data.windowId)
+            : undefined;
+          const frame = parsed.data.includeScreenshot
+            ? await captureHostComputerFrame(parsed.data.maxWidth ?? 960)
+            : undefined;
+          const coordinateScale = frame
+            ? {
+                scaleX: Number((frame.displayBounds.width / Math.max(1, frame.width)).toFixed(4)),
+                scaleY: Number((frame.displayBounds.height / Math.max(1, frame.height)).toFixed(4)),
+                frameSize: { width: frame.width, height: frame.height },
+                displayBounds: frame.displayBounds,
+                note: "Prefer elementId from uiElements. For screenshot pixels pass coordSpace: 'frame'. Default coordSpace: 'screen' expects OS displayBounds pixels.",
+              }
+            : undefined;
+          return {
+            ok: true,
+            result: {
+              capabilities,
+              session: getHostComputerSnapshot(),
+              windows,
+              ...(uiElements ? { uiElements } : {}),
+              ...(coordinateScale ? { coordinateScale } : {}),
+              ...(frame ? { frame } : {}),
+            },
+          };
+        } catch (e: unknown) {
+          return {
+            ok: false,
+            result: { error: e instanceof Error ? e.message : String(e) },
+          };
+        }
+      }
+      case "computer_action": {
+        const parsed = z
+          .discriminatedUnion("type", [
+            z.object({
+              type: z.literal("move"),
+              x: z.number().int().optional(),
+              y: z.number().int().optional(),
+              elementId: z.number().int().positive().optional(),
+              coordSpace: z.enum(["screen", "frame"]).optional(),
+            }),
+            z.object({
+              type: z.literal("click"),
+              x: z.number().int().optional(),
+              y: z.number().int().optional(),
+              elementId: z.number().int().positive().optional(),
+              coordSpace: z.enum(["screen", "frame"]).optional(),
+              button: z.enum(["left", "right", "middle"]).optional(),
+              double: z.boolean().optional(),
+            }),
+            z.object({
+              type: z.literal("scroll"),
+              x: z.number().int().optional(),
+              y: z.number().int().optional(),
+              elementId: z.number().int().positive().optional(),
+              coordSpace: z.enum(["screen", "frame"]).optional(),
+              delta_y: z.number().int().min(-1200).max(1200),
+            }),
+            z.object({ type: z.literal("type_text"), text: z.string().max(2000) }),
+            z.object({ type: z.literal("key"), key: z.string().min(1).max(64) }),
+            z.object({
+              type: z.literal("focus_window"),
+              windowId: z.number().int().optional(),
+              titleContains: z.string().max(200).optional(),
+            }),
+            z.object({
+              type: z.literal("minimize_window"),
+              windowId: z.number().int().optional(),
+              titleContains: z.string().max(200).optional(),
+            }),
+            z.object({
+              type: z.literal("minimize_all"),
+              excludeTitleContains: z.string().max(200).optional(),
+            }),
+          ])
+          .safeParse(args);
+        if (!parsed.success) return { ok: false, result: { error: formatZodError(parsed.error) } };
+        const { executeHostComputerAction } = await import("@/lib/computer-use-host");
+        const res = await executeHostComputerAction(parsed.data, { allowImplicitSession: true });
+        return {
+          ok: res.ok,
+          result: res as unknown as Record<string, unknown>,
+        };
+      }
       case "plugin_call": {
         const parsed = z.object({
           plugin: z.string(),
@@ -2954,39 +3272,96 @@ async function runToolImpl(
         if (!parsed.success) return { ok: false, result: { error: formatZodError(parsed.error) } };
         if (!ctx?.userId) return { ok: false, result: { error: "No user context." } };
         try {
-          const { loadPluginTools, executePluginTool } = await import("@/lib/plugins/plugin-runtime");
-          const pluginTools = await loadPluginTools(ctx.userId);
-          const targetTool = pluginTools.find(
-            (t) => t.pluginName?.toLowerCase() === parsed.data.plugin.toLowerCase() &&
-                   t.name.toLowerCase() === parsed.data.tool.toLowerCase()
+          const run = await emitIntegrationRun(
+            ctx,
+            "plugin",
+            parsed.data.plugin,
+            parsed.data.tool,
+            parsed.data.args,
+            async () => {
+              const { loadPluginTools, executePluginTool } = await import("@/lib/plugins/plugin-runtime");
+              const pluginTools = await loadPluginTools(ctx.userId);
+              const targetTool = pluginTools.find(
+                (t) =>
+                  t.pluginName?.toLowerCase() === parsed.data.plugin.toLowerCase() &&
+                  t.name.toLowerCase() === parsed.data.tool.toLowerCase(),
+              );
+              if (!targetTool) {
+                const errMsg = `Plugin tool "${parsed.data.plugin}/${parsed.data.tool}" not found or plugin disabled.`;
+                return { ok: false, error: errMsg, result: { error: errMsg } as Record<string, unknown> };
+              }
+              const ws = await Promise.resolve().then(() => getToolWs(ctx)).catch(() => null);
+              const res = await executePluginTool(targetTool, parsed.data.args || {}, {
+                userId: ctx.userId,
+                cwd: ws?.rootDir,
+              });
+              const displayName = targetTool.pluginName || parsed.data.plugin;
+              return {
+                ok: true,
+                displayName,
+                eventResult: res,
+                result: { plugin: displayName, tool: targetTool.name, output: res } as Record<string, unknown>,
+              };
+            },
           );
-          if (!targetTool) {
-            return { ok: false, result: { error: `Plugin tool "${parsed.data.plugin}/${parsed.data.tool}" not found or plugin disabled.` } };
-          }
-          const ws = await Promise.resolve().then(() => getToolWs(ctx)).catch(() => null);
-          const res = await executePluginTool(targetTool, parsed.data.args || {}, {
-            userId: ctx.userId,
-            cwd: ws?.rootDir,
-          });
-          return { ok: true, result: { output: res } };
-        } catch (e: any) {
-          return { ok: false, result: { error: e?.message || String(e) } };
+          return {
+            ok: run.ok,
+            result: run.ok ? { ...run.result, durationMs: run.durationMs } : run.result,
+          };
+        } catch (e: unknown) {
+          return {
+            ok: false,
+            result: {
+              error: e instanceof Error ? e.message : String(e),
+              plugin: parsed.data.plugin,
+              tool: parsed.data.tool,
+            },
+          };
         }
       }
       case "mcp_call": {
         const parsed = mcpCallSchema.safeParse(args);
         if (!parsed.success) return { ok: false, result: { error: formatZodError(parsed.error) } };
         try {
-          const res = await realMcpCall(
+          const run = await emitIntegrationRun(
+            ctx,
+            "mcp",
             parsed.data.server,
             parsed.data.tool,
             parsed.data.args,
-            ctx?.userId,
-            ctx?.allowedMcpServerIds,
+            async () => {
+              const res = await realMcpCall(
+                parsed.data.server,
+                parsed.data.tool,
+                parsed.data.args,
+                ctx?.userId,
+                ctx?.allowedMcpServerIds,
+              );
+              const resObj = (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
+              const displayName = typeof resObj.server === "string" ? resObj.server : parsed.data.server;
+              const isToolError = resObj.isError === true || resObj.ok === false;
+              const errMsg = isToolError
+                ? extractMcpErrorText(resObj.result) ?? `MCP tool "${parsed.data.tool}" returned an error.`
+                : undefined;
+              return {
+                ok: !isToolError,
+                displayName,
+                eventResult: resObj.result ?? res,
+                error: errMsg,
+                result: isToolError ? { ...resObj, error: errMsg } : resObj,
+              };
+            },
           );
-          return { ok: true, result: res as Record<string, unknown> };
-        } catch (e: any) {
-          return { ok: false, result: { error: e?.message || String(e) } };
+          return { ok: run.ok, result: { ...run.result, durationMs: run.durationMs } };
+        } catch (e: unknown) {
+          return {
+            ok: false,
+            result: {
+              error: e instanceof Error ? e.message : String(e),
+              server: parsed.data.server,
+              tool: parsed.data.tool,
+            },
+          };
         }
       }
       case "install_mcp_server": {

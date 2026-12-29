@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-open-floating-bar"
+description = "Enables the computer_open_floating_bar command without any pre-configured scope."
+commands.allow = ["computer_open_floating_bar"]
+
+[[permission]]
+identifier = "deny-computer-open-floating-bar"
+description = "Denies the computer_open_floating_bar command without any pre-configured scope."
+commands.deny = ["computer_open_floating_bar"]

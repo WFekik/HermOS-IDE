@@ -7,7 +7,6 @@ import {
   Plus,
   Trash2,
   Search,
-  Package,
   Store,
   KeyRound,
   Play,
@@ -17,7 +16,11 @@ import {
   FileCode2,
   ShieldAlert,
   ExternalLink,
+  Activity,
 } from "lucide-react";
+import { IntegrationLogo } from "@/components/brand/integration-logo";
+import { IntegrationContentRenderer } from "@/components/brand/integration-content";
+import { IntegrationActivityFeed } from "@/components/panels/integration-activity-feed";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -50,7 +53,13 @@ import { apiGet, apiPost, ApiRequestError } from "@/lib/api-client";
 import { fetchWithInstanceToken } from "@/lib/instance-token";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
-import type { PluginDTO } from "@/lib/types";
+import type { PluginDTO, IntegrationActivityEntry } from "@/lib/types";
+
+function resolvePluginHomepage(plugin: PluginDTO): string | undefined {
+  if (plugin.sourceUrl) return plugin.sourceUrl;
+  const manifestHomepage = plugin.manifest?.homepage;
+  return typeof manifestHomepage === "string" ? manifestHomepage : undefined;
+}
 
 const MODAL_CONTENT_CLASS = "max-h-[85vh] flex flex-col gap-0 p-0 overflow-hidden";
 const MODAL_HEADER_CLASS = "shrink-0 border-b px-6 pt-5 pb-3 pe-10";
@@ -146,8 +155,31 @@ export function PluginsPanel() {
   const toggle = useAppStore((s) => s.togglePlugin);
   const remove = useAppStore((s) => s.deletePlugin);
   const configurePlugin = useAppStore((s) => s.configurePlugin);
+  const integrationActivity = useAppStore((s) => s.integrationActivity);
+  const recordIntegrationActivity = useAppStore((s) => s.recordIntegrationActivity);
 
-  const [tab, setTab] = React.useState<"installed" | "store">("installed");
+  const pluginRuns = React.useMemo(
+    () => integrationActivity.filter((item) => item.kind === "plugin"),
+    [integrationActivity],
+  );
+  const runningPluginCount = React.useMemo(
+    () => pluginRuns.filter((item) => item.status === "running").length,
+    [pluginRuns],
+  );
+  const latestRunningPluginId =
+    runningPluginCount > 0
+      ? pluginRuns.find((i) => i.status === "running" && i.source !== "manual")?.id
+      : undefined;
+
+  const [tab, setTab] = React.useState<"installed" | "store" | "activity">("installed");
+  const lastSeenRunIdRef = React.useRef<string | undefined>(undefined);
+
+  React.useEffect(() => {
+    if (latestRunningPluginId && latestRunningPluginId !== lastSeenRunIdRef.current) {
+      lastSeenRunIdRef.current = latestRunningPluginId;
+      setTab("activity");
+    }
+  }, [latestRunningPluginId]);
   const [query, setQuery] = React.useState("");
   const [installOpen, setInstallOpen] = React.useState(false);
 
@@ -243,7 +275,7 @@ export function PluginsPanel() {
 
       <Tabs
         value={tab}
-        onValueChange={(v) => setTab(v as "installed" | "store")}
+        onValueChange={(v) => setTab(v as "installed" | "store" | "activity")}
         className="flex-1 flex flex-col min-h-0"
       >
         <div className="px-3 pt-2">
@@ -251,11 +283,25 @@ export function PluginsPanel() {
             <TabsTrigger value="installed" className="flex-1 text-xs">
               {t("installed")} ({plugins.length})
             </TabsTrigger>
+            <TabsTrigger value="activity" className="flex-1 text-xs gap-1">
+              <Activity className={cn("size-3", runningPluginCount > 0 && "text-brand animate-pulse")} />
+              Live
+              {pluginRuns.length > 0 && (
+                <span className="font-mono text-[10px] opacity-80">({pluginRuns.length})</span>
+              )}
+              {runningPluginCount > 0 && (
+                <span className="size-1.5 rounded-full bg-brand animate-pulse shrink-0" aria-hidden />
+              )}
+            </TabsTrigger>
             <TabsTrigger value="store" className="flex-1 text-xs gap-1">
               <Store className="size-3" /> Plugins Store
             </TabsTrigger>
           </TabsList>
         </div>
+
+        <TabsContent value="activity" className="flex-1 min-h-0 mt-0">
+          <IntegrationActivityFeed kind="plugin" />
+        </TabsContent>
 
         <TabsContent value="installed" className="flex-1 min-h-0 mt-0 flex flex-col">
           <div className="px-3 pt-2 pb-1">
@@ -381,6 +427,17 @@ export function PluginsPanel() {
                       className="rounded-lg border bg-background p-2.5 space-y-1.5"
                     >
                       <div className="flex items-start justify-between gap-2">
+                        <div className="flex size-8 items-center justify-center rounded-lg border bg-muted/30 shrink-0 mt-0.5">
+                          <IntegrationLogo
+                            id={entry.id}
+                            name={entry.manifest.name}
+                            title={entry.title}
+                            homepage={entry.manifest.homepage}
+                            tags={entry.tags}
+                            kind="plugin"
+                            size={18}
+                          />
+                        </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-xs font-medium">{entry.title}</span>
@@ -481,6 +538,7 @@ export function PluginsPanel() {
       <PluginTestDialog
         plugin={testTarget}
         onClose={() => setTestTarget(null)}
+        onRecord={recordIntegrationActivity}
       />
 
       <AlertDialog
@@ -547,7 +605,20 @@ function PluginRow({
       className="rounded-lg border bg-background p-2.5 space-y-2"
     >
       <div className="flex items-start gap-2">
-        <Package className="size-3.5 text-brand shrink-0 mt-0.5" />
+        <div className="relative flex size-7 items-center justify-center rounded-md border bg-muted/30 shrink-0 mt-0.5">
+          <IntegrationLogo
+            name={plugin.name}
+            homepage={resolvePluginHomepage(plugin)}
+            kind="plugin"
+            size={16}
+          />
+          <span
+            className={cn(
+              "absolute -bottom-0.5 -end-0.5 size-2 rounded-full ring-2 ring-background",
+              plugin.enabled ? "bg-emerald-500" : "bg-muted-foreground/40",
+            )}
+          />
+        </div>
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-xs font-medium truncate">{plugin.name}</span>
@@ -664,7 +735,18 @@ function StoreInstallDialog({
     <Dialog open={entry !== null} onOpenChange={(o) => !submitting && !o && onClose()}>
       <DialogContent className={cn("sm:max-w-md", MODAL_CONTENT_CLASS)}>
         <DialogHeader className={MODAL_HEADER_CLASS}>
-          <DialogTitle className="text-sm">{entry.title}</DialogTitle>
+          <DialogTitle className="text-sm flex items-center gap-2">
+            <IntegrationLogo
+              id={entry.id}
+              name={entry.manifest.name}
+              title={entry.title}
+              homepage={entry.manifest.homepage}
+              tags={entry.tags}
+              kind="plugin"
+              size={18}
+            />
+            <span>{entry.title}</span>
+          </DialogTitle>
           <DialogDescription className="text-xs">
             {entry.manifest.description}
           </DialogDescription>
@@ -849,9 +931,11 @@ function PluginConfigDialog({
 function PluginTestDialog({
   plugin,
   onClose,
+  onRecord,
 }: {
   plugin: PluginDTO | null;
   onClose: () => void;
+  onRecord: (entry: IntegrationActivityEntry) => void;
 }) {
   const tools = React.useMemo(
     () =>
@@ -867,13 +951,15 @@ function PluginTestDialog({
   const [selectedTool, setSelectedTool] = React.useState("");
   const [argsJson, setArgsJson] = React.useState("{}");
   const [running, setRunning] = React.useState(false);
-  const [output, setOutput] = React.useState<string | null>(null);
+  const [output, setOutput] = React.useState<unknown>(undefined);
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
 
   React.useEffect(() => {
-    if (plugin && tools.length > 0) {
-      setSelectedTool(tools[0].name);
+    if (plugin) {
+      setSelectedTool(tools[0]?.name ?? "");
       setArgsJson("{}");
-      setOutput(null);
+      setOutput(undefined);
+      setErrorMsg(null);
     }
   }, [plugin, tools]);
 
@@ -882,17 +968,71 @@ function PluginTestDialog({
   const activeTool = tools.find((tool) => tool.name === selectedTool) ?? tools[0];
 
   const run = async () => {
-    setRunning(true);
-    setOutput(null);
+    let parsed: Record<string, unknown>;
     try {
-      const parsed = argsJson.trim() ? JSON.parse(argsJson) : {};
+      const raw = argsJson.trim() ? JSON.parse(argsJson) : {};
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        setErrorMsg("Arguments must be a JSON object.");
+        return;
+      }
+      parsed = raw as Record<string, unknown>;
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Invalid JSON arguments.");
+      return;
+    }
+    setRunning(true);
+    setOutput(undefined);
+    setErrorMsg(null);
+    const toolLabel = selectedTool || activeTool?.name || "default";
+    const callId = `manual:plugin:${plugin.id}:${toolLabel}:${Date.now()}`;
+    const startedAt = Date.now();
+    onRecord({
+      id: callId,
+      kind: "plugin",
+      name: plugin.name,
+      tool: toolLabel,
+      status: "running",
+      args: parsed,
+      source: "manual",
+      startedAt,
+    });
+    try {
       const res = await apiPost<{ ok: boolean; result: unknown }>(
         `/api/plugins/${encodeURIComponent(plugin.id)}/test`,
         { toolName: selectedTool || undefined, args: parsed },
       );
-      setOutput(JSON.stringify(res.result, null, 2));
+      const finishedAt = Date.now();
+      setOutput(res.result);
+      onRecord({
+        id: callId,
+        kind: "plugin",
+        name: plugin.name,
+        tool: toolLabel,
+        status: "done",
+        args: parsed,
+        result: res.result,
+        durationMs: finishedAt - startedAt,
+        source: "manual",
+        startedAt,
+        finishedAt,
+      });
     } catch (e) {
-      setOutput(`Error: ${e instanceof Error ? e.message : String(e)}`);
+      const finishedAt = Date.now();
+      const msg = e instanceof Error ? e.message : String(e);
+      setErrorMsg(msg);
+      onRecord({
+        id: callId,
+        kind: "plugin",
+        name: plugin.name,
+        tool: toolLabel,
+        status: "error",
+        args: parsed,
+        error: msg,
+        durationMs: finishedAt - startedAt,
+        source: "manual",
+        startedAt,
+        finishedAt,
+      });
     } finally {
       setRunning(false);
     }
@@ -902,7 +1042,15 @@ function PluginTestDialog({
     <Dialog open={plugin !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className={cn("sm:max-w-md", MODAL_CONTENT_CLASS)}>
         <DialogHeader className={MODAL_HEADER_CLASS}>
-          <DialogTitle className="text-sm">Test Plugin: {plugin.name}</DialogTitle>
+          <DialogTitle className="text-sm flex items-center gap-2">
+            <IntegrationLogo
+              name={plugin.name}
+              homepage={resolvePluginHomepage(plugin)}
+              kind="plugin"
+              size={18}
+            />
+            <span>Test Plugin: {plugin.name}</span>
+          </DialogTitle>
           <DialogDescription className="text-xs">
             Invoke a tool exposed by this plugin using its active encrypted config.
           </DialogDescription>
@@ -916,7 +1064,10 @@ function PluginTestDialog({
                   size="sm"
                   variant={selectedTool === tool.name ? "default" : "outline"}
                   className="h-7 text-[11px] font-mono"
-                  onClick={() => setSelectedTool(tool.name)}
+                  onClick={() => {
+                    setSelectedTool(tool.name);
+                    setErrorMsg(null);
+                  }}
                 >
                   {tool.name}
                 </Button>
@@ -948,10 +1099,12 @@ function PluginTestDialog({
               className="field-sizing-fixed min-h-[96px] max-h-48 resize-y overflow-y-auto text-xs font-mono"
             />
           </div>
-          {output && (
-            <pre className="rounded-md border bg-muted/30 p-2.5 text-[11px] font-mono whitespace-pre-wrap max-h-48 overflow-y-auto">
-              {output}
-            </pre>
+          {(output !== undefined || errorMsg) && (
+            <IntegrationContentRenderer
+              value={output}
+              error={errorMsg ?? undefined}
+              maxHeightClass="max-h-48"
+            />
           )}
         </div>
         <DialogFooter className={MODAL_FOOTER_CLASS}>

@@ -20,6 +20,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HermOSLogo } from "@/components/brand/hermos-logo";
 import { ChatExportButton } from "@/components/ide/chat-export-button";
+import { ComputerUseButton } from "@/components/ide/computer-use-button";
 import { UpdateButton } from "@/components/ide/update-button";
 import { WindowControls } from "@/components/ide/window-controls";
 import { useAppStore, isPendingConversationId } from "@/stores/app-store";
@@ -269,6 +270,9 @@ export function TopBar({
           </TooltipTrigger>
           <TooltipContent>{t("command_palette_shortcut")}</TooltipContent>
         </Tooltip>
+
+        {/* Native Computer Use preview/control hub */}
+        <ComputerUseButton />
 
         <Tooltip>
           <TooltipTrigger asChild>

@@ -86,5 +86,38 @@ export function extractToolVisionAttachments(
     };
   }
 
+  if (
+    toolName === "computer_observe" &&
+    obj.frame &&
+    typeof obj.frame === "object" &&
+    typeof (obj.frame as Record<string, unknown>).imageDataUrl === "string"
+  ) {
+    const frame = obj.frame as Record<string, unknown>;
+    const parsed = parseImageDataUrl(frame.imageDataUrl as string);
+    if (!parsed) return null;
+    const approxBytes = Math.round(parsed.base64.length * 0.75);
+    const approxKb = Math.round(approxBytes / 1024);
+    const images: ToolVisionImage[] =
+      approxBytes <= maxTotalBytes
+        ? [{ mediaType: parsed.mediaType, base64: parsed.base64, label: "Desktop screenshot" }]
+        : [];
+    const { imageDataUrl: _omitted, ...frameMeta } = frame;
+    void _omitted;
+    const sanitizedResult = {
+      ...obj,
+      frame: {
+        ...frameMeta,
+        imageAttached: images.length > 0,
+        mediaType: parsed.mediaType,
+        approxKb,
+      },
+    };
+    return {
+      images,
+      sanitizedResult,
+      summaryNote: `Captured desktop screenshot (${parsed.mediaType}, ~${approxKb} KB).`,
+    };
+  }
+
   return null;
 }

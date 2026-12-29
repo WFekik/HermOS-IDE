@@ -7,8 +7,11 @@ use tauri::Manager;
 pub(crate) const PORT_RANGE_START: u16 = 3001;
 pub(crate) const PORT_RANGE_END: u16 = 3999;
 
-const ENC_KEY_FILE: &str = ".enc_key";
 const SECRET_KEY_FILE: &str = ".secret_key";
+/// Legacy Rust-side key filename. `.secret_key` is the single canonical file
+/// shared with the Node sidecar (encryption.ts) and
+/// scripts/rotate-encryption-key.mjs; `.enc_key` is only a migration source.
+const LEGACY_ENC_KEY_FILE: &str = ".enc_key";
 
 const SERVER_RELS: &[&str] = &[
   "_up_/.next-build/standalone/server.js",
@@ -147,48 +150,71 @@ pub(crate) fn write_secret_file(path: &Path, contents: &str) -> std::io::Result<
   }
 }
 
+fn read_validated_key_file(path: &Path) -> Result<String, String> {
+  let raw = std::fs::read_to_string(path).map_err(|e| {
+    format!(
+      "Encryption key file {:?} exists but cannot be read: {}. Refusing to start with a fallback key — remove the file to regenerate.",
+      path, e
+    )
+  })?;
+  let key = raw.trim().to_string();
+  if !is_valid_key(&key) {
+    return Err(format!(
+      "Encryption key file {:?} contains an invalid key (expected exactly 64 hex characters, got {}). Refusing to start with a fallback key — remove the file to regenerate.",
+      path,
+      key.len()
+    ));
+  }
+  Ok(key)
+}
+
 /// Resolve (or create, then persist) the per-installation encryption key.
+///
+/// `.secret_key` is canonical: it is the file the Node sidecar and the key
+/// rotation script read/write. `.enc_key` is a legacy name kept only as a
+/// one-time migration source — preferring it (or mirroring it back over
+/// `.secret_key`) would let a stale copy overwrite a rotated key and orphan
+/// every stored secret.
 pub(crate) fn resolve_encryption_key(app_data_dir: &Path) -> Result<String, String> {
-  let enc_key_file = app_data_dir.join(ENC_KEY_FILE);
   let secret_key_file = app_data_dir.join(SECRET_KEY_FILE);
+  let legacy_key_file = app_data_dir.join(LEGACY_ENC_KEY_FILE);
 
-  let enc_key = if enc_key_file.exists() {
-    let raw = std::fs::read_to_string(&enc_key_file).map_err(|e| {
-      format!(
-        "Encryption key file {:?} exists but cannot be read: {}. Refusing to start with a fallback key — remove the file to regenerate.",
-        enc_key_file, e
-      )
-    })?;
-    let key = raw.trim().to_string();
-    if !is_valid_key(&key) {
-      return Err(format!(
-        "Encryption key file {:?} contains an invalid key (expected exactly 64 hex characters, got {}). Refusing to start with a fallback key — remove the file to regenerate.",
-        enc_key_file,
-        key.len()
-      ));
+  if secret_key_file.exists() {
+    // Validate `.secret_key` first so a corrupt canonical file never destroys
+    // a still-readable `.enc_key` recovery copy.
+    let key = read_validated_key_file(&secret_key_file)?;
+    if legacy_key_file.exists() {
+      if let Err(e) = std::fs::remove_file(&legacy_key_file) {
+        log::warn!("Failed to remove stale legacy key file {:?}: {}", legacy_key_file, e);
+      }
     }
-    key
-  } else {
-    let new_key = generate_secure_secret()?;
-    write_secret_file(&enc_key_file, &new_key).map_err(|e| {
-      format!(
-        "Failed to write encryption key to {:?}: {}. Refusing to start without a persisted key.",
-        enc_key_file, e
-      )
-    })?;
-    log::info!("Generated new encryption key at {:?}", enc_key_file);
-    new_key
-  };
-
-  if let Err(e) = write_secret_file(&secret_key_file, &enc_key) {
-    log::warn!(
-      "Failed to mirror encryption key to {:?}: {}",
-      secret_key_file,
-      e
-    );
+    return Ok(key);
   }
 
-  Ok(enc_key)
+  if legacy_key_file.exists() {
+    let key = read_validated_key_file(&legacy_key_file)?;
+    write_secret_file(&secret_key_file, &key).map_err(|e| {
+      format!(
+        "Failed to migrate encryption key to {:?}: {}. Refusing to start without a persisted key.",
+        secret_key_file, e
+      )
+    })?;
+    log::info!("Migrated encryption key from {:?} to {:?}", legacy_key_file, secret_key_file);
+    if let Err(e) = std::fs::remove_file(&legacy_key_file) {
+      log::warn!("Failed to remove legacy key file {:?}: {}", legacy_key_file, e);
+    }
+    return Ok(key);
+  }
+
+  let new_key = generate_secure_secret()?;
+  write_secret_file(&secret_key_file, &new_key).map_err(|e| {
+    format!(
+      "Failed to write encryption key to {:?}: {}. Refusing to start without a persisted key.",
+      secret_key_file, e
+    )
+  })?;
+  log::info!("Generated new encryption key at {:?}", secret_key_file);
+  Ok(new_key)
 }
 
 /// Strip the Windows verbatim prefix (`\\?\`, incl. `\\?\UNC\` -> `\\`)
@@ -236,7 +262,9 @@ pub(crate) fn resolve_server_bundle_path(app_handle: &tauri::AppHandle) -> Optio
 }
 
 /// Hit initial auth routes after navigation so DB provisioning runs without blocking paint.
-pub(crate) fn warmup_server(server_url: &str) {
+/// The instance token is required: every API route enforces it once
+/// `HERMOS_INSTANCE_TOKEN` is set on the sidecar.
+pub(crate) fn warmup_server(server_url: &str, instance_token: &str) {
   log::info!("Warming up server on {}...", server_url);
   let warmup = reqwest::blocking::Client::builder()
     .timeout(Duration::from_secs(10))
@@ -244,7 +272,11 @@ pub(crate) fn warmup_server(server_url: &str) {
     .unwrap_or_else(|_| reqwest::blocking::Client::new());
   for path in &["/api/auth/me", "/api/auth/status"] {
     let url = format!("{}{}", server_url, path);
-    match warmup.get(&url).send() {
+    match warmup
+      .get(&url)
+      .header("X-HermOS-Instance-Token", instance_token)
+      .send()
+    {
       Ok(r) => log::info!("Warmup {} -> {}", path, r.status()),
       Err(e) => log::warn!("Warmup {} failed: {}", path, e),
     }
@@ -417,16 +449,40 @@ mod tests {
     let first = resolve_encryption_key(&dir).expect("create key");
     assert!(is_valid_key(&first));
     assert_eq!(
-      std::fs::read_to_string(dir.join(SECRET_KEY_FILE)).expect("secret mirror"),
+      std::fs::read_to_string(dir.join(SECRET_KEY_FILE)).expect("secret key file"),
       first
     );
 
     let second = resolve_encryption_key(&dir).expect("reload existing key");
     assert_eq!(second, first);
 
-    std::fs::write(dir.join(ENC_KEY_FILE), "not-valid-hex").expect("corrupt key");
+    std::fs::write(dir.join(SECRET_KEY_FILE), "not-valid-hex").expect("corrupt key");
     let err = resolve_encryption_key(&dir).expect_err("corrupt key must fail");
     assert!(err.contains("invalid key"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn resolve_encryption_key_migrates_legacy_enc_key_once() {
+    let dir = temp_test_dir("enc-key-legacy");
+    let legacy = generate_secure_secret().expect("legacy key");
+    write_secret_file(&dir.join(LEGACY_ENC_KEY_FILE), &legacy).expect("write legacy key");
+
+    let resolved = resolve_encryption_key(&dir).expect("migrate legacy key");
+    assert_eq!(resolved, legacy);
+    assert_eq!(
+      std::fs::read_to_string(dir.join(SECRET_KEY_FILE)).expect("migrated key file"),
+      legacy
+    );
+    assert!(!dir.join(LEGACY_ENC_KEY_FILE).exists());
+
+    // `.secret_key` is canonical: a divergent legacy file must never win,
+    // and the stale duplicate is cleaned up.
+    let rotated = generate_secure_secret().expect("rotated key");
+    write_secret_file(&dir.join(LEGACY_ENC_KEY_FILE), &rotated).expect("write divergent legacy key");
+    assert_eq!(resolve_encryption_key(&dir).expect("canonical key wins"), legacy);
+    assert!(!dir.join(LEGACY_ENC_KEY_FILE).exists());
 
     let _ = std::fs::remove_dir_all(&dir);
   }

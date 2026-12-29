@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-computer-get-capabilities"
+description = "Enables the computer_get_capabilities command without any pre-configured scope."
+commands.allow = ["computer_get_capabilities"]
+
+[[permission]]
+identifier = "deny-computer-get-capabilities"
+description = "Denies the computer_get_capabilities command without any pre-configured scope."
+commands.deny = ["computer_get_capabilities"]
