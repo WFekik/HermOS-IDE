@@ -103,8 +103,21 @@ jobs:
         displayName: "npm ci (with network retry)"
       - script: node scripts/provision-node-sidecar.mjs
         displayName: "Provision Node sidecar"
-      - script: npx tauri build --bundles nsis,msi -- --locked
-        displayName: "Build Tauri Installers (Windows NSIS + MSI)"
+      - script: npx tauri build --no-bundle -- --locked
+        displayName: "Build Tauri app (Windows)"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_ENV_PLATFORM: "win32"
+      - script: |
+          for /l %%i in (1,1,5) do (
+            call npx tauri bundle --bundles nsis,msi --verbose
+            if not errorlevel 1 exit /b 0
+            echo Tauri bundle attempt %%i failed, retrying in 15s...
+            ping -n 16 127.0.0.1 >nul
+          )
+          exit /b 1
+        displayName: "Bundle Tauri Installers (Windows NSIS + MSI, with retry)"
         env:
           TAURI_SIGNING_PRIVATE_KEY: $(TAURI_SIGNING_PRIVATE_KEY)
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
