@@ -231,6 +231,58 @@ export function retryBackoffMs(attempt: number, isHot: boolean, headerMs: number
  */
 export const RETRY_TOTAL_BUDGET_MS = 600_000;
 
+export interface ProviderStreamTimeouts {
+  /** Deadline waiting for HTTP response headers (null = unlimited). */
+  headersMs: number | null;
+  /** Deadline waiting for first SSE chunk / prefill (null = unlimited). */
+  prefillMs: number | null;
+  /** Idle deadline between SSE chunks once generation has started. */
+  generationIdleMs: number;
+  /** Overall deadline for non-tool compaction/summary calls. */
+  summaryMs: number;
+}
+
+const SLOW_QUEUE_PROVIDERS: ReadonlySet<string> = new Set([
+  "nvidia",
+  "openrouter",
+  "kilo",
+  "zen",
+]);
+
+/**
+ * Per-provider stream deadlines so queued partner endpoints (e.g. NVIDIA NIM
+ * GLM/Kimi models) are not cut off at 2 minutes while still failing dead
+ * connections promptly.
+ */
+export function resolveProviderStreamTimeouts(
+  providerId: string | undefined | null,
+  isLocal = false,
+): ProviderStreamTimeouts {
+  if (isLocal) {
+    return {
+      headersMs: null,
+      prefillMs: null,
+      generationIdleMs: 600_000,
+      summaryMs: 240_000,
+    };
+  }
+  const normalized = (providerId ?? "").trim().toLowerCase();
+  if (SLOW_QUEUE_PROVIDERS.has(normalized)) {
+    return {
+      headersMs: 480_000,
+      prefillMs: 480_000,
+      generationIdleMs: 180_000,
+      summaryMs: 300_000,
+    };
+  }
+  return {
+    headersMs: 180_000,
+    prefillMs: 180_000,
+    generationIdleMs: 120_000,
+    summaryMs: 180_000,
+  };
+}
+
 export function retryDelayWithinBudget(
   waitedMs: number,
   delayMs: number,

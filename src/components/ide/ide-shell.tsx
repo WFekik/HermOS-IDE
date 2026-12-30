@@ -1252,7 +1252,7 @@ function ChatPeekDrawer({
   const recentMessages = React.useMemo(() => messages.slice(-6), [messages]);
   const [sidebarWidthPx, setSidebarWidthPx] = React.useState(0);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     if (sidebarCollapsed) {
       setSidebarWidthPx(0);
       return;
@@ -1332,6 +1332,8 @@ function ChatPeekDrawer({
   return (
     <section
       aria-label={t("chat_peek")}
+      data-state="open"
+      data-testid="chat-peek-drawer"
       style={
         !sidebarCollapsed && sidebarWidthPx > 0
           ? { insetInlineStart: `${CHAT_RAIL_WIDTH_PX + sidebarWidthPx + 8}px` }

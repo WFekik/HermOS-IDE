@@ -1,38 +1,14 @@
-"use client";
+import { HomeClient } from "@/components/home-client";
 
-import * as React from "react";
-import { IdeShell } from "@/components/ide/ide-shell";
-import { ComputerMiniBar } from "@/components/ide/computer-mini-bar";
-import { ErrorBoundary } from "@/components/ide/error-boundary";
-import { useAppStore } from "@/stores/app-store";
+export const dynamic = "force-dynamic";
 
 /** Root entry point — boots directly into the IDE (or lightweight floating mini bar). */
-export default function Home() {
-  const hydrate = useAppStore((s) => s.hydrate);
-  const [isMiniBar, setIsMiniBar] = React.useState(false);
-
-  React.useEffect(() => {
-    const mini = new URLSearchParams(window.location.search).get("mini") === "computer-bar";
-    setIsMiniBar(mini);
-    if (!mini) {
-      void hydrate();
-    } else {
-      document.documentElement.style.background = "transparent";
-      document.body.style.background = "transparent";
-    }
-  }, [hydrate]);
-
-  if (isMiniBar) {
-    return (
-      <ErrorBoundary fallbackTitle="Computer bar encountered an error">
-        <ComputerMiniBar standalone />
-      </ErrorBoundary>
-    );
-  }
-
-  return (
-    <ErrorBoundary fallbackTitle="HermOS IDE encountered an unexpected error">
-      <IdeShell />
-    </ErrorBoundary>
-  );
+export default async function Home({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const params = await searchParams;
+  const miniParam = Array.isArray(params.mini) ? params.mini[0] : params.mini;
+  return <HomeClient initialMiniBar={miniParam === "computer-bar"} />;
 }

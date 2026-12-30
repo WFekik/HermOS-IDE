@@ -1105,7 +1105,8 @@ function BrowserPanelInner({ sessionKey, initialUrl }: BrowserPanelProps) {
                   if (
                     el.nodeType === Node.ELEMENT_NODE &&
                     (el.matches("[data-radix-popper-content-wrapper]") ||
-                      el.closest("[data-radix-popper-content-wrapper]"))
+                      el.closest("[data-radix-popper-content-wrapper]") ||
+                      el.matches('[data-testid="chat-peek-drawer"]'))
                   ) {
                     sync();
                     scheduleSettle();

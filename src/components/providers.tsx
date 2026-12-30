@@ -50,6 +50,15 @@ export function Providers({ children }: { children: React.ReactNode }) {
     void getInstanceToken();
     // Install global click interceptor for all external links across the app
     const cleanupLinks = setupGlobalLinkInterceptor();
+    // Skip update checks & stale-update toasts inside the floating mini bar window.
+    const isMiniBar =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("mini") === "computer-bar";
+    if (isMiniBar) {
+      return () => {
+        cleanupLinks();
+      };
+    }
     let updaterTimeout: ReturnType<typeof setTimeout> | undefined;
     let idleHandle: number | undefined;
     let mounted = true;

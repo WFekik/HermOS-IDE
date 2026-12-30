@@ -404,8 +404,12 @@ export function getSsrfDispatcher(): Agent {
   if (!_ssrfDispatcher) {
     _ssrfDispatcher = new Agent({
       connections: 64,
-      keepAliveTimeout: 30_000,
-      keepAliveMaxTimeout: 60_000,
+      keepAliveTimeout: 60_000,
+      keepAliveMaxTimeout: 120_000,
+      // Delegate header/body deadlines to per-provider JS timeouts so undici's
+      // 300s default never prematurely kills queued cloud or local models.
+      headersTimeout: 0,
+      bodyTimeout: 0,
       connect: {
         // Signature matches dns.lookup's callback contract (all → array,
         // otherwise single address/family); cast because our options union

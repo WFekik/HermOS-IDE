@@ -146,6 +146,11 @@
   body {
     height: 100%;
   }
+  html[data-mini-bar="true"],
+  html[data-mini-bar="true"] body {
+    background: transparent !important;
+    overflow: hidden;
+  }
   body {
     @apply bg-background text-foreground;
     font-feature-settings: "cv11", "ss01";

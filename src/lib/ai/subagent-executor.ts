@@ -14,6 +14,7 @@ import {
   retryAttemptLimit,
   retryBackoffMs,
   retryDelayWithinBudget,
+  resolveProviderStreamTimeouts,
   normalizeFinishReason,
   withRetry,
 } from "@/lib/ai/retry-utils";
@@ -2683,11 +2684,13 @@ function attachProviderErrorMeta(err: Error, resp: Response, bodyText: string): 
 async function* iterSseJsonEvents(
   resp: Response,
   signal?: AbortSignal,
+  timeouts?: { prefillMs: number | null; generationIdleMs: number },
 ): AsyncGenerator<"[DONE]" | Record<string, any>> {
   if (!resp.body) throw new Error("Response body is null");
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawChunk = false;
   const parseLine = (line: string): "[DONE]" | Record<string, any> | undefined => {
     const trimmed = line.trim();
     if (!trimmed || !trimmed.startsWith("data:")) return undefined;
@@ -2701,8 +2704,12 @@ async function* iterSseJsonEvents(
   };
   try {
     while (true) {
-      const { value, done } = await readChunkWithIdleTimeout(reader, SUBAGENT_READ_TIMEOUT_MS, signal);
+      const readTimeoutMs = timeouts
+        ? (sawChunk ? timeouts.generationIdleMs : (timeouts.prefillMs ?? SUBAGENT_READ_TIMEOUT_MS))
+        : SUBAGENT_READ_TIMEOUT_MS;
+      const { value, done } = await readChunkWithIdleTimeout(reader, readTimeoutMs, signal);
       if (done) break;
+      sawChunk = true;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
@@ -2990,7 +2997,7 @@ async function* streamOpenAICompatible(
     }
   }
 
-  return yield* streamOpenAICompatibleFromResponse(resp, signal);
+  return yield* streamOpenAICompatibleFromResponse(resp, signal, providerId);
 }
 
 function toPartialTools(
@@ -3008,6 +3015,7 @@ function toPartialTools(
 async function* streamOpenAICompatibleFromResponse(
   resp: Response,
   signal?: AbortSignal,
+  providerId?: string,
 ): AsyncGenerator<StreamChunk> {
   // Parse non-streaming JSON responses if returned despite stream: true.
   const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
@@ -3052,7 +3060,8 @@ async function* streamOpenAICompatibleFromResponse(
     return summary;
   };
 
-  for await (const json of iterSseJsonEvents(resp, signal)) {
+  const streamTimeouts = resolveProviderStreamTimeouts(providerId);
+  for await (const json of iterSseJsonEvents(resp, signal, streamTimeouts)) {
     if (json === "[DONE]") {
       if (finishReason) yield { type: "finish", reason: finishReason };
       if (subagentUsage) yield { type: "usage", usage: subagentUsage };
@@ -3401,7 +3410,8 @@ async function* streamAnthropic(
   let anthropicUsage: MeasuredUsage | undefined;
   let stopReason: string | undefined;
 
-  for await (const json of iterSseJsonEvents(resp, signal)) {
+  const streamTimeouts = resolveProviderStreamTimeouts("anthropic");
+  for await (const json of iterSseJsonEvents(resp, signal, streamTimeouts)) {
     if (json === "[DONE]") break;
     if (json.type === "error") {
       const err = new Error(`Anthropic error: ${extractUpstreamError(json.error ?? json)}`) as Error & {

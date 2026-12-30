@@ -5,6 +5,22 @@
 const MSSTORE_RELEASE_NOTES_MAX_CHARS = 1500;
 
 export function getReleaseBody(tag) {
+  if (tag === "v2.0.4" || tag === "2.0.4") {
+    return `### HermOS IDE v2.0.4 — Native Floating Bar Fixes, Chat Peek Layering, Live Computer Use Context & Queued Provider Timeouts
+
+100% Local-first architecture with zero remote telemetry. Autonomous subagent execution, MCP client, native desktop control, and integrated browser tooling.
+
+#### Highlights
+- **Native Floating Computer Bar Fixes**: Fixed the malformed mini-bar URL query in the Tauri shell (preventing the full IDE from loading inside the pill), added true transparent pre-paint boot (\`Color(0, 0, 0, 0)\`, SSR \`initialMiniBar\` split, \`data-mini-bar\` styling, skipped updater checks/toasts inside the pill), guarded minimize/restore transitions against spurious \`Resized\` events, closed the floating bar cleanly when the main window closes, and added top-right anchored resize on collapse/expand (\`64×68\` orb / \`440×68\` bar) with reliable drag handling.
+- **Chat Peek Over Native Browser Pane**: Added \`data-state="open"\` region-clipping integration, \`useLayoutEffect\` sidebar width tracking, and style-change clip re-sync so the Chat Peek Drawer floats cleanly above the native WebView2 browser pane in fullscreen/collapsed chat mode.
+- **Live Computer Use Awareness & Compact Agent Harness**: Dynamically injects live Computer Use state (phase, mode, active window, \`Esc Esc\` override) into the agent system prompt when active or paused, refreshes mid-run on state changes, adds \`computer_observe\`/\`computer_action\` to the composer tool catalog, and tightens \`BASE_SYSTEM_RULES\` into a compact, loop-oriented harness with explicit recovery and verification rules.
+- **Queued Provider Timeout & Connection Hardening**: Added shared per-provider stream deadlines (\`resolveProviderStreamTimeouts\`) giving queued cloud endpoints (\`nvidia\`, \`openrouter\`, \`kilo\`, \`zen\`) 8 min headers/prefill patience and 3 min mid-stream idle patience across both main and subagent loops, disabled \`undici\`'s hidden 300s default \`headersTimeout\`/\`bodyTimeout\` in favor of explicit JS deadlines, and extended keep-alive pooling for warmer TLS reuse.
+
+#### Downloads & Verification
+- **Windows (Signed · Recommended)**: [Microsoft Store](https://apps.microsoft.com/detail/9NJXKNSS00WQ) — updates are delivered by the Store.
+- **Windows (Direct · Unsigned)**: NSIS \`.exe\` and MSI \`.msi\` installers below auto-update via GitHub Releases (SmartScreen warning expected; same app as the Store edition).
+- **macOS & Linux**: Universal \`.dmg\` and \`.deb\` installers below with minisign auto-update signatures and \`SHA256SUMS\`.`;
+  }
   if (tag === "v1.7.0" || tag === "1.7.0") {
     return `### HermOS IDE ${tag}
 

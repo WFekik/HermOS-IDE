@@ -187,7 +187,15 @@ import { cancelPendingQuestionsForConversation, raceWithAbort } from "@/lib/ques
 import { audit } from "@/app/api/_lib/helpers";
 import { fetchWithSsrf } from "@/lib/ai/ssrf-fetch";
 import { getSelfListeningPort } from "@/lib/ssrf";
-import { BASE_SYSTEM_RULES, composeSystemPrompt } from "@/lib/ai/system-prompt";
+import {
+  BASE_SYSTEM_RULES,
+  buildComputerUsePromptBlock,
+  composeSystemPrompt,
+} from "@/lib/ai/system-prompt";
+import {
+  getHostComputerCapabilities,
+  getHostComputerSnapshot,
+} from "@/lib/computer-use-host";
 import { parseMentions, parseCommands, type ParsedMention } from "@/lib/mentions";
 import {
   getActiveWorkspace,
@@ -292,6 +300,7 @@ import {
   retryAttemptLimit,
   retryBackoffMs,
   retryDelayWithinBudget,
+  resolveProviderStreamTimeouts,
   normalizeFinishReason,
   withRetry,
 } from "@/lib/ai/retry-utils";
@@ -424,11 +433,9 @@ const sessionReadTracker = new Map<string, Set<string>>();
  * The IDE's baseline rules live in `system-prompt.ts` (shared with the
  * text-fallback variant and unit-tested there).
  */
-const NATIVE_SYSTEM_PROMPT = `You are HermOS, an AI engineering agent in HermOS IDE. Execute the user's request cleanly and accurately.
+const NATIVE_SYSTEM_PROMPT = `You are HermOS, an AI engineering agent in HermOS IDE.
 
-${BASE_SYSTEM_RULES}
-
-Use the tools exposed via the native function-calling API.`;
+${BASE_SYSTEM_RULES}`;
 
 /**
  * TEXT_FALLBACK system prompt — used only when a provider rejects native
@@ -443,18 +450,14 @@ function buildTextFallbackSystemPrompt(enabledTools: string[], mode: AgentMode):
       : mode === "chat"
         ? "(tool usage is disabled in Chat mode)"
         : PUBLIC_BUILTIN_TOOLS.map((t) => t.name).join(", ");
-  return `You are HermOS, an AI engineering agent in HermOS IDE. Execute the user's request cleanly and accurately.
+  return `You are HermOS, an AI engineering agent in HermOS IDE.
 
 ${BASE_SYSTEM_RULES}
 
-To call a tool, output a JSON object on its own line:
+Call tools by emitting one JSON object on its own line:
 {"tool":"tool_name","args":{"key":"value"}}
-
 Available tools: ${availableList}.
-
-Example:
-User: which files are in this project?
-Assistant: {"tool":"list_directory","args":{"path":"."}}`;
+Example: {"tool":"list_directory","args":{"path":"."}}`;
 }
 
 export interface ExecuteOptions {
@@ -1131,11 +1134,12 @@ export async function* streamOpenAICompatible(
   const freshHeaders = () => refreshRequestId({ ...defaultHeaders });
 
   const isLocal = isLocalProvider(providerId, baseUrl);
+  const streamTimeouts = resolveProviderStreamTimeouts(providerId, isLocal);
   const fetchWithDeadline = (targetUrl: string, init: RequestInit): Promise<Response> =>
     fetchWithHeaderTimeout(
       targetUrl,
       init,
-      isLocal ? null : EXECUTOR_HEADERS_TIMEOUT_MS,
+      streamTimeouts.headersMs,
       signal,
       providerId === "nvidia" ? `NVIDIA NIM (${model})` : model,
     );
@@ -1458,8 +1462,8 @@ export async function* streamOpenAICompatible(
   // activity to observe, so local servers get no prefill deadline (the user
   // can always Stop); once tokens flow, a bounded idle window detects a real
   // mid-generation stall.
-  const prefillTimeoutMs: number | null = isLocal ? null : EXECUTOR_READ_TIMEOUT_MS;
-  const generationTimeoutMs = isLocal ? EXECUTOR_LOCAL_GENERATION_IDLE_MS : EXECUTOR_GENERATION_IDLE_MS;
+  const prefillTimeoutMs: number | null = streamTimeouts.prefillMs;
+  const generationTimeoutMs = streamTimeouts.generationIdleMs;
   let sawChunk = false;
   // Native tool-call accumulator (same scheme as the free-tier path).
   const toolCallAccumulator = new Map<
@@ -1973,10 +1977,11 @@ export async function* streamOllamaNative(
   };
 
   let sawChunk = false;
+  const localGenIdleMs = resolveProviderStreamTimeouts(undefined, true).generationIdleMs;
   while (true) {
     const { value, done } = await readChunkWithIdleTimeout(
       reader,
-      sawChunk ? EXECUTOR_LOCAL_GENERATION_IDLE_MS : null,
+      sawChunk ? localGenIdleMs : null,
       signal,
     );
     if (done) break;
@@ -2010,13 +2015,7 @@ export async function* streamOllamaNative(
   if (usage) yield { type: "usage", usage };
 }
 
-const EXECUTOR_HEADERS_TIMEOUT_MS = 120_000;
-const EXECUTOR_READ_TIMEOUT_MS = 120_000;
-const EXECUTOR_GENERATION_IDLE_MS = 90_000;
 const PROVIDER_TEST_TIMEOUT_MS = 15_000;
-// After the first token, a local model that stops producing chunks for this
-// long is stalled; before the first token there is no deadline at all.
-const EXECUTOR_LOCAL_GENERATION_IDLE_MS = 600_000;
 
 export async function fetchWithHeaderTimeout(
   url: string,
@@ -2540,6 +2539,10 @@ export async function* streamAnthropic(  baseUrl: string,
     compaction
       ? `prompt-caching-2024-07-25,${ANTHROPIC_COMPACTION_BETA}`
       : "prompt-caching-2024-07-25";
+  const anthropicTimeouts = resolveProviderStreamTimeouts(
+    "anthropic",
+    isLocalProvider("anthropic", baseUrl),
+  );
   const callAnthropic = () =>
     fetchWithHeaderTimeout(
       url,
@@ -2553,7 +2556,7 @@ export async function* streamAnthropic(  baseUrl: string,
         },
         body: JSON.stringify(body),
       },
-      isLocalProvider("anthropic", baseUrl) ? null : EXECUTOR_HEADERS_TIMEOUT_MS,
+      anthropicTimeouts.headersMs,
       signal,
       model,
     );
@@ -2625,9 +2628,15 @@ export async function* streamAnthropic(  baseUrl: string,
   let stopReason: string | undefined;
   let streamError: (Error & { status?: number; statuslessUpstream?: boolean }) | null = null;
 
+  let sawAnthropicChunk = false;
   while (true) {
-    const { value, done } = await readChunkWithIdleTimeout(reader, EXECUTOR_READ_TIMEOUT_MS, signal);
+    const { value, done } = await readChunkWithIdleTimeout(
+      reader,
+      sawAnthropicChunk ? anthropicTimeouts.generationIdleMs : anthropicTimeouts.prefillMs,
+      signal,
+    );
     if (done) break;
+    sawAnthropicChunk = true;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
     buffer = lines.pop() ?? "";
@@ -3282,7 +3291,10 @@ async function summarizeTranscript(opts: {
     const auth = await resolveProviderAuth(userId, provider as ProviderId).catch(() => null);
     if (!auth) return "";
 
-    const timeoutMs = isLocalProvider(provider, auth.baseUrl) ? 240_000 : 120_000;
+    const timeoutMs = resolveProviderStreamTimeouts(
+      provider,
+      isLocalProvider(provider, auth.baseUrl),
+    ).summaryMs;
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
     const reqSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
     const reg = await peekModelInRegistry(model, provider, { core: true }).catch(() => undefined);
@@ -3792,10 +3804,10 @@ export function buildLanguageRulesBlock(
   promptLanguageName: string,
 ): string {
   return (
-    `\n\n## Language & Response Rules\n` +
-    `- THINKING / REASONING: Always conduct your internal thinking and reasoning trace (<think> blocks, thoughts, and reasoning steps) in ${languageDisplayName(uiLang)} (${uiLang}) to match the application's selected language.\n` +
-    `- RESPONSE LANGUAGE: Always respond in the language the user uses in their prompt. Dynamically match the language of each prompt/message from the user — do NOT answer solely based on the system or interface language if the user is writing in another language (detected user prompt language: ${promptLanguageName}; code syntax and identifiers stay as-is unless translating comments/docs).\n` +
-    `- DIRECTORY TREES: Show directory structures ONLY as fenced "tree" code blocks with one entry per line — never inline with | separators or backticks.`
+    `\n\n## Response Rules\n` +
+    `- THINKING: Always conduct your internal thinking and reasoning trace (<think> blocks, thoughts, and reasoning steps) in ${languageDisplayName(uiLang)} (${uiLang}).\n` +
+    `- RESPONSE: Always respond in the language the user uses in their prompt (do NOT answer solely based on the system or interface language; detected user prompt language: ${promptLanguageName}; keep code identifiers as-is).\n` +
+    `- TREES: format directory structures only as fenced \`tree\` blocks, one entry per line.`
   );
 }
 
@@ -4015,14 +4027,14 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         : PUBLIC_BUILTIN_TOOLS.map((t) => t.name);
       enabledTools = allTools.filter((t) => architectAllowedTools().has(t));
       toolSection =
-        "\n\n## Mode: Architect (Planning & Architecture)\nYou may read and analyze the codebase and workspace, but MUST NOT execute shell commands or modify existing workspace source files directly. Write plans, architecture documentation, and designs to artifacts via create_artifact. You can read and access artifacts, inspect sessions/temp files in com.hermos-ide, spawn read-only research subagents (spawn_subagent) for parallel investigation, and continue a read-only subagent's work with message_subagent.";
+        "\n\n## Mode: Architect (read-only)\nAnalyze and plan; write specs via `create_artifact`. Do not edit source files or run shell commands. Read-only research subagents are allowed.";
     } else {
       enabledTools =
         req.enabledTools && req.enabledTools.length > 0
           ? req.enabledTools
           : PUBLIC_BUILTIN_TOOLS.map((t) => t.name);
       toolSection =
-        "\n\n## Mode: Agent\nFull execution access. Inspect first, edit cleanly, and verify your changes.";
+        "\n\n## Mode: Agent\nFull execution access.";
     }
 
     const isSimpleGreeting = /^(hi|hello|hey|greetings|good morning|good afternoon|good evening|howdy|sup|hi there|hello there)[.!\s]*$/i.test(req.message.trim());
@@ -4085,7 +4097,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
         const wsRoot = activeWs.rootDir;
         const runtimeMode = process.env.HERMOS_DESKTOP === "true" ? "Desktop App (Tauri Native)" : "Web Server / Dev";
         const appPort = String(getSelfListeningPort());
-        envBlock = `\n\n## Build Environment\n- **Runtime Mode**: ${runtimeMode}\n- **Platform**: ${platform}\n- **Shell**: ${shell}\n- **Working directory**: ${cwd}\n- **Workspace root**: ${wsRoot}\n- **Temporary & Sessions Directory**: ${ensureHermosTempDir()} (all modes have access to sessions and temp storage under com.hermos-ide)\n- **Current time**: ${formatCurrentTime()}\n- **Timestamps**: Each user turn and tool result is prefixed with its local time as \`[YYYY-MM-DD HH:mm]\`. Use those markers to reason about when work happened and how much time has elapsed.\n- **Path style**: Use workspace-relative paths (e.g., \`src/app/page.tsx\`). Never use absolute server paths like \`C:\\ROOT\\workspaces\\...\` or \`/home/user/workspaces/...\`.\n- **Dev servers**: HermOS IDE listens on port ${appPort}. To preview a project app, start its dev server with \`run_command\` passing \`WaitMsBeforeAsync:15000\` and \`readyPattern\` (so it returns immediately with \`detectedUrls\` once listening), then call \`browser_open\` with the printed URL (never port ${appPort}).`;
+        envBlock = `\n\n## Environment\n- Runtime: ${runtimeMode} | Platform: ${platform} | Shell: ${shell}\n- Workspace: ${cwd} (\`${wsRoot}\`)\n- Temp/Sessions: \`${ensureHermosTempDir()}\`\n- Time: ${formatCurrentTime()}\n- Dev servers: HermOS listens on port ${appPort} (never reuse it). Start app servers via \`run_command\` with \`WaitMsBeforeAsync:15000\` and \`readyPattern\`, then open \`detectedUrls\` in \`browser_open\`.`;
       }
     } catch {
       envBlock = "";
@@ -4107,6 +4119,14 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
 
     let languageBlock = buildLanguageRulesBlock(uiLang, languageDisplayName(runLanguage));
 
+    const readComputerUseBlock = (): string =>
+      buildComputerUsePromptBlock(
+        getHostComputerSnapshot(),
+        getHostComputerCapabilities(),
+        enabledTools,
+      );
+    let computerUseBlock = readComputerUseBlock();
+
     /** Re-assemble the prompt with a different base (native → text fallback). */
     const recompose = (base: string, minimal = false): string =>
       composeSystemPrompt(
@@ -4116,6 +4136,7 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           workspaceRules: workspaceRulesBlock,
           toolSection,
           capabilities: capabilitiesBlock,
+          computerUse: computerUseBlock,
           environment: envBlock,
           discovery: discoveryBlock,
           mission: missionBlock,
@@ -4859,12 +4880,21 @@ export async function executeChat(opts: ExecuteOptions): Promise<void> {
           await reconcileDeadBgCommandsAndEmit();
         }
         const curIntegrationsVersion = getIntegrationsVersion(user.id);
+        const curComputerUseBlock = readComputerUseBlock();
+        let shouldRecompose = false;
         if (curIntegrationsVersion !== loadedIntegrationsVersion) {
           loadedIntegrationsVersion = curIntegrationsVersion;
           discoveryBlock = await buildDiscoveryBlock(user.id, {
             allowedMcpServerIds: runtimeAllowedMcpIds,
             workspaceDir: activeWs?.rootDir,
           });
+          shouldRecompose = true;
+        }
+        if (curComputerUseBlock !== computerUseBlock) {
+          computerUseBlock = curComputerUseBlock;
+          shouldRecompose = true;
+        }
+        if (shouldRecompose) {
           systemPrompt = recompose(baseSystemPrompt, emptyBarePromptTried);
         }
         // Auto-compact is limited to at most once per iteration (preventing loops

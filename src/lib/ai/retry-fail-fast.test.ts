@@ -14,6 +14,7 @@ import {
   withRetry,
   retryAttemptLimit,
   retryBackoffMs,
+  resolveProviderStreamTimeouts,
 } from "./retry-utils";
 
 describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () => {
@@ -353,14 +354,36 @@ describe("Retry & Fail-Fast — Latency Optimization & Retry Unification", () =>
     test("fails fast on explicit provider headers and stream idle timeouts instead of looping 10x", () => {
       expect(
         isTransientStreamError(
-          new Error("Provider headers timeout: no response for NVIDIA NIM (kimi) after 120s."),
+          new Error("Provider headers timeout: no response for NVIDIA NIM (kimi) after 480s."),
         ),
       ).toBe(false);
       expect(
         isTransientStreamError(
-          new Error("Stream idle timeout: no chunk received for 90s."),
+          new Error("Stream idle timeout: no chunk received for 180s."),
         ),
       ).toBe(false);
+    });
+
+    test("gives queued cloud providers longer queue/prefill patience than standard cloud while keeping local unlimited", () => {
+      const nvidia = resolveProviderStreamTimeouts("nvidia");
+      expect(nvidia.headersMs).toBe(480_000);
+      expect(nvidia.prefillMs).toBe(480_000);
+      expect(nvidia.generationIdleMs).toBe(180_000);
+      expect(nvidia.summaryMs).toBe(300_000);
+
+      expect(resolveProviderStreamTimeouts("openrouter").headersMs).toBe(480_000);
+      expect(resolveProviderStreamTimeouts("kilo").headersMs).toBe(480_000);
+      expect(resolveProviderStreamTimeouts("zen").headersMs).toBe(480_000);
+
+      const anthropic = resolveProviderStreamTimeouts("anthropic");
+      expect(anthropic.headersMs).toBe(180_000);
+      expect(anthropic.prefillMs).toBe(180_000);
+      expect(anthropic.generationIdleMs).toBe(120_000);
+
+      const local = resolveProviderStreamTimeouts("ollama", true);
+      expect(local.headersMs).toBeNull();
+      expect(local.prefillMs).toBeNull();
+      expect(local.generationIdleMs).toBe(600_000);
     });
   });
 });

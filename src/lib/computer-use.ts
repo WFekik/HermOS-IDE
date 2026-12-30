@@ -128,10 +128,15 @@ export async function openComputerFloatingBar(): Promise<void> {
   }
 }
 
-export async function resizeComputerFloatingBar(height: number): Promise<void> {
+export async function resizeComputerFloatingBar(height: number, width?: number): Promise<void> {
   if (!isTauri()) return;
-  const clamped = Math.max(72, Math.min(460, Math.round(height)));
-  await invoke("computer_resize_floating_bar", { height: clamped }).catch(() => {});
+  const clampedHeight = Math.max(68, Math.min(460, Math.round(height)));
+  const clampedWidth =
+    width !== undefined ? Math.max(64, Math.min(440, Math.round(width))) : undefined;
+  await invoke("computer_resize_floating_bar", {
+    height: clampedHeight,
+    ...(clampedWidth !== undefined ? { width: clampedWidth } : {}),
+  }).catch(() => {});
 }
 
 export async function restoreComputerMainWindow(): Promise<void> {

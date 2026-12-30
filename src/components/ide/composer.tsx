@@ -106,6 +106,8 @@ export const PUBLIC_BUILTIN_TOOL_NAMES: readonly string[] = [
   "browser_errors",
   "browser_download",
   "browser_tabs",
+  "computer_observe",
+  "computer_action",
   "mcp_call",
   "plugin_call",
   "install_mcp_server",

@@ -1311,20 +1311,34 @@ pub fn run() {
       computer_use::computer_send_mini_prompt
     ]);
 
+  let main_was_minimized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
   let app = builder
-    .on_window_event(|window, event| {
+    .on_window_event(move |window, event| {
       if window.label() != "main" {
+        return;
+      }
+      if matches!(
+        event,
+        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+      ) {
+        let app = window.app_handle().clone();
+        if app.get_webview_window("computer-bar").is_some() {
+          computer_use::close_floating_bar(&app);
+        }
         return;
       }
       if matches!(event, tauri::WindowEvent::Resized(_)) {
         let app = window.app_handle().clone();
         let minimized = window.is_minimized().unwrap_or(false);
-        if minimized && computer_use::is_session_active(&app) {
-          let handle = app.clone();
-          let _ = app.run_on_main_thread(move || {
-            let _ = computer_use::show_floating_bar(&handle, false);
-          });
-        } else if !minimized && app.get_webview_window("computer-bar").is_some() {
+        let prev = main_was_minimized.swap(minimized, std::sync::atomic::Ordering::AcqRel);
+        if minimized && !prev && computer_use::is_session_active(&app) {
+          if app.get_webview_window("computer-bar").is_none() {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+              let _ = computer_use::show_floating_bar(&handle, false);
+            });
+          }
+        } else if !minimized && prev && app.get_webview_window("computer-bar").is_some() {
           let handle = app.clone();
           let _ = app.run_on_main_thread(move || {
             computer_use::close_floating_bar(&handle);

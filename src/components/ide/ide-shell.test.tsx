@@ -562,6 +562,7 @@ describe("IdeShell", () => {
     fireEvent.click(peekBtn);
 
     const peekSection = screen.getByLabelText("Chat Peek");
+    expect(peekSection.getAttribute("data-state")).toBe("open");
     expect(peekSection.className).not.toContain("start-[100px]");
     expect(peekBtn.getAttribute("aria-expanded")).toBe("true");
     expect(peekBtn.getAttribute("aria-pressed")).toBe("true");

@@ -26,7 +26,6 @@ import {
   stopComputerSession,
   type ComputerSessionPhase,
 } from "@/lib/computer-use";
-import { isTauri } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
 interface PendingMiniPermission {
@@ -128,16 +127,7 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
 
   const handleDragStart = React.useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
-      if (e.button !== 0) return;
-      if (standalone && isTauri()) {
-        // Keep default mousedown propagation so Tauri's native data-tauri-drag-region
-        // can begin dragging synchronously, with explicit startDragging() as fallback.
-        void import("@tauri-apps/api/window")
-          .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
-          .catch(() => {});
-        return;
-      }
-      if (standalone) return;
+      if (e.button !== 0 || standalone) return;
       const host = containerRef.current;
       if (!host) return;
       const rect = host.getBoundingClientRect();
@@ -208,14 +198,16 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
     };
   }, [standalone]);
 
-  // Auto-resize the transparent Tauri mini bar window upward when a prompt card appears.
+  // Auto-resize the transparent Tauri mini bar window to match collapsed orb,
+  // expanded pill, or expanded pill + permission/question overlay card.
   React.useEffect(() => {
     if (!standalone) return;
     const measureAndResize = () => {
+      const targetWidth = expanded || hasOverlayPrompt ? 440 : 64;
       const h = hasOverlayPrompt && containerRef.current
         ? Math.ceil(containerRef.current.getBoundingClientRect().height) + 16
-        : 72;
-      void resizeComputerFloatingBar(h);
+        : 68;
+      void resizeComputerFloatingBar(h, targetWidth);
     };
     measureAndResize();
     if (!hasOverlayPrompt || !containerRef.current || typeof ResizeObserver === "undefined") {
@@ -224,7 +216,7 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
     const ro = new ResizeObserver(measureAndResize);
     ro.observe(containerRef.current);
     return () => ro.disconnect();
-  }, [standalone, hasOverlayPrompt, activePerm?.id, activeQuestion?.id, questionIdx]);
+  }, [standalone, expanded, hasOverlayPrompt, activePerm?.id, activeQuestion?.id, questionIdx]);
 
   React.useEffect(() => {
     let active = true;
@@ -512,7 +504,7 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
   const promptCard = activePerm ? (
     <div
       data-testid="computer-mini-permission-card"
-      className="w-[432px] max-w-[calc(100vw-24px)] rounded-xl border border-amber-500/50 bg-background/95 backdrop-blur-md p-3 shadow-2xl space-y-2 text-xs"
+      className="w-[432px] max-w-[calc(100vw-8px)] rounded-xl border border-amber-500/50 bg-background/95 backdrop-blur-md p-3 shadow-2xl space-y-2 text-xs"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -580,7 +572,7 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
   ) : activeQuestion && currentQuestionItem ? (
     <div
       data-testid="computer-mini-question-card"
-      className="w-[432px] max-w-[calc(100vw-24px)] rounded-xl border border-brand/50 bg-background/95 backdrop-blur-md p-3 shadow-2xl space-y-2 text-xs"
+      className="w-[432px] max-w-[calc(100vw-8px)] rounded-xl border border-brand/50 bg-background/95 backdrop-blur-md p-3 shadow-2xl space-y-2 text-xs"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -690,11 +682,11 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
   const pill = (
     <div
       data-testid="computer-mini-bar"
-      data-tauri-drag-region={standalone ? true : undefined}
+      data-tauri-drag-region={standalone && expanded ? true : undefined}
       className={cn(
         "flex items-center rounded-full border bg-background/95 backdrop-blur-md shadow-xl transition-[width,padding,border-color] duration-200 ease-out overflow-hidden",
         listening ? "border-brand ring-2 ring-brand/30" : "border-border/70",
-        expanded ? "w-[432px] max-w-[calc(100vw-24px)] h-11 px-2 gap-1" : "w-11 h-11 p-0 justify-center",
+        expanded ? "w-[432px] max-w-[calc(100vw-8px)] h-11 px-2 gap-1" : "w-11 h-11 p-0 justify-center",
       )}
     >
       {expanded && (
@@ -715,7 +707,6 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        data-tauri-drag-region={standalone && !expanded ? true : undefined}
         aria-label={expanded ? "Collapse HermOS bar" : "Expand HermOS input bar"}
         title={expanded ? "Collapse" : "Guide HermOS"}
         className="relative flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-muted/70 transition-colors"
@@ -830,8 +821,16 @@ export function ComputerMiniBar({ standalone = false, onClose }: ComputerMiniBar
 
   if (standalone) {
     return (
-      <div className="flex h-screen w-screen flex-col items-end justify-start bg-transparent pt-2 pe-1 select-none">
-        <div ref={containerRef} className="flex flex-col items-end gap-2">
+      <div
+        className={cn(
+          "flex h-screen w-screen flex-col justify-start bg-transparent pt-2 select-none overflow-hidden",
+          expanded || hasOverlayPrompt ? "items-end pe-1" : "items-center",
+        )}
+      >
+        <div
+          ref={containerRef}
+          className={cn("flex flex-col gap-2", expanded || hasOverlayPrompt ? "items-end" : "items-center")}
+        >
           {pill}
           {promptCard}
         </div>

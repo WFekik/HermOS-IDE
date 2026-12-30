@@ -5,7 +5,7 @@ mod windows_native;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, Size, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{window::Color, Emitter, LogicalSize, Manager, PhysicalPosition, Size, State, WebviewUrl, WebviewWindowBuilder};
 
 pub use session::{
   ComputerAction, ComputerActionResult, ComputerCapabilities, ComputerFrame, ComputerPermissions,
@@ -257,8 +257,50 @@ pub fn computer_execute_action(
 
 const MINI_BAR_LABEL: &str = "computer-bar";
 const MINI_BAR_WIDTH: f64 = 440.0;
-const MINI_BAR_HEIGHT: f64 = 72.0;
+const MINI_BAR_COLLAPSED_WIDTH: f64 = 64.0;
+const MINI_BAR_HEIGHT: f64 = 68.0;
 const MINI_BAR_MAX_HEIGHT: f64 = 460.0;
+
+/// Build the mini-bar URL from the stored backend URL, stripping any existing
+/// query/fragment (SplashBackendUrl stores `/?v=X.Y.Z` for cache-busting).
+pub(crate) fn build_mini_bar_url(backend_url: &str, version: &str) -> Result<tauri::Url, String> {
+  let mut parsed =
+    tauri::Url::parse(backend_url).map_err(|e| format!("Invalid backend URL: {e}"))?;
+  parsed.set_path("/");
+  parsed.set_fragment(None);
+  parsed.set_query(Some(&format!("mini=computer-bar&v={version}")));
+  Ok(parsed)
+}
+
+/// Compute the resized outer position & logical size while keeping the top-right
+/// edge anchored and keeping the window inside the monitor bounds.
+pub(crate) fn compute_resized_bar_geometry(
+  old_pos: Option<(i32, i32)>,
+  old_width_px: i32,
+  target_width: f64,
+  target_height: f64,
+  scale: f64,
+  monitor: Option<(i32, i32, i32, i32)>,
+) -> (f64, f64, Option<(i32, i32)>) {
+  let w = target_width.clamp(MINI_BAR_COLLAPSED_WIDTH, MINI_BAR_WIDTH).round();
+  let h = target_height.clamp(MINI_BAR_HEIGHT, MINI_BAR_MAX_HEIGHT).round();
+  let next_pos = old_pos.map(|(ox, oy)| {
+    let new_w_px = (w * scale).round() as i32;
+    let new_h_px = (h * scale).round() as i32;
+    let right_edge = ox + old_width_px;
+    let mut nx = right_edge - new_w_px;
+    let mut ny = oy;
+    if let Some((mx, my, mw, mh)) = monitor {
+      let pad = (8.0 * scale).round() as i32;
+      let max_x = mx + mw - new_w_px;
+      let max_y = my + mh - new_h_px - pad;
+      nx = nx.clamp(mx, max_x.max(mx));
+      ny = ny.clamp(my, max_y.max(my));
+    }
+    (nx, ny)
+  });
+  (w, h, next_pos)
+}
 
 pub fn is_session_active(app: &tauri::AppHandle) -> bool {
   app
@@ -286,13 +328,7 @@ pub fn show_floating_bar(app: &tauri::AppHandle, minimize_main: bool) -> Result<
     .try_state::<crate::SplashBackendUrl>()
     .and_then(|s| s.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
     .ok_or_else(|| "Backend URL is not ready yet.".to_string())?;
-  let target_url: tauri::Url = format!(
-    "{}/?mini=computer-bar&v={}",
-    backend_url.trim_end_matches('/'),
-    env!("CARGO_PKG_VERSION")
-  )
-  .parse()
-  .map_err(|e| format!("Invalid mini bar URL: {e}"))?;
+  let target_url = build_mini_bar_url(&backend_url, env!("CARGO_PKG_VERSION"))?;
 
   let mini_win = if let Some(existing) = app.get_webview_window(MINI_BAR_LABEL) {
     let _ = existing.show();
@@ -305,6 +341,7 @@ pub fn show_floating_bar(app: &tauri::AppHandle, minimize_main: bool) -> Result<
       .resizable(false)
       .decorations(false)
       .transparent(true)
+      .background_color(Color(0, 0, 0, 0))
       .always_on_top(true)
       .skip_taskbar(true)
       .shadow(false)
@@ -344,28 +381,53 @@ pub fn computer_open_floating_bar(app: tauri::AppHandle) -> Result<(), String> {
   show_floating_bar(&app, true)
 }
 
-/// Resizes the floating mini bar vertically while preserving its top edge
-/// so permission and question cards expand downward below the top-right pill.
+/// Resizes the floating mini bar while preserving its top-right edge so
+/// collapsing into the orb releases screen area and cards expand downward.
 #[tauri::command]
-pub fn computer_resize_floating_bar(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+pub fn computer_resize_floating_bar(
+  app: tauri::AppHandle,
+  height: f64,
+  width: Option<f64>,
+) -> Result<(), String> {
   let Some(win) = app.get_webview_window(MINI_BAR_LABEL) else {
     return Ok(());
   };
-  let clamped_h = height.clamp(MINI_BAR_HEIGHT, MINI_BAR_MAX_HEIGHT).round();
   let scale = win.scale_factor().unwrap_or(1.0);
-  let old_pos = win.outer_position().ok();
+  let old_pos = win.outer_position().ok().map(|p| (p.x, p.y));
+  let old_width_px = win
+    .outer_size()
+    .map(|s| s.width as i32)
+    .unwrap_or((MINI_BAR_WIDTH * scale).round() as i32);
+  let monitor = win
+    .current_monitor()
+    .or_else(|_| win.primary_monitor())
+    .ok()
+    .flatten()
+    .map(|m| {
+      (
+        m.position().x,
+        m.position().y,
+        m.size().width as i32,
+        m.size().height as i32,
+      )
+    });
+
+  let (w, h, next_pos) = compute_resized_bar_geometry(
+    old_pos,
+    old_width_px,
+    width.unwrap_or(MINI_BAR_WIDTH),
+    height,
+    scale,
+    monitor,
+  );
 
   win
-    .set_size(Size::Logical(LogicalSize::new(MINI_BAR_WIDTH, clamped_h)))
+    .set_size(Size::Logical(LogicalSize::new(w, h)))
     .map_err(|e| format!("Failed to resize floating bar: {e}"))?;
 
-  if let Some(pos) = old_pos {
-    if let Ok(Some(monitor)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
-      let max_y = monitor.position().y + monitor.size().height as i32 - (clamped_h * scale).round() as i32 - (8.0 * scale) as i32;
-      let clamped_y = pos.y.min(max_y).max(monitor.position().y);
-      if clamped_y != pos.y {
-        let _ = win.set_position(PhysicalPosition::new(pos.x, clamped_y));
-      }
+  if let Some((nx, ny)) = next_pos {
+    if old_pos != Some((nx, ny)) {
+      let _ = win.set_position(PhysicalPosition::new(nx, ny));
     }
   }
   Ok(())
@@ -398,4 +460,49 @@ pub fn computer_send_mini_prompt(app: tauri::AppHandle, text: String) -> Result<
   app
     .emit_to("main", "hermos:computer-prompt", serde_json::json!({ "text": trimmed }))
     .map_err(|e| format!("Failed to forward prompt: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn build_mini_bar_url_strips_existing_version_query_and_fragment() {
+    let url = build_mini_bar_url("http://127.0.0.1:3001/?v=2.0.3#hash", "2.0.3")
+      .expect("valid mini bar url");
+    assert_eq!(url.as_str(), "http://127.0.0.1:3001/?mini=computer-bar&v=2.0.3");
+    let query_pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    assert!(query_pairs.contains(&("mini".to_string(), "computer-bar".to_string())));
+    assert!(query_pairs.contains(&("v".to_string(), "2.0.3".to_string())));
+
+    let plain = build_mini_bar_url("http://localhost:3005", "2.1.0").expect("valid plain url");
+    assert_eq!(plain.as_str(), "http://localhost:3005/?mini=computer-bar&v=2.1.0");
+  }
+
+  #[test]
+  fn compute_resized_bar_geometry_anchors_top_right_and_clamps_bounds() {
+    // Collapse from 440px to 64px at 1.0x scale: right edge stays at 1400 + 440 = 1840.
+    let (w, h, pos) = compute_resized_bar_geometry(
+      Some((1400, 16)),
+      440,
+      40.0,
+      30.0,
+      1.0,
+      Some((0, 0, 1920, 1080)),
+    );
+    assert_eq!((w, h), (64.0, 68.0));
+    assert_eq!(pos, Some((1776, 16)));
+
+    // Expand vertically past bottom of screen: y clamps inside monitor minus padding.
+    let (w2, h2, pos2) = compute_resized_bar_geometry(
+      Some((1400, 800)),
+      440,
+      440.0,
+      500.0,
+      1.0,
+      Some((0, 0, 1920, 1080)),
+    );
+    assert_eq!((w2, h2), (440.0, 460.0));
+    assert_eq!(pos2, Some((1400, 612)));
+  }
 }

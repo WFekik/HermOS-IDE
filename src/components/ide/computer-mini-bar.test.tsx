@@ -52,11 +52,13 @@ describe("ComputerMiniBar", () => {
       expect(sendComputerMiniPrompt).toHaveBeenCalledWith("minimize chrome");
     });
 
-    // Collapse to HermOS logo orb, then re-expand
+    // Collapse to HermOS logo orb (shrinks native window to 64x68), then re-expand (440x68)
     fireEvent.click(screen.getByRole("button", { name: "Collapse HermOS bar" }));
     expect(screen.queryByPlaceholderText("Guide HermOS…")).toBeNull();
+    expect(resizeComputerFloatingBar).toHaveBeenLastCalledWith(68, 64);
     fireEvent.click(screen.getByRole("button", { name: "Expand HermOS input bar" }));
     expect(await screen.findByPlaceholderText("Guide HermOS…")).toBeTruthy();
+    expect(resizeComputerFloatingBar).toHaveBeenLastCalledWith(68, 440);
 
     // Restore IDE
     fireEvent.click(screen.getByRole("button", { name: "Restore HermOS IDE" }));
